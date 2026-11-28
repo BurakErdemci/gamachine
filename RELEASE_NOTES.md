@@ -11,21 +11,21 @@
   repository-relative paths.
 -->
 
-## Gamachine v4.1.2
+## Gamachine v4.1.1
 
-> 🍎 **macOS (Apple Silicon):** `Gamachine-4.1.2-arm64.dmg`
-> · 🪟 **Windows:** `Gamachine-Setup-4.1.2.exe`
+> 🍎 **macOS (Apple Silicon):** `Gamachine-4.1.1-arm64.dmg`
+> · 🪟 **Windows:** `Gamachine-Setup-4.1.1.exe`
 
 **Windows:** the installer is not code-signed, so SmartScreen warns on first run.
 Click **More info**, then **Run anyway**.
 **macOS:** the app is signed with a Developer ID and notarized by Apple, so it opens
 without a warning.
 
-**On a Mac with 4.0.0-4.0.3?** Install 4.1.2 by hand from the dmg, once: those versions
+**On a Mac with 4.0.0-4.0.3?** Install 4.1.1 by hand from the dmg, once: those versions
 cannot verify the new Mac update signature. From 4.0.4 on, the app updates itself.
 
 **Coming from v3?** v3.2.0's update notice only opens the release page, so install
-4.1.2 by hand.
+4.1.1 by hand.
 
 ---
 

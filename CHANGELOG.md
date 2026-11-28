@@ -7,9 +7,7 @@ Bu dosya kullanıcıya görünen değişiklikleri taşır. Tam geçmiş için `g
 > kullanıcının indirme anında gördüğü sayfa. Eski girdiler olduğu gibi bırakıldı —
 > geçmişi yarım çevirmek, tek dilde bırakmaktan da iki dilde bırakmaktan da kötü.
 
-## v4.1.2 — 28 November 2026
-
-(The `v4.1.1` tag was never released: its build stopped on Linux-only test failures, fixed here.)
+## v4.1.1 — 28 November 2026
 
 Fixes from the first days of real use of helpers and Unity lanes, plus the agent browser and the computer live view.
 
