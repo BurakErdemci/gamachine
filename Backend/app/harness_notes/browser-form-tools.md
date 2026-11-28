@@ -11,6 +11,8 @@ These browser tools act on elements from the latest browser_snapshot (snapshot_i
 - A critical step does not block. If the card is not answered within about 2 seconds the tool returns "needs_approval: ...". Stop, tell the user what you want to do and why, and wait for their next message. Only the card approves; chat text never does.
 - After the user approves, your next identical call proceeds once (the grant covers that element of that snapshot only, and expires after 10 minutes).
 - A page change, Stop, switch off or browser restart cancels cards and grants.
+- browser_fill works on plain inputs, textareas and rich editors (contenteditable, ProseMirror or Lexical style): for an editor the host selects the old content and types the value as real input. After every fill the host reads the field back; if it does not hold the value, the result is "editor_rejected_input" (the host never returns the field's text). Then take a new browser_snapshot and check the field, or click it first and retry; do not report the text as entered.
+- browser_snapshot takes max_chars (text) and max_elements (1 to 2000, how many elements are listed); when elements are cut the result says how many were omitted.
 - browser_press accepts Enter, Tab, Escape, arrows, PageUp and PageDown.
 
 Sources: docs/agent-browser.md (Policy), Backend/app/browser_use/server.py, Backend/app/computer_use/policy.py (critical_name).

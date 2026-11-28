@@ -380,6 +380,18 @@ export const PAGE_LIB = String.raw`(() => {
     return { el };
   };
   const fire = (el, type) => el.dispatchEvent(new Event(type, { bubbles: true }));
+  const squash = (text) => String(text || '').replace(/\s+/g, '');
+  // Whether the field now holds the value (whitespace ignored); an empty value needs an empty field.
+  const held = (el, value) => {
+    const text = squash(el.isContentEditable ? el.innerText : el.value);
+    return value === '' ? text === '' : text.includes(squash(value));
+  };
+  // The element a rich editor takes input in: itself when it is contenteditable, else a contenteditable inside a role=textbox wrapper.
+  const editorOf = (el) => {
+    if (el.isContentEditable) return el;
+    if (!/(^|\s)textbox(\s|$)/i.test(el.getAttribute('role') || '') || !el.querySelector) return null;
+    return el.querySelector('[contenteditable]:not([contenteditable="false" i])');
+  };
   const formOf = (el) => el.form || (el.closest ? el.closest('form') : null);
   // A named control (name="method", "action", "elements", "querySelector") shadows the form's own properties on the instance, so form state is read through the prototype.
   const formGet = (form, prop) => Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, prop).get.call(form);
@@ -501,14 +513,33 @@ export const PAGE_LIB = String.raw`(() => {
       const el = r.el;
       const t = tag(el);
       const textual = t === 'textarea' || (t === 'input' && !BUTTON_TYPES.concat(['checkbox', 'radio', 'file', 'range', 'color']).includes(inputType(el)));
-      if (!textual && !el.isContentEditable) return { error: 'not_fillable' };
+      const editor = textual ? null : editorOf(el);
+      if (!textual && !editor) return { error: 'not_fillable' };
       if (el.disabled || el.readOnly) return { error: 'not_editable' };
       el.scrollIntoView({ block: 'center' });
+      if (editor) {
+        // A rich editor ignores textContent and synthetic events: select what it holds, and the host types the value as real input.
+        editor.focus();
+        const range = document.createRange();
+        range.selectNodeContents(editor);
+        const selection = getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        if (a.value === '') document.execCommand('delete');
+        return { rich: true };
+      }
       el.focus();
-      if (textual) el.value = a.value; else el.textContent = a.value;
+      el.value = a.value;
       fire(el, 'input');
       fire(el, 'change');
-      return {};
+      return held(el, a.value) ? {} : { error: 'editor_rejected_input' };
+    },
+    // Read back after the host typed into a rich editor; only the outcome leaves the page, never the field's text.
+    filled(a) {
+      const r = resolve(a.snapshotId, a.ref);
+      if (r.error) return r;
+      const editor = editorOf(r.el);
+      return editor && held(editor, a.value) ? {} : { error: 'editor_rejected_input' };
     },
     select(a) {
       const r = resolve(a.snapshotId, a.ref);
@@ -3387,7 +3418,16 @@ export class BrowserHost {
       case 'fill':
         if (!needsRef() || typeof args.value !== 'string') return { error: 'bad_args' }
         if (args.value.length > MAX_FILL_CHARS) return { error: 'value_too_long' }
-        return this.page(tab, 'fill', { ...ref, value: args.value }, true)
+      {
+        const filled = await this.page(tab, 'fill', { ...ref, value: args.value }, true)
+        if (!filled.rich) return filled
+        // The page selected the editor's content; the value goes in as real input from here. insertText sends no key events, so there is nothing to mark as expected.
+        if (tab.userControl) return { error: 'user_control' }
+        if (halted()) return { error: 'halted' }
+        wc.focus()
+        if (args.value !== '') await wc.insertText(args.value)
+        return this.page(tab, 'filled', { ...ref, value: args.value })
+      }
       case 'select':
         if (!needsRef() || typeof args.option !== 'string') return { error: 'bad_args' }
         return this.page(tab, 'select', { ...ref, option: args.option }, true)
