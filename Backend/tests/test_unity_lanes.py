@@ -829,7 +829,7 @@ def test_merge_lane_discards_unity_noise_and_merges(project, monkeypatch):
     assert not os.path.exists(rec.dir)
 
 
-def test_merge_lane_refuses_uncommitted_helper_file_and_keeps_noise_clean(project, monkeypatch):
+def test_merge_lane_refuses_uncommitted_helper_file_and_leaves_the_lane_untouched(project, monkeypatch):
     monkeypatch.setattr(ul, "_yaml_merge_exe", lambda _p: None)
     sg_rel = os.path.join("ProjectSettings", "ShaderGraphSettings.asset")
     with open(os.path.join(project, sg_rel), "w", encoding="utf-8") as fh:
@@ -855,8 +855,8 @@ def test_merge_lane_refuses_uncommitted_helper_file_and_keeps_noise_clean(projec
     assert res["files"] == ["Assets/wip.txt"]
     assert _git_stdout(project, "rev-parse", "HEAD") == head_before
     assert not os.path.exists(os.path.join(project, "Assets", "committed.txt"))
-    # Noise was discarded; uncommitted helper file stays untouched.
-    assert open(os.path.join(rec.dir, sg_rel), encoding="utf-8").read() == "orig: 1\n"
+    # A refused merge changes nothing in the lane: the noise stays, so does the helper file.
+    assert open(os.path.join(rec.dir, sg_rel), encoding="utf-8").read() == "noise\n"
     assert os.path.isfile(os.path.join(rec.dir, "Assets", "wip.txt"))
     assert os.path.isdir(rec.dir)
     assert _branches(project) == ["gamachine/dirty"]
@@ -947,7 +947,7 @@ def test_yaml_merge_exe_and_git_driver_options(project, tmp_path, monkeypatch):
     seen_attrs = {}
     orig_git = ul._git
 
-    def spy_git(cwd, *args, timeout=ul._GIT_TIMEOUT_S):
+    def spy_git(cwd, *args, timeout=ul._GIT_TIMEOUT_S, **_kw):
         seen_calls.append((cwd, args, timeout))
         for arg in args:
             if isinstance(arg, str) and arg.startswith("core.attributesFile="):
@@ -1087,7 +1087,7 @@ def test_merge_lane_returns_merged_and_empty_with_cleanup_error_when_remove_fail
     res = ul.merge_lane(project, rec)
     assert res["result"] == "merged"
     assert res["files"] == ["Assets/added.txt"]
-    assert res["cleanup_error"] == "Şerit silinemedi: dosya kilitli"
+    assert res["cleanup_error"] == f"Şerit silinemedi: dosya kilitli (folder: {rec.dir})"
     assert os.path.isfile(os.path.join(project, "Assets", "added.txt"))
     assert "Merge Unity lane keep" in _git_stdout(project, "log", "-1", "--pretty=%s")
 
@@ -1095,7 +1095,7 @@ def test_merge_lane_returns_merged_and_empty_with_cleanup_error_when_remove_fail
     res_empty = ul.merge_lane(project, rec_empty)
     assert res_empty["result"] == "empty"
     assert res_empty["files"] == []
-    assert res_empty["cleanup_error"] == "Şerit silinemedi: dosya kilitli"
+    assert res_empty["cleanup_error"] == f"Şerit silinemedi: dosya kilitli (folder: {rec_empty.dir})"
 
 
 def test_merge_lane_discards_untracked_settings_and_non_asset_noise_but_refuses_assets(project, monkeypatch):
@@ -1139,6 +1139,7 @@ def test_merge_lane_discards_untracked_settings_and_non_asset_noise_but_refuses_
     res2 = ul.merge_lane(project, rec2)
     assert res2["result"] == "refused"
     assert res2["files"] == ["Assets/Untitled.asset"]
-    assert not os.path.exists(os.path.join(rec2.dir, "ProjectSettings", "New.asset"))
-    assert not os.path.exists(os.path.join(rec2.dir, "Temp", "Caches", "x"))
+    # a refusal changes nothing in the lane: the noise stays until a merge really happens
+    assert os.path.isfile(os.path.join(rec2.dir, "ProjectSettings", "New.asset"))
+    assert os.path.isfile(os.path.join(rec2.dir, "Temp", "Caches", "x"))
     assert os.path.isfile(os.path.join(rec2.dir, "Assets", "Untitled.asset"))

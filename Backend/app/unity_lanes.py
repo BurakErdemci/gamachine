@@ -84,11 +84,14 @@ def lane_dir(project: str, name: str) -> str:
     return os.path.join(lanes_root(project), name)
 
 
-def _git(project: str, *args: str, timeout: int = _GIT_TIMEOUT_S) -> "subprocess.CompletedProcess":
+def _git(project: str, *args: str, timeout: int = _GIT_TIMEOUT_S,
+         utf8: bool = False) -> "subprocess.CompletedProcess":
+    """`git`; `utf8`: its output decoded as UTF-8 whatever the console's code page is."""
+    decode = {"encoding": "utf-8", "errors": "replace"} if utf8 else {}
     return subprocess.run(
         ["git", "-C", project, *args],
         capture_output=True, text=True, timeout=timeout,
-        env=build_spawn_env(),
+        env=build_spawn_env(), **decode,
     )
 
 
@@ -848,8 +851,9 @@ _LEGACY_SETUP_FILES = ("Assets/Editor/UnityArchitectAIMCPSetup.cs",
 def _is_untracked_noise(path: str) -> bool:
     if path.startswith(_UNTRACKED_NOISE_DIRS):
         return True
-    return (path.split("/", 1)[0] not in ("Assets", "Packages")
-            and path.lower().endswith(_UNTRACKED_NOISE_SUFFIXES))
+    # Unity and the IDEs write their project files at the project root only: the same
+    # suffix in a folder is the helper's own file.
+    return "/" not in path and path.lower().endswith(_UNTRACKED_NOISE_SUFFIXES)
 
 
 def _is_unmerged(xy: str) -> bool:
@@ -875,7 +879,8 @@ def _classify_lane_status(stdout: str) -> tuple[List[str], List[str], List[str]]
     for xy, path in _status_entries(stdout):
         if xy == "??":
             (untracked_noise if _is_untracked_noise(path) else dirty).append(path)
-        elif path.startswith("ProjectSettings/") and xy[0] in " MAD" and xy[1] in " MD":
+        elif (path.startswith("ProjectSettings/") and not _is_unmerged(xy)
+              and xy[0] in " MAD" and xy[1] in " MD"):
             tracked_noise.append(path)
         elif xy == " M" and path in ("Packages/packages-lock.json", "Packages/manifest.json"):
             tracked_noise.append(path)
@@ -890,23 +895,18 @@ def _unmerged_paths(stdout: str) -> List[str]:
     return [path for xy, path in _status_entries(stdout) if _is_unmerged(xy)]
 
 
-def _run_bytes(lane_dir: str, *args: str) -> "subprocess.CompletedProcess":
-    """`git` with its output as UTF-8 text, whatever the console's code page is."""
-    res = subprocess.run(["git", "-C", lane_dir, *args], capture_output=True,
-                         timeout=_GIT_TIMEOUT_S, env=build_spawn_env())
-    res.stdout = res.stdout.decode("utf-8", errors="replace")
-    res.stderr = res.stderr.decode("utf-8", errors="replace")
-    return res
-
-
 def _lane_status(lane_dir: str) -> "subprocess.CompletedProcess":
     """The one status read of a lane: NUL-separated, so a name holds no quoting."""
-    return _run_bytes(lane_dir, "status", "--porcelain=v1", "-z", "-uall")
+    return _git(lane_dir, "status", "--porcelain=v1", "-z", "-uall", utf8=True)
 
 
 def _git_names(project: str, command: str, *args: str) -> Optional[List[str]]:
-    """The NUL-separated names `git <command> -z ...` prints (real names, no quoting)."""
-    res = _run_bytes(project, command, "-z", *args)
+    """The NUL-separated names `git <command> -z ...` prints (real names, no quoting);
+    None when git fails or does not answer in time."""
+    try:
+        res = _git(project, command, "-z", *args, utf8=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
     return [n for n in res.stdout.split("\0") if n] if res.returncode == 0 else None
 
 
@@ -943,7 +943,7 @@ def _commit_pending(record: LaneRecord, dirty: List[str]) -> Optional[str]:
 def _main_overlap(project: str, record: LaneRecord, dirty: List[str]) -> List[str]:
     """Paths the user's folder has changed locally that the lane's merge would
     also write (git refuses such a merge): checked before anything is committed."""
-    res = _run_bytes(project, "status", "--porcelain=v1", "-z", "-unormal")
+    res = _git(project, "status", "--porcelain=v1", "-z", "-unormal", utf8=True)
     if res.returncode != 0:
         return []
     local = [p for _xy, p in _status_entries(res.stdout)]
@@ -957,10 +957,12 @@ def _main_overlap(project: str, record: LaneRecord, dirty: List[str]) -> List[st
 # ---------------------------------------------------------------- evidence kept from a lane
 
 EVIDENCE_CAP_BYTES = 500 * 1024 * 1024
+LANE_NOTE_PATHS = 20
 _EVIDENCE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".webm")
-# Folders a lane's evidence is never looked for in: helper work (Assets, Packages) or Unity's own
-# data; only <lane>/Library/GamachineCaptures is taken from Library.
-_EVIDENCE_SKIP_TOP = (".git", "Assets", "Packages", "ProjectSettings", "Library")
+# Folders a lane's evidence is never looked for in: git's own data or Unity's own data; only
+# <lane>/Library/GamachineCaptures is taken from Library. Files a commit holds or the helper's
+# pending work holds are skipped by name, so what is left under Assets/Packages is ignored media.
+_EVIDENCE_SKIP_TOP = (".git", "ProjectSettings", "Library")
 
 
 def _evidence_files(record: LaneRecord, dirty: List[str]) -> List[tuple]:
@@ -1027,81 +1029,130 @@ def _keep_evidence(project: str, record: LaneRecord, dirty: List[str]) -> dict:
     return out
 
 
-def _evidence_note(evidence: dict) -> str:
+def lane_note(evidence: Optional[dict], cleaned: List[str]) -> str:
+    """What a merge did to the lane's files before it ended: the evidence it kept and
+    the Unity noise it cleaned (the one builder of both texts)."""
     parts = []
-    if evidence["kept"]:
-        parts.append(f"{evidence['kept']} kanıt dosyası (görüntü/video/oyun testi karesi) "
-                     f"{evidence['dest']} klasörüne taşındı; şeridin eski yolları artık yok")
-    if evidence["skipped"]:
-        parts.append(f"{evidence['skipped']} dosya {EVIDENCE_CAP_BYTES // (1024 * 1024)} MB sınırı "
-                     "ya da bir hata yüzünden atlandı (en yeniler tutuldu)")
-    if evidence["error"]:
-        parts.append(f"kanıt kopyalanırken hata: {evidence['error']}")
-    return " ".join(f"{p}." for p in parts)
+    if evidence and evidence.get("kept"):
+        parts.append(f"{evidence['kept']} evidence file(s) (pictures, videos, playtest captures) of the lane "
+                     f"were kept in {evidence.get('dest')}; their old paths in the lane are gone")
+    if evidence and evidence.get("skipped"):
+        parts.append(f"{evidence['skipped']} more were skipped (size cap or an error; the newest were kept)")
+    if evidence and evidence.get("error"):
+        parts.append(f"keeping evidence failed in part: {evidence['error']}")
+    if cleaned:
+        shown = ", ".join(cleaned[:LANE_NOTE_PATHS])
+        more = f" (+{len(cleaned) - LANE_NOTE_PATHS} more)" if len(cleaned) > LANE_NOTE_PATHS else ""
+        parts.append(f"{len(cleaned)} Unity temporary/settings file(s) of the lane were cleaned first: {shown}{more}")
+    return "; ".join(parts) + "." if parts else ""
 
 
 # ---------------------------------------------------------------- cleanup pending
+# Merged (or failed-to-start) lanes whose folder could not be removed (a process still held
+# it), kept in memory only: nothing is read from or written to the project folder, so
+# nothing there can name a lane for removal. A backend restart forgets them; the result of
+# the operation that could not remove the folder named it for the user.
+#   (real project path, lane name) -> (SHA the lane's branch was merged at or None, delete the branch)
 
 _CLEANUP_LOCK = threading.Lock()
-_CLEANUP_FILE = "lanes-cleanup.json"
+_PENDING_CLEANUPS: Dict[tuple, tuple] = {}
+_LEGACY_CLEANUP_FILE = "lanes-cleanup.json"
+# Set by the sub-agent layer: (project, lane name) -> the lane is registered, mapped to a
+# helper or has a running lane task, so it was started again after its merge.
+_LANE_IN_USE: Optional[Callable[[str, str], bool]] = None
 
 
-def _cleanup_path(project: str) -> str:
-    return os.path.join(project, ".gamachine", _CLEANUP_FILE)
+def set_lane_in_use_probe(probe: Optional[Callable[[str, str], bool]]) -> None:
+    global _LANE_IN_USE
+    _LANE_IN_USE = probe
 
 
-def _read_cleanup(project: str) -> List[str]:
+def _pending_key(project: str, name: str) -> tuple:
+    return (os.path.normcase(os.path.realpath(project)), name)
+
+
+def mark_cleanup_pending(project: str, name: str, sha: Optional[str], delete_branch: bool = True) -> None:
+    """Keep a lane whose folder could not be removed for a later retry. `sha`: the commit
+    its branch was merged at; None for a lane whose start failed (its branch must then hold
+    no commit the user's branch lacks)."""
+    with _CLEANUP_LOCK:
+        _PENDING_CLEANUPS[_pending_key(project, name)] = (sha, delete_branch)
+
+
+def _drop_legacy_cleanup_file(project: str) -> None:
+    """Earlier versions kept the pending names in a project file; it is never read now."""
+    path = os.path.join(project, ".gamachine", _LEGACY_CLEANUP_FILE)
     try:
-        with open(_cleanup_path(project), "r", encoding="utf-8") as fh:
-            names = json.load(fh).get("lanes", [])
-    except (OSError, ValueError, AttributeError):
-        return []
-    return [n for n in names if isinstance(n, str) and NAME_RE.fullmatch(n)]
-
-
-def _write_cleanup(project: str, names: List[str]) -> None:
-    path = _cleanup_path(project)
-    try:
-        if names:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as fh:
-                json.dump({"lanes": sorted(set(names))}, fh)
-        elif os.path.isfile(path):
+        if os.path.isfile(path):
             os.unlink(path)
     except OSError:
-        logger.warning("Bekleyen şerit temizliği kaydı yazılamadı: %s", path, exc_info=True)
+        logger.warning("Eski şerit temizlik kaydı silinemedi: %s", path, exc_info=True)
+
+
+def _retry_cleanup(project: str, name: str, sha: Optional[str], delete_branch: bool) -> bool:
+    """Remove one finished lane when that is provably safe; True when it is gone.
+    Safe: nobody uses the name now, its branch still is at the merged commit (reused lanes
+    moved on), that commit is in the user's branch and the folder holds no helper work."""
+    if _LANE_IN_USE is not None and _LANE_IN_USE(project, name):
+        return False
+    branch = f"gamachine/{name}"
+    directory = lane_dir(project, name)
+    present = os.path.lexists(_long_path(directory))
+    tip = _git_out(project, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+    if tip is None:
+        return not present  # a folder whose branch is gone cannot be checked: left alone
+    if sha is not None and tip != sha:
+        return False
+    if _git(project, "merge-base", "--is-ancestor", tip, "HEAD").returncode != 0:
+        return False
+    if present:
+        if _git_out(directory, "rev-parse", "--verify", "HEAD") != tip:
+            return False
+        status = _lane_status(directory)
+        if status.returncode != 0:
+            return False
+        tracked_noise, untracked_noise, dirty = _classify_lane_status(status.stdout)
+        if dirty:
+            return False
+        if tracked_noise or untracked_noise:
+            # Anything in the folder: git's own check decides, without --force.
+            if _git(project, "-c", "core.longpaths=true", "worktree", "remove", directory).returncode != 0:
+                return False
+        else:
+            remove_lane(project, LaneRecord(name=name, dir=directory, branch=branch, state="stopped"))
+    else:
+        _git(project, "-c", "core.longpaths=true", "worktree", "prune")
+    if delete_branch:
+        # Deleted only while it still is at the commit that was checked.
+        return _git(project, "update-ref", "-d", f"refs/heads/{branch}", tip).returncode == 0
+    return True
 
 
 def retry_pending_cleanups(project: str, skip: Optional[str] = None) -> List[str]:
-    """Remove merged lanes whose folder could not be removed at merge time (a process
-    still held it). Returns the names still pending. Never raises."""
+    """Retry the lanes of this project whose folder could not be removed earlier. Returns
+    the names still pending. Never raises."""
     try:
+        _drop_legacy_cleanup_file(project)
+        key = _pending_key(project, "")[0]
         with _CLEANUP_LOCK:
-            pending = _read_cleanup(project)
-            if not pending:
-                return []
             left = []
-            for name in pending:
-                if name == skip:
-                    left.append(name)
+            for (proj_key, name), (sha, delete_branch) in list(_PENDING_CLEANUPS.items()):
+                if proj_key != key:
                     continue
-                record = LaneRecord(name=name, dir=lane_dir(project, name),
-                                    branch=f"gamachine/{name}", state="stopped")
-                try:
-                    remove_lane(project, record, delete_branch=True)
-                except Exception:
+                done = False
+                if name != skip:
+                    try:
+                        done = _retry_cleanup(project, name, sha, delete_branch)
+                    except Exception:
+                        logger.warning("Bekleyen şerit temizliği denenemedi: %s", name, exc_info=True)
+                if done:
+                    del _PENDING_CLEANUPS[(proj_key, name)]
+                else:
                     left.append(name)
-            if left != pending:
-                _write_cleanup(project, left)
             return left
     except Exception:
         logger.warning("Bekleyen şerit temizliği denenemedi", exc_info=True)
         return []
-
-
-def _mark_cleanup_pending(project: str, name: str) -> None:
-    with _CLEANUP_LOCK:
-        _write_cleanup(project, _read_cleanup(project) + [name])
 
 
 _MERGE_LOCKS_GUARD = threading.Lock()
@@ -1118,11 +1169,11 @@ def _merge_lock_for(project: str) -> threading.Lock:
         return lock
 
 
-def _try_remove_after_merge(project: str, record: LaneRecord,
+def _try_remove_after_merge(project: str, record: LaneRecord, merged_sha: Optional[str],
                             before_remove: Optional[Callable[[], None]] = None) -> Optional[str]:
     """`before_remove` closes whatever still holds the lane folder (the helper's CLI
     session). A folder that still cannot go stays `cleanup_pending`: the next lane
-    operation retries it."""
+    operation retries it (until the backend restarts); the error names the folder."""
     if before_remove is not None:
         try:
             before_remove()
@@ -1132,9 +1183,22 @@ def _try_remove_after_merge(project: str, record: LaneRecord,
         remove_lane(project, record, delete_branch=True)
     except LaneError as exc:
         record.state = "cleanup_pending"
-        _mark_cleanup_pending(project, record.name)
-        return str(exc)
+        mark_cleanup_pending(project, record.name, merged_sha)
+        return f"{exc} (folder: {record.dir})"
     return None
+
+
+def _give_back_commit(project: str, record: LaneRecord, ctx: dict) -> None:
+    """A merge that did not happen leaves no new commit on the lane: the helper's files
+    go back to uncommitted (not when the commit is in the user's branch after all)."""
+    if not ctx.get("head") or not ctx.get("commit"):
+        return
+    try:
+        if _git(project, "merge-base", "--is-ancestor", ctx["commit"], "HEAD").returncode == 0:
+            return
+        _git(record.dir, "reset", "-q", "--mixed", ctx["head"])
+    except Exception:
+        logger.warning("Şeritteki bekleyen commit geri alınamadı: %s", record.name, exc_info=True)
 
 
 def merge_lane(project: str, record: LaneRecord, *, timeout_s: int = 300,
@@ -1143,23 +1207,41 @@ def merge_lane(project: str, record: LaneRecord, *, timeout_s: int = 300,
     validate_name(record.name)
     with _merge_lock_for(project):
         retry_pending_cleanups(project, skip=record.name)
-        ctx: dict = {"before_remove": before_remove}
-        res = _merge_lane_locked(project, record, timeout_s=timeout_s,
-                                 commit_pending=commit_pending, undo=ctx)
-        if ctx.get("head") and res.get("result") not in ("merged", "empty"):
-            # A merge that did not happen leaves no new commit on the lane: the
-            # helper's files go back to uncommitted.
-            _git(record.dir, "reset", "-q", "--mixed", ctx["head"])
+        ctx: dict = {"before_remove": before_remove, "cleaned": []}
+        try:
+            res = _merge_lane_locked(project, record, timeout_s=timeout_s,
+                                     commit_pending=commit_pending, undo=ctx)
+        except BaseException:
+            _give_back_commit(project, record, ctx)
+            raise
+        merged = res.get("result") in ("merged", "empty")
+        if not merged:
+            _give_back_commit(project, record, ctx)
         evidence = ctx.get("evidence")
-        if evidence and res.get("result") in ("merged", "empty") and (
-                evidence["kept"] or evidence["skipped"] or evidence["error"]):
+        if evidence and not (evidence["kept"] or evidence["skipped"] or evidence["error"]):
+            evidence = None
+        # The routine noise cleaning of a merge that happened is not news; of one that did not, it is.
+        note = lane_note(evidence, [] if merged else ctx["cleaned"])
+        if evidence:
             res["evidence"] = evidence
-            res["message"] = f"{res.get('message', '')} {_evidence_note(evidence)}".strip()
+        if ctx["cleaned"] and not merged:
+            res["cleaned"] = ctx["cleaned"]
+        if note:
+            res["note"] = note
+            res["message"] = f"{res.get('message', '')} {note}".strip()
         return res
+
+
+def _refused(files: List[str], message: str, kind: Optional[str] = None) -> dict:
+    res = {"result": "refused", "files": files, "message": message}
+    if kind:
+        res["kind"] = kind
+    return res
 
 
 def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300,
                        commit_pending: bool = False, undo: Optional[dict] = None) -> dict:
+    undo = undo if undo is not None else {"cleaned": []}
     try:
         _ensure_lane_dir_safe(
             project,
@@ -1168,70 +1250,86 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
             mismatch_msg="Şerit klasörü beklenen konumda değil; birleştirme reddedildi.",
         )
     except LaneError as exc:
-        return {"result": "refused", "files": [], "message": str(exc)}
+        return _refused([], str(exc))
     if record.proc is not None and record.proc.poll() is None:
-        return {
-            "result": "refused",
-            "files": [],
-            "message": "Şeridin editörü hâlâ açık; önce yardımcıyı durdurun.",
-        }
+        return _refused([], "Şeridin editörü hâlâ açık; önce yardımcıyı durdurun.")
     if record.state == "removed" or not os.path.isdir(record.dir):
-        return {
-            "result": "refused",
-            "files": [],
-            "message": f"'{record.name}' şeridi artık mevcut değil (zaten birleştirilmiş veya kaldırılmış olabilir).",
-        }
+        return _refused([], f"'{record.name}' şeridi artık mevcut değil (zaten birleştirilmiş veya kaldırılmış olabilir).")
 
     sym_res = _git(record.dir, "symbolic-ref", "--quiet", "--short", "HEAD")
     if sym_res.returncode != 0:
-        return {
-            "result": "refused",
-            "files": [],
-            "message": (
-                f"Şeritteki HEAD ayrık (detached HEAD); yardımcıya değişiklikleri "
-                f"'{record.branch}' dalına commit ettirin (birleştirme yapılmadı)."
-            ),
-        }
+        return _refused([], (
+            f"Şeritteki HEAD ayrık (detached HEAD); yardımcıya değişiklikleri "
+            f"'{record.branch}' dalına commit ettirin (birleştirme yapılmadı)."
+        ))
     cur_branch = sym_res.stdout.strip()
     if cur_branch != record.branch:
-        return {
-            "result": "refused",
-            "files": [],
-            "message": (
-                f"Şerit '{record.branch}' dalında değil ('{cur_branch}' dalında); "
-                f"yardımcıya değişiklikleri '{record.branch}' dalına geçirip commit ettirin "
-                "(birleştirme yapılmadı)."
-            ),
-        }
+        return _refused([], (
+            f"Şerit '{record.branch}' dalında değil ('{cur_branch}' dalında); "
+            f"yardımcıya değişiklikleri '{record.branch}' dalına geçirip commit ettirin "
+            "(birleştirme yapılmadı)."
+        ))
     head_sha = _git_out(record.dir, "rev-parse", "--verify", "HEAD")
     if head_sha:
         anc_res = _git(project, "merge-base", "--is-ancestor", head_sha, record.branch)
         if anc_res.returncode != 0:
-            return {
-                "result": "refused",
-                "files": [],
-                "message": (
-                    f"'{record.branch}' dalı şeritteki HEAD commit'ini içermiyor; "
-                    f"yardımcıya değişiklikleri '{record.branch}' dalına commit ettirin "
-                    "(birleştirme yapılmadı)."
-                ),
-            }
+            return _refused([], (
+                f"'{record.branch}' dalı şeritteki HEAD commit'ini içermiyor; "
+                f"yardımcıya değişiklikleri '{record.branch}' dalına commit ettirin "
+                "(birleştirme yapılmadı)."
+            ))
 
+    # Every refusal that needs no change to the lane comes first: a refused merge cleans
+    # nothing, copies nothing and commits nothing.
     try:
         status_res = _lane_status(record.dir)
     except (OSError, subprocess.SubprocessError) as exc:
-        return {"result": "refused", "files": [], "message": f"Şerit durumu okunamadı: {exc}"}
+        return _refused([], f"Şerit durumu okunamadı: {exc}")
     if status_res.returncode != 0:
         err = (status_res.stderr or status_res.stdout or "").strip()
-        return {
-            "result": "refused",
-            "files": [],
-            "message": f"Şerit durumu okunamadı: {err}" if err else "Şerit durumu okunamadı.",
-        }
+        return _refused([], f"Şerit durumu okunamadı: {err}" if err else "Şerit durumu okunamadı.")
     tracked_noise, untracked_noise, dirty = _classify_lane_status(status_res.stdout)
     unmerged = _unmerged_paths(status_res.stdout)
-    if undo is not None:
-        undo["evidence"] = _keep_evidence(project, record, dirty)
+    if unmerged:
+        return _refused(unmerged, (
+            "Şeritte bitmemiş bir birleştirme var (çözülmemiş dosyalar: "
+            f"{', '.join(unmerged)}); yardımcı önce bunları çözmeli, hiçbir şey commit edilmedi."
+        ), "unmerged")
+    if dirty and not commit_pending:
+        return _refused(dirty, (
+            "Şeritte henüz commit edilmemiş değişiklikler var; önce yardımcıya bunları "
+            "commit ettirin (veya silin) ya da lane_merge'i commit_pending=true ile "
+            f"çağırın: {', '.join(dirty)}"
+        ), "uncommitted")
+    if dirty:
+        overlap = _main_overlap(project, record, dirty)
+        if overlap:
+            return _refused(overlap, (
+                "Kullanıcının klasöründe şu dosyalarda yerel değişiklik var, birleştirme "
+                f"bunların üzerine yazardı: {', '.join(overlap)}; hiçbir şey commit edilmedi."
+            ), "main_dirty")
+    rev_res = _git(project, "rev-list", "--count", f"HEAD..{record.branch}")
+    if rev_res.returncode != 0:
+        err = (rev_res.stderr or rev_res.stdout or "").strip()
+        return _refused([], f"Şerit dalındaki commit sayısı okunamadı: {err}")
+    try:
+        ahead = int(rev_res.stdout.strip())
+    except ValueError:
+        return _refused([], f"Şerit dalındaki commit sayısı okunamadı: {rev_res.stdout.strip()}")
+    if ahead == 0 and not dirty and head_sha:
+        head_ahead_res = _git(project, "rev-list", "--count", f"HEAD..{head_sha}")
+        try:
+            head_ahead = int(head_ahead_res.stdout.strip()) if head_ahead_res.returncode == 0 else 0
+        except ValueError:
+            head_ahead = 0
+        if head_ahead > 0:
+            return _refused([], (
+                f"Şeritteki HEAD '{record.branch}' dalında değil; yardımcıya değişiklikleri "
+                f"'{record.branch}' dalına commit ettirin (birleştirme yapılmadı)."
+            ))
+
+    # The merge proceeds from here: the evidence is kept before the noise that may hold it is cleaned.
+    undo["evidence"] = _keep_evidence(project, record, dirty)
     if tracked_noise:
         # Staged noise first leaves the index; what HEAD has goes back to it, what the
         # helper added (no HEAD to go back to) is removed.
@@ -1247,103 +1345,29 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
                 co_res = _git(record.dir, "clean", "-fdq", "--", *added)
         if co_res.returncode != 0:
             err = (co_res.stderr or co_res.stdout or "").strip()
-            return {
-                "result": "refused",
-                "files": tracked_noise + untracked_noise + dirty,
-                "message": f"Şeritteki Unity ayar değişiklikleri geri alınamadı: {err}",
-            }
+            return _refused(tracked_noise + untracked_noise,
+                            f"Şeritteki Unity ayar değişiklikleri geri alınamadı: {err}")
+        undo["cleaned"].extend(tracked_noise)
     if untracked_noise:
         clean_res = _git(record.dir, "clean", "-fdq", "--", *untracked_noise)
         if clean_res.returncode != 0:
             err = (clean_res.stderr or clean_res.stdout or "").strip()
-            return {
-                "result": "refused",
-                "files": untracked_noise + dirty,
-                "message": f"Şeritteki Unity geçici dosyaları temizlenemedi: {err}",
-            }
-    if dirty and commit_pending:
-        # Every refusal that does not need the commit comes first.
-        if unmerged:
-            return {
-                "result": "refused",
-                "files": unmerged,
-                "kind": "unmerged",
-                "message": (
-                    "Şeritte bitmemiş bir birleştirme var (çözülmemiş dosyalar: "
-                    f"{', '.join(unmerged)}); yardımcı önce bunları çözmeli, hiçbir şey commit edilmedi."
-                ),
-            }
-        overlap = _main_overlap(project, record, dirty)
-        if overlap:
-            return {
-                "result": "refused",
-                "files": overlap,
-                "kind": "main_dirty",
-                "message": (
-                    "Kullanıcının klasöründe şu dosyalarda yerel değişiklik var, birleştirme "
-                    f"bunların üzerine yazardı: {', '.join(overlap)}; hiçbir şey commit edilmedi."
-                ),
-            }
+            return _refused(untracked_noise, f"Şeritteki Unity geçici dosyaları temizlenemedi: {err}")
+        undo["cleaned"].extend(untracked_noise)
+    if dirty:
         pre_head = head_sha
         error = _commit_pending(record, dirty)
         if error:
             if pre_head:
                 _git(record.dir, "reset", "-q", "--mixed", pre_head)
-            return {
-                "result": "refused",
-                "files": dirty,
-                "kind": "commit_failed",
-                "message": f"Yardımcının bekleyen dosyaları commit edilemedi (birleştirme yapılmadı): {error}",
-            }
-        if undo is not None:
-            undo["head"] = pre_head
+            return _refused(dirty, f"Yardımcının bekleyen dosyaları commit edilemedi (birleştirme yapılmadı): {error}",
+                            "commit_failed")
         head_sha = _git_out(record.dir, "rev-parse", "--verify", "HEAD")
-        dirty = []
-    if dirty:
-        return {
-            "result": "refused",
-            "files": dirty,
-            "kind": "uncommitted",
-            "message": (
-                "Şeritte henüz commit edilmemiş değişiklikler var; önce yardımcıya bunları "
-                "commit ettirin (veya silin) ya da lane_merge'i commit_pending=true ile "
-                f"çağırın: {', '.join(dirty)}"
-            ),
-        }
+        undo["head"], undo["commit"] = pre_head, head_sha
+        ahead += 1
 
-    rev_res = _git(project, "rev-list", "--count", f"HEAD..{record.branch}")
-    if rev_res.returncode != 0:
-        err = (rev_res.stderr or rev_res.stdout or "").strip()
-        return {
-            "result": "refused",
-            "files": [],
-            "message": f"Şerit dalındaki commit sayısı okunamadı: {err}",
-        }
-    try:
-        ahead = int(rev_res.stdout.strip())
-    except ValueError:
-        return {
-            "result": "refused",
-            "files": [],
-            "message": f"Şerit dalındaki commit sayısı okunamadı: {rev_res.stdout.strip()}",
-        }
     if ahead == 0:
-        if head_sha:
-            head_ahead_res = _git(project, "rev-list", "--count", f"HEAD..{head_sha}")
-            try:
-                head_ahead = int(head_ahead_res.stdout.strip()) if head_ahead_res.returncode == 0 else 0
-            except ValueError:
-                head_ahead = 0
-            if head_ahead > 0:
-                return {
-                    "result": "refused",
-                    "files": [],
-                    "message": (
-                        f"Şeritteki HEAD '{record.branch}' dalında değil; yardımcıya değişiklikleri "
-                        f"'{record.branch}' dalına commit ettirin (birleştirme yapılmadı)."
-                    ),
-                }
-        cleanup_error = _try_remove_after_merge(project, record, (undo or {}).get("before_remove"))
+        cleanup_error = _try_remove_after_merge(project, record, head_sha, undo.get("before_remove"))
         if cleanup_error:
             return {
                 "result": "empty",
@@ -1384,11 +1408,7 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
         except subprocess.TimeoutExpired:
             if _git_out(project, "rev-parse", "-q", "--verify", "MERGE_HEAD") is not None:
                 _git(project, "merge", "--abort")
-            return {
-                "result": "refused",
-                "files": [],
-                "message": f"Birleştirme {timeout_s} saniye içinde tamamlanamadı ve geri alındı.",
-            }
+            return _refused([], f"Birleştirme {timeout_s} saniye içinde tamamlanamadı ve geri alındı.")
     finally:
         if attr_path:
             try:
@@ -1397,30 +1417,25 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
                 pass
 
     if merge_res.returncode != 0:
-        diff_res = _git(project, "diff", "--name-only", "--diff-filter=U")
-        unmerged = [ln for ln in diff_res.stdout.splitlines() if ln.strip()] if diff_res.returncode == 0 else []
+        conflicts = _git_names(project, "diff", "--name-only", "--diff-filter=U") or []
         if _git_out(project, "rev-parse", "-q", "--verify", "MERGE_HEAD") is not None:
             _git(project, "merge", "--abort")
-        if unmerged:
+        if conflicts:
             return {
                 "result": "conflict",
-                "files": unmerged,
+                "files": conflicts,
                 "message": (
                     f"Birleştirme çakışması nedeniyle işlem geri alındı (değişiklik yapılmadı): "
-                    f"{', '.join(unmerged)}"
+                    f"{', '.join(conflicts)}"
                 ),
             }
         err = (merge_res.stderr or merge_res.stdout or "").strip()
-        return {
-            "result": "refused",
-            "files": [],
-            "message": f"Birleştirme reddedildi: {err}" if err else "Birleştirme reddedildi.",
-        }
+        return _refused([], f"Birleştirme reddedildi: {err}" if err else "Birleştirme reddedildi.")
 
     files_res = _git(project, "diff", "--name-only", "HEAD^1", "HEAD")
     files = ([_unquote_git_path(ln) for ln in files_res.stdout.splitlines() if ln.strip()]
              if files_res.returncode == 0 else [])
-    cleanup_error = _try_remove_after_merge(project, record, (undo or {}).get("before_remove"))
+    cleanup_error = _try_remove_after_merge(project, record, head_sha, undo.get("before_remove"))
     if cleanup_error:
         return {
             "result": "merged",
