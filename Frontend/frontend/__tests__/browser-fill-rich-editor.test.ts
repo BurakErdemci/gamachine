@@ -7,13 +7,10 @@ beforeEach(() => {
   vi.spyOn(Element.prototype, 'getClientRects').mockImplementation(() => [{}] as unknown as DOMRectList)
   Element.prototype.scrollIntoView = vi.fn()
   Object.defineProperty(HTMLElement.prototype, 'innerText', { configurable: true, get() { return this.textContent } })
-  // jsdom has no isContentEditable and no execCommand.
+  // jsdom has no isContentEditable.
   Object.defineProperty(HTMLElement.prototype, 'isContentEditable', {
     configurable: true,
     get() { const v = this.getAttribute('contenteditable'); return v !== null && v.toLowerCase() !== 'false' },
-  })
-  ;(document as any).execCommand = vi.fn((cmd: string) => {
-    return true
   })
   window.scrollBy = vi.fn() as typeof window.scrollBy
 })
@@ -173,6 +170,8 @@ describe('browser_snapshot max_elements', () => {
     expect(await count(f, 2.9)).toBe(2)
     expect(await count(f, 1500)).toBe(1500)
     expect(await count(f, 99999)).toBe(2000)
+    expect(await count(f, '5')).toBe(5)
+    expect(await count(f, ' 7 ')).toBe(7)
     expect(await count(f, 'abc')).toBe(300)
     expect(await count(f, null)).toBe(300)
     expect(await count(f, '')).toBe(300)
@@ -216,17 +215,21 @@ function afterPage(f: ReturnType<typeof fixture>, fn: string, after: () => void)
 }
 
 describe('browser_fill read-back compares letters and digits', () => {
-  const cases: [string, string, string, string, boolean][] = [
-    // [name, field before, typed value, what the field holds after, expected ok]
-    ['rejected input over content that contains the value', 'hello world', 'hello', 'hello world', false],
-    ['an input handler that rewrites the value', '', 'hello', 'hello world', false],
-    ['typed text appended to the old content', 'old', 'new', 'oldnew', false],
-    ['a phone mask', '', '5551234567', '(555) 123-4567', true],
-    ['thousands separators', '', '1234567', '1,234,567', true],
-    ['markdown autoformat', '', '**bold**', 'bold', true],
-    ['extra blank lines between paragraphs', '', 'a\nb\nc', 'a\n\n\nb\n\nc', true],
+  // A plain field that shows the value inside longer text counts as reformatted (it holds the value); a rich editor never does.
+  const cases: [string, string, string, string, boolean, 'ok' | 'reformatted' | 'rejected'][] = [
+    // [name, field before, typed value, what the field holds after, rich expected ok, plain outcome]
+    ['rejected input over content that contains the value', 'hello world', 'hello', 'hello world', false, 'reformatted'],
+    ['an input handler that rewrites the value', '', 'hello', 'hello world', false, 'reformatted'],
+    ['typed text appended to the old content', 'old', 'new', 'oldnew', false, 'reformatted'],
+    ['a phone mask', '', '5551234567', '(555) 123-4567', true, 'ok'],
+    ['thousands separators', '', '1234567', '1,234,567', true, 'ok'],
+    ['markdown autoformat', '', '**bold**', 'bold', true, 'ok'],
+    ['extra blank lines between paragraphs', '', 'a\nb\nc', 'a\n\n\nb\n\nc', true, 'ok'],
+    ['a decimal pad', '', '12', '12.00', false, 'reformatted'],
+    ['a field that dropped part of the value', '', 'hello world', 'hello', false, 'rejected'],
+    ['a field that kept other text', '', 'hello', 'goodbye', false, 'rejected'],
   ]
-  for (const [name, before, value, after, ok] of cases) {
+  for (const [name, before, value, after, ok, plain] of cases) {
     it(`rich editor: ${name} -> ${ok ? 'ok' : 'editor_rejected_input'}`, async () => {
       const f = fixture()
       const { snap, ref } = await open(f, EDITOR)
@@ -243,8 +246,11 @@ describe('browser_fill read-back compares letters and digits', () => {
       // The page's own handler decides what the field shows once the value goes in.
       input.addEventListener('input', () => { input.value = after })
       const reply = await run(f, snap, ref, value)
-      if (ok) expect(reply.error).toBeUndefined()
-      else expect(reply.error).toBe('editor_rejected_input')
+      if (plain === 'rejected') expect(reply.error).toBe('editor_rejected_input')
+      else expect(reply.error).toBeUndefined()
+      if (plain === 'reformatted') expect(reply.reformatted).toBe(true)
+      else expect(reply.reformatted).toBeUndefined()
+      expect(JSON.stringify(reply)).not.toContain(after)
     })
   }
 
@@ -354,9 +360,75 @@ describe('browser_fill checks the page and the tab again before it types', () =>
     expect(f.wc.insertText).not.toHaveBeenCalled()
   })
 
+  it('refuses with clearing when browsing data is cleared after the page selected the editor', async () => {
+    const { f, snap, ref } = await setup()
+    afterPage(f, 'fill', () => { (f.host as any).clearing = true })
+    expect((await run(f, snap, ref, 'x')).error).toBe('clearing')
+    expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('focuses the view before it types', async () => {
+    const { f, snap, ref } = await setup()
+    let focusedAtTyping = false
+    f.wc.insertText.mockImplementation(async () => { focusedAtTyping = f.wc.focus.mock.calls.length > 0 })
+    await run(f, snap, ref, 'x')
+    expect(focusedAtTyping).toBe(true)
+  })
+
+  it('refuses with page_changed when a navigation is already under way, and neither types nor deletes', async () => {
+    for (const value of ['new', '']) {
+      const { f, snap, ref } = await setup(EDITOR, 'old')
+      f.wc.loading = true
+      f.wc.emit('did-start-navigation', { isMainFrame: true, url: 'https://example.com/next' })
+      expect((await run(f, snap, ref, value)).error).toBe('page_changed')
+      expect(f.wc.executeJavaScriptInIsolatedWorld.mock.calls.some((c: any[]) => c[1][0].code.includes('.fill('))).toBe(false)
+      expect(f.wc.insertText).not.toHaveBeenCalled()
+      expect(f.wc.delete).not.toHaveBeenCalled()
+    }
+  })
+
+  it('refuses with page_changed when a navigation is under way again right before typing', async () => {
+    for (const value of ['new', '']) {
+      const { f, snap, ref } = await setup(EDITOR, 'old')
+      afterPage(f, 'ready', () => { (f.host as any).agentTab(4).target = 'https://example.com/next' })
+      expect((await run(f, snap, ref, value)).error).toBe('page_changed')
+      expect(f.wc.insertText).not.toHaveBeenCalled()
+      expect(f.wc.delete).not.toHaveBeenCalled()
+    }
+  })
+
+  it('does not count a same-document navigation as one under way', async () => {
+    const { f, snap, ref } = await setup()
+    f.wc.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true, url: 'https://example.com/#a' })
+    f.wc.emit('did-navigate-in-page', {}, 'https://example.com/#a', true)
+    expect((await run(f, snap, ref, 'x')).error).toBeUndefined()
+  })
+
   it('refuses with focus_moved when focus left the editor', async () => {
     const { f, snap, ref } = await setup(EDITOR + '<input id="other" aria-label="Other">')
     afterPage(f, 'fill', () => document.getElementById('other')!.focus())
+    expect((await run(f, snap, ref, 'x')).error).toBe('focus_moved')
+    expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('refuses with focus_moved when focus left the editor although the selection is still inside it', async () => {
+    const { f, snap, ref } = await setup(EDITOR + '<input id="other" aria-label="Other">')
+    afterPage(f, 'fill', () => {
+      document.getElementById('other')!.focus()
+      const node = document.querySelector('[contenteditable]')!
+      getSelection()!.setBaseAndExtent(node, 0, node, 0)
+    })
+    expect((await run(f, snap, ref, 'x')).error).toBe('focus_moved')
+    expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('refuses with focus_moved when the selection left the editor although focus is still on it', async () => {
+    const { f, snap, ref } = await setup(EDITOR + '<p id="outside">text</p>')
+    afterPage(f, 'fill', () => {
+      (document.querySelector('[contenteditable]') as HTMLElement).focus()
+      const p = document.getElementById('outside')!
+      getSelection()!.setBaseAndExtent(p, 0, p, 1)
+    })
     expect((await run(f, snap, ref, 'x')).error).toBe('focus_moved')
     expect(f.wc.insertText).not.toHaveBeenCalled()
   })
@@ -373,6 +445,51 @@ describe('browser_fill checks the page and the tab again before it types', () =>
     afterPage(f, 'fill', () => document.getElementById('fr')!.focus())
     expect((await run(f, snap, ref, 'x')).error).toBe('focus_moved')
     expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('refuses with focus_moved when a contenteditable iframe inside the editor has focus', async () => {
+    const { f, snap, ref } = await setup('<div contenteditable="true" role="textbox" aria-label="Box"><iframe id="fr" contenteditable="true" tabindex="0"></iframe></div>')
+    afterPage(f, 'fill', () => document.getElementById('fr')!.focus())
+    expect((await run(f, snap, ref, 'x')).error).toBe('focus_moved')
+    expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('does not read a contenteditable iframe back as the editor', async () => {
+    const f = fixture()
+    const { snap, ref } = await open(f, '<div id="host">' + EDITOR + '</div>')
+    f.wc.delete.mockImplementation(() => {
+      const frame = document.createElement('iframe')
+      frame.setAttribute('contenteditable', 'true')
+      frame.setAttribute('tabindex', '0')
+      document.getElementById('host')!.replaceChildren(frame)
+      frame.focus()
+    })
+    expect((await run(f, snap, ref, '')).error).toBe('editor_rejected_input')
+  })
+
+  it('types into a nested contenteditable although an editable ancestor reports the focus', async () => {
+    const f = fixture()
+    const { snap, ref } = await open(f, '<div id="outer" contenteditable="true"><div id="inner" contenteditable="true" role="textbox" aria-label="Box"></div></div>')
+    const inner = document.getElementById('inner')!
+    inner.setAttribute('tabindex', '0')
+    let held = ''
+    Object.defineProperty(inner, 'textContent', { configurable: true, get: () => held, set: () => {} })
+    f.wc.insertText.mockImplementation(async (t: string) => { held = t })
+    const reply = await run(f, snap, ref, 'nested words')
+    expect(reply.error).toBeUndefined()
+    expect(f.wc.insertText).toHaveBeenCalledWith('nested words')
+  })
+
+  it('types when focus sits on the editable ancestor of the selected nested editor', async () => {
+    const f = fixture()
+    const { snap, ref } = await open(f, '<div id="outer" contenteditable="true" tabindex="0"><div id="inner" contenteditable="true" tabindex="0" role="textbox" aria-label="Box"></div></div>')
+    const inner = document.getElementById('inner')!
+    let held = ''
+    Object.defineProperty(inner, 'textContent', { configurable: true, get: () => held, set: () => {} })
+    f.wc.insertText.mockImplementation(async (t: string) => { held = t })
+    afterPage(f, 'fill', () => { document.getElementById('outer')!.focus(); getSelection()!.setBaseAndExtent(inner, 0, inner, 0) })
+    expect((await run(f, snap, ref, 'nested words')).error).toBeUndefined()
+    expect(f.wc.insertText).toHaveBeenCalledWith('nested words')
   })
 
   it('keeps the editor content for an empty value when the user takes the tab mid-way', async () => {

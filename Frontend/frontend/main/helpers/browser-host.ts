@@ -550,7 +550,10 @@ export const PAGE_LIB = String.raw`(() => {
       el.value = a.value;
       fire(el, 'input');
       fire(el, 'change');
-      return held(el, a.value) ? {} : { error: 'editor_rejected_input' };
+      if (held(el, a.value)) return {};
+      // A field may show the value in its own format ("12.00", "1,234,567", a mask): it still holds the value when its letters and digits contain the value's as one run. A rich editor gets no such leeway.
+      const wanted = core(a.value);
+      return wanted !== '' && core(el.value).includes(wanted) ? { reformatted: true } : { error: 'editor_rejected_input' };
     },
     // Read back after the host typed into a rich editor; only the outcome leaves the page, never the field's text.
     filled(a) {
@@ -560,12 +563,16 @@ export const PAGE_LIB = String.raw`(() => {
       const editor = (!r.error && editorOf(r.el)) || focusedEditor();
       return editor && held(editor, a.value) ? {} : { error: 'editor_rejected_input' };
     },
-    // The last look before the host types or deletes: focus and selection are still in the editor fill() selected, and no iframe has focus.
+    // The last look before the host types or deletes: focus is on the editor fill() selected (or inside it, or on an editable ancestor of a nested editor), the selection anchor is inside it, and no iframe has focus.
     ready() {
-      const active = focusedEditor();
+      const connected = !!richEditor && richEditor.isConnected;
+      let active = document.activeElement;
+      while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
+      const framed = !active || tag(active) === 'iframe' || tag(active) === 'frame';
+      const focused = connected && !framed && active.isContentEditable && (richEditor.contains(active) || active.contains(richEditor));
       const anchor = getSelection().anchorNode;
-      const inside = (node) => !!node && !!richEditor && richEditor.isConnected && (node === richEditor || richEditor.contains(node));
-      return active && inside(active) && inside(anchor) ? {} : { error: 'focus_moved' };
+      const selected = connected && !!anchor && richEditor.contains(anchor);
+      return focused && selected ? {} : { error: 'focus_moved' };
     },
     select(a) {
       const r = resolve(a.snapshotId, a.ref);
@@ -1692,6 +1699,8 @@ export class BrowserHost {
       this.settleLoad(tab, { ok: false, error: 'clearing' })
     })
     wc.on('did-finish-load', () => {
+      // The main frame finished loading: nothing is pending, whatever did-navigate did or did not clear.
+      tab.target = null
       this.loadEnded(tab, false)
       this.settleLoad(tab, { ok: true })
     })
@@ -1716,6 +1725,8 @@ export class BrowserHost {
     for (const name of ['did-start-loading', 'page-title-updated', 'did-navigate', 'did-navigate-in-page'] as const) {
       wc.on(name as 'did-start-loading', () => this.emitLive(tab.conversationId))
     }
+    // A same-document navigation commits at once and never reaches did-navigate: it is not pending any more.
+    wc.on('did-navigate-in-page', (_event, _url, isMainFrame) => { if (isMainFrame) tab.target = null })
     // Annotate mode outlives a navigation: frames read before it are dropped, and the loaded page is read at once.
     wc.on('did-start-navigation', (details) => { if (details?.isMainFrame) this.navigated(tab) })
     wc.on('did-finish-load', () => this.scheduleRefresh(tab, 0))
@@ -3446,6 +3457,8 @@ export class BrowserHost {
         if (!needsRef() || typeof args.value !== 'string') return { error: 'bad_args' }
         if (args.value.length > MAX_FILL_CHARS) return { error: 'value_too_long' }
       {
+        // A main-frame navigation already under way: navGen and the address below would be taken after it began, so neither would show it.
+        if (tab.target !== null) return { error: 'page_changed' }
         const navGen = tab.navGen
         const url = wc.getURL()
         const moved = (): string | null => {
@@ -3453,12 +3466,13 @@ export class BrowserHost {
           if (this.clearing) return 'clearing'
           if (tab.userControl) return 'user_control'
           if (halted()) return 'halted'
-          return tab.navGen !== navGen || wc.getURL() !== url ? 'page_changed' : null
+          return tab.target !== null || tab.navGen !== navGen || wc.getURL() !== url ? 'page_changed' : null
         }
         const filled = await this.page(tab, 'fill', { ...ref, value: args.value }, true)
         if (!filled.rich) return filled
         // The page only selected the editor's content; the value goes in as real input from here, once nothing has changed since.
         // insertText sends no key events, so there is nothing to mark as expected.
+        // This check covers the window up to wc.focus() and the page call; the one after it covers the window up to the typing.
         const early = moved()
         if (early) return { error: early }
         wc.focus()
