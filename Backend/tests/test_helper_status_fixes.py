@@ -637,7 +637,7 @@ def test_lane_view_is_a_complete_progress_object(lanes_env, clock):
 
 
 # E. the finished helper's session is closed before its merged lane's folder goes
-def test_the_lane_folder_is_removed_after_the_callback_and_a_failed_removal_is_retried(git_project, monkeypatch):
+def test_the_lane_folder_is_removed_after_the_callback_and_a_failed_removal_keeps_folder_and_branch(git_project, monkeypatch):
     rec = ul.create_lane(git_project, "t2-clean")
     _put(rec.dir, "Assets/c.txt")
     _git(rec.dir, "add", "-A")
@@ -655,13 +655,18 @@ def test_the_lane_folder_is_removed_after_the_callback_and_a_failed_removal_is_r
     res = ul.merge_lane(git_project, rec, before_remove=lambda: seen.append(os.path.isdir(rec.dir)))
     assert res["result"] == "merged" and "WinError 32" in res["cleanup_error"]
     assert seen == [True]  # the session is closed while the folder still stands
-    assert rec.state == "cleanup_pending" and os.path.isdir(rec.dir)
-    assert rec.dir in res["cleanup_error"]  # the result names the folder
-    assert not os.path.exists(os.path.join(git_project, ".gamachine", "lanes-cleanup.json"))  # memory only
-    ul.create_lane(git_project, "t2-next")  # the next lane operation retries the removal (git's own, no --force)
-    assert len(calls) == 1 and not os.path.exists(rec.dir)
-    assert _git(git_project, "branch", "--list", "gamachine/t2-clean").strip() == ""
-    assert ul.retry_pending_cleanups(git_project) == []
+    assert os.path.isdir(rec.dir) and _branch_exists(git_project, "t2-clean")  # folder and branch stay
+    assert rec.dir in res["cleanup_error"] and rec.dir in res["message"]
+    assert "yeniden başlatıldıktan sonra" in res["message"] and "kendiliğinden yeniden denenmez" in res["message"]
+    assert not os.path.exists(os.path.join(git_project, ".gamachine", "lanes-cleanup.json"))
+    # Nothing retries it: the next lane operations leave the folder where it is.
+    ul.create_lane(git_project, "t2-next")
+    other = ul.create_lane(git_project, "t2-next2")
+    _put(other.dir, "Assets/o.txt")
+    _git(other.dir, "add", "-A")
+    _git(other.dir, "commit", "-qm", "o")
+    assert ul.merge_lane(git_project, other)["result"] == "merged"
+    assert len(calls) == 2 and os.path.isdir(rec.dir) and _branch_exists(git_project, "t2-clean")
 
 
 async def test_the_merge_closes_the_helpers_session_before_removing_its_lane(lanes_env, monkeypatch):
@@ -722,7 +727,7 @@ def test_captures_and_pictures_survive_the_lane_removal_and_noise_is_still_clean
     for gone in ("Temp/notes.txt", "Library/Other/skip.png", "Logs/e.log", "Game.csproj"):
         assert not os.path.exists(os.path.join(dest, *gone.split("/")))
     assert not os.path.exists(rec.dir)
-    assert "3 evidence file(s)" in res["message"] and dest in res["message"] and "are gone" in res["message"]
+    assert "3 evidence file(s)" in res["message"] and dest in res["message"] and "were copied" in res["message"]
     assert ul.lane_note(res["evidence"]) in res["message"]
 
 
@@ -759,166 +764,16 @@ async def test_the_merge_text_says_where_the_evidence_went(lanes_env, monkeypatc
     await _lanes_idle()
     monkeypatch.setattr(ul, "merge_lane", lambda *_a, **_k: {
         "result": "merged", "files": [], "message": "m",
-        "evidence": {"kept": 4, "skipped": 2, "dest": "D:/p/Library/GamachineCaptures/lanes/x", "error": None,
-                     "cleaned": []}})
+        "evidence": {"kept": 4, "skipped": 2, "dest": "D:/p/Library/GamachineCaptures/lanes/x", "error": None}})
     res = await subagents.merge_lane(parent, 1, "t2-evtext")
     assert "4 evidence file(s)" in res["text"] and "D:/p/Library/GamachineCaptures/lanes/x" in res["text"]
-    assert "their old paths in the lane are gone" in res["text"] and "2 more were skipped" in res["text"]
+    assert "were copied to D:/p/Library/GamachineCaptures/lanes/x" in res["text"] and "2 more were skipped" in res["text"]
     assert started["lane"] == "t2-evtext"
 
 
 # ══ turn 3: fix round after the narrow verification ══════════════════════════
-@pytest.fixture
-def pending_registry():
-    ul._PENDING_CLEANUPS.clear()
-    yield ul._PENDING_CLEANUPS
-    ul._PENDING_CLEANUPS.clear()
-    ul.set_lane_in_use_probe(subagents._lane_in_use)
-
-
-def _held_after_merge(project, name, monkeypatch):
-    """A lane whose merge worked but whose folder could not be removed."""
-    rec = ul.create_lane(project, name)
-    _put(rec.dir, "Assets/m.txt")
-    _git(rec.dir, "add", "-A")
-    _git(rec.dir, "commit", "-qm", "helper commit")
-    real = ul.remove_lane
-    monkeypatch.setattr(ul, "remove_lane", lambda *_a, **_k: (_ for _ in ()).throw(ul.LaneError("held")))
-    res = ul.merge_lane(project, rec)
-    monkeypatch.setattr(ul, "remove_lane", real)
-    assert res["result"] == "merged" and "held" in res["cleanup_error"] and rec.dir in res["cleanup_error"]
-    assert (os.path.normcase(os.path.realpath(project)), name) in ul._PENDING_CLEANUPS
-    return rec
-
-
 def _branch_exists(project, name):
     return bool(_git(project, "branch", "--list", f"gamachine/{name}").strip())
-
-
-# 1. the retry removes a finished lane only when that is provably safe
-def test_the_retry_removes_the_folder_and_branch_of_a_lane_nothing_else_touched(git_project, pending_registry, monkeypatch):
-    rec = _held_after_merge(git_project, "t3-ok", monkeypatch)
-    assert ul.retry_pending_cleanups(git_project) == []
-    assert not os.path.exists(rec.dir) and not _branch_exists(git_project, "t3-ok")
-
-
-def test_a_lane_that_got_new_work_after_its_merge_is_never_removed(git_project, pending_registry, monkeypatch):
-    rec = _held_after_merge(git_project, "t3-reuse", monkeypatch)
-    _put(rec.dir, "Assets/new_work.txt")
-    _git(rec.dir, "add", "-A")
-    _git(rec.dir, "commit", "-qm", "new work")
-    ul.create_lane(git_project, "t3-other")  # any later lane operation runs the retry
-    assert os.path.isdir(rec.dir) and _branch_exists(git_project, "t3-reuse")
-    assert ul.retry_pending_cleanups(git_project) == ["t3-reuse"]
-
-
-def test_a_branch_that_moved_is_kept_even_when_the_user_merged_it_since(git_project, pending_registry, monkeypatch):
-    rec = _held_after_merge(git_project, "t3-moved", monkeypatch)
-    _put(rec.dir, "Assets/more.txt")
-    _git(rec.dir, "add", "-A")
-    _git(rec.dir, "commit", "-qm", "more")
-    _git(git_project, "merge", "-q", "--no-edit", "gamachine/t3-moved")
-    assert ul.retry_pending_cleanups(git_project) == ["t3-moved"]
-    assert os.path.isdir(rec.dir) and _branch_exists(git_project, "t3-moved")
-
-
-def test_a_merged_commit_that_left_the_users_branch_keeps_the_lane(git_project, pending_registry, monkeypatch):
-    rec = _held_after_merge(git_project, "t3-gone", monkeypatch)
-    _git(git_project, "reset", "-q", "--hard", "HEAD~1")  # the user undid the merge
-    assert ul.retry_pending_cleanups(git_project) == ["t3-gone"]
-    assert os.path.isdir(rec.dir) and _branch_exists(git_project, "t3-gone")
-
-
-def test_a_lane_that_is_registered_again_is_skipped(git_project, pending_registry, monkeypatch):
-    rec = _held_after_merge(git_project, "t3-live", monkeypatch)
-    ul.set_lane_in_use_probe(lambda _p, name: name == "t3-live")
-    assert ul.retry_pending_cleanups(git_project) == ["t3-live"]
-    assert os.path.isdir(rec.dir)
-    ul.set_lane_in_use_probe(None)
-    assert ul.retry_pending_cleanups(git_project) == []
-
-
-def test_helper_work_in_a_pending_folder_is_never_removed(git_project, pending_registry, monkeypatch):
-    rec = _held_after_merge(git_project, "t3-work", monkeypatch)
-    _put(rec.dir, "Assets/unsaved.txt", "valuable\n")
-    assert ul.retry_pending_cleanups(git_project) == ["t3-work"]
-    assert open(os.path.join(rec.dir, "Assets", "unsaved.txt")).read() == "valuable\n"
-
-
-def test_a_folder_that_holds_anything_is_removed_without_force_so_it_stays(git_project, pending_registry, monkeypatch):
-    rec = _held_after_merge(git_project, "t3-noise", monkeypatch)
-    _put(rec.dir, "Temp/x.tmp")
-    assert ul.retry_pending_cleanups(git_project) == ["t3-noise"]
-    assert os.path.isfile(os.path.join(rec.dir, "Temp", "x.tmp"))
-
-
-def test_a_pending_folder_whose_checkout_moved_off_the_branch_is_kept(git_project, pending_registry, monkeypatch):
-    rec = _held_after_merge(git_project, "t3-head", monkeypatch)
-    _git(rec.dir, "checkout", "-q", "--detach", "HEAD~1")
-    assert ul.retry_pending_cleanups(git_project) == ["t3-head"]
-    assert os.path.isdir(rec.dir)
-
-
-def test_the_old_cleanup_file_is_deleted_and_never_acted_on(git_project, pending_registry):
-    # The file can only come from an earlier version: it is there before the first lane operation
-    # of this process, which looks for it (once per project).
-    legacy = os.path.join(git_project, ".gamachine", "lanes-cleanup.json")
-    os.makedirs(os.path.dirname(legacy), exist_ok=True)
-    with open(legacy, "w", encoding="utf-8") as fh:
-        fh.write('{"lanes": ["t3-victim"]}')
-    rec = ul.create_lane(git_project, "t3-victim")
-    _put(rec.dir, "Assets/v.txt")
-    _git(rec.dir, "add", "-A")
-    _git(rec.dir, "commit", "-qm", "unmerged work")
-    ul.create_lane(git_project, "t3-next")
-    assert not os.path.exists(legacy)
-    assert os.path.isdir(rec.dir) and _branch_exists(git_project, "t3-victim")
-
-
-def test_a_failed_start_is_removed_only_when_its_branch_holds_nothing_new(git_project, pending_registry):
-    base = ul.create_lane(git_project, "t3-fresh")
-    worked = ul.create_lane(git_project, "t3-worked")
-    _put(worked.dir, "Assets/w.txt")
-    _git(worked.dir, "add", "-A")
-    _git(worked.dir, "commit", "-qm", "work")
-    ul.mark_cleanup_pending(git_project, "t3-fresh", None, True)
-    ul.mark_cleanup_pending(git_project, "t3-worked", None, True)
-    assert ul.retry_pending_cleanups(git_project) == ["t3-worked"]
-    assert not os.path.exists(base.dir) and not _branch_exists(git_project, "t3-fresh")
-    assert os.path.isdir(worked.dir) and _branch_exists(git_project, "t3-worked")
-
-
-def test_a_branch_that_was_there_before_the_lane_is_kept_with_its_folder_gone(git_project, pending_registry):
-    rec = ul.create_lane(git_project, "t3-prior")
-    ul.mark_cleanup_pending(git_project, "t3-prior", None, False)
-    assert ul.retry_pending_cleanups(git_project) == []
-    assert not os.path.exists(rec.dir) and _branch_exists(git_project, "t3-prior")
-
-
-def test_the_sub_agent_layer_tells_the_lane_layer_which_lanes_are_in_use(lanes_env):
-    env, state = lanes_env
-    assert ul._LANE_IN_USE is subagents._lane_in_use
-    real = subagents._real_path(state.proj)
-    assert subagents._lane_in_use(state.proj, "t3-use") is False
-    with subagents._LOCK:
-        subagents._LANES[(1, real, "t3-use")] = ul.LaneRecord(name="t3-use", dir="d", branch="b")
-        subagents._CHILD_LANE[77] = (1, real, "t3-mapped")
-    assert subagents._lane_in_use(state.proj, "t3-use") is True
-    assert subagents._lane_in_use(state.proj, "t3-mapped") is True
-    assert subagents._lane_in_use(state.proj, "t3-other") is False
-
-
-async def test_a_failed_lane_start_whose_folder_stays_is_kept_for_the_retry_and_names_it(lanes_env, monkeypatch, pending_registry):
-    env, state = lanes_env
-    parent = _main(env)
-    state.wait_exc = ul.LaneError("Unity lisansı yok")
-    monkeypatch.setattr(ul, "remove_lane", lambda *_a, **_k: (_ for _ in ()).throw(ul.LaneError("held")))
-    started = await _start_lane(env, parent, lane="t3-fail")
-    await _lanes_idle()
-    key = (os.path.normcase(os.path.realpath(state.proj)), "t3-fail")
-    assert ul._PENDING_CLEANUPS.get(key) == (None, True)
-    text = subagents.result(parent, started["agent_id"])["text"]
-    assert ul.lane_dir(state.proj, "t3-fail") in text and "not after a backend restart" in text
 
 
 # 2. project-file suffixes are noise at the project root only
@@ -964,41 +819,24 @@ def test_a_refused_merge_leaves_temp_and_captures_in_place_and_copies_nothing(gi
     assert not os.path.exists(os.path.join(git_project, "Library", "GamachineCaptures"))
 
 
-def test_a_refusal_after_the_cleaning_says_what_was_cleaned_and_copied(git_project):
-    hook = os.path.join(git_project, ".git", "hooks", "pre-commit")
-    with open(hook, "w", newline=chr(10)) as fh:
-        fh.write("#!/bin/sh" + chr(10) + "exit 1" + chr(10))
-    rec = ul.create_lane(git_project, "t3-after")
-    _put(rec.dir, "Assets/z.txt")
-    _put(rec.dir, "Temp/shot.png", "png")
-    _put(rec.dir, "Logs/e.log")
-    res = ul.merge_lane(git_project, rec, commit_pending=True)
-    assert res["result"] == "refused" and res["kind"] == "commit_failed"
-    assert res["evidence"]["kept"] == 1 and res["evidence"]["cleaned"] == ["Logs/e.log", "Temp/shot.png"]
-    assert "1 evidence file(s)" in res["message"] and "cleaned first: Logs/e.log, Temp/shot.png" in res["message"]
-    assert "cleaned" not in res and "note" not in res
-
-
-async def test_the_agent_text_of_a_refused_or_conflicting_merge_carries_the_note(lanes_env, monkeypatch):
+async def test_the_agent_text_of_a_merge_whose_folder_stays_names_the_folder_and_says_nothing_retries(lanes_env, monkeypatch):
     env, state = lanes_env
     parent = _main(env)
-    await _start_lane(env, parent, lane="t3-note")
-    await _lanes_idle()
-    evidence = {"kept": 1, "skipped": 0, "dest": "D:/x", "error": None, "cleaned": []}
+    evidence = {"kept": 1, "skipped": 0, "dest": "D:/x", "error": None}
     note = ul.lane_note(evidence)
-    assert note.endswith("were kept in D:/x; their old paths in the lane are gone.")
-    monkeypatch.setattr(ul, "merge_lane", lambda *_a, **_k: {
-        "result": "conflict", "files": ["Assets/a.txt"], "message": "m " + note, "evidence": evidence})
-    res = await subagents.merge_lane(parent, 1, "t3-note")
-    assert res["text"].endswith(note) and res["text"].count(note) == 1
-    monkeypatch.setattr(ul, "merge_lane", lambda *_a, **_k: {
-        "result": "refused", "files": [], "message": "no. " + note, "evidence": evidence})
-    res = await subagents.merge_lane(parent, 1, "t3-note")
-    assert res["text"].count(note) == 1
-    monkeypatch.setattr(ul, "merge_lane", lambda *_a, **_k: {
-        "result": "merged", "files": [], "message": "m", "cleanup_error": "held (folder: D:/x/lane)"})
-    res = await subagents.merge_lane(parent, 1, "t3-note")
-    assert "D:/x/lane" in res["text"] and "not after a backend restart" in res["text"]
+    assert note.endswith("were copied to D:/x.")
+    for kind in ("merged", "empty"):
+        lane = f"t3-note-{kind}"
+        await _start_lane(env, parent, lane=lane)
+        await _lanes_idle()
+        monkeypatch.setattr(ul, "merge_lane", lambda *_a, _k=kind, **_k2: {
+            "result": _k, "files": [], "message": "m", "evidence": evidence,
+            "cleanup_error": "held (folder: D:/x/lane)"})
+        res = await subagents.merge_lane(parent, 1, lane)
+        assert "D:/x/lane" in res["text"] and "retried at the next" not in res["text"]
+        assert "after Gamachine restarts" in res["text"] and "branch stays" in res["text"]
+        assert res["text"].count(note) == 1
+        assert kind == "empty" or "the merge is done" in res["text"]
 
 
 # 5. the conflict list has real names
@@ -1207,147 +1045,6 @@ def test_the_users_edits_to_other_files_do_not_stop_a_merge(git_project):
     assert ul.merge_lane(git_project, rec)["result"] == "merged"
 
 
-# 2. the retry never forces and never loses a file it did not check
-def test_the_retry_removes_with_git_worktree_remove_and_no_force(git_project, pending_registry, monkeypatch):
-    rec = _held_after_merge(git_project, "t4-nf", monkeypatch)
-    calls, real = [], ul._git
-
-    def spy(project, *args, **kw):
-        calls.append(args)
-        return real(project, *args, **kw)
-
-    monkeypatch.setattr(ul, "_git", spy)
-    monkeypatch.setattr(ul, "remove_lane", lambda *_a, **_k: pytest.fail("the retry has one removal route"))
-    assert ul.retry_pending_cleanups(git_project) == []
-    removals = [a for a in calls if "worktree" in a and "remove" in a]
-    assert len(removals) == 1 and "--force" not in removals[0] and "-f" not in removals[0]
-    assert not os.path.exists(rec.dir) and not _branch_exists(git_project, "t4-nf")
-
-
-def test_a_file_that_lands_after_the_status_read_survives_the_retry(git_project, pending_registry, monkeypatch):
-    rec = _held_after_merge(git_project, "t4-race", monkeypatch)
-    real = ul._lane_status
-
-    def status_then_writer(directory):
-        res = real(directory)
-        _put(directory, "Assets/appeared.txt", "written during the retry\n")
-        return res
-
-    monkeypatch.setattr(ul, "_lane_status", status_then_writer)
-    assert ul.retry_pending_cleanups(git_project) == ["t4-race"]
-    assert os.path.isfile(os.path.join(rec.dir, "Assets", "appeared.txt")) and _branch_exists(git_project, "t4-race")
-
-
-def test_the_retry_keeps_the_branch_when_it_moved_after_it_was_checked(git_project, pending_registry, monkeypatch):
-    rec = _held_after_merge(git_project, "t4-move", monkeypatch)
-    real = ul._git
-
-    def moving(project, *args, **kw):
-        res = real(project, *args, **kw)
-        if "worktree" in args and "remove" in args:  # a new commit lands on the branch right after
-            tree = _git(git_project, "rev-parse", "HEAD^{tree}").strip()
-            new = _git(git_project, "commit-tree", tree, "-p", _head(git_project), "-m", "late").strip()
-            real(project, "update-ref", "refs/heads/gamachine/t4-move", new)
-        return res
-
-    monkeypatch.setattr(ul, "_git", moving)
-    assert ul.retry_pending_cleanups(git_project) == ["t4-move"]
-    assert _branch_exists(git_project, "t4-move")  # deleted only at the checked commit
-    assert not os.path.exists(rec.dir)
-
-
-@pytest.mark.parametrize("how", ["detached", "other_branch"])
-def test_the_retry_needs_the_checkout_on_the_lane_branch(git_project, pending_registry, monkeypatch, how):
-    rec = _held_after_merge(git_project, "t4-co", monkeypatch)
-    _git(rec.dir, "checkout", "-q", *(["--detach", "HEAD"] if how == "detached" else ["-b", "other"]))
-    assert ul.retry_pending_cleanups(git_project) == ["t4-co"]
-    assert os.path.isdir(rec.dir) and _branch_exists(git_project, "t4-co")
-
-
-def test_the_retry_keeps_pictures_written_into_the_ignored_part_of_the_folder(git_project, pending_registry, monkeypatch):
-    with open(os.path.join(git_project, ".git", "info", "exclude"), "a", encoding="utf-8") as fh:
-        fh.write("Library/\nAssets/Shots/\n")
-    rec = _held_after_merge(git_project, "t4-ign", monkeypatch)
-    _put(rec.dir, "Library/GamachineCaptures/run9/late.png", "png")
-    _put(rec.dir, "Assets/Shots/new.png", "png")
-    assert ul.retry_pending_cleanups(git_project) == []
-    base = _evidence_base(git_project, "t4-ign")
-    (dest,) = [os.path.join(base, d) for d in os.listdir(base)]
-    assert os.path.isfile(os.path.join(dest, "Library", "GamachineCaptures", "run9", "late.png"))
-    assert os.path.isfile(os.path.join(dest, "Assets", "Shots", "new.png"))
-    assert not os.path.exists(rec.dir)
-
-
-def test_the_retry_keeps_the_folder_when_its_pictures_could_not_be_copied(git_project, pending_registry, monkeypatch):
-    with open(os.path.join(git_project, ".git", "info", "exclude"), "a", encoding="utf-8") as fh:
-        fh.write("Library/\n")
-    rec = _held_after_merge(git_project, "t4-nocopy", monkeypatch)
-    cap = _put(rec.dir, "Library/GamachineCaptures/run9/late.png", "png")
-
-    def boom(*_a, **_k):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(ul.shutil, "copy2", boom)
-    assert ul.retry_pending_cleanups(git_project) == ["t4-nocopy"]
-    assert os.path.isfile(cap)
-
-
-def test_a_folder_that_stays_locked_has_its_pictures_copied_once(git_project, pending_registry, monkeypatch):
-    monkeypatch.setattr(ul, "_EVIDENCE_KEPT", set())
-    _held_after_merge(git_project, "t4-locked", monkeypatch)
-    copies, real_keep, real_git = [], ul._keep_evidence, ul._git
-
-    def counting_keep(*a, **kw):
-        copies.append(1)
-        return real_keep(*a, **kw)
-
-    def locked(project, *args, **kw):
-        if "worktree" in args and "remove" in args:  # a process still holds the folder
-            return subprocess.CompletedProcess(args, 1, "", "Permission denied")
-        return real_git(project, *args, **kw)
-
-    monkeypatch.setattr(ul, "_keep_evidence", counting_keep)
-    monkeypatch.setattr(ul, "_git", locked)
-    for _ in range(3):
-        assert ul.retry_pending_cleanups(git_project) == ["t4-locked"]
-    assert len(copies) == 1
-    ul.mark_cleanup_pending(git_project, "t4-locked", None)  # a new pending entry copies again
-    ul.retry_pending_cleanups(git_project)
-    assert len(copies) == 2
-
-
-def test_the_old_cleanup_file_is_looked_for_once_per_project_and_process(git_project, pending_registry):
-    ul.create_lane(git_project, "t4-once")  # the first lane operation of this process for the project
-    legacy = os.path.join(git_project, ".gamachine", "lanes-cleanup.json")
-    with open(legacy, "w", encoding="utf-8") as fh:
-        fh.write("{}")
-    ul.create_lane(git_project, "t4-twice")
-    assert os.path.exists(legacy)  # no stat or unlink on every lane operation
-
-
-# 3. a failed lane start whose folder stays is retried
-async def test_a_failed_start_whose_folder_stays_is_retried_at_the_next_lane_operation(lanes_env, monkeypatch, pending_registry):
-    env, state = lanes_env
-    parent = _main(env)
-    state.wait_exc = ul.LaneError("Unity lisansı yok")
-    real = ul.remove_lane
-    monkeypatch.setattr(ul, "remove_lane", lambda *_a, **_k: (_ for _ in ()).throw(ul.LaneError("held")))
-    started = await _start_lane(env, parent, lane="t4-fail")
-    await _lanes_idle()
-    monkeypatch.setattr(ul, "remove_lane", real)
-    shutil.rmtree(ul.lane_dir(state.proj, "t4-fail"))  # whatever held the folder let go of it
-    key = (os.path.normcase(os.path.realpath(state.proj)), "t4-fail")
-    assert key in ul._PENDING_CLEANUPS
-    child = started["chat_id"]
-    assert child in subagents._LANE_FAILED and child in subagents._CHILD_LANE  # the chat keeps its lane mapping
-    assert subagents._lane_in_use(state.proj, "t4-fail") is False
-    assert ul.retry_pending_cleanups(state.proj) == [] and key not in ul._PENDING_CLEANUPS
-    # a message that starts the lane again makes the name busy again
-    with subagents._LOCK:
-        subagents._LANE_FAILED.pop(child)
-    assert subagents._lane_in_use(state.proj, "t4-fail") is True
-
-
 # 4. evidence of a later merge of the same lane name never overwrites an earlier one
 def test_evidence_of_two_merges_of_the_same_lane_name_is_kept_apart(git_project):
     for round_no, text in enumerate(("first\n", "second\n")):
@@ -1375,24 +1072,6 @@ def test_the_evidence_folder_of_a_merge_never_reuses_an_existing_one(git_project
 
 
 # 5. what a conflicting merge says, and the turn-end note of an unfinished merge
-def test_a_conflict_after_cleaning_does_not_claim_that_nothing_changed(git_project):
-    rec = ul.create_lane(git_project, "t4-cf")
-    _commit(rec.dir, "Assets/a.txt", "lane\n", "lane")
-    _commit(git_project, "Assets/a.txt", "main\n", "main")
-    _put(rec.dir, "Temp/shot.png", "png")
-    res = ul.merge_lane(git_project, rec)
-    assert res["result"] == "conflict"
-    assert "kullanıcının dalında değişiklik yapılmadı" in res["message"]
-    assert "cleaned first: Temp/shot.png" in res["message"] and res["evidence"]["cleaned"] == ["Temp/shot.png"]
-
-
-def test_the_noise_of_a_merge_that_happened_is_not_reported(git_project):
-    rec = _evidence_lane(git_project, "t4-quiet")
-    _put(rec.dir, "Logs/e.log")
-    res = ul.merge_lane(git_project, rec)
-    assert res["result"] == "merged" and "cleaned" not in res["message"] and "evidence" not in res
-
-
 async def test_the_turn_end_note_of_an_unfinished_merge_asks_to_resolve_it(lanes_env, monkeypatch):
     env, state = lanes_env
     parent = _main(env)
@@ -1403,3 +1082,160 @@ async def test_the_turn_end_note_of_an_unfinished_merge_asks_to_resolve_it(lanes
     (result,) = _results(env.db, parent)
     assert "unfinished merge" in result and "Assets/a.txt" in result
     assert "commit_pending=true" not in result and "Assets/b.cs" not in result
+
+
+# ══ turn 5: no automatic retry; a merge touches nothing until git has merged ═══
+def _refused_main_dirty(git_project, rec, files):
+    before, head, main_head = _snapshot(rec.dir), _head(rec.dir), _head(git_project)
+    res = ul.merge_lane(git_project, rec)
+    assert res["result"] == "refused" and res["kind"] == "main_dirty" and res["files"] == files, res
+    assert _snapshot(rec.dir) == before and _head(rec.dir) == head and _head(git_project) == main_head
+    assert not os.path.exists(os.path.join(git_project, "Library", "GamachineCaptures"))
+    assert "evidence" not in res and os.path.isdir(rec.dir)
+    return res
+
+
+# 3. the overlap guard sees ignored files, both paths of a rename and file/folder clashes
+def test_an_ignored_local_file_at_an_incoming_path_is_refused_and_kept(git_project):
+    with open(os.path.join(git_project, ".git", "info", "exclude"), "a", encoding="utf-8") as fh:
+        fh.write("Assets/ign.txt" + chr(10))
+    rec = ul.create_lane(git_project, "t5-ign")
+    _put(rec.dir, "Assets/ign.txt", "lane\n")
+    _git(rec.dir, "add", "-f", "Assets/ign.txt")
+    _git(rec.dir, "commit", "-qm", "lane adds an ignored path")
+    _put(rec.dir, "Temp/shot.png", "png")
+    _put(git_project, "Assets/ign.txt", "mine\n")
+    _refused_main_dirty(git_project, rec, ["Assets/ign.txt"])
+    with open(os.path.join(git_project, "Assets", "ign.txt"), encoding="utf-8") as fh:
+        assert fh.read() == "mine\n"
+
+
+def test_a_lane_rename_whose_old_path_the_user_edited_is_refused(git_project):
+    rec = ul.create_lane(git_project, "t5-ren")
+    _git(rec.dir, "mv", "Assets/a.txt", "Assets/b.txt")
+    _git(rec.dir, "commit", "-qm", "rename")
+    _put(rec.dir, "Temp/shot.png", "png")
+    _put(git_project, "Assets/a.txt", "local edit\n")
+    _refused_main_dirty(git_project, rec, ["Assets/a.txt"])
+
+
+def test_a_staged_local_rename_is_refused_with_both_of_its_paths(git_project):
+    rec = ul.create_lane(git_project, "t5-sren")
+    _commit(rec.dir, "Assets/a.txt", "lane edit\n", "lane edit")
+    _put(rec.dir, "Temp/shot.png", "png")
+    rec2 = ul.create_lane(git_project, "t5-sren2")
+    _commit(rec2.dir, "Assets/moved.txt", "lane adds the new name\n", "lane add")
+    _git(git_project, "mv", "Assets/a.txt", "Assets/moved.txt")
+    _refused_main_dirty(git_project, rec, ["Assets/a.txt"])
+    _refused_main_dirty(git_project, rec2, ["Assets/moved.txt"])
+
+
+def test_a_file_where_the_user_has_a_folder_and_a_folder_where_the_user_has_a_file_are_refused(git_project):
+    rec = ul.create_lane(git_project, "t5-clash")
+    _commit(rec.dir, "Assets/x", "lane file\n", "lane adds a file")
+    rec2 = ul.create_lane(git_project, "t5-clash2")
+    _commit(rec2.dir, "Assets/y/z.txt", "lane folder\n", "lane adds a folder")
+    _put(git_project, "Assets/x/inner.txt", "user folder\n")
+    _put(git_project, "Assets/y", "user file\n")
+    _refused_main_dirty(git_project, rec, ["Assets/x"])
+    _refused_main_dirty(git_project, rec2, ["Assets/y/z.txt"])
+
+
+def test_the_overlap_guard_also_checks_what_commit_pending_would_add(git_project):
+    rec = ul.create_lane(git_project, "t5-cp")
+    _put(rec.dir, "Assets/h.txt", "helper\n")
+    _put(rec.dir, "Temp/shot.png", "png")
+    _put(git_project, "Assets/h.txt", "mine\n")
+    head = _head(rec.dir)
+    res = ul.merge_lane(git_project, rec, commit_pending=True)
+    assert res["result"] == "refused" and res["kind"] == "main_dirty" and res["files"] == ["Assets/h.txt"], res
+    assert _head(rec.dir) == head and os.path.isfile(os.path.join(rec.dir, "Temp", "shot.png"))
+
+
+def test_a_rename_the_helper_left_staged_is_checked_with_both_paths_before_commit_pending(git_project):
+    rec = ul.create_lane(git_project, "t5-lren")
+    _git(rec.dir, "mv", "Assets/a.txt", "Assets/b.txt")
+    _put(rec.dir, "Temp/shot.png", "png")
+    _put(git_project, "Assets/a.txt", "local edit" + chr(10))
+    head = _head(rec.dir)
+    assert sorted(ul.pending_helper_work(rec.dir)) == ["Assets/a.txt", "Assets/b.txt"]
+    res = ul.merge_lane(git_project, rec, commit_pending=True)
+    assert res["result"] == "refused" and res["kind"] == "main_dirty" and res["files"] == ["Assets/a.txt"], res
+    assert _head(rec.dir) == head and os.path.isfile(os.path.join(rec.dir, "Temp", "shot.png"))
+
+
+# 2. refused and conflicted merges leave the lane alone; a merge that happened copies evidence once
+def test_a_conflicted_merge_leaves_noise_and_captures_in_place_and_copies_nothing(git_project):
+    rec = ul.create_lane(git_project, "t5-cf")
+    _commit(rec.dir, "Assets/a.txt", "lane\n", "lane")
+    _commit(git_project, "Assets/a.txt", "main\n", "main")
+    _put(rec.dir, "Temp/shot.png", "png")
+    _put(rec.dir, "Library/GamachineCaptures/run1/f0.png", "png")
+    _put(rec.dir, "Logs/e.log")
+    _put(rec.dir, "ProjectSettings/Noise.asset", "changed by the editor\n")
+    before, head, main_head = _snapshot(rec.dir), _head(rec.dir), _head(git_project)
+    res = ul.merge_lane(git_project, rec)
+    assert res["result"] == "conflict" and res["files"] == ["Assets/a.txt"], res
+    assert _snapshot(rec.dir) == before and _head(rec.dir) == head and _head(git_project) == main_head
+    assert not os.path.exists(os.path.join(git_project, "Library", "GamachineCaptures"))
+    assert "evidence" not in res and "cleaned" not in res["message"] and "copied" not in res["message"]
+    assert os.path.isdir(rec.dir)
+
+
+def test_a_failed_commit_pending_commit_leaves_noise_and_captures_in_place(git_project):
+    hook = os.path.join(git_project, ".git", "hooks", "pre-commit")
+    with open(hook, "w", newline=chr(10)) as fh:
+        fh.write("#!/bin/sh" + chr(10) + "exit 1" + chr(10))
+    rec = ul.create_lane(git_project, "t5-hook")
+    _put(rec.dir, "Assets/z.txt")
+    _put(rec.dir, "Temp/shot.png", "png")
+    _put(rec.dir, "Logs/e.log")
+    before = _snapshot(rec.dir)
+    res = ul.merge_lane(git_project, rec, commit_pending=True)
+    assert res["result"] == "refused" and res["kind"] == "commit_failed"
+    assert _snapshot(rec.dir) == before and "evidence" not in res
+    assert not os.path.exists(os.path.join(git_project, "Library", "GamachineCaptures"))
+
+
+def test_a_merge_that_happened_copies_the_evidence_once_and_cleans_noise_after_it(git_project, monkeypatch):
+    rec = _evidence_lane(git_project, "t5-once")
+    _put(rec.dir, "Temp/shot.png", "png")
+    _put(rec.dir, "Logs/e.log")
+    _put(rec.dir, "ProjectSettings/Noise.asset", "changed by the editor\n")
+    # The folder cannot be removed, so what the merge did to the lane stays visible.
+    monkeypatch.setattr(ul, "remove_lane", lambda *_a, **_k: (_ for _ in ()).throw(ul.LaneError("held")))
+    res = ul.merge_lane(git_project, rec)
+    assert res["result"] == "merged" and res["evidence"]["kept"] == 1, res
+    assert len(os.listdir(_evidence_base(git_project, "t5-once"))) == 1
+    assert not os.path.exists(os.path.join(rec.dir, "Temp", "shot.png"))
+    assert not os.path.exists(os.path.join(rec.dir, "Logs", "e.log"))
+    with open(os.path.join(rec.dir, "ProjectSettings", "Noise.asset"), encoding="utf-8") as fh:
+        assert fh.read() == "a\n"
+
+
+def test_no_cleanup_retry_is_left_in_the_lane_layer():
+    for gone in ("retry_pending_cleanups", "mark_cleanup_pending", "set_lane_in_use_probe", "_PENDING_CLEANUPS",
+                 "_EVIDENCE_KEPT", "_LANE_IN_USE"):
+        assert not hasattr(ul, gone), gone
+    assert not hasattr(subagents, "_lane_in_use")
+
+
+async def test_a_failed_lane_start_whose_folder_stays_names_it_and_nothing_retries_it(lanes_env, monkeypatch):
+    env, state = lanes_env
+    parent = _main(env)
+    state.wait_exc = ul.LaneError("Unity lisansı yok")
+    calls = []
+
+    def stuck(*_a, **_k):
+        calls.append(1)
+        raise ul.LaneError("held")
+
+    monkeypatch.setattr(ul, "remove_lane", stuck)
+    started = await _start_lane(env, parent, lane="t5-fail")
+    await _lanes_idle()
+    text = subagents.result(parent, started["agent_id"])["text"]
+    assert ul.lane_dir(state.proj, "t5-fail") in text and "after Gamachine restarts" in text
+    assert "next lane operation" not in text
+    await _start_lane(env, parent, lane="t5-fail2")  # a later lane operation retries nothing
+    await _lanes_idle()
+    assert len(calls) == 2  # one removal attempt per failed start, none for the first lane again

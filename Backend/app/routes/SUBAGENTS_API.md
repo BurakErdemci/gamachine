@@ -102,18 +102,24 @@ with "not running" when it was not running; 404 for an unknown or foreign `agent
 
 ## POST /subagents/lane-merge
 
-Body `{"conversation_id": N, "lane": "..."}`. Merges a finished Unity lane's committed branch into the
+Body `{"conversation_id": N, "lane": "...", "commit_pending": false}` (`commit_pending` is optional: when
+`true`, the helper's remaining uncommitted files, not the Unity noise, are first committed on the lane
+branch with the message "Commit pending helper work in lane <lane>"; the commit is given back when the
+merge does not happen). Merges a finished Unity lane's committed branch into the
 user's current branch (using UnityYAMLMerge for Unity YAML extensions when found next to the project's
-editor, otherwise plain git), discards Unity settings noise (`ProjectSettings/*` and
-`Packages/packages-lock.json` unstaged modifications), and removes the lane and its branch on `"merged"`
-or `"empty"`. If the helper is no longer running and only the lane editor's stop is in progress, the call
+editor, otherwise plain git), discards the lane's Unity settings noise (`ProjectSettings/*`, `Packages/packages-lock.json`, Temp/, Logs/ ...)
+only after git merged the branch, and removes the lane and its branch on `"merged"` or `"empty"` (its
+pictures, videos and playtest captures that no commit holds are copied first to
+`<project>/Library/GamachineCaptures/lanes/<lane>/<UTC time>/`). A lane folder that cannot be removed stays
+with its branch: the result says the merge is done and names the folder (`cleanup_error`); nothing retries it,
+it can be deleted after Gamachine restarts. If the helper is no longer running and only the lane editor's stop is in progress, the call
 waits up to 60 s for the stop to finish before merging. Requires a running turn of the chat.
 
 - 200 `{"result": "merged" | "empty" | "conflict" | "refused", "files": [...], "text": "..."}`:
   - `"merged"`: lane commits merged with `--no-ff`, lane worktree and branch removed; `text` directs the agent to run `refresh_unity`.
   - `"empty"`: lane had no commits ahead of `HEAD`; lane worktree and branch removed.
-  - `"conflict"`: merge aborted with `MERGE_HEAD` cleared and nothing changed; `files` lists the unmerged paths, lane and branch stay.
-  - `"refused"`: uncommitted non-noise files in the lane (`files` lists them), editor process still running, lane HEAD detached or off `gamachine/<lane>`, lane already removed by a concurrent merge, or git refused the merge (e.g. local changes would be overwritten); nothing changed in the project, lane and branch stay.
+  - `"conflict"`: merge aborted with `MERGE_HEAD` cleared; nothing changed in the user's branch or the lane (nothing cleaned, copied or committed); `files` lists the unmerged paths, lane and branch stay.
+  - `"refused"`: nothing changed in the project or the lane (nothing cleaned, copied or committed; lane and branch stay). `kind` says why when it is one of: `"uncommitted"` (non-noise files in the lane, `files` lists them; `commit_pending` commits them), `"unmerged"` (the lane holds an unfinished merge the helper must resolve; `files` lists the paths), `"main_dirty"` (the user's folder has a modified, staged, untracked or ignored file, or a file/folder clash, at a path the merge would write; `files` lists them), `"commit_failed"` (the `commit_pending` commit failed, git's error in `message`). Without a `kind`: editor process still running, lane HEAD detached or off `gamachine/<lane>`, lane already removed by a concurrent merge, or git refused the merge.
 - 400 (`bad_lane`): invalid `lane` name.
 - 400 (`no_project`): no workspace/Unity project is open for the user.
 - 404 (`unknown_lane`): no registered lane or git worktree at `<project>/.gamachine/lanes/<lane>`.

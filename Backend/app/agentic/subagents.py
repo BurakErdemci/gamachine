@@ -40,7 +40,6 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
-import itertools
 import json
 import re
 import logging
@@ -360,19 +359,6 @@ def _real_path(path: str) -> str:
     return os.path.normcase(os.path.realpath(path))
 
 
-def _lane_in_use(project: str, name: str) -> bool:
-    """A lane that is registered or mapped to a helper (the lane layer keeps such a name
-    out of its removal retries: it was started again after its merge). A helper whose lane
-    failed to start no longer holds its name: the failed start's folder is retried."""
-    real = _real_path(project)
-    with _LOCK:
-        return any(k[1] == real and k[2] == name
-                   for k in itertools.chain(_LANES, (k for c, k in _CHILD_LANE.items() if c not in _LANE_FAILED)))
-
-
-unity_lanes.set_lane_in_use_probe(_lane_in_use)
-
-
 def _is_git_worktree(directory: str) -> bool:
     return os.path.isdir(directory) and os.path.exists(os.path.join(directory, ".git"))
 
@@ -623,7 +609,6 @@ async def _run_lane_and_turn(row: dict, lane_key: tuple, main_project: Optional[
                 )
             except Exception:
                 logger.exception("[subagents] failed-lane cleanup failed for %s", lane_name)
-                unity_lanes.mark_cleanup_pending(main_project, lane_name, None, delete_branch_on_fail)
                 folder_left = record.dir
             with _LOCK:
                 if _LANES.get(lane_key) is record:
@@ -633,8 +618,8 @@ async def _run_lane_and_turn(row: dict, lane_key: tuple, main_project: Optional[
             reason = str(exc).strip() or type(exc).__name__
             body = f"error: lane not started ({reason})"
             if folder_left:
-                body += (f"; the lane folder {folder_left} could not be removed (retried at the next lane "
-                         "operation, not after a backend restart: remove it by hand then)")
+                body += (f"; the lane folder {folder_left} could not be removed; it can be deleted after "
+                         "Gamachine restarts, nothing retries it")
             _DB.set_subagent_status(row["id"], ERROR, last_result=body)
             _deliver({**row, "status": ERROR}, body)
     finally:
@@ -1011,8 +996,9 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
             if cleanup_error:
                 text = (
                     f"Merged lane \"{lane_name}\" into the current branch ({len(files)} file(s): {file_list}), "
-                    f"but the lane folder could not be removed ({cleanup_error}); the removal is retried at the "
-                    f"next lane operation, not after a backend restart (then remove the folder by hand). "
+                    f"the merge is done, but the lane folder could not be removed ({cleanup_error}); "
+                    f"the lane branch stays and nothing retries the removal: the folder can be deleted "
+                    f"after Gamachine restarts. "
                     f"Run refresh_unity in the user's editor so it picks up the merged files."
                 )
             else:
@@ -1032,7 +1018,7 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
             file_list = ", ".join(files)
             text = (
                 f"Merge conflict in lane \"{lane_name}\" on: {file_list}. "
-                "The merge was aborted; the user's branch is unchanged. "
+                "The merge was aborted; the user's branch is unchanged, and nothing in the lane was cleaned or copied. "
                 "Have the helper merge the user's branch into its lane and resolve the conflicts there, "
                 "or ask the user."
             )
@@ -1048,7 +1034,8 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
                 text = f"Merge of lane \"{lane_name}\" was refused: {reason}"
                 note = ""  # already in the message
         if cleanup_error and result_kind == "empty":
-            text += " The removal is retried at the next lane operation, not after a backend restart."
+            text += (" The lane branch stays and nothing retries the removal: the folder can be deleted "
+                     "after Gamachine restarts.")
         if note:
             text += f" {note}"
         return {"result": result_kind, "files": files, "text": text}

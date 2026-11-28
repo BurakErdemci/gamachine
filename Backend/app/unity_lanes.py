@@ -326,7 +326,6 @@ def _has_worktree_at(project: str, directory: str) -> bool:
 
 def create_lane(project: str, name: str) -> LaneRecord:
     validate_name(name)
-    retry_pending_cleanups(project)
     if not all(os.path.isdir(os.path.join(project, d)) for d in ("Assets", "ProjectSettings")):
         raise LaneError("Bu klasör bir Unity projesi değil (Assets ve ProjectSettings yok).")
     if not _lanes_root_inside(project):
@@ -840,7 +839,7 @@ def _status_entries(stdout: str) -> List[tuple]:
     return entries
 
 
-# Untracked content Unity/IDEs generate: cleaned before a merge. Every other
+# Untracked content Unity/IDEs generate: cleaned after a merge. Every other
 # untracked path is the helper's work.
 _UNTRACKED_NOISE_DIRS = ("ProjectSettings/", "Logs/", "UserSettings/", "Temp/", "obj/", "Library/",
                          "MemoryCaptures/", ".vs/", ".vscode/", ".idea/", ".gamachine/")
@@ -864,14 +863,14 @@ def _is_unmerged(xy: str) -> bool:
 def _classify_lane_status(stdout: str) -> tuple[List[str], List[str], List[str]]:
     """Classify `git status --porcelain=v1 -uall` entries into (tracked_noise, untracked_noise, dirty).
 
-    Tracked noise (discarded before the merge):
+    Tracked noise (discarded after the merge):
       - under ProjectSettings/ (Unity editor settings): changed in the worktree, the
         index or both ("M ", " M", "MM", "A ", "AM", "D ", " D"; never an unmerged entry)
       - " M" of Packages/packages-lock.json and Packages/manifest.json (Unity package
         lock; Gamachine's own lane setup migrates the manifest entry)
       - " D" of Assets/Editor/UnityArchitectAIMCPSetup.cs{,.meta} (Gamachine's lane
         setup removes the legacy autoconnect script)
-    Untracked noise (cleaned before the merge): `_is_untracked_noise`.
+    Untracked noise (cleaned after the merge): `_is_untracked_noise`.
     Everything else is uncommitted helper work and refuses the merge.
     """
     tracked_noise: List[str] = []
@@ -897,8 +896,9 @@ def _unmerged_paths(stdout: str) -> List[str]:
 
 
 def _lane_status(lane_dir: str) -> "subprocess.CompletedProcess":
-    """The one status read of a lane: NUL-separated, so a name holds no quoting."""
-    return _git(lane_dir, "status", "--porcelain=v1", "-z", "-uall", utf8=True)
+    """The one status read of a lane: NUL-separated, so a name holds no quoting; a rename
+    is listed as a delete and an add, so both of its paths are known."""
+    return _git(lane_dir, "status", "--porcelain=v1", "-z", "-uall", "--no-renames", utf8=True)
 
 
 def _git_names(project: str, command: str, *args: str) -> Optional[List[str]]:
@@ -954,19 +954,38 @@ def _commit_pending(record: LaneRecord, dirty: List[str]) -> Optional[str]:
 
 
 def _main_overlap(project: str, record: LaneRecord, dirty: List[str]) -> List[str]:
-    """Paths the user's folder has changed locally (modified, staged or untracked) that the
-    lane's merge would also write: the files the lane changes since the merge base plus
-    the helper work commit_pending would add. git refuses such a merge; this is checked
-    before the lane is touched in any way."""
-    res = _git(project, "status", "--porcelain=v1", "-z", "-unormal", utf8=True)
+    """Paths the lane's merge would write that the user's folder holds locally: a modified,
+    staged (a rename counts with both paths), untracked or ignored file there, or a file where
+    the lane has a folder or a folder where the lane has a file. The lane's paths are those it
+    changed since the merge base (a rename counts with both paths) plus the helper work
+    commit_pending would add. git refuses most of these merges and silently overwrites the
+    ignored ones; this is checked before the lane is touched in any way."""
+    res = _git(project, "status", "--porcelain=v1", "-z", "-unormal", "--ignored=matching",
+               "--no-renames", utf8=True)
     if res.returncode != 0:
         return []
     local = [p for _xy, p in _status_entries(res.stdout)]
     if not local:
         return []
-    incoming = set(dirty) | set(_git_names(project, "diff", "--name-only", f"HEAD...{record.branch}") or [])
-    return sorted(p for p in incoming
-                  if any(p == q or (q.endswith("/") and p.startswith(q)) for q in local))
+    files, folders, held = set(), set(), set()  # held: folders git listed whole (untracked, ignored)
+    for path in local:
+        parts = path.rstrip("/").split("/")
+        folders.update("/".join(parts[:i]) for i in range(1, len(parts)))
+        if path.endswith("/"):
+            held.add(path.rstrip("/"))
+            folders.add(path.rstrip("/"))
+        else:
+            files.add(path)
+    incoming = set(dirty) | set(_git_names(project, "diff", "--name-only", "--no-renames",
+                                           f"HEAD...{record.branch}") or [])
+
+    def clashes(path: str) -> bool:
+        above = path.split("/")[:-1]
+        parents = ["/".join(above[:i]) for i in range(1, len(above) + 1)]
+        return (path in files or path in folders
+                or any(p in held or p in files for p in parents))
+
+    return sorted(p for p in incoming if clashes(p))
 
 
 # ---------------------------------------------------------------- evidence kept from a lane
@@ -1030,7 +1049,7 @@ def _keep_evidence(project: str, record: LaneRecord, dirty: List[str]) -> dict:
     (same relative paths; Library is not tracked in a Unity project) before the lane's
     untracked files are cleaned or its folder removed. At most EVIDENCE_CAP_BYTES: the newest files
     stay, the rest are counted as skipped. Never raises: a failure is reported in `error`."""
-    out = {"kept": 0, "skipped": 0, "dest": None, "error": None, "cleaned": []}
+    out = {"kept": 0, "skipped": 0, "dest": None, "error": None}
     try:
         files = sorted(_evidence_files(record, dirty), reverse=True)
         if not files:
@@ -1057,152 +1076,16 @@ def _keep_evidence(project: str, record: LaneRecord, dirty: List[str]) -> dict:
 
 
 def lane_note(evidence: Optional[dict]) -> str:
-    """What a merge did to the lane's files before it ended: the evidence it kept and
-    the Unity noise it cleaned (`evidence["cleaned"]`): the one builder of both texts."""
+    """What a merge that happened kept of its lane before the folder was removed."""
     parts = []
-    cleaned = (evidence or {}).get("cleaned") or []
     if evidence and evidence.get("kept"):
         parts.append(f"{evidence['kept']} evidence file(s) (pictures, videos, playtest captures) of the lane "
-                     f"were kept in {evidence.get('dest')}; their old paths in the lane are gone")
+                     f"were copied to {evidence.get('dest')}")
     if evidence and evidence.get("skipped"):
         parts.append(f"{evidence['skipped']} more were skipped (size cap or an error; the newest were kept)")
     if evidence and evidence.get("error"):
         parts.append(f"keeping evidence failed in part: {evidence['error']}")
-    if cleaned:
-        shown = ", ".join(cleaned[:LANE_NOTE_PATHS])
-        more = f" (+{len(cleaned) - LANE_NOTE_PATHS} more)" if len(cleaned) > LANE_NOTE_PATHS else ""
-        parts.append(f"{len(cleaned)} Unity temporary/settings file(s) of the lane were cleaned first: {shown}{more}")
     return "; ".join(parts) + "." if parts else ""
-
-
-# ---------------------------------------------------------------- cleanup pending
-# Merged (or failed-to-start) lanes whose folder could not be removed (a process still held
-# it), kept in memory only: nothing is read from or written to the project folder, so
-# nothing there can name a lane for removal. A backend restart forgets them; the result of
-# the operation that could not remove the folder named it for the user.
-#   (real project path, lane name) -> (SHA the lane's branch was merged at or None, delete the branch)
-
-_CLEANUP_LOCK = threading.Lock()
-_PENDING_CLEANUPS: Dict[tuple, tuple] = {}
-_LEGACY_CLEANUP_FILE = "lanes-cleanup.json"
-_LEGACY_DROPPED: set = set()  # projects whose legacy file was looked for in this process
-_EVIDENCE_KEPT: set = set()  # pending lanes whose evidence a retry already copied
-# Set by the sub-agent layer: (project, lane name) -> the lane is registered, mapped to a
-# helper or has a running lane task, so it was started again after its merge.
-_LANE_IN_USE: Optional[Callable[[str, str], bool]] = None
-
-
-def set_lane_in_use_probe(probe: Optional[Callable[[str, str], bool]]) -> None:
-    global _LANE_IN_USE
-    _LANE_IN_USE = probe
-
-
-def _pending_key(project: str, name: str) -> tuple:
-    return (os.path.normcase(os.path.realpath(project)), name)
-
-
-def mark_cleanup_pending(project: str, name: str, sha: Optional[str], delete_branch: bool = True) -> None:
-    """Keep a lane whose folder could not be removed for a later retry. `sha`: the commit
-    its branch was merged at; None for a lane whose start failed (its branch must then hold
-    no commit the user's branch lacks)."""
-    with _CLEANUP_LOCK:
-        _PENDING_CLEANUPS[_pending_key(project, name)] = (sha, delete_branch)
-        _EVIDENCE_KEPT.discard(_pending_key(project, name))
-
-
-def _drop_legacy_cleanup_file(project: str) -> None:
-    """Earlier versions kept the pending names in a project file; it is never read now.
-    Looked for once per project and process."""
-    key = _pending_key(project, "")[0]
-    if key in _LEGACY_DROPPED:
-        return
-    _LEGACY_DROPPED.add(key)
-    path = os.path.join(project, ".gamachine", _LEGACY_CLEANUP_FILE)
-    try:
-        if os.path.isfile(path):
-            os.unlink(path)
-    except OSError:
-        logger.warning("Eski şerit temizlik kaydı silinemedi: %s", path, exc_info=True)
-
-
-def _retry_cleanup(project: str, name: str, sha: Optional[str], delete_branch: bool) -> bool:
-    """Remove one finished lane when that is provably safe; True when it is gone.
-    Safe: nobody uses the name now, the folder is on its branch which still is at the
-    merged commit (reused lanes moved on), that commit is in the user's branch, the folder
-    holds no helper work and git itself removes it (`git worktree remove`, never --force)."""
-    if _LANE_IN_USE is not None and _LANE_IN_USE(project, name):
-        return False
-    branch = f"gamachine/{name}"
-    directory = lane_dir(project, name)
-    present = os.path.lexists(_long_path(directory))
-    tip = _git_out(project, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
-    if tip is None:
-        return not present  # a folder whose branch is gone cannot be checked: left alone
-    if sha is not None and tip != sha:
-        return False
-    if _git(project, "merge-base", "--is-ancestor", tip, "HEAD").returncode != 0:
-        return False
-    if present:
-        if _git_out(directory, "symbolic-ref", "--quiet", "--short", "HEAD") != branch:
-            return False
-        if _git_out(directory, "rev-parse", "--verify", "HEAD") != tip:
-            return False
-        status = _lane_status(directory)
-        if status.returncode != 0:
-            return False
-        if _classify_lane_status(status.stdout)[2]:
-            return False
-        try:
-            _ensure_lane_dir_safe(
-                project, LaneRecord(name=name, dir=directory, branch=branch, state="stopped"),
-                outside_msg="outside", mismatch_msg="mismatch")
-        except LaneError:
-            return False
-        # git's status does not list ignored files (a Unity project ignores Library/): pictures
-        # and captures written there since the merge are kept before the folder goes.
-        # Copied once per pending lane: a folder that stays locked is retried on every lane
-        # operation, and each copy would otherwise add another timestamped folder of up to 500 MB.
-        key = _pending_key(project, name)
-        if key not in _EVIDENCE_KEPT:
-            kept = _keep_evidence(project, LaneRecord(name=name, dir=directory, branch=branch), [])
-            if kept["error"] or kept["skipped"]:
-                return False
-            _EVIDENCE_KEPT.add(key)
-        if _git(project, "-c", "core.longpaths=true", "worktree", "remove", directory).returncode != 0:
-            return False
-    else:
-        _git(project, "-c", "core.longpaths=true", "worktree", "prune")
-    if delete_branch:
-        # Deleted only while it still is at the commit that was checked.
-        return _git(project, "update-ref", "-d", f"refs/heads/{branch}", tip).returncode == 0
-    return True
-
-
-def retry_pending_cleanups(project: str, skip: Optional[str] = None) -> List[str]:
-    """Retry the lanes of this project whose folder could not be removed earlier. Returns
-    the names still pending. Never raises."""
-    try:
-        _drop_legacy_cleanup_file(project)
-        key = _pending_key(project, "")[0]
-        with _CLEANUP_LOCK:
-            left = []
-            for (proj_key, name), (sha, delete_branch) in list(_PENDING_CLEANUPS.items()):
-                if proj_key != key:
-                    continue
-                done = False
-                if name != skip:
-                    try:
-                        done = _retry_cleanup(project, name, sha, delete_branch)
-                    except Exception:
-                        logger.warning("Bekleyen şerit temizliği denenemedi: %s", name, exc_info=True)
-                if done:
-                    del _PENDING_CLEANUPS[(proj_key, name)]
-                else:
-                    left.append(name)
-            return left
-    except Exception:
-        logger.warning("Bekleyen şerit temizliği denenemedi", exc_info=True)
-        return []
 
 
 _MERGE_LOCKS_GUARD = threading.Lock()
@@ -1219,11 +1102,11 @@ def _merge_lock_for(project: str) -> threading.Lock:
         return lock
 
 
-def _try_remove_after_merge(project: str, record: LaneRecord, merged_sha: Optional[str],
+def _try_remove_after_merge(project: str, record: LaneRecord,
                             before_remove: Optional[Callable[[], None]] = None) -> Optional[str]:
     """`before_remove` closes whatever still holds the lane folder (the helper's CLI
-    session). A folder that still cannot go stays `cleanup_pending`: the next lane
-    operation retries it (until the backend restarts); the error names the folder."""
+    session). A folder that still cannot go stays, with its branch: the error names the
+    folder and the reason. Nothing retries it; it can be deleted after Gamachine restarts."""
     if before_remove is not None:
         try:
             before_remove()
@@ -1232,10 +1115,38 @@ def _try_remove_after_merge(project: str, record: LaneRecord, merged_sha: Option
     try:
         remove_lane(project, record, delete_branch=True)
     except LaneError as exc:
-        record.state = "cleanup_pending"
-        mark_cleanup_pending(project, record.name, merged_sha)
         return f"{exc} (folder: {record.dir})"
     return None
+
+
+def _clean_lane_noise(record: LaneRecord, tracked_noise: List[str], untracked_noise: List[str]) -> None:
+    """Discard the lane's Unity noise once its merge happened. Best effort: the folder is
+    removed next whatever stays."""
+    try:
+        if tracked_noise:
+            # Staged noise first leaves the index; what HEAD has goes back to it, what the
+            # helper added (no HEAD to go back to) is removed.
+            _git(record.dir, "reset", "-q", "HEAD", "--", *tracked_noise)
+            in_head = set(_git_names(record.dir, "ls-tree", "-r", "--name-only", "HEAD", "--",
+                                     *tracked_noise) or [])
+            kept = [p for p in tracked_noise if p in in_head]
+            added = [p for p in tracked_noise if p not in in_head]
+            if kept:
+                _git(record.dir, "checkout", "--", *kept)
+            if added:
+                _git(record.dir, "clean", "-fdq", "--", *added)
+        if untracked_noise:
+            _git(record.dir, "clean", "-fdq", "--", *untracked_noise)
+    except (OSError, subprocess.SubprocessError):
+        logger.warning("Şeritteki Unity geçici dosyaları temizlenemedi: %s", record.name, exc_info=True)
+
+
+def _finish_merged_lane(project: str, record: LaneRecord, ctx: dict, noise: tuple, dirty: List[str]) -> Optional[str]:
+    """What a merge that really happened does to its lane, in this order: keep the evidence,
+    clean the noise, close the helper's session, remove the folder. The folder-removal error or None."""
+    ctx["evidence"] = _keep_evidence(project, record, dirty)
+    _clean_lane_noise(record, *noise)
+    return _try_remove_after_merge(project, record, ctx.get("before_remove"))
 
 
 def _give_back_commit(project: str, record: LaneRecord, ctx: dict) -> None:
@@ -1256,25 +1167,19 @@ def merge_lane(project: str, record: LaneRecord, *, timeout_s: int = 300,
                before_remove: Optional[Callable[[], None]] = None) -> dict:
     validate_name(record.name)
     with _merge_lock_for(project):
-        retry_pending_cleanups(project, skip=record.name)
-        ctx: dict = {"before_remove": before_remove, "cleaned": []}
+        ctx: dict = {"before_remove": before_remove}
         try:
             res = _merge_lane_locked(project, record, timeout_s=timeout_s,
                                      commit_pending=commit_pending, undo=ctx)
         except BaseException:
             _give_back_commit(project, record, ctx)
             raise
-        merged = res.get("result") in ("merged", "empty")
-        if not merged:
+        if res.get("result") not in ("merged", "empty"):
             _give_back_commit(project, record, ctx)
-        evidence = ctx.get("evidence")
-        if evidence:
-            # The routine noise cleaning of a merge that happened is not news; of one that did not, it is.
-            evidence["cleaned"] = [] if merged else ctx["cleaned"]
-            note = lane_note(evidence)
-            if note:
-                res["evidence"] = evidence
-                res["message"] = f"{res.get('message', '')} {note}".strip()
+        note = lane_note(ctx.get("evidence"))
+        if note:
+            res["evidence"] = ctx["evidence"]
+            res["message"] = f"{res.get('message', '')} {note}".strip()
         return res
 
 
@@ -1287,7 +1192,7 @@ def _refused(files: List[str], message: str, kind: Optional[str] = None) -> dict
 
 def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300,
                        commit_pending: bool = False, undo: Optional[dict] = None) -> dict:
-    undo = undo if undo is not None else {"cleaned": []}
+    undo = undo if undo is not None else {}
     try:
         _ensure_lane_dir_safe(
             project,
@@ -1350,9 +1255,9 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
     overlap = _main_overlap(project, record, dirty)
     if overlap:
         return _refused(overlap, (
-            "Kullanıcının klasöründe şu dosyalarda yerel değişiklik var, birleştirme "
-            f"bunların üzerine yazardı: {', '.join(overlap)}; şerit ve klasör değişmedi, "
-            "hiçbir şey commit edilmedi."
+            "Kullanıcının klasöründe şu yollarda yerel değişiklik, yoksayılan dosya ya da "
+            f"dosya/klasör çakışması var, birleştirme bunların üzerine yazardı: {', '.join(overlap)}; "
+            "şerit ve klasör değişmedi, hiçbir şey commit edilmedi."
         ), "main_dirty")
     rev_res = _git(project, "rev-list", "--count", f"HEAD..{record.branch}")
     if rev_res.returncode != 0:
@@ -1374,34 +1279,13 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
                 f"'{record.branch}' dalına commit ettirin (birleştirme yapılmadı)."
             ))
 
-    # The merge proceeds from here: the evidence is kept before the noise that may hold it is cleaned.
-    undo["evidence"] = _keep_evidence(project, record, dirty)
-    if tracked_noise:
-        # Staged noise first leaves the index; what HEAD has goes back to it, what the
-        # helper added (no HEAD to go back to) is removed.
-        co_res = _git(record.dir, "reset", "-q", "HEAD", "--", *tracked_noise)
-        if co_res.returncode == 0:
-            in_head = set(_git_names(record.dir, "ls-tree", "-r", "--name-only", "HEAD", "--",
-                                     *tracked_noise) or [])
-            kept = [p for p in tracked_noise if p in in_head]
-            added = [p for p in tracked_noise if p not in in_head]
-            if kept:
-                co_res = _git(record.dir, "checkout", "--", *kept)
-            if added and co_res.returncode == 0:
-                co_res = _git(record.dir, "clean", "-fdq", "--", *added)
-        if co_res.returncode != 0:
-            err = (co_res.stderr or co_res.stdout or "").strip()
-            return _refused(tracked_noise + untracked_noise,
-                            f"Şeritteki Unity ayar değişiklikleri geri alınamadı: {err}")
-        undo["cleaned"].extend(tracked_noise)
-    if untracked_noise:
-        clean_res = _git(record.dir, "clean", "-fdq", "--", *untracked_noise)
-        if clean_res.returncode != 0:
-            err = (clean_res.stderr or clean_res.stdout or "").strip()
-            return _refused(untracked_noise, f"Şeritteki Unity geçici dosyaları temizlenemedi: {err}")
-        undo["cleaned"].extend(untracked_noise)
+    # Every refusal is behind this line: only the helper's own files are committed from here
+    # (never the noise that may be staged), and nothing else in the lane changes until git
+    # has merged the branch.
     if dirty:
         pre_head = head_sha
+        if tracked_noise:
+            _git(record.dir, "reset", "-q", "HEAD", "--", *tracked_noise)
         error = _commit_pending(record, dirty)
         if error:
             if pre_head:
@@ -1412,8 +1296,9 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
         undo["head"], undo["commit"] = pre_head, head_sha
         ahead += 1
 
+    noise = (tracked_noise, untracked_noise)
     if ahead == 0:
-        cleanup_error = _try_remove_after_merge(project, record, head_sha, undo.get("before_remove"))
+        cleanup_error = _finish_merged_lane(project, record, undo, noise, dirty)
         if cleanup_error:
             return {
                 "result": "empty",
@@ -1421,7 +1306,8 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
                 "cleanup_error": cleanup_error,
                 "message": (
                     f"'{record.name}' şeridinde birleştirilecek yeni commit yok; "
-                    f"ancak şerit klasörü silinemedi: {cleanup_error}"
+                    f"ancak şerit klasörü silinemedi: {cleanup_error}; dal kaldı, Gamachine yeniden "
+                    "başlatıldıktan sonra klasör silinebilir, kendiliğinden yeniden denenmez"
                 ),
             }
         return {
@@ -1471,8 +1357,8 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
                 "result": "conflict",
                 "files": conflicts,
                 "message": (
-                    f"Birleştirme çakışması nedeniyle işlem geri alındı (kullanıcının dalında değişiklik yapılmadı): "
-                    f"{', '.join(conflicts)}"
+                    f"Birleştirme çakışması nedeniyle işlem geri alındı (kullanıcının dalında ve şeritte "
+                    f"değişiklik yapılmadı): {', '.join(conflicts)}"
                 ),
             }
         err = (merge_res.stderr or merge_res.stdout or "").strip()
@@ -1481,15 +1367,16 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
     files_res = _git(project, "diff", "--name-only", "HEAD^1", "HEAD")
     files = ([_unquote_git_path(ln) for ln in files_res.stdout.splitlines() if ln.strip()]
              if files_res.returncode == 0 else [])
-    cleanup_error = _try_remove_after_merge(project, record, head_sha, undo.get("before_remove"))
+    cleanup_error = _finish_merged_lane(project, record, undo, noise, dirty)
     if cleanup_error:
         return {
             "result": "merged",
             "files": files,
             "cleanup_error": cleanup_error,
             "message": (
-                f"'{record.name}' şeridi birleştirildi ({len(files)} dosya), "
-                f"ancak şerit klasörü silinemedi: {cleanup_error}"
+                f"'{record.name}' şeridi birleştirildi ({len(files)} dosya, birleştirme tamamlandı), "
+                f"ancak şerit klasörü silinemedi: {cleanup_error}; dal kaldı, Gamachine yeniden "
+                "başlatıldıktan sonra klasör silinebilir, kendiliğinden yeniden denenmez"
             ),
         }
     return {

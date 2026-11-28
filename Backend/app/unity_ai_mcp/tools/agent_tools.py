@@ -172,8 +172,11 @@ def register_agent_tools(mcp: MCPServer) -> None:
     @mcp.tool(name=TOOL_LANE_MERGE, description=(
         "Merges a finished Unity lane into the user's current branch and removes the lane "
         "(git; scenes and prefabs through Unity's YAML merge). Call it after the lane's "
-        "helper has finished and committed. Unity's own settings noise is discarded; "
-        "uncommitted helper work or a conflict stops the merge and changes nothing. "
+        "helper has finished and committed. Unity's own settings noise is discarded only "
+        "after the merge happened; uncommitted helper work, a conflict or local changes of the "
+        "user's folder in files the lane writes stop the merge and change nothing (nothing "
+        "in the lane is cleaned or copied). A lane folder that cannot be removed after the "
+        "merge stays: the result names it, nothing retries it. "
         "`commit_pending` (default false): when true, the helper's remaining uncommitted "
         "files are first committed on the lane branch ('Commit pending helper work in lane "
         "<name>') and then merged; use it when the helper's result says its lane holds "
