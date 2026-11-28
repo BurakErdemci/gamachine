@@ -143,11 +143,12 @@ describe('Home wiring', () => {
     fireEvent.click(chip())
     expect(selected()).toEqual(['HAMMER-V2'])
     // however the helper tab became active: Files, then a click on the helper tab itself
-    fireEvent.click(tab(/^Files$/))
+    fireEvent.click(tab(/^Preview$/))
     fireEvent.click(tab(/HAMMER-V2/))
     expect(selected()).toEqual(['HAMMER-V2'])
     fireEvent.click(screen.getByRole('button', { name: 'Close helper tab' }))
-    expect(selected()).toEqual(['Files'])
+    // lands on Preview, not Files: Files is also the fallback, so only the recorded return tab gets here
+    expect(selected()).toEqual(['Preview'])
     // the helper is forgotten, not just hidden, and the panel itself is still there
     expect(wsTabs().some(el => /HAMMER-V2/.test(el.textContent || ''))).toBe(false)
     expect(screen.queryByRole('button', { name: 'Close helper tab' })).toBeNull()
