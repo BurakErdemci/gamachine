@@ -43,15 +43,6 @@ describe('helper strip placement', () => {
     expect(container.innerHTML).toBe('')
   })
 
-  it('ChatPanel no longer carries the strip; home draws it in the thread wrap above the scroller', () => {
-    const home = readFileSync(join(__dirname, '../renderer/pages/home.tsx'), 'utf8')
-    const wrap = home.slice(home.indexOf('const threadWrap'))
-    expect(wrap.slice(0, wrap.indexOf('className="thread custom-scrollbar"'))).toContain('{helperStrip}')
-    expect(home).not.toMatch(/helperStrip:/)
-    const chat = readFileSync(join(__dirname, '../renderer/components/home/ChatPanel.tsx'), 'utf8')
-    expect(chat).not.toContain('helperStrip')
-  })
-
   it('the strip shows for one helper and stays while its list is opened', () => {
     render(<HelperStrip helpers={[helper]} fetchedAt={Date.now()} openAgentId="hammer-v2"
       onOpen={vi.fn()} onStop={vi.fn()} onStopAll={vi.fn()} />)
@@ -60,10 +51,136 @@ describe('helper strip placement', () => {
     expect(screen.getByTestId('helper-strip')).toBeTruthy()
     expect(screen.getByTestId('helper-list')).toBeTruthy()
   })
+})
 
-  it('the stylesheet pins the strip outside the scroller, not as a sticky thread child', () => {
-    const css = readFileSync(join(__dirname, '../renderer/styles/gm/thread.css'), 'utf8')
-    expect(css).toMatch(/\.thread-wrap > \.crew \{[^}]*flex: none/)
-    expect(css).not.toContain('.thread-col > .crew')
+// ---- Home level: the strip in an empty chat, rendered. ----
+const homeRig = vi.hoisted(() => ({ helpers: [] as any[] }))
+vi.mock('../renderer/hooks/home/useHelpers', async () => {
+  const actual: any = await vi.importActual('../renderer/hooks/home/useHelpers')
+  return { ...actual, useHelpers: () => ({
+    helpers: homeRig.helpers, fuse: null, fetchedAt: 0,
+    refresh: async () => {}, stop: async () => {}, stopAll: async () => {}, continueTurns: async () => 'ok',
+  }) }
+})
+vi.mock('../renderer/hooks/home/useFileSystem', async () => {
+  const actual: any = await vi.importActual('../renderer/hooks/home/useFileSystem')
+  return { ...actual, useFileSystem: (...a: any[]) => ({ ...actual.useFileSystem(...a), workspacePath: '/ws', savedWorkspacePath: '/ws' }) }
+})
+vi.mock('axios', () => {
+  const offline = vi.fn(async () => { throw new Error('offline') })
+  return { default: { get: offline, post: offline, put: offline, delete: offline, patch: offline, defaults: { headers: { common: {} } }, isAxiosError: () => false }, isAxiosError: () => false }
+})
+
+async function mountHome() {
+  homeRig.helpers = [helper]
+  vi.stubGlobal('ipc', {
+    invoke: async (c: string) => (c === 'get-backend-base-url' ? 'http://x' : c === 'app-token-get' ? 'tok' : c === 'remote-control' ? { ok: false, code: 'no_desktop' } : undefined),
+    on: () => () => {},
+  })
+  const Home = (await import('../renderer/pages/home')).default
+  render(<Home />)
+  return screen.findByTestId('helper-strip')
+}
+
+/** Why an element cannot be seen, from what jsdom knows: hidden attributes and inline styles up the tree. */
+function hiddenBy(el: Element): string | null {
+  for (let n: Element | null = el; n; n = n.parentElement) {
+    if (n.hasAttribute('hidden')) return 'hidden attribute'
+    if (n.getAttribute('aria-hidden') === 'true') return 'aria-hidden'
+    if (n.hasAttribute('inert')) return 'inert'
+    const st = (n as HTMLElement).style
+    if (st && (st.display === 'none' || st.visibility === 'hidden')) return `inline ${st.display === 'none' ? 'display' : 'visibility'}`
+  }
+  return null
+}
+
+describe('helper strip in an empty chat', () => {
+  afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+  it('is drawn in the thread wrap, ahead of the empty-chat stage, with nothing hiding it', async () => {
+    const strip = await mountHome()
+    // an empty chat: no thread scroller and no ChatPanel column, the welcome stage instead
+    expect(document.querySelector('.thread.custom-scrollbar')).toBeNull()
+    expect(screen.queryByTestId('thread-col')).toBeNull()
+    const wrap = document.querySelector('.thread-wrap')!
+    expect(strip.parentElement).toBe(wrap)
+    // the strip is the first thing in the wrap: it sits above whatever the chat draws
+    expect(wrap.firstElementChild).toBe(strip)
+    expect(wrap.children.length).toBeGreaterThan(1)
+    expect(hiddenBy(strip)).toBeNull()
+    expect(screen.getByTestId('helper-chip-hammer-v2')).toBeTruthy()
+  }, 90000)
+
+  it('its own list opens without leaving the wrap', async () => {
+    const strip = await mountHome()
+    fireEvent.click(strip.querySelector('.crew-more')!)
+    expect(screen.getByTestId('helper-list').closest('.thread-wrap')).not.toBeNull()
+    expect(document.querySelector('.thread-wrap')!.firstElementChild).toBe(strip)
+  }, 90000)
+})
+
+// ---- The stylesheets, parsed (no substring scans). ----
+type Rule = { selectors: string[]; decls: Record<string, string> }
+function parseCss(src: string): Rule[] {
+  const text = src.replace(/\/\*[\s\S]*?\*\//g, '')
+  const rules: Rule[] = []
+  const re = /([^{}]+)\{([^{}]*)\}/g
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    const decls: Record<string, string> = {}
+    for (const d of m[2].split(';')) {
+      const i = d.indexOf(':')
+      if (i > 0) decls[d.slice(0, i).trim().toLowerCase()] = d.slice(i + 1).trim()
+    }
+    rules.push({ selectors: m[1].split(/,(?![^(]*\))/).map(x => x.trim().replace(/\s+/g, ' ')).filter(Boolean), decls })
+  }
+  return rules
+}
+const sheet = (rel: string) => parseCss(readFileSync(join(__dirname, rel), 'utf8'))
+const rulesFor = (rules: Rule[], selector: string) => rules.filter(r => r.selectors.includes(selector))
+const merged = (rules: Rule[]) => Object.assign({}, ...rules.map(r => r.decls)) as Record<string, string>
+
+describe('strip stylesheet', () => {
+  const thread = sheet('../renderer/styles/gm/thread.css')
+
+  it('pins the strip above the scroller and does not make it a scroll container', () => {
+    const strip = merged(rulesFor(thread, '.thread-wrap > .crew'))
+    expect(strip['flex']).toBe('none')
+    // an overflow here would clip the absolutely positioned hover card .crew-pop
+    for (const prop of ['overflow', 'overflow-x', 'overflow-y']) expect(['visible', undefined]).toContain(strip[prop])
+    expect(strip['max-height']).toBeUndefined()
+    expect(thread.some(r => r.selectors.some(s => s.startsWith('.thread-col > .crew')))).toBe(false)
+  })
+
+  it('the hover card hangs outside the chip, and only the opened list scrolls', () => {
+    expect(merged(rulesFor(thread, '.crew-pop'))['position']).toBe('absolute')
+    const list = merged(rulesFor(thread, '.crew-list'))
+    expect(list['overflow-y']).toBe('auto')
+    expect(list['max-height']).toBeTruthy()
+  })
+})
+
+describe('chat table stylesheet', () => {
+  const sheets = {
+    'thread.css': sheet('../renderer/styles/gm/thread.css').filter(r => r.selectors.some(s => s.includes('.chat-table'))),
+    'globals.css': sheet('../renderer/styles/globals.css').filter(r => r.selectors.some(s => s.includes('.chat-table'))),
+  }
+
+  it.each(Object.keys(sheets))('%s: cells wrap between words only and set no blanket minimum width', name => {
+    const rules = sheets[name as keyof typeof sheets]
+    const cell = rules.filter(r => r.selectors.some(s => /\.chat-table :is\(th, td\)$/.test(s)))
+    expect(cell.length).toBe(1)
+    expect(cell[0].decls['overflow-wrap']).toBe('normal')
+    expect(cell[0].decls['word-break']).toBe('normal')
+    // no rule on a chat table may break inside words again, nor widen every column
+    for (const r of rules) {
+      for (const prop of ['overflow-wrap', 'word-wrap', 'word-break']) {
+        if (r.decls[prop] !== undefined) expect(['normal']).toContain(r.decls[prop])
+      }
+      expect(r.decls['min-width']).toBeUndefined()
+    }
+  })
+
+  it('the card scrolls sideways', () => {
+    expect(merged(rulesFor(sheets['thread.css'], '.stage .chat-table'))['overflow-x']).toBe('auto')
   })
 })
