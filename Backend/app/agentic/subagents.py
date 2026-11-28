@@ -359,6 +359,19 @@ def _real_path(path: str) -> str:
     return os.path.normcase(os.path.realpath(path))
 
 
+def _lane_in_use(project: str, name: str) -> bool:
+    """A lane that is registered, mapped to a helper or started right now (the lane layer
+    keeps such a name out of its removal retries: it was started again after its merge)."""
+    real = _real_path(project)
+    with _LOCK:
+        keys = set(_LANES) | set(_CHILD_LANE.values())
+        keys |= {_CHILD_LANE[c] for c, t in _LANE_TASKS.items() if c in _CHILD_LANE and not t.done()}
+    return any(k[1] == real and k[2] == name for k in keys)
+
+
+unity_lanes.set_lane_in_use_probe(_lane_in_use)
+
+
 def _is_git_worktree(directory: str) -> bool:
     return os.path.isdir(directory) and os.path.exists(os.path.join(directory, ".git"))
 
@@ -520,6 +533,7 @@ async def _run_lane_and_turn(row: dict, lane_key: tuple, main_project: Optional[
     started_editor = False
     created_here = False
     delete_branch_on_fail = True
+    folder_left = None
     try:
         if stop_task is not None and not stop_task.done():
             try:
@@ -608,6 +622,8 @@ async def _run_lane_and_turn(row: dict, lane_key: tuple, main_project: Optional[
                 )
             except Exception:
                 logger.exception("[subagents] failed-lane cleanup failed for %s", lane_name)
+                unity_lanes.mark_cleanup_pending(main_project, lane_name, None, delete_branch_on_fail)
+                folder_left = record.dir
             with _LOCK:
                 if _LANES.get(lane_key) is record:
                     _LANES.pop(lane_key, None)
@@ -615,6 +631,9 @@ async def _run_lane_and_turn(row: dict, lane_key: tuple, main_project: Optional[
         if cur_row is not None and cur_row["status"] != STOPPED:
             reason = str(exc).strip() or type(exc).__name__
             body = f"error: lane not started ({reason})"
+            if folder_left:
+                body += (f"; the lane folder {folder_left} could not be removed (retried at the next lane "
+                         "operation, not after a backend restart: remove it by hand then)")
             _DB.set_subagent_status(row["id"], ERROR, last_result=body)
             _deliver({**row, "status": ERROR}, body)
     finally:
@@ -891,18 +910,6 @@ def _clear_merged_lane_maps(lane_key: tuple) -> None:
             _CHILD_LANE.pop(cid, None)
 
 
-def _evidence_text(evidence: dict) -> str:
-    parts = []
-    if evidence.get("kept"):
-        parts.append(f"{evidence['kept']} evidence file(s) (pictures, videos, playtest captures) of the lane "
-                     f"were kept in {evidence.get('dest')}; their old paths in the lane are gone")
-    if evidence.get("skipped"):
-        parts.append(f"{evidence['skipped']} more were skipped (size cap or an error; the newest were kept)")
-    if evidence.get("error"):
-        parts.append(f"keeping evidence failed in part: {evidence['error']}")
-    return " " + "; ".join(parts) + "." if parts else ""
-
-
 def _close_child_sessions(children: List[int], loop: asyncio.AbstractEventLoop) -> None:
     """Runs on the merge's worker thread just before the merged lane's folder is removed:
     the finished helpers' CLI sessions (agy keeps the lane folder open through
@@ -995,7 +1002,8 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
         result_kind = res.get("result")
         files = list(res.get("files") or [])
         cleanup_error = res.get("cleanup_error")
-        evidence = res.get("evidence")
+        note = res.get("note") or ""
+        note_in_message = False
         if result_kind in ("merged", "empty"):
             _clear_merged_lane_maps(lane_key)
         if result_kind == "merged":
@@ -1004,7 +1012,8 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
                 text = (
                     f"Merged lane \"{lane_name}\" into the current branch ({len(files)} file(s): {file_list}), "
                     f"but the lane folder could not be removed ({cleanup_error}); the removal is retried at the "
-                    f"next lane operation. Run refresh_unity in the user's editor so it picks up the merged files."
+                    f"next lane operation, not after a backend restart (then remove the folder by hand). "
+                    f"Run refresh_unity in the user's editor so it picks up the merged files."
                 )
             else:
                 text = (
@@ -1037,10 +1046,11 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
             else:
                 reason = res.get("message") or "merge refused by git."
                 text = f"Merge of lane \"{lane_name}\" was refused: {reason}"
+                note_in_message = True
         if cleanup_error and result_kind == "empty":
-            text += " The removal is retried at the next lane operation."
-        if evidence and result_kind in ("merged", "empty"):
-            text += _evidence_text(evidence)
+            text += " The removal is retried at the next lane operation, not after a backend restart."
+        if note and not note_in_message:
+            text += f" {note}"
         return {"result": result_kind, "files": files, "text": text}
     finally:
         if merge_future is not None and not merge_future.done():
@@ -1362,12 +1372,12 @@ def note_event(conv: int, event: Any) -> None:
         else:  # tool_result
             tool_id, tool = data.get("tool_id"), data.get("tool") or data.get("name")
             open_steps = rec["open"]
-            index = next((i for i, s in enumerate(open_steps) if tool_id and s["id"] == tool_id), None)
-            if index is None:
-                # No id: the oldest open call of that tool (first in, first out).
-                index = next((i for i, s in enumerate(open_steps) if s["raw"] == tool), None)
-            if index is None and open_steps:
-                index = 0
+            if tool_id:
+                # An id closes exactly its call; an unknown or repeated id closes none.
+                index = next((i for i, s in enumerate(open_steps) if s["id"] == tool_id), None)
+            else:
+                # No id: the oldest open id-less call of that tool (first in, first out).
+                index = next((i for i, s in enumerate(open_steps) if not s["id"] and s["raw"] == tool), None)
             if index is not None:
                 step = open_steps.pop(index)
             else:
@@ -1570,6 +1580,8 @@ def _child_turn_ended(child: int, reply: str, error: Optional[str], cancelled: b
         _schedule_stop_lane(child)
         _deliver({**row, "status": ERROR}, body)
         return
+    with _LOCK:
+        turn_rec = _PROGRESS.get(child)
     text = (reply or "").strip() or _last_assistant_after(child, floor)
     if error:
         status = ERROR
@@ -1589,7 +1601,7 @@ def _child_turn_ended(child: int, reply: str, error: Optional[str], cancelled: b
         if loop is not None:
             # The lane's git status can take long: it is read off the event loop,
             # the result is recorded and delivered when it returns.
-            task = loop.create_task(_finish_with_lane_note(row, child, status, body))
+            task = loop.create_task(_finish_with_lane_note(row, child, status, body, turn_rec))
             _TURN_END_TASKS.add(task)
             task.add_done_callback(_TURN_END_TASKS.discard)
             return
@@ -1601,7 +1613,7 @@ def _child_turn_ended(child: int, reply: str, error: Optional[str], cancelled: b
 _TURN_END_TASKS: set = set()
 
 
-async def _finish_with_lane_note(row: dict, child: int, status: str, body: str) -> None:
+async def _finish_with_lane_note(row: dict, child: int, status: str, body: str, turn_rec: Optional[dict]) -> None:
     try:
         try:
             note = await asyncio.to_thread(_pending_lane_note, child)
@@ -1611,6 +1623,10 @@ async def _finish_with_lane_note(row: dict, child: int, status: str, body: str) 
         cur = _DB.get_subagent(row["id"])
         if cur is None or cur["status"] == STOPPED:
             return  # stopped while the lane was read: nothing to report
+        with _LOCK:
+            moved_on = _PROGRESS.get(child) is not turn_rec
+        if moved_on or _DB.count_turn_inputs(child) > 0:
+            return  # a message started the next turn meanwhile: this result is stale, that turn reports its own
         _finish_turn(row, child, status, body, note)
     except Exception:
         logger.exception("[subagents] result of chat %s not delivered", child)
