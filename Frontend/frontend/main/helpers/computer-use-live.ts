@@ -140,9 +140,19 @@ function parseAction(raw: any): LiveAction | null {
  * Live tab): clipboard, listings, window state and zoom reads touch nothing the user can see, and an
  * unknown tool does not count. Matches the bare name and the `mcp__<server>__computer_x` form.
  */
-const SCREEN_TOOLS = new Set([
+export const SCREEN_TOOLS: ReadonlySet<string> = new Set([
   'computer_click', 'computer_double_click', 'computer_right_click', 'computer_type_text', 'computer_press_key',
   'computer_hotkey', 'computer_scroll', 'computer_drag', 'computer_set_value', 'computer_run_steps',
+  'computer_launch_app', 'computer_invoke_menu', 'computer_bring_to_front',
+])
+/**
+ * The registered computer tools that never start the live view. Listed on purpose: a test reads
+ * Backend/app/computer_use/policy.py and fails when a tool there is in neither list, so a new tool
+ * cannot be silently left out of the gate.
+ */
+export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  'computer_list_apps', 'computer_list_windows', 'computer_window_state', 'computer_zoom',
+  'computer_clipboard_read', 'computer_clipboard_write', 'computer_confirm_risky_step',
 ])
 export function touchesScreen(tool: string | null | undefined): boolean {
   if (typeof tool !== 'string') return false
