@@ -808,6 +808,10 @@
   text-transform: var(--label-case); letter-spacing: var(--label-track);
 }
 .stage .chat-table td { padding: 7px 12px; border-top: var(--line-w) solid var(--paper-line); color: var(--ink); vertical-align: top; }
+/* Cells wrap between words only: the message body breaks anywhere, which cut cells into one or two
+   letters per line in the narrow workspace column. A word sets the column's minimum width, so the
+   table grows past its card and the card scrolls sideways instead. */
+.stage .chat-table :is(th, td) { min-width: 9ch; overflow-wrap: normal; word-break: normal; hyphens: manual; }
 
 /* ---------- code plate: app glue ---------- */
 /* the plate sits inside the prose (markdown), so the prose's inline-code chip must not reach in */

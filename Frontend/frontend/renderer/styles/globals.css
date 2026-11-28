@@ -113,6 +113,8 @@
     vertical-align: top;
   }
   .chat-table tbody tr:nth-child(even) { background: rgba(255, 255, 255, 0.015); }
+  /* Cells wrap between words only; a word sets the column's minimum width and the card scrolls sideways. */
+  .chat-table :is(th, td) { min-width: 9ch; overflow-wrap: normal; word-break: normal; hyphens: manual; }
 
   /* Select & Input overrides */
   select option {
