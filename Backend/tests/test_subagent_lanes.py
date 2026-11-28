@@ -99,10 +99,17 @@ async def _lanes_idle(timeout=5.0):
     await _idle(timeout=timeout)
     loop = asyncio.get_running_loop()
     end = loop.time() + timeout
-    while subagents._LANE_TASKS or subagents._STOP_TASKS:
+    while subagents._LANE_TASKS or subagents._STOP_TASKS or subagents._TURN_END_TASKS:
         assert loop.time() < end, "lane task never finished"
         await asyncio.sleep(0.005)
     await _idle(timeout=timeout)
+    # A helper's last turn may end a moment after the turn runner reads idle (its status
+    # then changes off the event loop): give a still-running row a short, soft grace.
+    end = loop.time() + 1.0
+    while loop.time() < end and any(
+            (row := subagents._DB.get_subagent(i)) is not None and row["status"] == "running"
+            for i in range(1, 6)):
+        await asyncio.sleep(0.01)
 
 
 async def test_no_lane_behaves_synchronously_as_today(lanes_env, monkeypatch):
