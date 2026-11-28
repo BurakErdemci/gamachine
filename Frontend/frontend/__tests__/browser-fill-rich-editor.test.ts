@@ -23,8 +23,8 @@ afterEach(() => {
 function fixture() {
   const wc: any = new EventEmitter()
   Object.assign(wc, {
-    id: 1, url: '', title: '', loading: false, destroyed: false,
-    isDestroyed: () => wc.destroyed, getURL: () => wc.url, getTitle: () => wc.title, isLoading: () => wc.loading,
+    id: 1, url: '', title: '', loading: false, loadingMain: false, destroyed: false,
+    isDestroyed: () => wc.destroyed, getURL: () => wc.url, getTitle: () => wc.title, isLoading: () => wc.loading, isLoadingMainFrame: () => wc.loadingMain,
     setWindowOpenHandler: vi.fn(), loadURL: vi.fn(async (url: string) => { wc.loading = true; wc.pending = url }),
     stop: vi.fn(), reload: vi.fn(), focus: vi.fn(), close: vi.fn(() => { wc.destroyed = true }),
     sendInputEvent: vi.fn(), insertText: vi.fn(async () => {}), delete: vi.fn(() => { document.querySelectorAll('[contenteditable]').forEach((e) => { e.textContent = '' }) }), capturePage: vi.fn(),
@@ -254,6 +254,38 @@ describe('browser_fill read-back compares letters and digits', () => {
     })
   }
 
+  it('textarea: reformatted, exact and rejected outcomes follow the plain input rule', async () => {
+    const f = fixture()
+    const { snap, ref } = await open(f, '<textarea id="t" aria-label="Box"></textarea>')
+    const area = document.getElementById('t') as HTMLTextAreaElement
+    let shown = '12.00'
+    area.addEventListener('input', () => { area.value = shown })
+    const reformatted = await run(f, snap, ref, '12')
+    expect(reformatted.error).toBeUndefined()
+    expect(reformatted.reformatted).toBe(true)
+    shown = '12'
+    const exact = await run(f, snap, ref, '12')
+    expect(exact.error).toBeUndefined()
+    expect(exact.reformatted).toBeUndefined()
+    shown = 'nope'
+    expect((await run(f, snap, ref, '12')).error).toBe('editor_rejected_input')
+  })
+
+  it('plain input: a value with no letters or digits is never reformatted, only equal or rejected', async () => {
+    const f = fixture()
+    const { snap, ref } = await open(f, '<input id="p" aria-label="Box">')
+    const input = document.getElementById('p') as HTMLInputElement
+    let shown = ' ... '
+    input.addEventListener('input', () => { input.value = shown })
+    const equal = await run(f, snap, ref, '...')
+    expect(equal.error).toBeUndefined()
+    expect(equal.reformatted).toBeUndefined()
+    shown = 'x...'
+    const other = await run(f, snap, ref, '...')
+    expect(other.error).toBe('editor_rejected_input')
+    expect(other.reformatted).toBeUndefined()
+  })
+
   it('a value with no letters or digits needs the whitespace-squashed field to equal it', async () => {
     const f = fixture()
     const { snap, ref } = await open(f, EDITOR)
@@ -375,11 +407,11 @@ describe('browser_fill checks the page and the tab again before it types', () =>
     expect(focusedAtTyping).toBe(true)
   })
 
-  it('refuses with page_changed when a navigation is already under way, and neither types nor deletes', async () => {
+  it('refuses with page_changed when the main frame is already loading, and neither types nor deletes', async () => {
     for (const value of ['new', '']) {
       const { f, snap, ref } = await setup(EDITOR, 'old')
       f.wc.loading = true
-      f.wc.emit('did-start-navigation', { isMainFrame: true, url: 'https://example.com/next' })
+      f.wc.loadingMain = true
       expect((await run(f, snap, ref, value)).error).toBe('page_changed')
       expect(f.wc.executeJavaScriptInIsolatedWorld.mock.calls.some((c: any[]) => c[1][0].code.includes('.fill('))).toBe(false)
       expect(f.wc.insertText).not.toHaveBeenCalled()
@@ -387,21 +419,50 @@ describe('browser_fill checks the page and the tab again before it types', () =>
     }
   })
 
-  it('refuses with page_changed when a navigation is under way again right before typing', async () => {
+  it('refuses with page_changed when the main frame starts loading again right before typing', async () => {
     for (const value of ['new', '']) {
       const { f, snap, ref } = await setup(EDITOR, 'old')
-      afterPage(f, 'ready', () => { (f.host as any).agentTab(4).target = 'https://example.com/next' })
+      afterPage(f, 'ready', () => { f.wc.loadingMain = true })
       expect((await run(f, snap, ref, value)).error).toBe('page_changed')
       expect(f.wc.insertText).not.toHaveBeenCalled()
       expect(f.wc.delete).not.toHaveBeenCalled()
     }
   })
 
-  it('does not count a same-document navigation as one under way', async () => {
+  it('does not block on a same-document navigation', async () => {
     const { f, snap, ref } = await setup()
     f.wc.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true, url: 'https://example.com/#a' })
     f.wc.emit('did-navigate-in-page', {}, 'https://example.com/#a', true)
     expect((await run(f, snap, ref, 'x')).error).toBeUndefined()
+  })
+
+  it('does not block while only a subframe or subresource loads', async () => {
+    for (const value of ['x', '']) {
+      const { f, snap, ref, state } = await setup(EDITOR, 'old')
+      f.wc.delete.mockImplementation(() => { state.held = '' })
+      f.wc.loading = true
+      f.wc.loadingMain = false
+      expect((await run(f, snap, ref, value)).error).toBeUndefined()
+    }
+  })
+
+  it('refuses with focus_moved when focus is blurred to the body although the selection is still inside', async () => {
+    const { f, snap, ref } = await setup()
+    afterPage(f, 'fill', () => (document.activeElement as HTMLElement).blur())
+    expect(document.activeElement).toBe(document.body)
+    expect((await run(f, snap, ref, 'x')).error).toBe('focus_moved')
+    expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('types when focus sits on a node inside the selected editor', async () => {
+    const { f, snap, ref } = await setup('<div contenteditable="true" role="textbox" aria-label="Box"><p id="in" contenteditable="true" tabindex="0">a</p></div>')
+    afterPage(f, 'fill', () => {
+      const p = document.getElementById('in')!
+      p.focus()
+      getSelection()!.setBaseAndExtent(p, 0, p, 0)
+    })
+    expect((await run(f, snap, ref, 'x')).error).toBeUndefined()
+    expect(f.wc.insertText).toHaveBeenCalledWith('x')
   })
 
   it('refuses with focus_moved when focus left the editor', async () => {
@@ -465,6 +526,19 @@ describe('browser_fill checks the page and the tab again before it types', () =>
       frame.focus()
     })
     expect((await run(f, snap, ref, '')).error).toBe('editor_rejected_input')
+  })
+
+  it('reads the inner editor back for a nested editor, not the outer editing host', async () => {
+    const f = fixture()
+    const { snap, ref } = await open(f, '<div id="outer" contenteditable="true">prefix<div id="inner" contenteditable="true" tabindex="0" role="textbox" aria-label="Box"></div></div>')
+    const inner = document.getElementById('inner')!
+    let held = ''
+    Object.defineProperty(inner, 'textContent', { configurable: true, get: () => held, set: () => {} })
+    f.wc.insertText.mockImplementation(async (t: string) => { held = t })
+    expect((await run(f, snap, ref, 'nested words')).error).toBeUndefined()
+    held = ''
+    f.wc.insertText.mockImplementation(async () => {})
+    expect((await run(f, snap, ref, 'nested words')).error).toBe('editor_rejected_input')
   })
 
   it('types into a nested contenteditable although an editable ancestor reports the focus', async () => {

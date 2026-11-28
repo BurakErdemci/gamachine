@@ -390,13 +390,19 @@ export const PAGE_LIB = String.raw`(() => {
     const wanted = core(value);
     return wanted !== '' ? core(text) === wanted : squash(text) === squash(value);
   };
-  // The focused contenteditable (through open shadow roots), none when focus is in an iframe or on something else.
-  const focusedEditor = () => {
+  // The focused node when it is a contenteditable (through open shadow roots); none when focus is in an iframe, on a non-editable node or nowhere.
+  const focusedEditable = () => {
     let el = document.activeElement;
     while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
-    if (!el || tag(el) === 'iframe' || tag(el) === 'frame' || !el.isContentEditable) return null;
-    while (el.parentElement && el.parentElement.isContentEditable) el = el.parentElement;
-    return el;
+    return el && tag(el) !== 'iframe' && tag(el) !== 'frame' && el.isContentEditable ? el : null;
+  };
+  // The innermost contenteditable holding the selection anchor, none when the anchor is in no editor or in an iframe.
+  const anchorEditor = () => {
+    const sel = getSelection();
+    let node = sel && sel.anchorNode;
+    if (node && node.nodeType !== 1) node = node.parentElement;
+    while (node && !node.isContentEditable) node = node.parentElement;
+    return node || null;
   };
   // The editor fill() selected, kept so the host can check focus has not left it before it types.
   let richEditor = null;
@@ -559,17 +565,15 @@ export const PAGE_LIB = String.raw`(() => {
     filled(a) {
       const r = resolve(a.snapshotId, a.ref);
       if (r.error === 'stale_snapshot') return r;
-      // A framework may have re-created the editor node while it took the input: then the focused editor is the one to read.
-      const editor = (!r.error && editorOf(r.el)) || focusedEditor();
+      // The editor fill() selected is the one to read, nested or not. Only when a framework re-created it does the editor holding the selection (and focus) stand in.
+      const editor = (!r.error && editorOf(r.el)) || (focusedEditable() && anchorEditor());
       return editor && held(editor, a.value) ? {} : { error: 'editor_rejected_input' };
     },
     // The last look before the host types or deletes: focus is on the editor fill() selected (or inside it, or on an editable ancestor of a nested editor), the selection anchor is inside it, and no iframe has focus.
     ready() {
       const connected = !!richEditor && richEditor.isConnected;
-      let active = document.activeElement;
-      while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
-      const framed = !active || tag(active) === 'iframe' || tag(active) === 'frame';
-      const focused = connected && !framed && active.isContentEditable && (richEditor.contains(active) || active.contains(richEditor));
+      const active = focusedEditable();
+      const focused = connected && !!active && (richEditor.contains(active) || active.contains(richEditor));
       const anchor = getSelection().anchorNode;
       const selected = connected && !!anchor && richEditor.contains(anchor);
       return focused && selected ? {} : { error: 'focus_moved' };
@@ -1699,8 +1703,6 @@ export class BrowserHost {
       this.settleLoad(tab, { ok: false, error: 'clearing' })
     })
     wc.on('did-finish-load', () => {
-      // The main frame finished loading: nothing is pending, whatever did-navigate did or did not clear.
-      tab.target = null
       this.loadEnded(tab, false)
       this.settleLoad(tab, { ok: true })
     })
@@ -1725,8 +1727,6 @@ export class BrowserHost {
     for (const name of ['did-start-loading', 'page-title-updated', 'did-navigate', 'did-navigate-in-page'] as const) {
       wc.on(name as 'did-start-loading', () => this.emitLive(tab.conversationId))
     }
-    // A same-document navigation commits at once and never reaches did-navigate: it is not pending any more.
-    wc.on('did-navigate-in-page', (_event, _url, isMainFrame) => { if (isMainFrame) tab.target = null })
     // Annotate mode outlives a navigation: frames read before it are dropped, and the loaded page is read at once.
     wc.on('did-start-navigation', (details) => { if (details?.isMainFrame) this.navigated(tab) })
     wc.on('did-finish-load', () => this.scheduleRefresh(tab, 0))
@@ -3457,8 +3457,9 @@ export class BrowserHost {
         if (!needsRef() || typeof args.value !== 'string') return { error: 'bad_args' }
         if (args.value.length > MAX_FILL_CHARS) return { error: 'value_too_long' }
       {
-        // A main-frame navigation already under way: navGen and the address below would be taken after it began, so neither would show it.
-        if (tab.target !== null) return { error: 'page_changed' }
+        // A main-frame load already under way: navGen and the address below would be taken after it began, so neither would show it.
+        // isLoadingMainFrame is false while only an iframe or a subresource loads, and for a same-document navigation.
+        if (wc.isLoadingMainFrame()) return { error: 'page_changed' }
         const navGen = tab.navGen
         const url = wc.getURL()
         const moved = (): string | null => {
@@ -3466,7 +3467,7 @@ export class BrowserHost {
           if (this.clearing) return 'clearing'
           if (tab.userControl) return 'user_control'
           if (halted()) return 'halted'
-          return tab.target !== null || tab.navGen !== navGen || wc.getURL() !== url ? 'page_changed' : null
+          return wc.isLoadingMainFrame() || tab.navGen !== navGen || wc.getURL() !== url ? 'page_changed' : null
         }
         const filled = await this.page(tab, 'fill', { ...ref, value: args.value }, true)
         if (!filled.rich) return filled

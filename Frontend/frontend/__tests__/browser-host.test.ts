@@ -28,7 +28,7 @@ function fakeWebContents() {
     isDestroyed: () => wc.destroyed,
     getURL: () => wc.url,
     getTitle: () => wc.title,
-    isLoading: () => wc.loading,
+    isLoading: () => wc.loading, isLoadingMainFrame: () => wc.loading,
     setWindowOpenHandler: (h: any) => { wc.openHandler = h },
     loadURL: vi.fn(async (url: string) => { wc.loading = true; wc.pending = url }),
     stop: vi.fn(() => { wc.loading = false }),
