@@ -88,11 +88,11 @@ def lane_dir(project: str, name: str) -> str:
 def _git(project: str, *args: str, timeout: int = _GIT_TIMEOUT_S,
          utf8: bool = False) -> "subprocess.CompletedProcess":
     """`git`; `utf8`: its output decoded as UTF-8 whatever the console's code page is."""
-    decode = {"encoding": "utf-8", "errors": "replace"} if utf8 else {}
     return subprocess.run(
         ["git", "-C", project, *args],
         capture_output=True, text=True, timeout=timeout,
-        env=build_spawn_env(), **decode,
+        encoding="utf-8" if utf8 else None, errors="replace" if utf8 else None,
+        env=build_spawn_env(),
     )
 
 
