@@ -22,3 +22,11 @@ export function createLiveRevealTracker(reveal: () => void, isOpenChat?: (conver
     reveal();
   };
 }
+
+/**
+ * Whether a computer-use run may pull the panel to the Canlı tab's computer side. Never while the
+ * user is looking at the browser side of that tab: the run still lights its lamp, the view stays.
+ */
+export function mayRevealComputer(view: { open: boolean; tab: string; side: string }): boolean {
+  return !(view.open && view.tab === 'canli' && view.side === 'tarayici');
+}

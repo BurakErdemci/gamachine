@@ -74,7 +74,7 @@ import { awaitingElsewhere } from '../lib/convFamily';
 import { useNewChatShortcut } from '../lib/newChatShortcut';
 import { useTurnDone, cardOnScreen } from '../lib/turnDone';
 import { useWorkspacePanel, useNarrowWindow, useOneSideColumnWhenNarrow, useSidebarFoldedByFocusWidth, tabForPath } from '../lib/workspacePanel';
-import { createLiveRevealTracker } from '../lib/computerLiveReveal';
+import { createLiveRevealTracker, mayRevealComputer } from '../lib/computerLiveReveal';
 import { usePendingChange } from '../lib/pendingChange';
 import { clearSeen, isUnseen, loadSeen, saveSeen, type Seen } from '../lib/changesSeen';
 import { ThreadHeader } from '../components/home/ThreadHeader';
@@ -513,7 +513,12 @@ export default function Home() {
     return () => { if (typeof off === 'function') off(); };
   }, [ipc, wsReveal, pickLive]);
   // Open the tab once per run without focusing the window so the agent's target app keeps focus.
-  const computerTracker = useMemo(() => createLiveRevealTracker(() => { if (liveAutoReveal('bilgisayar')) { setLiveRunning('bilgisayar', true); wsReveal('canli'); } }), [liveAutoReveal, setLiveRunning, wsReveal]);
+  const wsViewRef = useRef({ open: ws.open, tab: ws.tab, side: liveView as string });
+  wsViewRef.current = { open: ws.open, tab: ws.tab, side: liveView };
+  const computerTracker = useMemo(() => createLiveRevealTracker(() => {
+    if (!mayRevealComputer(wsViewRef.current)) return;
+    if (liveAutoReveal('bilgisayar')) { setLiveRunning('bilgisayar', true); wsReveal('canli'); }
+  }), [liveAutoReveal, setLiveRunning, wsReveal]);
   const computerRunning = useComputerRunning(ipc, computerTracker);
   useEffect(() => { setLiveRunning('bilgisayar', computerRunning); }, [computerRunning, setLiveRunning]);
   // The agent browser opens its tab the same way: once per run, when main reports it active for the open chat's running turn.

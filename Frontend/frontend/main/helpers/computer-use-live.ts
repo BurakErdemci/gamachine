@@ -135,6 +135,21 @@ function parseAction(raw: any): LiveAction | null {
   }
 }
 
+/**
+ * The computer tools that act on the screen. Only these start the live view (indicator, mirror,
+ * Live tab): clipboard, listings, window state and zoom reads touch nothing the user can see, and an
+ * unknown tool does not count. Matches the bare name and the `mcp__<server>__computer_x` form.
+ */
+const SCREEN_TOOLS = new Set([
+  'computer_click', 'computer_double_click', 'computer_right_click', 'computer_type_text', 'computer_press_key',
+  'computer_hotkey', 'computer_scroll', 'computer_drag', 'computer_set_value', 'computer_run_steps',
+])
+export function touchesScreen(tool: string | null | undefined): boolean {
+  if (typeof tool !== 'string') return false
+  const cut = tool.lastIndexOf('__')
+  return SCREEN_TOOLS.has(cut >= 0 ? tool.slice(cut + 2) : tool)
+}
+
 function parseTarget(raw: any): LiveTarget | null {
   if (!raw || typeof raw !== 'object' || !isInt(raw.pid) || raw.pid <= 0) return null
   return { bundle_id: str(raw.bundle_id), app_name: str(raw.app_name), pid: raw.pid, window_id: int(raw.window_id) }
@@ -277,6 +292,9 @@ export class ComputerLive {
     if (data.active !== true || conversationId === null || !last) return
     // After a halt, only an action newer than the halt (the user's next turn) counts.
     if (this.haltedAt !== null && last.at <= this.haltedAt) return
+    // A read-only or invisible call (clipboard, listings, window state) never starts the live view;
+    // a run that is already live keeps going on whatever the agent calls next.
+    if (!this.live && !touchesScreen(last.tool)) return
     this.lastActiveSeen = this.now()
     // A capture in flight belongs to the old conversation/target; its reply must never wear the new labels.
     let identityChanged = false
