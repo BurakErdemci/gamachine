@@ -1110,25 +1110,28 @@ export default function Home() {
     queuePaused: chat.queuePaused, onResumeQueue: chat.resumeQueue,
     helpers: helpers.helpers, onOpenHelper: showHelper,
     fuse: fuseShown ? { onContinue: helpers.continueTurns, tripped: !!helpers.fuse?.tripped, held: helpers.fuse?.held ?? 0 } : null,
-    helperStrip: (
-      <HelperStrip
-        helpers={helpers.helpers}
-        fetchedAt={helpers.fetchedAt}
-        fuse={helpers.fuse}
-        asking={helperAsking}
-        openAgentId={ws.open && ws.tab === 'yardimci' ? openHelperId : null}
-        onOpen={h => showHelper({ agentId: h.agent_id })}
-        onStop={id => { void helpers.stop(id); }}
-        onStopAll={() => { void helpers.stopAll(); }}
-      />
-    ),
   };
   // Past the last message "next" is the jump-to-latest (re-arms auto-follow too).
   const stepMessage = (direction: ChatNavDirection) => stepChatMessage(threadRef.current, direction, () => {
     chatScroll.scrollToBottom(); setHasUnreadBelow(false);
   });
+  // The helpers strip sits in the thread wrap, above the scroller: it is drawn whenever the open chat has a
+  // helper, not only while ChatPanel draws messages, and an opened list never scrolls out of reach.
+  const helperStrip = (
+    <HelperStrip
+      helpers={helpers.helpers}
+      fetchedAt={helpers.fetchedAt}
+      fuse={helpers.fuse}
+      asking={helperAsking}
+      openAgentId={ws.open && ws.tab === 'yardimci' ? openHelperId : null}
+      onOpen={h => showHelper({ agentId: h.agent_id })}
+      onStop={id => { void helpers.stop(id); }}
+      onStopAll={() => { void helpers.stopAll(); }}
+    />
+  );
   const threadWrap = (panel: React.ReactNode, showNav = true) => (
     <div className="thread-wrap">
+      {helperStrip}
       {chatEmpty ? (
         <EmptyChat userName={me.name} projectName={projectName} onPick={pickQuest} approvalMode={chat.generationMode} onImportSession={isClaudeSub ? () => setImportOpen(true) : undefined}
           api={API} sessionToken={auth.user?.sessionToken} workspacePath={fs.savedWorkspacePath} />

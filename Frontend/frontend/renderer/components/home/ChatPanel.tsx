@@ -211,8 +211,6 @@ interface ChatPanelProps {
   /** The queue stopped after a failed turn: "Send next" starts it again. */
   queuePaused?: boolean;
   onResumeQueue?: () => void;
-  /** The helpers strip: first in the column so it can stay in view while the thread scrolls. */
-  helperStrip?: React.ReactNode;
   /** The chat's helpers, for the result cards' model and time. */
   helpers?: Helper[];
   /** Opens a helper's read-only conversation in the workspace (by its id or its chat). */
@@ -266,7 +264,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   onRemoveQueued,
   queuePaused,
   onResumeQueue,
-  helperStrip,
   helpers,
   onOpenHelper,
   fuse,
@@ -394,7 +391,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
   return (
     <div className="thread-col" data-testid="thread-col">
-        {helperStrip}
         {messages.map((msg, msgIdx) => {
           // /usage, /context → özel kart. Canlı turda mesaj etiketli gelir (slashCommand);
           // geçmişten yüklenende etiket yok → bir önceki kullanıcı mesajından tespit et.
