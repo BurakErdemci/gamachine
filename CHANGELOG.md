@@ -7,6 +7,29 @@ Bu dosya kullanıcıya görünen değişiklikleri taşır. Tam geçmiş için `g
 > kullanıcının indirme anında gördüğü sayfa. Eski girdiler olduğu gibi bırakıldı —
 > geçmişi yarım çevirmek, tek dilde bırakmaktan da iki dilde bırakmaktan da kötü.
 
+## v4.1.1 — 28 November 2026
+
+Fixes from the first days of real use of helpers and Unity lanes, plus the agent browser and the computer live view.
+
+### Unity lanes: nothing of yours or a helper's is lost
+- **A lane merge no longer deletes a helper's new files outside `Assets/` and `Packages/`.** 4.1.0 treated them as Unity noise and removed them, even when the merge was refused. Now only Unity and IDE output (`Logs/`, `Temp/`, `UserSettings/`, `obj/`, `Library/`, project files at the root and similar) counts as noise, and it is cleaned only after a merge that really happened.
+- **A refused or conflicted merge changes nothing,** in the lane or in your project. Your local edits, untracked or ignored files, renames and file/folder clashes at paths the lane would write stop the merge before anything happens, and the reply lists the files.
+- **Uncommitted helper work is reported.** A lane helper's result says when its lane still holds uncommitted files, and `lane_merge` can commit them for you (`commit_pending`); it refuses an unfinished git merge and never commits Unity noise.
+- **Screenshots and play-test captures are kept.** When a merged lane is removed, its pictures, videos and Gamachine captures are copied to `Library/GamachineCaptures/lanes/<lane>/<time>/` in your project.
+- **No more locked lane folders.** The helper's CLI session is closed before its lane folder is removed. If the folder still cannot be removed, the merge is done, the branch stays and the reply names the folder.
+
+### Helpers
+- **The live status tells the truth.** A call that finished long ago no longer shows as "now"; MCP calls show as `server.tool`; a lane that is still opening shows "Lane starting (Unity)" with the time so far, and a failed start says why.
+- **The helper tab has its own close button** and returns you to the tab you were on; the helper strip stays above the chat, also in an empty chat and while you scroll.
+
+### App
+- **Tables no longer break words letter by letter** in narrow panels; a wide table scrolls sideways.
+- **The computer live view opens only for actions that touch the screen** (clicks, typing, keys, scrolling, dragging, launching an app, menus), not for clipboard or window reads, and never pulls you away from the browser view.
+
+### Agent browser
+- **`browser_fill` types into rich text editors** (ProseMirror, Lexical and other contenteditable editors) through real input, reads the field back and reports `editor_rejected_input` instead of a false success. It refuses with `page_changed` while the page is navigating and `focus_moved` when focus left the field; a plain input that reformats the value (masks, thousands separators) reports `reformatted`.
+- **`browser_snapshot` takes `max_elements`** to keep long pages from filling the agent's context.
+
 ## v4.1.0 — 27 November 2026
 
 Your main agent can now run a team: it starts helper agents on other connected CLI models, runs scripts that do many tool calls in one step, and in Unity it can give each helper a project copy and editor of its own.
