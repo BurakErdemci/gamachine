@@ -433,6 +433,7 @@ def test_a_failing_commit_keeps_gits_error_and_does_not_advise_commit_pending(gi
     hook = os.path.join(git_project, ".git", "hooks", "pre-commit")
     with open(hook, "w", newline="\n") as fh:
         fh.write("#!/bin/sh\necho 'hook says no' >&2\nexit 1\n")
+    os.chmod(hook, 0o755)  # git skips a hook it cannot execute (Linux CI)
     rec = ul.create_lane(git_project, "t2-hook")
     _put(rec.dir, "Assets/z.txt")
     before = _head(rec.dir)
@@ -1186,6 +1187,7 @@ def test_a_failed_commit_pending_commit_leaves_noise_and_captures_in_place(git_p
     hook = os.path.join(git_project, ".git", "hooks", "pre-commit")
     with open(hook, "w", newline=chr(10)) as fh:
         fh.write("#!/bin/sh" + chr(10) + "exit 1" + chr(10))
+    os.chmod(hook, 0o755)  # git skips a hook it cannot execute (Linux CI)
     rec = ul.create_lane(git_project, "t5-hook")
     _put(rec.dir, "Assets/z.txt")
     _put(rec.dir, "Temp/shot.png", "png")
@@ -1262,7 +1264,9 @@ def test_a_lane_file_on_the_users_untracked_file_is_still_refused(git_project):
 
 
 def test_an_ignored_user_file_differing_only_in_case_is_refused(git_project):
-    if _git(git_project, "config", "--bool", "core.ignorecase").strip() != "true":
+    ignorecase = subprocess.run(["git", "-C", str(git_project), "config", "--bool", "core.ignorecase"],
+                                capture_output=True, text=True).stdout.strip()
+    if ignorecase != "true":  # unset (exit 1) on Linux
         pytest.skip("case-sensitive file system")
     with open(os.path.join(git_project, ".git", "info", "exclude"), "a", encoding="utf-8") as fh:
         fh.write("Assets/Gen/*.cs\n")  # the file is ignored, its folder is not
