@@ -10,7 +10,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 
 export type HelperStatus = 'running' | 'done' | 'idle' | 'error' | 'stopped' | 'interrupted';
-export type HelperPhase = 'thinking' | 'writing' | 'running_tool' | 'waiting_approval' | 'queued';
+export type HelperPhase = 'thinking' | 'writing' | 'running_tool' | 'waiting_approval' | 'queued' | 'lane_starting' | 'lane_failed';
 
 export interface HelperStep { tool: string; target?: string | null; seconds?: number | null }
 export interface HelperLastStep { tool: string; target?: string | null; ok?: boolean; seconds?: number | null }
@@ -25,6 +25,10 @@ export interface HelperProgress {
   idle_s?: number | null;
   card?: { title?: string | null; waiting_s?: number | null } | null;
   last_steps?: HelperLastStep[];
+  /** The helper's worker lane (phase lane_starting / lane_failed): `reason` says why a lane did not open. */
+  lane?: { name?: string | null; state?: string | null; elapsed_s?: number | null; reason?: string | null } | null;
+  /** Tools that ran without reporting a result; the backend lists each name once. */
+  unreported?: string[];
 }
 
 export interface Helper {

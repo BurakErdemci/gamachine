@@ -21,6 +21,8 @@ const STATUS_WORD: Record<HelperShown, string> = {
   interrupted: 'helper.st.interrupted', error: 'helper.st.error', asks: 'helper.st.asks',
 };
 
+const KNOWN_PHASES: ReadonlySet<string> = new Set(['thinking', 'writing', 'running_tool', 'waiting_approval', 'queued', 'lane_starting', 'lane_failed']);
+
 export const shownStatus = (h: Helper, asking?: ReadonlySet<number>): HelperShown =>
   (h.status === 'running' || h.status === 'idle') && (asking?.has(h.chat_id) || h.progress?.phase === 'waiting_approval')
     ? 'asks' : h.status;
@@ -68,6 +70,15 @@ export function doingLine(h: Helper, t: T, drift = 0, asking?: ReadonlySet<numbe
   }
   if (h.status === 'running' || (h.status === 'idle' && p?.phase === 'queued')) {
     if (p?.phase === 'queued') return { text: t('helper.doing.queued') };
+    if (p?.phase === 'lane_failed') {
+      const why = stripBidi(p.lane?.reason || '').slice(0, 120);
+      return { text: why ? t('helper.doing.laneFailed', { why }) : t('helper.doing.laneFailedBare'), tone: 'bad' };
+    }
+    if (p?.phase === 'lane_starting') {
+      const lane = p.lane;
+      const n = Math.max(1, Math.round(((lane?.elapsed_s ?? 0) + drift) / 60));
+      return { text: lane?.name ? t('helper.doing.laneStarting', { name: stripBidi(lane.name), n }) : t('helper.doing.laneStartingBare', { n }) };
+    }
     if (!ignoreIdle && p?.idle_s != null && p.idle_s + drift >= IDLE_WARN_S) {
       return { text: t('helper.doing.idle', { n: Math.max(1, Math.round((p.idle_s + drift) / 60)) }), tone: 'stale', stale: true };
     }
@@ -84,6 +95,8 @@ export function doingLine(h: Helper, t: T, drift = 0, asking?: ReadonlySet<numbe
       parts.push(t('helper.doing.tool'));
     }
     if (steps) parts.push(t('helper.doing.steps', { n: steps }));
+    // A phase this build does not know (a newer backend) still reads as running, not as a blank line.
+    if (!parts.length && p.phase && !KNOWN_PHASES.has(p.phase)) return { text: t('helper.st.running') };
     return parts.length ? { text: parts.join(' · ') } : null;
   }
   if (!finished) return null;
