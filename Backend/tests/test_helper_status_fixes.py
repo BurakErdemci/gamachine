@@ -1259,3 +1259,19 @@ def test_a_lane_file_on_the_users_untracked_file_is_still_refused(git_project):
     assert res["result"] == "refused" and res.get("kind") == "main_dirty", res
     with open(os.path.join(git_project, "Assets", "New", "same.cs"), encoding="utf-8") as fh:
         assert fh.read() == "// mine\n"
+
+
+def test_an_ignored_user_file_differing_only_in_case_is_refused(git_project):
+    if _git(git_project, "config", "--bool", "core.ignorecase").strip() != "true":
+        pytest.skip("case-sensitive file system")
+    with open(os.path.join(git_project, ".git", "info", "exclude"), "a", encoding="utf-8") as fh:
+        fh.write("Assets/Gen/*.cs\n")  # the file is ignored, its folder is not
+    rec = ul.create_lane(git_project, "t7-case")
+    _put(rec.dir, "Assets/Gen/Foo.cs", "// lane\n")
+    _git(rec.dir, "add", "-f", "Assets/Gen/Foo.cs")
+    _git(rec.dir, "commit", "-q", "-m", "lane work")
+    _put(git_project, "Assets/Gen/foo.cs", "// mine\n")
+    res = ul.merge_lane(git_project, rec)
+    assert res["result"] == "refused" and res.get("kind") == "main_dirty", res
+    with open(os.path.join(git_project, "Assets", "Gen", "foo.cs"), encoding="utf-8") as fh:
+        assert fh.read() == "// mine\n"

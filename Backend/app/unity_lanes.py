@@ -966,7 +966,10 @@ def _main_overlap(project: str, record: LaneRecord, dirty: List[str]) -> List[st
                "--no-renames", utf8=True)
     if res.returncode != 0:
         return []
-    local = [p for _xy, p in _status_entries(res.stdout)]
+    # On a case-insensitive file system (Windows, macOS: git sets core.ignorecase) `Foo.cs` from
+    # the lane lands on the user's `foo.cs`, so names are compared case-folded there.
+    fold = str.casefold if (_git_out(project, "config", "--bool", "core.ignorecase") or "") == "true" else str
+    local = [fold(p) for _xy, p in _status_entries(res.stdout)]
     if not local:
         return []
     files, folders, held = set(), set(), set()  # held: folders git listed whole (untracked, ignored)
@@ -982,6 +985,7 @@ def _main_overlap(project: str, record: LaneRecord, dirty: List[str]) -> List[st
                                            f"HEAD...{record.branch}") or [])
 
     def clashes(path: str) -> bool:
+        path = fold(path)
         above = path.split("/")[:-1]
         parents = ["/".join(above[:i]) for i in range(1, len(above) + 1)]
         return (path in files or path in folders
