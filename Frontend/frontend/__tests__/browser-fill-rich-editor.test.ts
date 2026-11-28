@@ -13,7 +13,6 @@ beforeEach(() => {
     get() { const v = this.getAttribute('contenteditable'); return v !== null && v.toLowerCase() !== 'false' },
   })
   ;(document as any).execCommand = vi.fn((cmd: string) => {
-    if (cmd === 'delete') document.querySelectorAll('[contenteditable]').forEach((e) => { e.textContent = '' })
     return true
   })
   window.scrollBy = vi.fn() as typeof window.scrollBy
@@ -31,7 +30,7 @@ function fixture() {
     isDestroyed: () => wc.destroyed, getURL: () => wc.url, getTitle: () => wc.title, isLoading: () => wc.loading,
     setWindowOpenHandler: vi.fn(), loadURL: vi.fn(async (url: string) => { wc.loading = true; wc.pending = url }),
     stop: vi.fn(), reload: vi.fn(), focus: vi.fn(), close: vi.fn(() => { wc.destroyed = true }),
-    sendInputEvent: vi.fn(), insertText: vi.fn(async () => {}), capturePage: vi.fn(),
+    sendInputEvent: vi.fn(), insertText: vi.fn(async () => {}), delete: vi.fn(() => { document.querySelectorAll('[contenteditable]').forEach((e) => { e.textContent = '' }) }), capturePage: vi.fn(),
     navigationHistory: { canGoBack: () => false, canGoForward: () => false, goBack: vi.fn(), goForward: vi.fn() },
     executeJavaScriptInIsolatedWorld: vi.fn(async (_world: number, scripts: { code: string }[]) => (0, eval)(scripts[0].code)),
     finish(url: string) { wc.url = url; wc.title = 'Page'; wc.loading = false; wc.emit('did-finish-load') },
@@ -111,6 +110,7 @@ describe('browser_fill on rich editors', () => {
     const { snap, ref } = await open(f, '<div contenteditable="true" aria-label="Lyrics">old</div>')
     expect((await fill(f, snap, ref('Lyrics'), '')).error).toBeUndefined()
     expect(f.wc.insertText).not.toHaveBeenCalled()
+    expect(f.wc.delete).toHaveBeenCalledTimes(1)
     expect(document.querySelector('[contenteditable]')!.textContent).toBe('')
   })
 
@@ -159,15 +159,235 @@ describe('browser_snapshot max_elements', () => {
     expect(big.omitted_elements).toBe(5)
   })
 
-  it('clamps max_elements to 1..2000', async () => {
+  const count = async (f: ReturnType<typeof fixture>, max_elements?: unknown) =>
+    ((await f.host.handle({ op: 'snapshot', conversation_id: 4, args: max_elements === undefined ? {} : { max_elements } })).elements as unknown[]).length
+
+  it('clamps max_elements to 1..2000 once, in the host, and keeps the default of 300 for anything not a number', async () => {
     const f = fixture()
-    await open(f, buttons(3))
-    expect(((await f.host.handle({ op: 'snapshot', conversation_id: 4, args: { max_elements: 0 } })).elements as unknown[]).length).toBe(3)
-    expect(((await f.host.handle({ op: 'snapshot', conversation_id: 4, args: { max_elements: -5 } })).elements as unknown[]).length).toBe(3)
-    expect(((await f.host.handle({ op: 'snapshot', conversation_id: 4, args: { max_elements: 1 } })).elements as unknown[]).length).toBe(1)
     await open(f, buttons(2100))
+    expect(await count(f)).toBe(300)
+    expect(await count(f, 0)).toBe(1)
+    expect(await count(f, -5)).toBe(1)
+    expect(await count(f, 0.4)).toBe(1)
+    expect(await count(f, 1)).toBe(1)
+    expect(await count(f, 2.9)).toBe(2)
+    expect(await count(f, 1500)).toBe(1500)
+    expect(await count(f, 99999)).toBe(2000)
+    expect(await count(f, 'abc')).toBe(300)
+    expect(await count(f, null)).toBe(300)
+    expect(await count(f, '')).toBe(300)
+    expect(await count(f, Number.NaN)).toBe(300)
     const all = await f.host.handle({ op: 'snapshot', conversation_id: 4, args: { max_elements: 99999 } })
-    expect((all.elements as unknown[]).length).toBe(2000)
     expect(all.omitted_elements).toBe(100)
+  })
+
+  it('stops measuring elements once the limit is reached and reports the rest of the matches as omitted', async () => {
+    const f = fixture()
+    await open(f, buttons(500))
+    const spy = vi.mocked(Element.prototype.getClientRects)
+    spy.mockClear()
+    const snap = await f.host.handle({ op: 'snapshot', conversation_id: 4, args: { max_elements: 3 } })
+    expect((snap.elements as unknown[]).length).toBe(3)
+    expect(snap.omitted_elements).toBe(497)
+    expect(spy.mock.calls.length).toBeLessThan(10)
+  })
+})
+
+// Rich editors as the page sees them: the node ignores textContent assignment (so only insertText can change it) and takes focus in jsdom.
+function editor(f: ReturnType<typeof fixture>, initial: string, onInput: (held: string, typed: string) => string) {
+  const node = document.querySelector('[contenteditable]') as HTMLElement
+  node.setAttribute('tabindex', '0')
+  const state = { held: initial }
+  Object.defineProperty(node, 'textContent', { configurable: true, get: () => state.held, set: () => {} })
+  f.wc.insertText.mockImplementation(async (text: string) => { state.held = onInput(state.held, text) })
+  return state
+}
+const EDITOR = '<div contenteditable="true" role="textbox" aria-label="Box"></div>'
+const run = (f: ReturnType<typeof fixture>, snap: any, ref: (n: string) => string, value: string) => fill(f, snap, ref('Box'), value)
+
+// Runs `after` right after the page-side call named `fn` has returned, i.e. while the host awaits.
+function afterPage(f: ReturnType<typeof fixture>, fn: string, after: () => void) {
+  const real = f.wc.executeJavaScriptInIsolatedWorld.getMockImplementation()!
+  f.wc.executeJavaScriptInIsolatedWorld.mockImplementation(async (world: number, scripts: { code: string }[], gesture: boolean) => {
+    const result = await real(world, scripts, gesture)
+    if (scripts[0].code.includes(`.${fn}(`)) after()
+    return result
+  })
+}
+
+describe('browser_fill read-back compares letters and digits', () => {
+  const cases: [string, string, string, string, boolean][] = [
+    // [name, field before, typed value, what the field holds after, expected ok]
+    ['rejected input over content that contains the value', 'hello world', 'hello', 'hello world', false],
+    ['an input handler that rewrites the value', '', 'hello', 'hello world', false],
+    ['typed text appended to the old content', 'old', 'new', 'oldnew', false],
+    ['a phone mask', '', '5551234567', '(555) 123-4567', true],
+    ['thousands separators', '', '1234567', '1,234,567', true],
+    ['markdown autoformat', '', '**bold**', 'bold', true],
+    ['extra blank lines between paragraphs', '', 'a\nb\nc', 'a\n\n\nb\n\nc', true],
+  ]
+  for (const [name, before, value, after, ok] of cases) {
+    it(`rich editor: ${name} -> ${ok ? 'ok' : 'editor_rejected_input'}`, async () => {
+      const f = fixture()
+      const { snap, ref } = await open(f, EDITOR)
+      editor(f, before, () => after)
+      const reply = await run(f, snap, ref, value)
+      if (ok) expect(reply.error).toBeUndefined()
+      else expect(reply.error).toBe('editor_rejected_input')
+      expect(JSON.stringify(reply)).not.toContain('hello')
+    })
+    it(`plain input: ${name} -> ${ok ? 'ok' : 'editor_rejected_input'}`, async () => {
+      const f = fixture()
+      const { snap, ref } = await open(f, '<input id="p" aria-label="Box">')
+      const input = document.getElementById('p') as HTMLInputElement
+      // The page's own handler decides what the field shows once the value goes in.
+      input.addEventListener('input', () => { input.value = after })
+      const reply = await run(f, snap, ref, value)
+      if (ok) expect(reply.error).toBeUndefined()
+      else expect(reply.error).toBe('editor_rejected_input')
+    })
+  }
+
+  it('a value with no letters or digits needs the whitespace-squashed field to equal it', async () => {
+    const f = fixture()
+    const { snap, ref } = await open(f, EDITOR)
+    editor(f, '', (_h, typed) => typed)
+    expect((await run(f, snap, ref, '...')).error).toBeUndefined()
+    editor(f, 'x...', () => 'x...')
+    expect((await run(f, snap, ref, '...')).error).toBe('editor_rejected_input')
+  })
+})
+
+describe('browser_fill on a re-created editor node', () => {
+  it('reads the focused contenteditable back when the framework replaced the node it was typing into', async () => {
+    const f = fixture()
+    const { snap, ref } = await open(f, '<div id="host">' + EDITOR + '</div>')
+    f.wc.insertText.mockImplementation(async (text: string) => {
+      const fresh = document.createElement('div')
+      fresh.setAttribute('contenteditable', 'true')
+      fresh.setAttribute('tabindex', '0')
+      fresh.textContent = text
+      document.getElementById('host')!.replaceChildren(fresh)
+      fresh.focus()
+    })
+    const reply = await run(f, snap, ref, 'fresh words')
+    expect(reply.error).toBeUndefined()
+    expect(JSON.stringify(reply)).not.toContain('fresh')
+  })
+
+  it('still rejects when the re-created editor does not hold the value', async () => {
+    const f = fixture()
+    const { snap, ref } = await open(f, '<div id="host">' + EDITOR + '</div>')
+    f.wc.insertText.mockImplementation(async () => {
+      const fresh = document.createElement('div')
+      fresh.setAttribute('contenteditable', 'true')
+      fresh.setAttribute('tabindex', '0')
+      document.getElementById('host')!.replaceChildren(fresh)
+      fresh.focus()
+    })
+    expect((await run(f, snap, ref, 'fresh words')).error).toBe('editor_rejected_input')
+  })
+})
+
+describe('browser_fill checks the page and the tab again before it types', () => {
+  const setup = async (html = EDITOR, initial = '') => {
+    const f = fixture()
+    const { snap, ref } = await open(f, html)
+    const state = editor(f, initial, (_h, t) => t)
+    return { f, snap, ref, state }
+  }
+  const control = (f: ReturnType<typeof fixture>) => { (f.host as any).agentTab(4).userControl = true }
+
+  it('refuses with user_control when the user takes the tab after the page selected the editor', async () => {
+    const { f, snap, ref } = await setup()
+    afterPage(f, 'fill', () => control(f))
+    expect((await run(f, snap, ref, 'x')).error).toBe('user_control')
+    expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('refuses with user_control when the user takes the tab while the focus check runs', async () => {
+    const { f, snap, ref } = await setup()
+    afterPage(f, 'ready', () => control(f))
+    expect((await run(f, snap, ref, 'x')).error).toBe('user_control')
+    expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('refuses with halted when a Stop arrives after the page selected the editor', async () => {
+    const { f, snap, ref } = await setup()
+    afterPage(f, 'fill', () => f.host.halt(4))
+    expect((await run(f, snap, ref, 'x')).error).toBe('halted')
+    expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('refuses with halted when a Stop arrives during the focus check', async () => {
+    const { f, snap, ref } = await setup()
+    afterPage(f, 'ready', () => f.host.halt(4))
+    expect((await run(f, snap, ref, 'x')).error).toBe('halted')
+    expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('refuses with page_changed when a navigation started after the page selected the editor', async () => {
+    const { f, snap, ref } = await setup()
+    afterPage(f, 'fill', () => f.wc.emit('did-start-navigation', { isMainFrame: true }))
+    expect((await run(f, snap, ref, 'x')).error).toBe('page_changed')
+    expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('refuses with page_changed when the main frame address differs', async () => {
+    const { f, snap, ref } = await setup()
+    afterPage(f, 'fill', () => { f.wc.url = 'https://other.example/' })
+    expect((await run(f, snap, ref, 'x')).error).toBe('page_changed')
+    expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('refuses with page_changed when the page navigates during the focus check', async () => {
+    const { f, snap, ref } = await setup()
+    afterPage(f, 'ready', () => f.wc.emit('did-start-navigation', { isMainFrame: true }))
+    expect((await run(f, snap, ref, 'x')).error).toBe('page_changed')
+    expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('refuses with tab_closed when the tab is gone before typing', async () => {
+    const { f, snap, ref } = await setup()
+    afterPage(f, 'fill', () => { f.wc.destroyed = true })
+    expect((await run(f, snap, ref, 'x')).error).toBe('tab_closed')
+    expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('refuses with focus_moved when focus left the editor', async () => {
+    const { f, snap, ref } = await setup(EDITOR + '<input id="other" aria-label="Other">')
+    afterPage(f, 'fill', () => document.getElementById('other')!.focus())
+    expect((await run(f, snap, ref, 'x')).error).toBe('focus_moved')
+    expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('refuses with focus_moved when the selection left the editor', async () => {
+    const { f, snap, ref } = await setup(EDITOR + '<p id="outside">text</p>')
+    afterPage(f, 'fill', () => { const p = document.getElementById('outside')!; getSelection()!.setBaseAndExtent(p, 0, p, 1) })
+    expect((await run(f, snap, ref, 'x')).error).toBe('focus_moved')
+    expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('refuses with focus_moved when an iframe has focus', async () => {
+    const { f, snap, ref } = await setup(EDITOR + '<iframe id="fr" tabindex="0"></iframe>')
+    afterPage(f, 'fill', () => document.getElementById('fr')!.focus())
+    expect((await run(f, snap, ref, 'x')).error).toBe('focus_moved')
+    expect(f.wc.insertText).not.toHaveBeenCalled()
+  })
+
+  it('keeps the editor content for an empty value when the user takes the tab mid-way', async () => {
+    const { f, snap, ref, state } = await setup(EDITOR, 'precious draft')
+    afterPage(f, 'fill', () => control(f))
+    expect((await run(f, snap, ref, '')).error).toBe('user_control')
+    expect(f.wc.delete).not.toHaveBeenCalled()
+    expect(state.held).toBe('precious draft')
+  })
+
+  it('keeps the editor content for an empty value when a Stop arrives mid-way', async () => {
+    const { f, snap, ref, state } = await setup(EDITOR, 'precious draft')
+    afterPage(f, 'fill', () => f.host.halt(4))
+    expect((await run(f, snap, ref, '')).error).toBe('halted')
+    expect(f.wc.delete).not.toHaveBeenCalled()
+    expect(state.held).toBe('precious draft')
   })
 })

@@ -381,11 +381,25 @@ export const PAGE_LIB = String.raw`(() => {
   };
   const fire = (el, type) => el.dispatchEvent(new Event(type, { bubbles: true }));
   const squash = (text) => String(text || '').replace(/\s+/g, '');
-  // Whether the field now holds the value (whitespace ignored); an empty value needs an empty field.
+  // Only letters and digits count when a field is compared with the requested value: masks, thousands separators, markdown
+  // autoformat and an editor's extra blank lines change the rest, but old content kept or text appended changes these.
+  const core = (text) => (String(text || '').match(/[\p{L}\p{N}]/gu) || []).join('');
+  // Whether the field now holds exactly the value. A value with no letters or digits is compared whitespace-squashed instead.
   const held = (el, value) => {
-    const text = squash(el.isContentEditable ? el.innerText : el.value);
-    return value === '' ? text === '' : text.includes(squash(value));
+    const text = el.isContentEditable ? el.innerText : el.value;
+    const wanted = core(value);
+    return wanted !== '' ? core(text) === wanted : squash(text) === squash(value);
   };
+  // The focused contenteditable (through open shadow roots), none when focus is in an iframe or on something else.
+  const focusedEditor = () => {
+    let el = document.activeElement;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+    if (!el || tag(el) === 'iframe' || tag(el) === 'frame' || !el.isContentEditable) return null;
+    while (el.parentElement && el.parentElement.isContentEditable) el = el.parentElement;
+    return el;
+  };
+  // The editor fill() selected, kept so the host can check focus has not left it before it types.
+  let richEditor = null;
   // The element a rich editor takes input in: itself when it is contenteditable, else a contenteditable inside a role=textbox wrapper.
   const editorOf = (el) => {
     if (el.isContentEditable) return el;
@@ -529,7 +543,7 @@ export const PAGE_LIB = String.raw`(() => {
         const selection = getSelection();
         selection.removeAllRanges();
         selection.addRange(range);
-        if (a.value === '') document.execCommand('delete');
+        richEditor = editor;
         return { rich: true };
       }
       el.focus();
@@ -541,9 +555,17 @@ export const PAGE_LIB = String.raw`(() => {
     // Read back after the host typed into a rich editor; only the outcome leaves the page, never the field's text.
     filled(a) {
       const r = resolve(a.snapshotId, a.ref);
-      if (r.error) return r;
-      const editor = editorOf(r.el);
+      if (r.error === 'stale_snapshot') return r;
+      // A framework may have re-created the editor node while it took the input: then the focused editor is the one to read.
+      const editor = (!r.error && editorOf(r.el)) || focusedEditor();
       return editor && held(editor, a.value) ? {} : { error: 'editor_rejected_input' };
+    },
+    // The last look before the host types or deletes: focus and selection are still in the editor fill() selected, and no iframe has focus.
+    ready() {
+      const active = focusedEditor();
+      const anchor = getSelection().anchorNode;
+      const inside = (node) => !!node && !!richEditor && richEditor.isConnected && (node === richEditor || richEditor.contains(node));
+      return active && inside(active) && inside(anchor) ? {} : { error: 'focus_moved' };
     },
     select(a) {
       const r = resolve(a.snapshotId, a.ref);
@@ -3424,13 +3446,29 @@ export class BrowserHost {
         if (!needsRef() || typeof args.value !== 'string') return { error: 'bad_args' }
         if (args.value.length > MAX_FILL_CHARS) return { error: 'value_too_long' }
       {
+        const navGen = tab.navGen
+        const url = wc.getURL()
+        const moved = (): string | null => {
+          if (!this.isLive(tab)) return 'tab_closed'
+          if (this.clearing) return 'clearing'
+          if (tab.userControl) return 'user_control'
+          if (halted()) return 'halted'
+          return tab.navGen !== navGen || wc.getURL() !== url ? 'page_changed' : null
+        }
         const filled = await this.page(tab, 'fill', { ...ref, value: args.value }, true)
         if (!filled.rich) return filled
-        // The page selected the editor's content; the value goes in as real input from here. insertText sends no key events, so there is nothing to mark as expected.
-        if (tab.userControl) return { error: 'user_control' }
-        if (halted()) return { error: 'halted' }
+        // The page only selected the editor's content; the value goes in as real input from here, once nothing has changed since.
+        // insertText sends no key events, so there is nothing to mark as expected.
+        const early = moved()
+        if (early) return { error: early }
         wc.focus()
-        if (args.value !== '') await wc.insertText(args.value)
+        const ready = await this.page(tab, 'ready', {})
+        if (ready.error) return ready
+        const late = moved()
+        if (late) return { error: late }
+        // An empty value deletes the selection here, after the checks, so a user who took over mid-way keeps their content.
+        if (args.value === '') wc.delete()
+        else await wc.insertText(args.value)
         return this.page(tab, 'filled', { ...ref, value: args.value })
       }
       case 'select':
