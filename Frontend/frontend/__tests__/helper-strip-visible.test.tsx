@@ -142,20 +142,40 @@ const merged = (rules: Rule[]) => Object.assign({}, ...rules.map(r => r.decls)) 
 describe('strip stylesheet', () => {
   const thread = sheet('../renderer/styles/gm/thread.css')
 
-  it('pins the strip above the scroller and does not make it a scroll container', () => {
+  it('pins the strip above the scroller; the strip itself is no scroll container', () => {
     const strip = merged(rulesFor(thread, '.thread-wrap > .crew'))
     expect(strip['flex']).toBe('none')
     // an overflow here would clip the absolutely positioned hover card .crew-pop
     for (const prop of ['overflow', 'overflow-x', 'overflow-y']) expect(['visible', undefined]).toContain(strip[prop])
-    expect(strip['max-height']).toBeUndefined()
     expect(thread.some(r => r.selectors.some(s => s.startsWith('.thread-col > .crew')))).toBe(false)
   })
 
-  it('the hover card hangs outside the chip, and only the opened list scrolls', () => {
-    expect(merged(rulesFor(thread, '.crew-pop'))['position']).toBe('absolute')
-    const list = merged(rulesFor(thread, '.crew-list'))
-    expect(list['overflow-y']).toBe('auto')
-    expect(list['max-height']).toBeTruthy()
+  it('caps the strip against its thread wrap, not the viewport, and scrolls only the inner part', () => {
+    const strip = merged(rulesFor(thread, '.thread-wrap > .crew'))
+    expect(strip['max-height']).toMatch(/^\d+%$/)
+    expect(parseInt(strip['max-height'], 10)).toBeLessThanOrEqual(50)
+    expect(merged(rulesFor(thread, '.crew'))['flex-direction']).toBe('column')
+    const inner = merged(rulesFor(thread, '.crew-in'))
+    expect(inner['overflow-y']).toBe('auto')
+    expect(inner['min-height']).toBe('0')
+    // no viewport units anywhere on the strip rules
+    for (const sel of ['.crew', '.thread-wrap > .crew', '.crew-in', '.crew-list', '.crew-chip']) {
+      for (const v of Object.values(merged(rulesFor(thread, sel)))) expect(v).not.toMatch(/\d(vh|vw)/)
+    }
+  })
+
+  it('the hover card fits its strip and hangs outside every clipping box', () => {
+    const pop = merged(rulesFor(thread, '.crew-pop'))
+    expect(pop['position']).toBe('absolute')
+    // never wider than the strip it hangs from (the floating chat window is 300px wide)
+    expect(pop['width']).toMatch(/^min\(\s*\d+px\s*,\s*calc\(100%\s*-\s*\d+px\)\s*\)$/)
+    expect(pop['width']).not.toMatch(/vw/)
+    expect(pop['max-width']).toBeUndefined()
+    // the chip must not be the positioned ancestor, or the scrolling .crew-in would clip the card
+    expect(merged(rulesFor(thread, '.crew-chip'))['position']).toBeUndefined()
+    expect(merged(rulesFor(thread, '.crew'))['position']).toBe('relative')
+    // the list scrolls with .crew-in, not on its own against the viewport
+    expect(merged(rulesFor(thread, '.crew-list'))['max-height']).toBeUndefined()
   })
 })
 

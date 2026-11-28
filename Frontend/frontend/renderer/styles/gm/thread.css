@@ -1425,23 +1425,24 @@ details.script-code .code-body { margin-top: 6px; padding: 10px 12px; border-rad
 .fuse-acts .hint { font-size: var(--fs-meta); color: var(--ink-faint); }
 
 /* ---------- D. helpers ---------- */
-.crew { display: flex; align-items: flex-start; gap: 6px; flex-wrap: wrap; padding: 7px 10px; border-radius: var(--radius-md);
+.crew { position: relative; display: flex; flex-direction: column; padding: 7px 10px; border-radius: var(--radius-md);
   background: var(--paper-raised); border: var(--line-w) solid var(--paper-line); font-size: var(--fs-meta); color: var(--ink-dim); }
-/* sits above the scrolling thread (home.tsx threadWrap), so it is always in view. It is not a scroll
-   container: the hover card (.crew-pop) hangs below a chip and an overflow would clip it. Only the
-   opened list scrolls (.crew-list). */
-.thread-wrap > .crew { position: relative; z-index: 3; flex: none; align-self: center; box-sizing: border-box; width: min(720px, calc(100% - 36px)); margin-top: 8px; }
+/* sits above the scrolling thread (home.tsx threadWrap), so it is always in view. It is capped against
+   the thread wrap (not the viewport) so the thread keeps room in a short or floating window; only the
+   inner .crew-in scrolls. .crew itself is not a scroll container and the chips are not positioned: the
+   hover card (.crew-pop) is placed against .crew and an overflow on it, or on a positioned chip, would clip it. */
+.thread-wrap > .crew { z-index: 3; flex: none; align-self: center; box-sizing: border-box; width: min(720px, calc(100% - 36px)); max-height: 45%; margin-top: 8px; }
+.crew-in { display: flex; align-items: flex-start; gap: 6px; flex-wrap: wrap; flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 .crew-k { color: var(--ink-faint); margin-right: 4px; display: inline-flex; gap: 6px; align-items: center; align-self: center; }
 .crew-k .ic { width: 14px; height: 14px; }
-.crew-chip { position: relative; display: inline-flex; flex-direction: column; align-items: stretch; gap: 1px; padding: 4px 4px 5px 8px;
+.crew-chip { display: inline-grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 1px 0; padding: 4px 4px 5px 8px;
   border-radius: var(--radius-sm); background: var(--paper-sunk); color: var(--ink); white-space: nowrap; }
 .crew-chip.is-open { box-shadow: inset 0 0 0 var(--line-w) var(--paper-line-strong); }
 .crew-chip[data-s="asks"] { box-shadow: inset 0 0 0 var(--line-w) var(--accent); }
-.crew-chip-top { display: flex; align-items: center; gap: 7px; min-height: 20px; padding-right: 24px; color: inherit; text-align: left; }
-.crew-chip:not(:has(.crew-x)) .crew-chip-top { padding-right: 4px; }
+.crew-chip-top { display: flex; align-items: center; gap: 7px; min-height: 20px; padding-right: 4px; color: inherit; text-align: left; }
+.crew-chip > .crew-doing { grid-column: 1 / -1; }
 .crew-chip .nm { font-weight: 600; }
 .crew-x { width: 20px; height: 20px; display: inline-grid; place-items: center; border-radius: var(--radius-sm); color: var(--ink-faint); flex: none; }
-.crew-chip > .crew-x { position: absolute; top: 4px; right: 4px; }
 .crew-x:hover { background: var(--paper-line); color: var(--ink); }
 .crew-x .ic { width: 12px; height: 12px; fill: currentColor; stroke: none; }
 .crew-doing { display: inline-flex; align-items: center; gap: 5px; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1456,7 +1457,8 @@ details.script-code .code-body { margin-top: 6px; padding: 10px 12px; border-rad
 .crew-sum { flex: 1; min-width: 0; display: inline-flex; gap: 4px 6px; align-items: center; flex-wrap: wrap; color: var(--ink-dim); }
 .crew-sum .sep { color: var(--ink-faint); }
 /* hover card: the full progress record */
-.crew-pop { position: absolute; top: calc(100% + 6px); left: 0; z-index: 5; width: 360px; max-width: 80vw; display: grid; grid-template-columns: 92px 1fr; gap: 5px 10px;
+/* placed against .crew (the chip is not positioned), so it can never be wider than the strip it hangs from */
+.crew-pop { position: absolute; top: calc(100% + 6px); left: 8px; z-index: 5; box-sizing: border-box; width: min(360px, calc(100% - 16px)); display: grid; grid-template-columns: 92px 1fr; gap: 5px 10px;
   padding: 10px 12px; border-radius: var(--radius-md); background: var(--paper-raised); border: var(--line-w) solid var(--paper-line-strong);
   box-shadow: 0 12px 28px -12px var(--pv-shadow); font-size: var(--fs-meta); white-space: normal; color: var(--ink); }
 .crew-pop-h { grid-column: 1 / -1; display: flex; align-items: center; gap: 7px; padding-bottom: 6px; border-bottom: var(--line-w) solid var(--paper-line); color: var(--ink-faint); }
@@ -1466,7 +1468,7 @@ details.script-code .code-body { margin-top: 6px; padding: 10px 12px; border-rad
 .crew-pop-v[data-tone="stale"] { color: var(--accent-text); }
 .crew-pop-acts { grid-column: 1 / -1; display: flex; gap: 14px; padding-top: 6px; border-top: var(--line-w) solid var(--paper-line); }
 /* the list of every helper */
-.crew-list { width: 100%; max-height: min(40vh, 320px); overflow-y: auto; margin-top: 6px; border-top: var(--line-w) solid var(--paper-line); padding-top: 4px; display: grid;
+.crew-list { width: 100%; margin-top: 6px; border-top: var(--line-w) solid var(--paper-line); padding-top: 4px; display: grid;
   grid-template-columns: minmax(120px, 1.1fr) minmax(130px, 1.3fr) 60px minmax(100px, .9fr) 48px auto; column-gap: 14px; }
 .crew-list > div { display: contents; }
 .crew-list > div > span { padding: 5px 0 1px; display: flex; align-items: center; gap: 7px; min-width: 0; }

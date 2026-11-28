@@ -227,6 +227,7 @@ export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onO
 
   return (
     <div className={`crew${expanded ? ' is-expanded' : ''}${many ? ' is-many' : ''}`} data-testid="helper-strip">
+      <div className="crew-in">
       <span className="crew-k" title={t('helper.strip')}><CrewIc /><span className="crew-k-t">{t('helper.strip')}</span></span>
       {chips.map(h => (
         <Chip key={h.agent_id} h={h} t={t} drift={drift} asking={asking} open={openAgentId === h.agent_id}
@@ -294,6 +295,7 @@ export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onO
           <button type="button" className="btn btn-ghost btn-sm" onClick={onStopAll}><StopIc />{t('helper.stopAll')}</button>
         </div>
       )}
+      </div>
     </div>
   );
 };
