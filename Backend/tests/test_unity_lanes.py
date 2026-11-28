@@ -901,8 +901,8 @@ def test_merge_lane_refuses_when_main_local_change_would_be_overwritten(project,
     head_before = _git_stdout(project, "rev-parse", "HEAD")
 
     res = ul.merge_lane(project, rec)
-    assert res["result"] == "refused"
-    assert res["files"] == []
+    assert res["result"] == "refused" and res["kind"] == "main_dirty"
+    assert res["files"] == ["Assets/a.txt"]
     assert _git_stdout(project, "rev-parse", "HEAD") == head_before
     assert open(os.path.join(project, "Assets", "a.txt"), encoding="utf-8").read() == "uncommitted main edit\n"
     assert os.path.isdir(rec.dir)
