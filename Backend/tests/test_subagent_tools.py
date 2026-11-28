@@ -79,7 +79,7 @@ def test_tool_descriptions_carry_the_rules():
     assert "next turn" in tools["agent_message"].description
     assert "do not call this in a loop" in tools["agent_list"].description
     assert "refresh_unity" in tools["lane_merge"].description
-    assert set(tools["lane_merge"].input_schema["properties"]) == {"lane"}
+    assert set(tools["lane_merge"].input_schema["properties"]) == {"lane", "commit_pending"}
     params = tools["agent_start"].input_schema["properties"]
     assert set(params) == {"model", "brief", "effort", "name", "lane"}
 

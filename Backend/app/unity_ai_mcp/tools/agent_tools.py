@@ -107,10 +107,13 @@ async def agent_result(agent_id: int) -> str:
     return await _call("GET", "/subagents/result", params={"agent_id": agent_id})
 
 
-async def lane_merge(lane: str) -> str:
+async def lane_merge(lane: str, commit_pending: bool = False) -> str:
     if (refusal := read_only_refusal()) is not None:
         return refusal
-    return await _call("POST", "/subagents/lane-merge", body={"lane": lane}, timeout=310.0)
+    body = {"lane": lane}
+    if commit_pending:
+        body["commit_pending"] = True
+    return await _call("POST", "/subagents/lane-merge", body=body, timeout=310.0)
 
 
 def register_agent_tools(mcp: MCPServer) -> None:
@@ -171,6 +174,9 @@ def register_agent_tools(mcp: MCPServer) -> None:
         "(git; scenes and prefabs through Unity's YAML merge). Call it after the lane's "
         "helper has finished and committed. Unity's own settings noise is discarded; "
         "uncommitted helper work or a conflict stops the merge and changes nothing. "
-        "After a merge, run refresh_unity."))
-    async def lane_merge_tool(lane: str) -> str:
-        return await lane_merge(lane)
+        "`commit_pending` (default false): when true, the helper's remaining uncommitted "
+        "files are first committed on the lane branch ('Commit pending helper work in lane "
+        "<name>') and then merged; use it when the helper's result says its lane holds "
+        "uncommitted work you want. After a merge, run refresh_unity."))
+    async def lane_merge_tool(lane: str, commit_pending: bool = False) -> str:
+        return await lane_merge(lane, commit_pending)

@@ -835,6 +835,32 @@ def _classify_lane_status(stdout: str) -> tuple[List[str], List[str], List[str]]
     return tracked_noise, untracked_noise, dirty
 
 
+def pending_helper_work(lane_dir: str) -> List[str]:
+    """Paths of uncommitted helper work in a lane: what merge_lane would refuse
+    (everything `_classify_lane_status` does not call Unity noise). Empty when
+    the status cannot be read."""
+    res = _git(lane_dir, "status", "--porcelain=v1", "-uall")
+    if res.returncode != 0:
+        return []
+    return _classify_lane_status(res.stdout)[2]
+
+
+_PENDING_ADD_CHUNK = 100
+
+
+def _commit_pending(record: LaneRecord, dirty: List[str]) -> Optional[str]:
+    """Commit the helper's remaining files on the lane branch; the error text
+    when git refuses, else None."""
+    for i in range(0, len(dirty), _PENDING_ADD_CHUNK):
+        add_res = _git(record.dir, "add", "-A", "--", *dirty[i:i + _PENDING_ADD_CHUNK])
+        if add_res.returncode != 0:
+            return (add_res.stderr or add_res.stdout or "").strip() or "git add failed"
+    commit_res = _git(record.dir, "commit", "-m", f"Commit pending helper work in lane {record.name}")
+    if commit_res.returncode != 0:
+        return (commit_res.stderr or commit_res.stdout or "").strip() or "git commit failed"
+    return None
+
+
 _MERGE_LOCKS_GUARD = threading.Lock()
 _MERGE_LOCKS: Dict[str, threading.Lock] = {}
 
@@ -857,13 +883,15 @@ def _try_remove_after_merge(project: str, record: LaneRecord) -> Optional[str]:
     return None
 
 
-def merge_lane(project: str, record: LaneRecord, *, timeout_s: int = 300) -> dict:
+def merge_lane(project: str, record: LaneRecord, *, timeout_s: int = 300,
+               commit_pending: bool = False) -> dict:
     validate_name(record.name)
     with _merge_lock_for(project):
-        return _merge_lane_locked(project, record, timeout_s=timeout_s)
+        return _merge_lane_locked(project, record, timeout_s=timeout_s, commit_pending=commit_pending)
 
 
-def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300) -> dict:
+def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300,
+                       commit_pending: bool = False) -> dict:
     try:
         _ensure_lane_dir_safe(
             project,
@@ -948,13 +976,24 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
                 "files": untracked_noise + dirty,
                 "message": f"Şeritteki Unity geçici dosyaları temizlenemedi: {err}",
             }
+    if dirty and commit_pending:
+        error = _commit_pending(record, dirty)
+        if error:
+            return {
+                "result": "refused",
+                "files": dirty,
+                "message": f"Yardımcının bekleyen dosyaları commit edilemedi (birleştirme yapılmadı): {error}",
+            }
+        head_sha = _git_out(record.dir, "rev-parse", "--verify", "HEAD")
+        dirty = []
     if dirty:
         return {
             "result": "refused",
             "files": dirty,
             "message": (
                 "Şeritte henüz commit edilmemiş değişiklikler var; önce yardımcıya bunları "
-                f"commit ettirin (veya silin): {', '.join(dirty)}"
+                "commit ettirin (veya silin) ya da lane_merge'i commit_pending=true ile "
+                f"çağırın: {', '.join(dirty)}"
             ),
         }
 

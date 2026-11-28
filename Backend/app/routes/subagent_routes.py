@@ -142,6 +142,9 @@ def create_subagent_router(db: Any,
         parent = _as_id(body.get("conversation_id"))
         user_id = _caller(x_session_token, parent, live=True)
         try:
+            if body.get("commit_pending") is True:
+                return await subagents.merge_lane(parent, user_id, body.get("lane"),
+                                                  commit_pending=True)
             return await subagents.merge_lane(parent, user_id, body.get("lane"))
         except subagents.SubagentError as exc:
             raise _refused(exc)

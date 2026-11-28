@@ -889,8 +889,9 @@ def _clear_merged_lane_maps(lane_key: tuple) -> None:
             _CHILD_LANE.pop(cid, None)
 
 
-async def merge_lane(parent: int, user_id: int, lane: Any) -> dict:
-    """Merge a finished Unity lane branch into the main project branch."""
+async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool = False) -> dict:
+    """Merge a finished Unity lane branch into the main project branch.
+    `commit_pending`: first commit the helper's remaining files on the lane branch."""
     try:
         lane_name = unity_lanes.validate_name(lane)
     except ValueError as exc:
@@ -956,9 +957,10 @@ async def merge_lane(parent: int, user_id: int, lane: Any) -> dict:
 
         loop = asyncio.get_running_loop()
         ctx = contextvars.copy_context()
-        merge_future = loop.run_in_executor(
-            None, functools.partial(ctx.run, unity_lanes.merge_lane, main, record)
-        )
+        # The kwarg rides only when asked for: the default call stays as it was.
+        merge_call = (functools.partial(unity_lanes.merge_lane, main, record, commit_pending=True)
+                      if commit_pending else functools.partial(unity_lanes.merge_lane, main, record))
+        merge_future = loop.run_in_executor(None, functools.partial(ctx.run, merge_call))
         res = await asyncio.shield(merge_future)
         result_kind = res.get("result")
         files = list(res.get("files") or [])
@@ -998,7 +1000,8 @@ async def merge_lane(parent: int, user_id: int, lane: Any) -> dict:
             if files:
                 text = (
                     f"Merge of lane \"{lane_name}\" was refused because uncommitted files remain in the lane: "
-                    f"{', '.join(files)}. Have the helper commit or remove them first; nothing was merged."
+                    f"{', '.join(files)}. Have the helper commit or remove them first, or call lane_merge "
+                    "with commit_pending=true to commit them on the lane branch and merge; nothing was merged."
                 )
             else:
                 reason = res.get("message") or "merge refused by git."
@@ -1550,10 +1553,35 @@ def _child_turn_ended(child: int, reply: str, error: Optional[str], cancelled: b
         status, body = IDLE, "(the sub-agent ended its turn without a reply)"
     if _DB.count_turn_inputs(child) > 0:
         status = RUNNING  # a queued message starts its next turn now
+    if status != RUNNING:
+        body += _pending_lane_note(child)
     _DB.set_subagent_status(row["id"], status, last_result=body)
     if status != RUNNING:
         _schedule_stop_lane(child)
     _deliver({**row, "status": status}, body)
+
+
+def _pending_lane_note(child: int) -> str:
+    """What a lane helper's result must also say: its lane holds helper work it
+    never committed (lane_merge refuses it by default). Never raises."""
+    with _LOCK:
+        lane_key = _CHILD_LANE.get(child)
+        record = _LANES.get(lane_key) if lane_key is not None else None
+    if record is None:
+        return ""
+    try:
+        paths = unity_lanes.pending_helper_work(record.dir)
+    except Exception:
+        logger.exception("[subagents] lane %s status not read", record.name)
+        return ""
+    if not paths:
+        return ""
+    shown = ", ".join(paths[:LANE_PENDING_PATHS])
+    more = f" (+{len(paths) - LANE_PENDING_PATHS} more)" if len(paths) > LANE_PENDING_PATHS else ""
+    return (f"\n\n[Lane \"{record.name}\" holds {len(paths)} uncommitted file(s) the helper did "
+            f"not commit: {shown}{more}. lane_merge refuses them; call lane_merge with "
+            f"commit_pending=true to commit them on the lane branch and merge, or have the "
+            f"helper commit first.]")
 
 
 def format_result(row: dict, body: str) -> str:
