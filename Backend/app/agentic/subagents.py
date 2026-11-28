@@ -40,6 +40,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import itertools
 import json
 import re
 import logging
@@ -360,13 +361,13 @@ def _real_path(path: str) -> str:
 
 
 def _lane_in_use(project: str, name: str) -> bool:
-    """A lane that is registered, mapped to a helper or started right now (the lane layer
-    keeps such a name out of its removal retries: it was started again after its merge)."""
+    """A lane that is registered or mapped to a helper (the lane layer keeps such a name
+    out of its removal retries: it was started again after its merge). A helper whose lane
+    failed to start no longer holds its name: the failed start's folder is retried."""
     real = _real_path(project)
     with _LOCK:
-        keys = set(_LANES) | set(_CHILD_LANE.values())
-        keys |= {_CHILD_LANE[c] for c, t in _LANE_TASKS.items() if c in _CHILD_LANE and not t.done()}
-    return any(k[1] == real and k[2] == name for k in keys)
+        return any(k[1] == real and k[2] == name
+                   for k in itertools.chain(_LANES, (k for c, k in _CHILD_LANE.items() if c not in _LANE_FAILED)))
 
 
 unity_lanes.set_lane_in_use_probe(_lane_in_use)
@@ -1002,8 +1003,7 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
         result_kind = res.get("result")
         files = list(res.get("files") or [])
         cleanup_error = res.get("cleanup_error")
-        note = res.get("note") or ""
-        note_in_message = False
+        note = unity_lanes.lane_note(res.get("evidence"))
         if result_kind in ("merged", "empty"):
             _clear_merged_lane_maps(lane_key)
         if result_kind == "merged":
@@ -1032,7 +1032,7 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
             file_list = ", ".join(files)
             text = (
                 f"Merge conflict in lane \"{lane_name}\" on: {file_list}. "
-                "The merge was aborted with nothing changed. "
+                "The merge was aborted; the user's branch is unchanged. "
                 "Have the helper merge the user's branch into its lane and resolve the conflicts there, "
                 "or ask the user."
             )
@@ -1046,10 +1046,10 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
             else:
                 reason = res.get("message") or "merge refused by git."
                 text = f"Merge of lane \"{lane_name}\" was refused: {reason}"
-                note_in_message = True
+                note = ""  # already in the message
         if cleanup_error and result_kind == "empty":
             text += " The removal is retried at the next lane operation, not after a backend restart."
-        if note and not note_in_message:
+        if note:
             text += f" {note}"
         return {"result": result_kind, "files": files, "text": text}
     finally:
@@ -1653,10 +1653,17 @@ def _pending_lane_note(child: int) -> str:
     if record is None:
         return ""
     try:
+        unmerged = unity_lanes.unmerged_lane_paths(record.dir)
         paths = unity_lanes.pending_helper_work(record.dir)
     except Exception:
         logger.exception("[subagents] lane %s status not read", record.name)
         return ""
+    if unmerged:
+        shown = ", ".join(_one_line(p, LANE_PATH_CHARS) for p in unmerged[:LANE_PENDING_PATHS])
+        more = f" (+{len(unmerged) - LANE_PENDING_PATHS} more)" if len(unmerged) > LANE_PENDING_PATHS else ""
+        return (f"\n\n[Lane \"{record.name}\" has an unfinished merge the helper did not resolve "
+                f"({shown}{more}). lane_merge refuses it, commit_pending does not help: have the "
+                f"helper resolve the conflicts and commit.]")
     if not paths:
         return ""
     shown = ", ".join(_one_line(p, LANE_PATH_CHARS) for p in paths[:LANE_PENDING_PATHS])

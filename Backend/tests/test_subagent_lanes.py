@@ -501,7 +501,7 @@ async def test_lane_merge_busy_unknown_merged_and_conflict(lanes_env, monkeypatc
     assert conflict_res["result"] == "conflict"
     assert conflict_res["files"] == ["Assets/Main.unity"]
     assert "Assets/Main.unity" in conflict_res["text"]
-    assert "aborted" in conflict_res["text"] and "nothing changed" in conflict_res["text"]
+    assert "aborted" in conflict_res["text"] and "user's branch is unchanged" in conflict_res["text"]
     assert lane_key in subagents._LANES
 
     # Merged drops registry key and _CHILD_LANE mapping, and ends with refresh_unity instruction.
