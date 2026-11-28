@@ -960,7 +960,9 @@ def _main_overlap(project: str, record: LaneRecord, dirty: List[str]) -> List[st
     changed since the merge base (a rename counts with both paths) plus the helper work
     commit_pending would add. git refuses most of these merges and silently overwrites the
     ignored ones; this is checked before the lane is touched in any way."""
-    res = _git(project, "status", "--porcelain=v1", "-z", "-unormal", "--ignored=matching",
+    # -uall: an untracked folder of the user's is listed file by file, so a lane file beside
+    # them is not mistaken for a clash (measured: same cost as -unormal on a real Unity project).
+    res = _git(project, "status", "--porcelain=v1", "-z", "-uall", "--ignored=matching",
                "--no-renames", utf8=True)
     if res.returncode != 0:
         return []

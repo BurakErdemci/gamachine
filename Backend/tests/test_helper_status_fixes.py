@@ -1239,3 +1239,23 @@ async def test_a_failed_lane_start_whose_folder_stays_names_it_and_nothing_retri
     await _start_lane(env, parent, lane="t5-fail2")  # a later lane operation retries nothing
     await _lanes_idle()
     assert len(calls) == 2  # one removal attempt per failed start, none for the first lane again
+
+
+def test_a_lane_file_beside_the_users_untracked_files_merges(git_project):
+    rec = ul.create_lane(git_project, "t6-beside")
+    _commit(rec.dir, "Assets/New/lane.cs", "// lane\n", "lane work")
+    _put(git_project, "Assets/New/mine.png", "png")  # the user's own untracked folder
+    res = ul.merge_lane(git_project, rec)
+    assert res["result"] == "merged", res
+    assert os.path.isfile(os.path.join(git_project, "Assets", "New", "mine.png"))
+    assert os.path.isfile(os.path.join(git_project, "Assets", "New", "lane.cs"))
+
+
+def test_a_lane_file_on_the_users_untracked_file_is_still_refused(git_project):
+    rec = ul.create_lane(git_project, "t6-same")
+    _commit(rec.dir, "Assets/New/same.cs", "// lane\n", "lane work")
+    _put(git_project, "Assets/New/same.cs", "// mine\n")
+    res = ul.merge_lane(git_project, rec)
+    assert res["result"] == "refused" and res.get("kind") == "main_dirty", res
+    with open(os.path.join(git_project, "Assets", "New", "same.cs"), encoding="utf-8") as fh:
+        assert fh.read() == "// mine\n"
