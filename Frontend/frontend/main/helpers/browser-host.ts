@@ -469,9 +469,11 @@ export const PAGE_LIB = String.raw`(() => {
     snapshot(a) {
       const refs = new Map();
       const elements = [];
+      const limit = Math.min(Math.max(Math.floor(Number(a.maxElements)) || MAX_ELEMENTS, 1), FRAME_MAX_ELEMENTS);
+      let omitted = 0;
       for (const el of document.querySelectorAll(SELECTOR)) {
-        if (elements.length >= MAX_ELEMENTS) break;
         if (!shown(el)) continue;
+        if (elements.length >= limit) { omitted++; continue; }
         const ref = 'e' + (elements.length + 1);
         refs.set(ref, new WeakRef(el));
         const item = { ref, role: roleOf(el), name: nameOf(el), kind: kindOf(el) };
@@ -483,7 +485,7 @@ export const PAGE_LIB = String.raw`(() => {
       current = { id: a.snapshotId, refs };
       const body = document.body ? document.body.innerText : '';
       const text = String(body || '').replace(/[ \t]+/g, ' ').replace(/\n\s*\n\s*\n+/g, '\n\n').trim();
-      return { text: text.slice(0, a.maxChars), truncated: text.length > a.maxChars, elements };
+      return { text: text.slice(0, a.maxChars), truncated: text.length > a.maxChars, elements, ...(omitted ? { omitted_elements: omitted } : {}) };
     },
     click(a) {
       const r = resolve(a.snapshotId, a.ref);
@@ -3372,9 +3374,11 @@ export class BrowserHost {
       case 'snapshot': {
         const requested = Number(args.max_chars)
         const maxChars = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), MAX_TEXT_CHARS) : 20_000
+        const wanted = Number(args.max_elements)
+        const maxElements = Number.isFinite(wanted) && wanted > 0 ? Math.min(Math.floor(wanted), FRAME_MAX_ELEMENTS) : undefined
         const snapshotId = `s${++this.snapshotSeq}`
         tab.snapshotId = snapshotId
-        const result = await this.page(tab, 'snapshot', { snapshotId, maxChars })
+        const result = await this.page(tab, 'snapshot', { snapshotId, maxChars, maxElements })
         return result.error ? result : { ...result, snapshot_id: snapshotId }
       }
       case 'click':

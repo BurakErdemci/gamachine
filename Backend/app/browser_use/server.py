@@ -108,9 +108,11 @@ def create_server(handler: BrowserServer | None = None) -> MCPServer:
 
     @tool("browser_snapshot", read_only=True, description="Read the current page of your agent tab (the tab that was in front when the user sent "
           "their message; switch with browser_use_tab): readable text plus numbered elements (links, buttons, "
-          "inputs). Returns a snapshot_id that the element tools need.")
-    async def browser_snapshot(max_chars: int | None = None) -> CallToolResult:
-        return await handler.call("snapshot", {} if max_chars is None else {"max_chars": max_chars})
+          "inputs). Returns a snapshot_id that the element tools need. max_chars limits the text; max_elements "
+          "(1 to 2000) limits how many elements are listed, and the result says how many were omitted.")
+    async def browser_snapshot(max_chars: int | None = None, max_elements: int | None = None) -> CallToolResult:
+        args = {k: v for k, v in (("max_chars", max_chars), ("max_elements", max_elements)) if v is not None}
+        return await handler.call("snapshot", args)
 
     @tool("browser_tabs", read_only=True, description="List this chat's open browser tabs: id, title, url, which one is in front (active), which "
           "one is your agent tab (agent) and which ones the user has used since their last message (userTouched). "
