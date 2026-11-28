@@ -1115,8 +1115,8 @@ def test_merge_lane_discards_untracked_settings_and_non_asset_noise_but_refuses_
     with open(os.path.join(rec.dir, "ProjectSettings", "New.asset"), "w", encoding="utf-8") as fh:
         fh.write("new: 1\n")
     os.remove(os.path.join(rec.dir, old_rel))
-    os.makedirs(os.path.join(rec.dir, "Unity", "Caches"), exist_ok=True)
-    with open(os.path.join(rec.dir, "Unity", "Caches", "x"), "w", encoding="utf-8") as fh:
+    os.makedirs(os.path.join(rec.dir, "Temp", "Caches"), exist_ok=True)
+    with open(os.path.join(rec.dir, "Temp", "Caches", "x"), "w", encoding="utf-8") as fh:
         fh.write("cache\n")
 
     res = ul.merge_lane(project, rec)
@@ -1124,14 +1124,14 @@ def test_merge_lane_discards_untracked_settings_and_non_asset_noise_but_refuses_
     assert res["files"] == ["Assets/work.txt"]
     assert not os.path.exists(os.path.join(project, "ProjectSettings", "New.asset"))
     assert os.path.isfile(os.path.join(project, old_rel))
-    assert not os.path.exists(os.path.join(project, "Unity"))
+    assert not os.path.exists(os.path.join(project, "Temp"))
     assert not os.path.exists(rec.dir)
 
     rec2 = ul.create_lane(project, "asset-dirty")
     with open(os.path.join(rec2.dir, "ProjectSettings", "New.asset"), "w", encoding="utf-8") as fh:
         fh.write("new: 1\n")
-    os.makedirs(os.path.join(rec2.dir, "Unity", "Caches"), exist_ok=True)
-    with open(os.path.join(rec2.dir, "Unity", "Caches", "x"), "w", encoding="utf-8") as fh:
+    os.makedirs(os.path.join(rec2.dir, "Temp", "Caches"), exist_ok=True)
+    with open(os.path.join(rec2.dir, "Temp", "Caches", "x"), "w", encoding="utf-8") as fh:
         fh.write("cache\n")
     with open(os.path.join(rec2.dir, "Assets", "Untitled.asset"), "w", encoding="utf-8") as fh:
         fh.write("untracked asset\n")
@@ -1140,5 +1140,5 @@ def test_merge_lane_discards_untracked_settings_and_non_asset_noise_but_refuses_
     assert res2["result"] == "refused"
     assert res2["files"] == ["Assets/Untitled.asset"]
     assert not os.path.exists(os.path.join(rec2.dir, "ProjectSettings", "New.asset"))
-    assert not os.path.exists(os.path.join(rec2.dir, "Unity", "Caches", "x"))
+    assert not os.path.exists(os.path.join(rec2.dir, "Temp", "Caches", "x"))
     assert os.path.isfile(os.path.join(rec2.dir, "Assets", "Untitled.asset"))
