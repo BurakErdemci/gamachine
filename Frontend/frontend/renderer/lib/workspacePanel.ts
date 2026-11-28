@@ -29,13 +29,17 @@ export function useWorkspacePanel(initial: { tab?: WsTab; width?: WsWidth } = {}
   const [open, setOpen] = useState(true);
   const [tab, setTab] = useState<WsTab>(initial.tab ?? 'dosyalar');
   const [width, setWidth] = useState<WsWidth>(initial.width ?? 'dar');
-  // The tab that was shown when the helper tab was opened: closing the helper tab goes back to it.
-  const tabRef = useRef(tab);
-  tabRef.current = tab;
+  // The tab shown right before the helper tab became active, however it did (reveal or a tab click):
+  // closing the helper tab goes back to it.
+  const prevTab = useRef(tab);
   const beforeHelper = useRef<WsTab | null>(null);
+  useEffect(() => {
+    const was = prevTab.current;
+    prevTab.current = tab;
+    if (tab === 'yardimci' && was !== 'yardimci') beforeHelper.current = was;
+  }, [tab]);
 
   const reveal = useCallback((next: WsTab, opts: { widen?: boolean } = {}) => {
-    if (next === 'yardimci' && tabRef.current !== 'yardimci') beforeHelper.current = tabRef.current;
     setOpen(true);
     setTab(next);
     if (opts.widen !== false && (next === 'kod' || next === 'onizleme')) {

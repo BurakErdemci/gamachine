@@ -76,6 +76,16 @@ describe('useWorkspacePanel.leaveHelper', () => {
     expect(result.current.tab).toBe('onizleme')
   })
 
+  it('returns to the tab shown right before the helper tab, also when it was entered by a tab click', () => {
+    const { result } = renderHook(() => useWorkspacePanel())
+    act(() => result.current.reveal('kod'))
+    act(() => result.current.reveal('yardimci'))
+    act(() => result.current.setTab('dosyalar'))
+    act(() => result.current.setTab('yardimci'))
+    act(() => result.current.leaveHelper())
+    expect(result.current.tab).toBe('dosyalar')
+  })
+
   it('leaves another tab alone when the helper tab was closed from the side', () => {
     const { result } = renderHook(() => useWorkspacePanel())
     act(() => result.current.reveal('yardimci'))
@@ -83,4 +93,67 @@ describe('useWorkspacePanel.leaveHelper', () => {
     act(() => result.current.leaveHelper())
     expect(result.current.tab).toBe('canli')
   })
+})
+
+// ---- Home level: the wiring in home.tsx, rendered. ----
+const homeRig = vi.hoisted(() => ({ helpers: [] as any[] }))
+vi.mock('../renderer/hooks/home/useHelpers', async () => {
+  const actual: any = await vi.importActual('../renderer/hooks/home/useHelpers')
+  return { ...actual, useHelpers: () => ({
+    helpers: homeRig.helpers, fuse: null, fetchedAt: 0,
+    refresh: async () => {}, stop: async () => {}, stopAll: async () => {}, continueTurns: async () => 'ok',
+  }) }
+})
+
+vi.mock('../renderer/hooks/home/useFileSystem', async () => {
+  const actual: any = await vi.importActual('../renderer/hooks/home/useFileSystem')
+  return { ...actual, useFileSystem: (...a: any[]) => ({ ...actual.useFileSystem(...a), workspacePath: '/ws', savedWorkspacePath: '/ws' }) }
+})
+vi.mock('axios', () => {
+  const offline = vi.fn(async () => { throw new Error('offline') })
+  return { default: { get: offline, post: offline, put: offline, delete: offline, patch: offline, defaults: { headers: { common: {} } }, isAxiosError: () => false }, isAxiosError: () => false }
+})
+
+const helperRow = { agent_id: 'hammer-v2', chat_id: 176, name: 'HAMMER-V2', model_name: 'gpt-6.2-sol', provider_type: 'subscription',
+  effort: 'medium', status: 'done', last_result: 'ok', progress: null }
+
+async function mountHome() {
+  homeRig.helpers = [helperRow]
+  vi.stubGlobal('ipc', {
+    invoke: async (c: string) => (c === 'get-backend-base-url' ? 'http://x' : c === 'app-token-get' ? 'tok' : c === 'remote-control' ? { ok: false, code: 'no_desktop' } : undefined),
+    on: () => () => {},
+  })
+  const Home = (await import('../renderer/pages/home')).default
+  render(<Home />)
+  await screen.findByTestId('helper-strip')
+}
+const tabNamed = (re: RegExp) => screen.queryAllByRole('tab').find(el => re.test(el.textContent || ''))
+
+const wsTabs = () => Array.from(document.querySelectorAll<HTMLElement>('.ws-tabs [role="tab"]'))
+const tab = (name: RegExp) => wsTabs().find(el => name.test(el.textContent || ''))!
+const selected = () => wsTabs().filter(el => el.getAttribute('aria-selected') === 'true').map(el => el.textContent)
+const chip = () => screen.getByTestId('helper-chip-hammer-v2').querySelector('.crew-chip-top') as HTMLElement
+
+describe('Home wiring', () => {
+  afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+  it('the X closes the helper tab, returns to the tab shown just before it and leaves the panel open', async () => {
+    await mountHome()
+    fireEvent.click(tab(/^Code$/))
+    fireEvent.click(chip())
+    expect(selected()).toEqual(['HAMMER-V2'])
+    // however the helper tab became active: Files, then a click on the helper tab itself
+    fireEvent.click(tab(/^Files$/))
+    fireEvent.click(tab(/HAMMER-V2/))
+    expect(selected()).toEqual(['HAMMER-V2'])
+    fireEvent.click(screen.getByRole('button', { name: 'Close helper tab' }))
+    expect(selected()).toEqual(['Files'])
+    // the helper is forgotten, not just hidden, and the panel itself is still there
+    expect(wsTabs().some(el => /HAMMER-V2/.test(el.textContent || ''))).toBe(false)
+    expect(screen.queryByRole('button', { name: 'Close helper tab' })).toBeNull()
+    expect(document.querySelector('[role="tablist"]')).not.toBeNull()
+    // the strip's chip brings the tab back
+    fireEvent.click(chip())
+    expect(selected()).toEqual(['HAMMER-V2'])
+  }, 90000)
 })
