@@ -481,11 +481,15 @@ export const PAGE_LIB = String.raw`(() => {
     snapshot(a) {
       const refs = new Map();
       const elements = [];
-      const limit = Math.min(Math.max(Math.floor(Number(a.maxElements)) || MAX_ELEMENTS, 1), FRAME_MAX_ELEMENTS);
+      // The host clamps max_elements; the page takes it as given.
+      const limit = typeof a.maxElements === 'number' ? a.maxElements : MAX_ELEMENTS;
+      const matches = document.querySelectorAll(SELECTOR);
       let omitted = 0;
-      for (const el of document.querySelectorAll(SELECTOR)) {
+      for (let i = 0; i < matches.length; i++) {
+        // Past the limit nothing is measured any more: what is left is counted, hidden matches included (an upper bound).
+        if (elements.length >= limit) { omitted = matches.length - i; break; }
+        const el = matches[i];
         if (!shown(el)) continue;
-        if (elements.length >= limit) { omitted++; continue; }
         const ref = 'e' + (elements.length + 1);
         refs.set(ref, new WeakRef(el));
         const item = { ref, role: roleOf(el), name: nameOf(el), kind: kindOf(el) };
@@ -3405,8 +3409,9 @@ export class BrowserHost {
       case 'snapshot': {
         const requested = Number(args.max_chars)
         const maxChars = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), MAX_TEXT_CHARS) : 20_000
-        const wanted = Number(args.max_elements)
-        const maxElements = Number.isFinite(wanted) && wanted > 0 ? Math.min(Math.floor(wanted), FRAME_MAX_ELEMENTS) : undefined
+        // The one clamp: absent or non-numeric keeps the page default, anything below 1 is 1, anything above the cap is the cap.
+        const asked = typeof args.max_elements === 'number' || (typeof args.max_elements === 'string' && args.max_elements.trim() !== '') ? Number(args.max_elements) : NaN
+        const maxElements = Number.isFinite(asked) ? Math.max(1, Math.min(Math.floor(asked), FRAME_MAX_ELEMENTS)) : undefined
         const snapshotId = `s${++this.snapshotSeq}`
         tab.snapshotId = snapshotId
         const result = await this.page(tab, 'snapshot', { snapshotId, maxChars, maxElements })
