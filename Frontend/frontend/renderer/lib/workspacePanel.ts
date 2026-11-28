@@ -29,8 +29,13 @@ export function useWorkspacePanel(initial: { tab?: WsTab; width?: WsWidth } = {}
   const [open, setOpen] = useState(true);
   const [tab, setTab] = useState<WsTab>(initial.tab ?? 'dosyalar');
   const [width, setWidth] = useState<WsWidth>(initial.width ?? 'dar');
+  // The tab that was shown when the helper tab was opened: closing the helper tab goes back to it.
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+  const beforeHelper = useRef<WsTab | null>(null);
 
   const reveal = useCallback((next: WsTab, opts: { widen?: boolean } = {}) => {
+    if (next === 'yardimci' && tabRef.current !== 'yardimci') beforeHelper.current = tabRef.current;
     setOpen(true);
     setTab(next);
     if (opts.widen !== false && (next === 'kod' || next === 'onizleme')) {
@@ -38,7 +43,14 @@ export function useWorkspacePanel(initial: { tab?: WsTab; width?: WsWidth } = {}
     }
   }, []);
 
-  return { open, setOpen, tab, setTab, width, setWidth, reveal };
+  /** The helper tab was closed: leave it for the tab shown before it opened (Dosyalar when unknown); another tab stays. */
+  const leaveHelper = useCallback(() => {
+    const back = beforeHelper.current && beforeHelper.current !== 'yardimci' ? beforeHelper.current : 'dosyalar';
+    beforeHelper.current = null;
+    setTab(t => (t === 'yardimci' ? back : t));
+  }, []);
+
+  return { open, setOpen, tab, setTab, width, setWidth, reveal, leaveHelper };
 }
 
 /**

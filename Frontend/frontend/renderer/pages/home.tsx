@@ -431,7 +431,7 @@ export default function Home() {
   // since the v4 column swap; the chat is the main stage and is never hidden. Width modes
   // dar / yarim / odak replace P2's drag handle (lib/workspacePanel.ts).
   const ws = useWorkspacePanel();
-  const { reveal: wsReveal, setOpen: setWsOpen, setTab: setWsTab } = ws;
+  const { reveal: wsReveal, setOpen: setWsOpen, setTab: setWsTab, leaveHelper: wsLeaveHelper } = ws;
   // Below 1100 px the sidebar and the panel take turns beside the chat (lib/workspacePanel.ts).
   const narrowWindow = useNarrowWindow();
   useOneSideColumnWhenNarrow(narrowWindow,
@@ -457,6 +457,8 @@ export default function Home() {
     setOpenHelperId(h.agent_id);
     wsReveal('yardimci');
   }, [helpers.helpers, wsReveal]);
+  // The helper tab's own X: forget the open helper and go back to the tab shown before it; the panel stays open.
+  const closeHelperTab = useCallback(() => { setOpenHelperId(null); wsLeaveHelper(); }, [wsLeaveHelper]);
   const [hierarchyVisible, setHierarchyVisible] = useState(false);
   // The file change a card is waiting on, with that card's own Accept / Reject handlers.
   const pendingChange = usePendingChange();
@@ -1532,6 +1534,7 @@ export default function Home() {
           onWidth={ws.setWidth}
           onClose={() => setWsOpen(false)}
           tabLabels={openHelper ? { yardimci: <HelperTabLabel helper={openHelper} /> } : undefined}
+          tabClose={openHelper ? { yardimci: { label: t('ws.closeHelper'), onClose: closeHelperTab } } : undefined}
           panes={{
             ...(editorOn ? { sahne: <InspectorPane inspection={sceneEditor.inspection} loading={sceneEditor.inspectLoading}
               error={sceneEditor.inspectError} stale={sceneEditor.stale} actions={sceneEditor} /> } : {}),

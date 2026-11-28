@@ -1491,3 +1491,8 @@ details.script-code .code-body { margin-top: 6px; padding: 10px 12px; border-rad
 .msg-note.is-agent .msg-note-head .md { color: var(--ink-faint); }
 .msg-note.is-agent .msg-note-head .st { margin-left: auto; }
 .agent-acts { display: flex; gap: 14px; margin-top: 8px; }
+
+/* The helper tab's own close control, beside the tab (a sibling: a button cannot sit inside the tab button). */
+.ws-tab-x { flex: none; align-self: center; width: 20px; height: 20px; margin-left: -4px; display: inline-grid; place-items: center; border-radius: var(--radius-sm); color: var(--ink-faint); }
+.ws-tab-x:hover { background: var(--paper-line); color: var(--ink); }
+.ws-tab-x .ic { width: 12px; height: 12px; }

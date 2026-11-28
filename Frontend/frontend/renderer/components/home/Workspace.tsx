@@ -38,6 +38,8 @@ interface WorkspaceProps<T extends WsTab> {
   drawer: React.ReactNode;
   /** A tab's own label instead of the fixed one (the helper tab carries the helper's name). */
   tabLabels?: { [K in T]?: React.ReactNode };
+  /** A close control beside a tab (the helper tab); it closes that tab, never the panel. */
+  tabClose?: { [K in T]?: { label: string; onClose: () => void } };
 }
 
 /**
@@ -45,7 +47,7 @@ interface WorkspaceProps<T extends WsTab> {
  * tabs, one pane at a time, the terminal drawer at the foot. State lives in home.tsx
  * (useWorkspacePanel), so the chat can open things here.
  */
-export function Workspace<T extends WsTab = WsTab>({ open, tab, onTab, width, onWidth, onClose, panes, drawer, editorOn = false, tabLabels }: WorkspaceProps<T>) {
+export function Workspace<T extends WsTab = WsTab>({ open, tab, onTab, width, onWidth, onClose, panes, drawer, editorOn = false, tabLabels, tabClose }: WorkspaceProps<T>) {
   const { t } = useLang();
   // A tab is drawn only when its pane is supplied: the Inspector and Canlı panes exist only
   // while the scene editor or a live feature is on.
@@ -107,8 +109,8 @@ export function Workspace<T extends WsTab = WsTab>({ open, tab, onTab, width, on
       </header>
       <div className="ws-tabs" data-guide="ws-tabs" role="tablist" aria-label={t('ws.tabs')} onKeyDown={onTabKey}>
         {tabs.map(id => (
+          <React.Fragment key={id}>
           <button
-            key={id}
             id={`ws-tab-${id}`}
             type="button"
             role="tab"
@@ -122,6 +124,13 @@ export function Workspace<T extends WsTab = WsTab>({ open, tab, onTab, width, on
             {tabLabels?.[id] ?? t(TAB_KEY[id])}
             {id === 'kod' && <span className="ws-tab-mark" role="img" aria-label={t('ws.pendingMark')} />}
           </button>
+          {tabClose?.[id] && (
+            <button type="button" className="ws-tab-x" aria-label={tabClose[id]!.label} title={tabClose[id]!.label}
+              onClick={tabClose[id]!.onClose}>
+              <Ic>{X_ICON}</Ic>
+            </button>
+          )}
+          </React.Fragment>
         ))}
       </div>
       <div className="ws-body">
