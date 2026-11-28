@@ -125,11 +125,17 @@ _LANE_TASKS: Dict[int, asyncio.Task] = {}
 _STOP_TASKS: Dict[tuple, asyncio.Task] = {}
 _ADMITTED_LANES: set = set()
 _MERGING_LANES: set = set()
+# Child chat -> when its lane's startup began / why it failed (progress shows both).
+_LANE_STARTED: Dict[int, float] = {}
+_LANE_FAILED: Dict[int, str] = {}
 _ADMISSION_LOCKS: Dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
 
 # ── live progress (in memory) ────────────────────────────────────────────────
 THINKING, WRITING, RUNNING_TOOL, WAITING_APPROVAL, QUEUED = (
     "thinking", "writing", "running_tool", "waiting_approval", "queued")
+# A lane helper's lane is opening before its first turn can begin / it never opened.
+LANE_STARTING, LANE_FAILED = "lane_starting", "lane_failed"
+LANE_PENDING_PATHS = 20
 LAST_STEPS = 5
 TARGET_MAX_CHARS = 80
 SAID_MAX_CHARS = 160
@@ -143,6 +149,10 @@ _TEXT_TAIL = 2000
 _TARGET_KEYS = ("file_path", "path", "notebook_path", "command", "cmd", "script", "code",
                 "pattern", "url")
 _NESTED_KEYS = ("arguments", "input", "params", "changes")
+# A generic MCP wrapper (agy's call_mcp_tool) names the server and the tool in its
+# arguments; same spellings as agy_step_gate reads, folded the same way.
+_MCP_SERVER_KEYS = frozenset({"servername", "server", "mcpserver", "mcpservername"})
+_MCP_TOOL_KEYS = frozenset({"toolname", "tool", "name", "mcptoolname"})
 _GATE_EVENTS = ("command_approval_needed", "question_needed")
 # Clock of the progress record; tests replace it.
 _now: Callable[[], float] = time.time
@@ -173,6 +183,8 @@ def _clear_state_locked() -> None:
     _STOP_TASKS.clear()
     _ADMITTED_LANES.clear()
     _MERGING_LANES.clear()
+    _LANE_STARTED.clear()
+    _LANE_FAILED.clear()
     _ADMISSION_LOCKS.clear()
 
 
@@ -495,6 +507,8 @@ async def _run_lane_and_turn(row: dict, lane_key: tuple, main_project: Optional[
     with _LOCK:
         record = _LANES.get(lane_key)
         stop_task = _STOP_TASKS.get(lane_key)
+        _LANE_STARTED[child] = _now()
+        _LANE_FAILED.pop(child, None)
     if record is None:
         return
     if not main_project:
@@ -579,6 +593,7 @@ async def _run_lane_and_turn(row: dict, lane_key: tuple, main_project: Optional[
             except Exception:
                 logger.exception("[subagents] lane %s editor stop after failure failed", lane_name)
         with _LOCK:
+            _LANE_FAILED[child] = str(exc).strip() or type(exc).__name__
             if record.state in ("created", "starting", "ready"):
                 record.state = "failed"
         if created_here and main_project:
@@ -604,6 +619,7 @@ async def _run_lane_and_turn(row: dict, lane_key: tuple, main_project: Optional[
         with _LOCK:
             if _LANE_TASKS.get(child) is asyncio.current_task():
                 _LANE_TASKS.pop(child, None)
+            _LANE_STARTED.pop(child, None)
 
 
 def start(parent: int, user_id: int, *, model: Any, effort: Any, brief: Any,
@@ -1026,6 +1042,11 @@ def _duration(seconds: int) -> str:
 def _doing(p: dict) -> str:
     """`<phase>, <tool target> (<s> s)`: what the helper does right now."""
     text = p["phase"]
+    lane = p.get("lane")
+    if lane:
+        if p["phase"] == LANE_FAILED:
+            return f"lane failed: {_one_line(lane.get('reason'), 120)}"
+        return f"lane starting (Unity opening/importing), {_duration(lane['elapsed_s'])}"
     if p.get("card"):
         text += f", {p['card']['title']} ({p['card']['waiting_s']} s)"
     elif p.get("step"):
@@ -1035,12 +1056,22 @@ def _doing(p: dict) -> str:
     return text
 
 
+def _unreported_note(p: dict, lead: str) -> str:
+    """Open steps no result ever closed, listed once instead of as `now`."""
+    steps = p.get("unreported") or []
+    if not steps:
+        return ""
+    names = ", ".join(sorted({s["tool"] for s in steps}))
+    return f"{lead}no result reported: {names}"
+
+
 def progress_line(p: dict) -> str:
     """agent_list's line under a running helper."""
     line = (f"now: {_doing(p)} · {p['steps_done']} steps, {p['steps_failed']} failed"
             f" · {_duration(p['elapsed_s'])}")
     if p.get("last_said"):
         line += f' · last said: "{p["last_said"]}"'
+    line += _unreported_note(p, " · ")
     if p["idle_s"] >= IDLE_NOTE_S:
         line += f" · no activity for {p['idle_s'] // 60} min"
     return line
@@ -1053,6 +1084,9 @@ def _progress_text(p: dict) -> str:
              f"{_duration(p['elapsed_s'])}; last activity {_duration(p['idle_s'])} ago"]
     if p.get("last_said"):
         lines.append(f'Last said: "{p["last_said"]}"')
+    note = _unreported_note(p, "")
+    if note:
+        lines.append(note[0].upper() + note[1:] + " (not what it does now)")
     if p["last_steps"]:
         lines.append("Last steps:")
         for s in p["last_steps"]:
@@ -1173,6 +1207,38 @@ def _step_target(data: dict) -> str:
     return _one_line(found, TARGET_MAX_CHARS)
 
 
+def _fold_args(value: Any) -> Optional[dict]:
+    if isinstance(value, str) and value.strip()[:1] == "{":
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    return value if isinstance(value, dict) else None
+
+
+def _mcp_tool_name(raw: str, data: dict) -> str:
+    """`<server>.<tool>` of a generic MCP wrapper call, else `raw`: agy reports
+    every MCP call as `call_mcp_tool` with the server and tool in its arguments."""
+    if "mcp" not in raw.lower():
+        return raw
+    for key in ("arguments", "input"):
+        args = _fold_args(data.get(key))
+        if args is None:
+            continue
+        server = tool = None
+        for k, v in args.items():
+            folded = k.replace("_", "").lower() if isinstance(k, str) else ""
+            if not isinstance(v, str) or not v.strip():
+                continue
+            if folded in _MCP_SERVER_KEYS and server is None:
+                server = v.strip()
+            elif folded in _MCP_TOOL_KEYS and tool is None:
+                tool = v.strip()
+        if server and tool:
+            return f"{server}.{tool}"
+    return raw
+
+
 def note_turn_start(conv: int) -> None:
     """A turn of this helper chat begins: a fresh record (the last one goes)."""
     now = _now()
@@ -1180,7 +1246,7 @@ def note_turn_start(conv: int) -> None:
         _PROGRESS[conv] = {
             "started": now, "ended": None, "event_at": now, "phase": THINKING,
             "open": [], "done": 0, "failed": 0, "last": deque(maxlen=LAST_STEPS),
-            "said": "", "tail": "", "gate": False}
+            "said": "", "tail": "", "gate": False, "seq": 0, "closed_seq": 0}
 
 
 def note_turn_end(conv: int) -> None:
@@ -1196,10 +1262,13 @@ def forget_progress(conv: int) -> None:
     """A deleted chat."""
     with _LOCK:
         _PROGRESS.pop(conv, None)
+        _LANE_STARTED.pop(conv, None)
+        _LANE_FAILED.pop(conv, None)
 
 
 def _close_step(rec: dict, step: dict, ok: bool, now: float) -> None:
     rec["done"] += 1
+    rec["closed_seq"] = max(rec.get("closed_seq", 0), step.get("seq", 0))
     if not ok:
         rec["failed"] += 1
     rec["last"].append({"tool": step["tool"], "target": step["target"], "ok": ok,
@@ -1249,9 +1318,11 @@ def note_event(conv: int, event: Any) -> None:
             if not rec["open"]:
                 rec["phase"] = THINKING
         elif etype == "tool_call":
-            tool = _one_line(data.get("tool") or data.get("name") or "tool", 40)
-            rec["open"].append({"tool": tool, "target": _step_target(data), "started_at": now,
-                                "id": data.get("tool_id")})
+            raw = _one_line(data.get("tool") or data.get("name") or "tool", 40)
+            rec["seq"] = rec.get("seq", 0) + 1
+            rec["open"].append({"tool": _one_line(_mcp_tool_name(raw, data), 40), "raw": raw,
+                                "target": _step_target(data), "started_at": now,
+                                "id": data.get("tool_id"), "seq": rec["seq"]})
             del rec["open"][:-_OPEN_MAX]
             rec["tail"] = ""
             rec["phase"] = RUNNING_TOOL
@@ -1260,14 +1331,16 @@ def note_event(conv: int, event: Any) -> None:
             open_steps = rec["open"]
             index = next((i for i, s in enumerate(open_steps) if tool_id and s["id"] == tool_id), None)
             if index is None:
-                index = next((i for i, s in enumerate(open_steps) if s["tool"] == tool), None)
+                index = next((i for i, s in enumerate(open_steps)
+                              if s.get("raw", s["tool"]) == tool), None)
             if index is None and open_steps:
                 index = 0
             if index is not None:
                 step = open_steps.pop(index)
             else:
+                rec["seq"] = rec.get("seq", 0) + 1
                 step = {"tool": _one_line(tool or "tool", 40), "target": _step_target(data),
-                        "started_at": now}
+                        "started_at": now, "seq": rec["seq"]}
             _close_step(rec, step, data.get("success") is not False, now)
             rec["phase"] = RUNNING_TOOL if open_steps else THINKING
 
@@ -1290,15 +1363,60 @@ def _view(rec: dict, now: float, phase: Optional[str] = None,
           card: Optional[dict] = None) -> dict:
     end = rec["ended"] if rec["ended"] is not None else now
     step = None
+    unreported = []
     if rec["open"] and rec["ended"] is None:
-        current = rec["open"][-1]
-        step = {"tool": current["tool"], "target": current["target"],
-                "seconds": max(0, int(now - current["started_at"]))}
-    return {"phase": phase or rec["phase"], "step": step,
+        # An open step that a later-started step has already outlived never got
+        # its result (some providers report none): it is not what runs now.
+        closed = rec.get("closed_seq", 0)
+        live = [s for s in rec["open"] if s.get("seq", 0) > closed]
+        if live:
+            current = live[-1]
+            step = {"tool": current["tool"], "target": current["target"],
+                    "seconds": max(0, int(now - current["started_at"]))}
+        unreported = [{"tool": s["tool"], "target": s["target"],
+                       "seconds": max(0, int(now - s["started_at"]))}
+                      for s in rec["open"] if s.get("seq", 0) <= closed]
+    shown = phase or rec["phase"]
+    if shown == RUNNING_TOOL and step is None and rec["ended"] is None:
+        shown = THINKING
+    return {"phase": shown, "step": step, "unreported": unreported, "lane": None,
             "steps_done": rec["done"], "steps_failed": rec["failed"],
             "elapsed_s": max(0, int(end - rec["started"])), "last_said": rec["said"],
             "idle_s": max(0, int(end - rec["event_at"])), "card": card,
             "last_steps": [dict(s) for s in rec["last"]]}
+
+
+def _lane_view(conv: int, snap: Optional[dict], now: float) -> Optional[dict]:
+    """`lane_starting` / `lane_failed` while a lane helper's lane has not let
+    its turn begin: the first turn starts only once the lane's editor answers,
+    which took ~11 min on a new lane (first Unity import)."""
+    with _LOCK:
+        lane_key = _CHILD_LANE.get(conv)
+        record = _LANES.get(lane_key) if lane_key is not None else None
+        started = _LANE_STARTED.get(conv)
+        failure = _LANE_FAILED.get(conv)
+    if lane_key is None:
+        return None
+    # A lane that failed while being created is dropped from _LANES at once.
+    state = record.state if record is not None else "failed"
+    if record is not None and state in ("created", "starting") and started is not None:
+        phase, lane = LANE_STARTING, {
+            "name": record.name, "state": state,
+            "elapsed_s": max(0, int(now - started)), "reason": None}
+    elif state == "failed" and failure:
+        phase, lane = LANE_FAILED, {
+            "name": lane_key[2], "state": state,
+            "elapsed_s": max(0, int(now - started)) if started is not None else 0,
+            "reason": failure}
+    else:
+        return None
+    base = snap or {"started": started or now, "ended": now, "event_at": now, "phase": phase,
+                    "open": [], "done": 0, "failed": 0, "last": [], "said": ""}
+    # The lane's wait is not a turn's work: counts and times belong to the next turn.
+    view = _view({**base, "ended": now, "open": []}, now, phase)
+    view.update(steps_done=0, steps_failed=0, idle_s=0, lane=lane,
+                elapsed_s=lane["elapsed_s"], last_steps=[], last_said="")
+    return view
 
 
 def progress(conv: int) -> Optional[dict]:
@@ -1316,6 +1434,9 @@ def progress(conv: int) -> Optional[dict]:
         card = _pending_card(conv)
         phase = WAITING_APPROVAL if card is not None or snap["gate"] else snap["phase"]
         return _view(snap, now, phase, card)
+    lane_view = _lane_view(conv, snap, now)
+    if lane_view is not None:
+        return lane_view
     if _DB is not None and _DB.count_turn_inputs(conv) > 0:
         base = snap or {"started": now, "ended": now, "event_at": now, "phase": QUEUED,
                         "open": [], "done": 0, "failed": 0, "last": [], "said": ""}

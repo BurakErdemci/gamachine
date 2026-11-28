@@ -40,7 +40,7 @@ Row fields other than `progress` are the `subagents` table row as before (times 
 
 | field | meaning |
 |---|---|
-| `phase` | `thinking`, `writing` (streaming text), `running_tool`, `waiting_approval` (an approval or question card of this helper is open), `queued` (input waits, no turn runs yet) |
+| `phase` | `thinking`, `writing` (streaming text), `running_tool`, `waiting_approval` (an approval or question card of this helper is open), `queued` (input waits, no turn runs yet), `lane_starting` (the helper's Unity lane is opening or importing; no turn yet), `lane_failed` (the lane could not start) |
 | `step` | the tool running now, or `null`: `tool` (the provider's tool name), `target` (one line, at most 80 characters: path, first line of a command or script, pattern or url; may be `""`), `seconds` it has run |
 | `steps_done` | tool steps finished in this turn, failed ones included |
 | `steps_failed` | of those, the ones that failed |
@@ -49,6 +49,9 @@ Row fields other than `progress` are the `subagents` table row as before (times 
 | `idle_s` | seconds since its last event (any event: text, tool, status) |
 | `card` | `{title, waiting_s}` of its oldest open card while `phase` is `waiting_approval`, else `null`; the card itself is in `/mcp-pending` and the card list with `parent_conversation_id` and `agent_label` |
 | `last_steps` | the last 5 finished steps, oldest first: `{tool, target, ok, seconds}` |
+| `unreported` | tool names of calls that started before a later call finished but never reported a result (shown once as "no result reported", never as the current step) |
+| `lane` | `{name, state, elapsed_s}` (plus `reason` when failed) while `phase` is `lane_starting` or `lane_failed`, else `null` |
+| step `tool` | an MCP call reads `<server>.<tool>` (e.g. `unityMCP.refresh_unity`), cut to 40 characters |
 
 `queued`: `steps_done`, `steps_failed`, `elapsed_s` and `idle_s` are 0 and `step` and `card` are
 `null`; `last_said` and `last_steps` are the previous turn's.

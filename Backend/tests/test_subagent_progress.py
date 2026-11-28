@@ -61,7 +61,7 @@ def test_progress_follows_a_scripted_turn_and_freezes_at_its_end(env, clock):
         "phase": "running_tool",
         "step": {"tool": "commandExecution", "target": "x" * 79 + "…", "seconds": 3},
         "steps_done": 2, "steps_failed": 1, "elapsed_s": 20, "last_said": "Bakıyorum",
-        "idle_s": 1, "card": None,
+        "idle_s": 1, "card": None, "unreported": [], "lane": None,
         "last_steps": [{"tool": "Read", "target": "src/a.py", "ok": True, "seconds": 2},
                        {"tool": "Bash", "target": "npm test", "ok": False, "seconds": 10}]}
     subagents.note_turn_end(conv)
