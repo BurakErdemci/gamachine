@@ -144,7 +144,7 @@ describe('browser_snapshot max_elements', () => {
     expect(snap.omitted_elements).toBe(6)
   })
 
-  it('keeps the default of 300 and has no omitted count when nothing is cut', async () => {
+  it('keeps the default of 100 and has no omitted count when nothing is cut', async () => {
     const f = fixture()
     await open(f, buttons(5))
     const snap = await f.host.handle({ op: 'snapshot', conversation_id: 4, args: {} })
@@ -152,17 +152,17 @@ describe('browser_snapshot max_elements', () => {
     expect(snap.omitted_elements).toBeUndefined()
     await open(f, buttons(305))
     const big = await f.host.handle({ op: 'snapshot', conversation_id: 4, args: {} })
-    expect((big.elements as unknown[]).length).toBe(300)
-    expect(big.omitted_elements).toBe(5)
+    expect((big.elements as unknown[]).length).toBe(100)
+    expect(big.omitted_elements).toBe(205)
   })
 
   const count = async (f: ReturnType<typeof fixture>, max_elements?: unknown) =>
     ((await f.host.handle({ op: 'snapshot', conversation_id: 4, args: max_elements === undefined ? {} : { max_elements } })).elements as unknown[]).length
 
-  it('clamps max_elements to 1..2000 once, in the host, and keeps the default of 300 for anything not a number', async () => {
+  it('clamps max_elements to 1..2000 once, in the host, and keeps the default of 100 for anything not a number', async () => {
     const f = fixture()
     await open(f, buttons(2100))
-    expect(await count(f)).toBe(300)
+    expect(await count(f)).toBe(100)
     expect(await count(f, 0)).toBe(1)
     expect(await count(f, -5)).toBe(1)
     expect(await count(f, 0.4)).toBe(1)
@@ -172,10 +172,10 @@ describe('browser_snapshot max_elements', () => {
     expect(await count(f, 99999)).toBe(2000)
     expect(await count(f, '5')).toBe(5)
     expect(await count(f, ' 7 ')).toBe(7)
-    expect(await count(f, 'abc')).toBe(300)
-    expect(await count(f, null)).toBe(300)
-    expect(await count(f, '')).toBe(300)
-    expect(await count(f, Number.NaN)).toBe(300)
+    expect(await count(f, 'abc')).toBe(100)
+    expect(await count(f, null)).toBe(100)
+    expect(await count(f, '')).toBe(100)
+    expect(await count(f, Number.NaN)).toBe(100)
     const all = await f.host.handle({ op: 'snapshot', conversation_id: 4, args: { max_elements: 99999 } })
     expect(all.omitted_elements).toBe(100)
   })

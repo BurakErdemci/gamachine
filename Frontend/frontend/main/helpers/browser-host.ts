@@ -322,7 +322,9 @@ type LoadResult = { ok: true } | { ok: false; error: string }
 export const PAGE_LIB = String.raw`(() => {
   if (globalThis.__gmBrowser) return;
   const SELECTOR = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], [role=checkbox], [role=radio], [role=tab], [role=menuitem], [role=option], [role=combobox], [role=textbox], [role=searchbox], [contenteditable=""], [contenteditable="true"]';
-  const MAX_ELEMENTS = 300;
+  // 300 filled the agent's context on busy pages (about 270 elements per snapshot on one real site);
+  // it asks for more through max_elements when omitted_elements says the item it needs was cut.
+  const MAX_ELEMENTS = 100;
   let current = null;
   const clean = (s, n) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, n);
   const shown = (el) => {

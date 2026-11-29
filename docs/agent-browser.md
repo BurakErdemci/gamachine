@@ -447,7 +447,7 @@ at a time per tab (one queue per chat's tab; a second caller for that tab waits)
 | op | args | extra reply fields |
 |---|---|---|
 | `navigate` | `{url}`; `{url, file_roots}` for a `file:` URL (the gateway adds the roots); every command also carries `denied_ports` | — |
-| `snapshot` | `{max_chars?}` (default 20 000) | `text` (readable text), `elements`: `[{ref, role, name, href?, value?, kind}]` (links, buttons, inputs, selects; at most 300), `snapshot_id` |
+| `snapshot` | `{max_chars?, max_elements?}` (defaults 20 000 and 100) | `text` (readable text), `elements`: `[{ref, role, name, href?, value?, kind}]` (links, buttons, inputs, selects; 100 by default, max_elements up to 2000; `omitted_elements` counts the cut ones), `snapshot_id` |
 | `click` | `{snapshot_id, ref}` | — |
 | `fill` | `{snapshot_id, ref, value}` | — |
 | `select` | `{snapshot_id, ref, option}` | — |
