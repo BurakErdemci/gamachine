@@ -1456,6 +1456,20 @@ details.script-code .code-body { margin-top: 6px; padding: 10px 12px; border-rad
 .crew-sum-row { width: 100%; display: flex; align-items: center; gap: 8px; padding: 2px 0 0; }
 .crew-sum { flex: 1; min-width: 0; display: inline-flex; gap: 4px 6px; align-items: center; flex-wrap: wrap; color: var(--ink-dim); }
 .crew-sum .sep { color: var(--ink-faint); }
+.crew-fold { width: 20px; height: 20px; display: inline-grid; place-items: center; align-self: center; flex: none; border-radius: var(--radius-sm); color: var(--ink-faint); }
+.crew-fold:hover { background: var(--paper-sunk); color: var(--ink); }
+/* folded: one line at any width. The summary gives way first (it repeats nothing a chip says),
+   then the chip names; the label and the expand button never shrink, so nothing wraps. */
+.crew.is-folded .crew-in { align-items: center; flex-wrap: nowrap; }
+.crew.is-folded .crew-k { flex: none; }
+.crew.is-folded .crew-sum { display: block; flex: 0 100 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crew.is-folded .crew-sum > * + * { margin-left: 6px; }
+.crew.is-folded .crew-sum .st { vertical-align: middle; }
+.crew.is-folded .crew-chip { flex: 0 1 auto; min-width: 0; }
+.crew-chip.is-compact .crew-chip-top { min-width: 0; }
+.crew-chip.is-compact .nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.crew-chip.is-compact .st { flex: none; }
+.crew.is-folded .crew-fold { margin-left: auto; }
 /* hover card: the full progress record */
 /* placed against .crew (the chip is not positioned), so it can never be wider than the strip it hangs from */
 .crew-pop { position: absolute; top: calc(100% + 6px); left: 8px; z-index: 5; box-sizing: border-box; width: min(360px, calc(100% - 16px)); display: grid; grid-template-columns: 92px 1fr; gap: 5px 10px;

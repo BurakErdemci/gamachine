@@ -119,6 +119,16 @@ const ClockIc = () => <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"
 const CrewIc = () => <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"><circle cx="7" cy="7.5" r="2.4" /><circle cx="13.5" cy="7.5" r="2" /><path d="M2.8 15.5c.6-2.6 2.2-4 4.2-4s3.6 1.4 4.2 4M12 11.6c2.2-.3 4 1 4.6 3.9" /></svg>;
 const StopIc = () => <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="5" y="5" width="10" height="10" rx="1.5" /></svg>;
 const ChevIc = ({ up }: { up?: boolean }) => <svg className="ic ic-sm" viewBox="0 0 20 20" aria-hidden="true"><path d={up ? 'M6 12l4-4 4 4' : 'M6 8l4 4 4-4'} /></svg>;
+const FoldIc = () => <svg className="ic ic-sm" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 10h9" /></svg>;
+
+/** One global choice, not per chat: someone who folds the strip away wants it folded everywhere. */
+export const STRIP_FOLD_KEY = 'gm.helperStrip.collapsed';
+const loadFolded = (): boolean => {
+  try { return localStorage.getItem(STRIP_FOLD_KEY) === '1'; } catch { return false; }
+};
+const saveFolded = (folded: boolean) => {
+  try { localStorage.setItem(STRIP_FOLD_KEY, folded ? '1' : '0'); } catch { /* The choice holds for this mount when storage is denied. */ }
+};
 
 export const Doing = ({ line }: { line: DoingLine }) => (
   <span className="crew-doing" data-tone={line.tone} data-testid="helper-doing">
@@ -172,15 +182,16 @@ const HelperPop = ({ h, t, drift, asking, onOpen, onStop }: {
   );
 };
 
-const Chip = ({ h, t, drift, asking, open, onOpen, onStop }: {
-  h: Helper; t: T; drift: number; asking?: ReadonlySet<number>; open: boolean; onOpen: () => void; onStop: () => void;
+/** `compact` is the folded strip's chip: name and lamp only, one line; stop stays on its hover card. */
+const Chip = ({ h, t, drift, asking, open, onOpen, onStop, compact = false }: {
+  h: Helper; t: T; drift: number; asking?: ReadonlySet<number>; open: boolean; onOpen: () => void; onStop: () => void; compact?: boolean;
 }) => {
   const [pop, setPop] = useState(false);
   const touch = useRef(false);
   const shown = shownStatus(h, asking);
-  const line = doingLine(h, t, drift, asking);
+  const line = compact ? null : doingLine(h, t, drift, asking);
   return (
-    <span className={`crew-chip${open ? ' is-open' : ''}`} data-s={shown} data-m={familyOf(h)} data-testid={`helper-chip-${h.agent_id}`}
+    <span className={`crew-chip${open ? ' is-open' : ''}${compact ? ' is-compact' : ''}`} data-s={shown} data-m={familyOf(h)} data-testid={`helper-chip-${h.agent_id}`}
       onMouseEnter={() => { if (!touch.current) setPop(true); }}
       onMouseLeave={() => setPop(false)}
       onPointerDown={e => { touch.current = e.pointerType === 'touch'; }}>
@@ -191,7 +202,7 @@ const Chip = ({ h, t, drift, asking, open, onOpen, onStop }: {
         <span className="nm">{stripBidi(h.name)}</span>
         <StatusLamp status={shown} t={t} />
       </button>
-      {h.status === 'running' && (
+      {!compact && h.status === 'running' && (
         <button type="button" className="crew-x" title={t('helper.stopOne', { name: h.name })} aria-label={t('helper.stopOne', { name: h.name })}
           onClick={onStop}><StopIc /></button>
       )}
@@ -209,6 +220,7 @@ const Chip = ({ h, t, drift, asking, open, onOpen, onStop }: {
 export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onOpen, onStop, onStopAll }: StripProps) => {
   const { t } = useLang();
   const [expanded, setExpanded] = useState(false);
+  const [folded, setFolded] = useState(loadFolded);
   const [now, setNow] = useState(() => Date.now());
   const ticking = helpers.some(h => h.status === 'running');
   useEffect(() => {
@@ -224,35 +236,66 @@ export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onO
   const chips = many ? problem : helpers;
   const count = (s: HelperShown) => shown.filter(v => v === s).length;
   const rest = count('idle') + count('stopped') + count('interrupted');
+  const fold = (next: boolean) => {
+    setFolded(next);
+    if (next) setExpanded(false);
+    saveFolded(next);
+  };
+  const foldBtn = (
+    <button type="button" className="crew-fold" aria-expanded={!folded}
+      title={t(folded ? 'helper.unfold' : 'helper.fold')} aria-label={t(folded ? 'helper.unfold' : 'helper.fold')}
+      onClick={() => fold(!folded)}>{folded ? <ChevIc /> : <FoldIc />}</button>
+  );
+  const summary = (full: boolean) => (
+    <span className="crew-sum num" data-testid="helper-summary">
+      <span>{t('helper.count', { n: helpers.length })}</span>
+      {count('running') > 0 && <><span className="sep">·</span><span className="st" data-s="running"><span className="st-l" />{t('helper.sum.working', { n: count('running') })}</span></>}
+      {count('done') > 0 && <><span className="sep">·</span><span className="st" data-s="done"><span className="st-l" />{t('helper.sum.done', { n: count('done') })}</span></>}
+      {full && count('error') > 0 && <><span className="sep">·</span><span className="st" data-s="error"><span className="st-l" />{t('helper.sum.error', { n: count('error') })}</span></>}
+      {full && count('asks') > 0 && <><span className="sep">·</span><span className="st" data-s="asks"><span className="st-l" />{t('helper.sum.asks', { n: count('asks') })}</span></>}
+      {full && rest > 0 && <><span className="sep">·</span><span>{t('helper.sum.rest', { n: rest })}</span></>}
+      {(fuse?.held ?? 0) > 0 && <><span className="sep">·</span><span className="st" data-s="asks"><span className="st-l" />{t('helper.sum.paused')}</span></>}
+    </span>
+  );
+  const chipOf = (h: Helper, compact = false) => (
+    <Chip key={h.agent_id} h={h} t={t} drift={drift} asking={asking} open={openAgentId === h.agent_id}
+      onOpen={() => onOpen(h)} onStop={() => onStop(h.agent_id)} compact={compact} />
+  );
+  const label = <span className="crew-k" title={t('helper.strip')}><CrewIc /><span className="crew-k-t">{t('helper.strip')}</span></span>;
+
+  if (folded) {
+    // The summary comes before the chips so it does not move when a helper starts or stops asking.
+    return (
+      <div className="crew is-folded" data-testid="helper-strip">
+        <div className="crew-in">
+          {label}
+          {summary(false)}
+          {problem.map(h => chipOf(h, true))}
+          {foldBtn}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className={`crew${expanded ? ' is-expanded' : ''}${many ? ' is-many' : ''}`} data-testid="helper-strip">
       <div className="crew-in">
-      <span className="crew-k" title={t('helper.strip')}><CrewIc /><span className="crew-k-t">{t('helper.strip')}</span></span>
-      {chips.map(h => (
-        <Chip key={h.agent_id} h={h} t={t} drift={drift} asking={asking} open={openAgentId === h.agent_id}
-          onOpen={() => onOpen(h)} onStop={() => onStop(h.agent_id)} />
-      ))}
+      {label}
+      {chips.map(h => chipOf(h))}
       {!many && (fuse?.held ?? 0) > 0 && <span className="st" data-s="asks">{t('helper.sum.paused')}</span>}
       {!many && (
         <button type="button" className="crew-more" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
           {expanded ? t('helper.hide') : t('helper.all')}<ChevIc up={expanded} />
         </button>
       )}
+      {!many && foldBtn}
       {many && (
         <div className="crew-sum-row">
-          <span className="crew-sum num" data-testid="helper-summary">
-            <span>{t('helper.count', { n: helpers.length })}</span>
-            {count('running') > 0 && <><span className="sep">·</span><span className="st" data-s="running"><span className="st-l" />{t('helper.sum.working', { n: count('running') })}</span></>}
-            {count('done') > 0 && <><span className="sep">·</span><span className="st" data-s="done"><span className="st-l" />{t('helper.sum.done', { n: count('done') })}</span></>}
-            {count('error') > 0 && <><span className="sep">·</span><span className="st" data-s="error"><span className="st-l" />{t('helper.sum.error', { n: count('error') })}</span></>}
-            {count('asks') > 0 && <><span className="sep">·</span><span className="st" data-s="asks"><span className="st-l" />{t('helper.sum.asks', { n: count('asks') })}</span></>}
-            {rest > 0 && <><span className="sep">·</span><span>{t('helper.sum.rest', { n: rest })}</span></>}
-            {(fuse?.held ?? 0) > 0 && <><span className="sep">·</span><span className="st" data-s="asks"><span className="st-l" />{t('helper.sum.paused')}</span></>}
-          </span>
+          {summary(true)}
           <button type="button" className="crew-more" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
             {expanded ? t('helper.hide') : t('helper.showAll')}<ChevIc up={expanded} />
           </button>
+          {foldBtn}
         </div>
       )}
       {expanded && (
