@@ -41,6 +41,7 @@ Fixes from the first days of real use of helpers and Unity lanes, plus the agent
 ### Helpers
 - **The live status tells the truth.** A call that finished long ago no longer shows as "now"; MCP calls show as `server.tool`; a lane that is still opening shows "Lane starting (Unity)" with the time so far, and a failed start says why.
 - **The helper tab has its own close button** and returns you to the tab you were on; the helper strip stays above the chat, also in an empty chat and while you scroll.
+- **The helper strip folds to one line** with the button at its right end, and remembers it. Folded, it keeps a short count and still shows every helper that is asking or failed.
 
 ### App
 - **Tables no longer break words letter by letter** in narrow panels; a wide table scrolls sideways.
@@ -48,6 +49,6 @@ Fixes from the first days of real use of helpers and Unity lanes, plus the agent
 
 ### Agent browser
 - **`browser_fill` types into rich text editors** (ProseMirror, Lexical and other contenteditable editors) through real input, reads the field back and reports `editor_rejected_input` instead of a false success. It refuses with `page_changed` while the page is navigating and `focus_moved` when focus left the field; a plain input that reformats the value (masks, thousands separators) reports `reformatted`.
-- **`browser_snapshot` takes `max_elements`** to keep long pages from filling the agent's context.
+- **`browser_snapshot` lists 100 elements by default** (was 300) so long pages no longer fill the agent's context; `max_elements` asks for up to 2000, and `omitted_elements` says how many were cut.
 
 Everything in [v4.1.0](https://github.com/BurakErdemci/gamachine/releases/tag/v4.1.0) is included.
