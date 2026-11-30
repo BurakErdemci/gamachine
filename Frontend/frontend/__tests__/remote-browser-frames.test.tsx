@@ -228,7 +228,8 @@ describe('BrowserHost remote frame loop', () => {
     await flush()
     await fireTimers(f, ms => ms === 4_000)
     expect(agent.capturePage).toHaveBeenCalledTimes(1)
-    // The hard ceiling (well above the JS deadline) frees the chat though the native promise never settles.
+    // The hard ceiling (15 s, well above the JS deadline) frees the chat though the native promise never settles.
+    expect(f.timersRef().map(t => t.ms)).toContain(15_000)
     await fireTimers(f, ms => ms > 4_000 && ms <= 60_000)
     await f.tick()
     expect(agent.capturePage).toHaveBeenCalledTimes(2)
