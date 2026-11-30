@@ -82,8 +82,18 @@ function hostFixture() {
     await flush()
   }
   const loopTimers = () => timers.filter(one => one.ms === 1000).length
+  const timersRef = () => timers
   const frames = () => win.webContents.send.mock.calls.filter(([c]: [string]) => c === 'browser-remote-frame').map(([, p]: [string, any]) => p)
-  return { host, views, win, tick, loopTimers, frames }
+  return { host, views, win, tick, loopTimers, frames, timersRef }
+}
+
+/** Fires the fixture's pending host timers whose duration matches, oldest first. */
+async function fireTimers(f: ReturnType<typeof hostFixture>, match: (ms: number) => boolean) {
+  for (const t of f.timersRef().filter(one => match(one.ms))) {
+    f.timersRef().splice(f.timersRef().indexOf(t), 1)
+    t.fn()
+  }
+  await flush()
 }
 
 async function agentTab(f: ReturnType<typeof hostFixture>, conversationId: number, url: string) {
@@ -186,6 +196,78 @@ describe('BrowserHost remote frame loop', () => {
     await f.tick()
     expect(agent.capturePage).toHaveBeenCalledTimes(1)
     await f.host.shutdown()
+  })
+
+  it('holds the busy flag through a timed-out capture, emits nothing when it settles late, then captures again', async () => {
+    const f = hostFixture()
+    const agent = await agentTab(f, 4, 'https://agent.example/')
+    let settle!: (image: any) => void
+    agent.capturePage.mockImplementationOnce(() => new Promise(resolve => { settle = resolve }))
+    await f.host.invoke({ op: 'remote-panel-visible', conversationId: 4, visible: true })
+    await flush()
+    // The JavaScript deadline wins while the native call is still in flight.
+    await fireTimers(f, ms => ms === 4_000)
+    expect(f.frames()).toEqual([])
+    // The loop keeps its busy flag until that native promise settles: no overlapping capture.
+    await f.tick(); await f.tick()
+    expect(agent.capturePage).toHaveBeenCalledTimes(1)
+    settle({ isEmpty: () => false, getSize: () => ({ width: 800, height: 600 }), resize: vi.fn(), toJPEG: () => Buffer.from('late') })
+    await flush()
+    // A capture that timed out emits nothing, even when it settles later.
+    expect(f.frames()).toEqual([])
+    await f.tick()
+    expect(agent.capturePage).toHaveBeenCalledTimes(2)
+    expect(f.frames()).toHaveLength(1)
+  })
+
+  it('gives up a hung capture of the same tab at the ceiling and captures again', async () => {
+    const f = hostFixture()
+    const agent = await agentTab(f, 4, 'https://agent.example/')
+    agent.capturePage.mockImplementationOnce(() => new Promise(() => {}))
+    await f.host.invoke({ op: 'remote-panel-visible', conversationId: 4, visible: true })
+    await flush()
+    await fireTimers(f, ms => ms === 4_000)
+    expect(agent.capturePage).toHaveBeenCalledTimes(1)
+    // The hard ceiling (well above the JS deadline) frees the chat though the native promise never settles.
+    await fireTimers(f, ms => ms > 4_000 && ms <= 60_000)
+    await f.tick()
+    expect(agent.capturePage).toHaveBeenCalledTimes(2)
+    expect(f.frames()).toHaveLength(1)
+  })
+
+  it('keeps a hung capture from blocking a different chat', async () => {
+    const f = hostFixture()
+    const agent = await agentTab(f, 4, 'https://agent.example/')
+    agent.capturePage.mockImplementation(() => new Promise(() => {}))
+    await f.host.invoke({ op: 'remote-panel-visible', conversationId: 4, visible: true })
+    await flush()
+    await fireTimers(f, ms => ms === 4_000)
+    expect(f.frames()).toEqual([])
+    await f.host.invoke({ op: 'remote-panel-visible', conversationId: 4, visible: false })
+    const other = await agentTab(f, 5, 'https://other.example/')
+    await f.host.invoke({ op: 'remote-panel-visible', conversationId: 5, visible: true })
+    await f.tick()
+    expect(other.capturePage).toHaveBeenCalled()
+    expect(f.frames().some(p => p.conversationId === 5)).toBe(true)
+  })
+
+  it('does not let a capture that settles after the ceiling free a newer one', async () => {
+    const f = hostFixture()
+    const agent = await agentTab(f, 4, 'https://agent.example/')
+    const pending: Array<(image: any) => void> = []
+    agent.capturePage.mockImplementation(() => new Promise(resolve => { pending.push(resolve) }))
+    await f.host.invoke({ op: 'remote-panel-visible', conversationId: 4, visible: true })
+    await flush()
+    await fireTimers(f, ms => ms === 4_000)
+    await fireTimers(f, ms => ms > 4_000 && ms <= 60_000)
+    await f.tick()
+    expect(agent.capturePage).toHaveBeenCalledTimes(2)
+    // The first, timed-out capture settles after its run was given up; the newer capture must stay in flight.
+    pending[0]({ isEmpty: () => false, getSize: () => ({ width: 800, height: 600 }), resize: vi.fn(), toJPEG: () => Buffer.from('old') })
+    await flush()
+    await f.tick()
+    expect(agent.capturePage).toHaveBeenCalledTimes(2)
+    expect(f.frames()).toEqual([])
   })
 })
 
@@ -361,6 +443,65 @@ describe('BrowserPanel on the web remote', () => {
     expect(ops('panel-visible')).toEqual([{ op: 'panel-visible', conversationId: 3, visible: true }])
   })
 
+  it('re-reads the browser status when the remote session comes back', async () => {
+    let active = false
+    invoke.mockImplementation(async (_c: string, req: any) => (req?.op === 'status'
+      ? (active ? { active: true, conversationId: 3, url: 'https://agent.example/', title: 'Agent' } : { active: false, conversationId: 3 })
+      : { ok: true }))
+    render(<BrowserPanel {...props()} />)
+    await act(async () => { await flush() })
+    expect(screen.getByText(translations.tr['bp.idle'])).toBeTruthy()
+    // The agent tab opens while the link is down; the replacement session must refresh the panel, not leave it idle.
+    active = true
+    invoke.mockClear()
+    const { RemoteTransport } = await import('../renderer/lib/remote/transport')
+    await act(async () => { new RemoteTransport().handleStatus('ready') })
+    await act(async () => { await flush() })
+    expect(ops('status').length).toBeGreaterThan(0)
+    expect(screen.getByText(translations.tr['bp.remoteWaiting'])).toBeTruthy()
+    expect(screen.queryByText(translations.tr['bp.idle'])).toBeNull()
+  })
+
+  it('shows no stale picture after the panel is hidden and shown again', async () => {
+    const { rerender } = render(<BrowserPanel {...props()} />)
+    await act(async () => { await flush() })
+    act(() => { listeners.get('browser-remote-frame')!({ conversationId: 3, frame: 'data:image/jpeg;base64,OLD' }) })
+    expect(screen.getByTestId('bp-remote-frame').getAttribute('src')).toBe('data:image/jpeg;base64,OLD')
+    rerender(<BrowserPanel {...props({ visible: false })} />)
+    await act(async () => { await flush() })
+    rerender(<BrowserPanel {...props()} />)
+    await act(async () => { await flush() })
+    expect(screen.queryByTestId('bp-remote-frame')).toBeNull()
+    expect(screen.getByText(translations.tr['bp.remoteWaiting'])).toBeTruthy()
+  })
+
+  it('drops the picture when the agent tab behind it is replaced', async () => {
+    render(<BrowserPanel {...props()} />)
+    await act(async () => { await flush() })
+    act(() => { listeners.get('browser-remote-frame')!({ conversationId: 3, frame: 'data:image/jpeg;base64,OLD' }) })
+    expect(screen.getByTestId('bp-remote-frame')).toBeTruthy()
+    act(() => {
+      listeners.get('browser-live')!({ active: true, conversationId: 3, url: 'https://new.example/', title: 'New', loading: false, userControl: false })
+    })
+    await act(async () => { await flush() })
+    expect(screen.queryByTestId('bp-remote-frame')).toBeNull()
+    expect(screen.getByText(translations.tr['bp.remoteWaiting'])).toBeTruthy()
+  })
+
+  it('clears the picture when the chat changes', async () => {
+    const { rerender } = render(<BrowserPanel {...props()} />)
+    await act(async () => { await flush() })
+    act(() => { listeners.get('browser-remote-frame')!({ conversationId: 3, frame: 'data:image/jpeg;base64,OLD' }) })
+    expect(screen.getByTestId('bp-remote-frame')).toBeTruthy()
+    invoke.mockImplementation(async (_c: string, req: any) => (req?.op === 'status'
+      ? { active: true, conversationId: 4, url: 'https://four.example/', title: 'Four' } : { ok: true }))
+    rerender(<BrowserPanel {...props({ conversationId: 4 })} />)
+    await act(async () => { await flush() })
+    // Once the new chat's status is in, its picture starts empty: the old chat's frame is gone.
+    await vi.waitFor(() => expect(screen.getByText(translations.tr['bp.remoteWaiting'])).toBeTruthy())
+    expect(screen.queryByTestId('bp-remote-frame')).toBeNull()
+  })
+
   it('shows the user-control badge from the agent-only status', async () => {
     invoke.mockImplementation(async (_c: string, req: any) => (req?.op === 'status'
       ? { active: true, conversationId: 3, url: 'https://x.example/', title: 'X', userControl: true } : { ok: true }))
@@ -373,22 +514,26 @@ describe('BrowserPanel on the web remote', () => {
     render(<BrowserPanel {...props()} />)
     await act(async () => { await flush() })
     const address = screen.getByRole('combobox') as HTMLInputElement
+    act(() => { address.focus() })
+    act(() => { fireEvent.change(address, { target: { value: 'evil.example' } }) })
+    await act(async () => { await flush() })
     invoke.mockClear()
-    act(() => {
-      address.focus()
-      fireEvent.keyDown(address, { key: 'Enter', code: 'Enter' })
-    })
+    act(() => { fireEvent.keyDown(address, { key: 'Enter', code: 'Enter' }) })
     await act(async () => { await flush() })
     expect(ops('navigate')).toEqual([])
     expect(ops('history')).toEqual([])
+    expect((screen.getByRole('combobox') as HTMLInputElement).readOnly).toBe(true)
   })
 
   it('shows the idle text, not the waiting line, when the chat has no agent tab', async () => {
     invoke.mockImplementation(async (_c: string, req: any) => (req?.op === 'status' ? { active: false, conversationId: 3 } : { ok: true }))
-    render(<BrowserPanel {...props()} />)
+    // A full-screen toggle is offered on the desktop; the remote panel must not put it in its empty view.
+    render(<BrowserPanel {...props({ onToggleFull: vi.fn() })} />)
     await act(async () => { await flush() })
     expect(screen.getByText(translations.tr['bp.idle'])).toBeTruthy()
     expect(screen.queryByText(translations.tr['bp.remoteWaiting'])).toBeNull()
+    // The remote panel offers no desktop open controls or idle tools.
+    expect(document.querySelector('.bp-open, .bp-idle-tools')).toBeNull()
   })
 
   it('shows the loading dot from the remote status', async () => {

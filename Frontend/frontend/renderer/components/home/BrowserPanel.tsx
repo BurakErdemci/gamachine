@@ -86,7 +86,8 @@ function toState(raw: any): BrowserState {
 
 /**
  * The open chat's tab: one status read when the chat changes, then its event stream. Events of
- * other chats are dropped; a late status never rolls back a newer event.
+ * other chats are dropped; a late status never rolls back a newer event. On the web remote a new
+ * session reads the status again, so a tab opened while the link was down is shown.
  */
 export function useBrowserLive(conversationId: number | null): BrowserState {
   const [state, setState] = useState<BrowserState>(EMPTY);
@@ -95,17 +96,22 @@ export function useBrowserLive(conversationId: number | null): BrowserState {
     const ipc = ipcOf();
     if (!ipc || conversationId == null) return;
     let alive = true;
-    let heard = false;
-    // The web remote may not read the panel's every-tab status; `status` answers with the agent's page.
-    Promise.resolve(ipc.invoke?.(BROWSER_CHANNEL, { op: isRemotePage() ? 'status' : 'panel-status', conversationId }))
-      .then((raw: any) => { if (alive && !heard && raw && !raw.error) setState(toState(raw)); })
-      .catch(() => {});
+    let seen = 0;
+    const read = () => {
+      const mine = seen;
+      // The web remote may not read the panel's every-tab status; `status` answers with the agent's page.
+      Promise.resolve(ipc.invoke?.(BROWSER_CHANNEL, { op: isRemotePage() ? 'status' : 'panel-status', conversationId }))
+        .then((raw: any) => { if (alive && seen === mine && raw && !raw.error) setState(toState(raw)); })
+        .catch(() => {});
+    };
+    read();
+    const unwatch = isRemotePage() ? watchRemoteStatus(status => { if (status === 'ready') read(); }) : undefined;
     const off = ipc.on?.(BROWSER_CHANNEL, (raw: any) => {
       if (!raw || raw.conversationId !== conversationId) return;
-      heard = true;
+      seen += 1;
       if (alive) setState(toState(raw));
     });
-    return () => { alive = false; if (typeof off === 'function') off(); };
+    return () => { alive = false; unwatch?.(); if (typeof off === 'function') off(); };
   }, [conversationId]);
   return state;
 }
@@ -251,6 +257,18 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
   }, [conversationId, remote]);
   // A new chat starts with no picture.
   useEffect(() => { setRemoteFrame(null); }, [conversationId]);
+  // A picture belongs to the agent tab it was taken from: hiding the panel and a tab replaced behind it clear it, so
+  // an old picture is never shown again until a fresh frame arrives. A chat change is the effect above, not this.
+  const frameTab = useRef({ conversationId, url: state.url });
+  useEffect(() => {
+    // The status of the old chat is still on screen for a render after a chat change; it is not that chat's frame.
+    if (state.conversationId !== conversationId) return;
+    const prev = frameTab.current;
+    frameTab.current = { conversationId, url: state.url };
+    if (!remote) return;
+    if (prev.conversationId === conversationId && prev.url !== state.url) setRemoteFrame(null);
+  }, [remote, conversationId, state.url, state.conversationId]);
+  useEffect(() => { if (!visible) setRemoteFrame(null); }, [visible]);
   // Remote: the PC captures the agent tab only while this panel is on screen for a chat. A hidden panel (the
   // workspace keeps it mounted) asks for nothing; a replaced remote session re-asks, since the desktop stopped its loop.
   useEffect(() => {

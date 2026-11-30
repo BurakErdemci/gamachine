@@ -112,6 +112,9 @@ const MAX_CAPTURE_SIDE = 1600
 const CAPTURE_JPEG_QUALITY = 80
 const CAPTURE_TIMEOUT_MS = 4_000
 const REMOTE_FRAME_GAP_MS = 1_000
+// A remote capture whose native promise never settles is given up after this long, so a hung tab cannot
+// freeze the picture for good (well above CAPTURE_TIMEOUT_MS; a different chat is never blocked meanwhile).
+const REMOTE_FRAME_CEILING_MS = 15_000
 const MAX_CLEAR_IDS = 200
 // A download that starts this soon after an agent command on its tab is the agent's (unless the user just clicked).
 const AGENT_COMMAND_MS = 3_000
@@ -1182,10 +1185,10 @@ export class BrowserHost {
   private stopped = false
   private historySaved: Promise<boolean> | null = null
   private pollTimer: ReturnType<typeof setTimeout> | null = null
-  /** The chat whose agent tab the remote's capture loop watches (null: no loop), the loop's timer and whether a capture is in flight. */
+  /** The chat whose agent tab the remote's capture loop watches (null: no loop), the loop's timer and the chats whose native capture is still in flight. */
   private remoteFrameChat: number | null = null
   private remoteFrameTimer: ReturnType<typeof setTimeout> | null = null
-  private remoteFrameBusy = false
+  private readonly remoteFrameInFlight = new Set<number>()
   /** The one comment box (an app-owned view above the tabs) and the tab whose pick it shows right now. */
   private noteBox: AppView | null = null
   private noteBoxLanguage: UiLang | null = null
@@ -1310,11 +1313,17 @@ export class BrowserHost {
 
   private async sendRemoteFrame(): Promise<void> {
     const id = this.remoteFrameChat
-    if (id === null || this.remoteFrameBusy) return
-    this.remoteFrameBusy = true
+    if (id === null || this.remoteFrameInFlight.has(id)) return
+    this.remoteFrameInFlight.add(id)
     let native: Promise<NativeImage> | null = null
+    let ceiling: ReturnType<typeof setTimeout> | null = null
     let released = false
-    const release = () => { if (!released) { released = true; this.remoteFrameBusy = false } }
+    const release = () => {
+      if (released) return
+      released = true
+      if (ceiling) { this.clear(ceiling); ceiling = null }
+      this.remoteFrameInFlight.delete(id)
+    }
     try {
       const tab = this.agentTab(id)
       let image = ''
@@ -1324,8 +1333,13 @@ export class BrowserHost {
         native = capture.native
         image = capture.image
         timedOut = capture.timedOut
-        // A timed-out capture still owns the native call: the next one waits for it to settle.
-        if (native) native.then(release, release)
+        // A timed-out capture still owns the native call: the next one of this chat waits for it to settle, but a
+        // hung one is given up at the ceiling, so it can never freeze the loop. A late settle releases only its own
+        // run (each run has its own guard), never a capture started after the ceiling.
+        if (native) {
+          native.then(release, release)
+          ceiling = this.later(release, REMOTE_FRAME_CEILING_MS)
+        }
       }
       // The loop was stopped or pointed at another chat while the capture ran; a capture that timed out sends nothing.
       if (timedOut || this.remoteFrameChat !== id) return
