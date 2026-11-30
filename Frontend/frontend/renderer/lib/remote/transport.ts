@@ -91,6 +91,17 @@ export interface HttpRequest {
   contentType?: string
 }
 
+type StatusWatcher = (status: LinkStatus) => void
+// Page-level watchers that must re-ask the desktop for something after a session is replaced: a
+// mounted remote panel's capture restarts only when it says so again.
+const statusWatchers = new Set<StatusWatcher>()
+
+/** Listens to the link status of every transport in the page (the remote browser panel uses it to re-announce capture). */
+export function watchRemoteStatus(watcher: StatusWatcher): () => void {
+  statusWatchers.add(watcher)
+  return () => { statusWatchers.delete(watcher) }
+}
+
 export class RemoteTransport {
   private status: LinkStatus = 'connecting'
   private readyWaiters: Array<() => void> = []
@@ -139,6 +150,13 @@ export class RemoteTransport {
       this.early.clear()
     }
     this.statusListeners.forEach((l) => l(status, info))
+    statusWatchers.forEach((watcher) => {
+      try {
+        watcher(status)
+      } catch (err) {
+        console.error('[remote] status watcher failed', err)
+      }
+    })
   }
 
   onStatus(listener: (status: LinkStatus, info?: unknown) => void): () => void {

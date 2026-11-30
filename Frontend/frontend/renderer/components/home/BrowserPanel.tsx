@@ -6,7 +6,7 @@ import { cleanHistory, isMacPlatform, shortcutLabel, suggest, suggestedSites, ta
 import { addNotesFromEvent, addPageChip, BROWSER_NOTES_CHANNEL, isAnnotateShortcut } from '../../lib/browserNotes';
 import { BrowserTabs, SuggestionList, type BrowserTab } from './BrowserTabs';
 import { NewTabPanel } from './newtab/NewTabPanel';
-import { isRemotePage } from '../../lib/remote/transport';
+import { isRemotePage, watchRemoteStatus } from '../../lib/remote/transport';
 
 /** Main-process event and invoke channel for the agent browser (docs/agent-browser.md). */
 export const BROWSER_CHANNEL = 'browser-live';
@@ -249,21 +249,26 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
   useEffect(() => () => {
     if (!remote && conversationId != null) void invoke({ op: 'visible', conversationId, visible: false });
   }, [conversationId, remote]);
-  // Remote: the PC captures the agent tab only while this panel is on screen for a chat.
+  // A new chat starts with no picture.
+  useEffect(() => { setRemoteFrame(null); }, [conversationId]);
+  // Remote: the PC captures the agent tab only while this panel is on screen for a chat. A hidden panel (the
+  // workspace keeps it mounted) asks for nothing; a replaced remote session re-asks, since the desktop stopped its loop.
   useEffect(() => {
-    setRemoteFrame(null);
-    if (!remote || conversationId == null) return;
+    if (!remote || conversationId == null || !visible) return;
     const ipc = ipcOf();
     const off = ipc?.on?.(BROWSER_REMOTE_FRAME_CHANNEL, (raw: any) => {
       if (!raw || raw.conversationId !== conversationId) return;
       setRemoteFrame(typeof raw.frame === 'string' && raw.frame !== '' ? raw.frame : null);
     });
-    void invoke({ op: 'panel-visible', conversationId, visible: true });
+    const announce = () => { void invoke({ op: 'panel-visible', conversationId, visible: true }); };
+    announce();
+    const unwatch = watchRemoteStatus(status => { if (status === 'ready') announce(); });
     return () => {
+      unwatch();
       if (typeof off === 'function') off();
       void invoke({ op: 'panel-visible', conversationId, visible: false });
     };
-  }, [remote, conversationId]);
+  }, [remote, conversationId, visible]);
   useEffect(() => { stopGen.current += 1; setStop('idle'); setStopFailed(false); setEditing(false); }, [state.active, conversationId]);
   // A new turn starts: whatever the last stop was doing, the button is armed again and results still in flight are dropped.
   useEffect(() => {
@@ -448,11 +453,11 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
               role="combobox" aria-expanded={rows.length > 0} aria-controls={listId} aria-autocomplete="list"
               aria-activedescendant={rows[row] ? `${listId}-${row}` : undefined}
               aria-label={t('bp.address')} title={state.url} spellCheck={false}
-              onFocus={e => { setDraft(state.url); setEditing(true); setTyped(false); loadHistory(); e.currentTarget.select(); }}
-              onBlur={() => { setEditing(false); setTyped(false); }}
-              onChange={e => { setDraft(e.target.value); setTyped(true); }}
-              onKeyDown={keyOf(draft)} />
-            {state.userControl && agentShown && (
+              onFocus={remote ? undefined : e => { setDraft(state.url); setEditing(true); setTyped(false); loadHistory(); e.currentTarget.select(); }}
+              onBlur={remote ? undefined : () => { setEditing(false); setTyped(false); }}
+              onChange={remote ? undefined : e => { setDraft(e.target.value); setTyped(true); }}
+              onKeyDown={remote ? undefined : keyOf(draft)} />
+            {state.userControl && (remote || agentShown) && (
               <span className="bp-control-t" role="status" title={t('bp.userControl')}>{t('bp.userControlShort')}</span>
             )}
             {state.loading && <span className="bp-sr" role="status">{t('bp.loading')}</span>}
@@ -490,25 +495,27 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
         </div>
       )}
       <div className="bp-view" ref={hostRef} data-testid="bp-view">
-        {remote && (remoteFrame
+        {remote && state.active && (remoteFrame
           ? <img className="bp-remote-frame" data-testid="bp-remote-frame" src={remoteFrame} alt={state.title || t('ws.tabBrowser')} draggable={false} />
           : <span className="bp-remote-waiting">{t('bp.remoteWaiting')}</span>)}
-        {!remote && !state.active && (
+        {!state.active && (
           <div className="bp-idle">
-            {(fullToggle || chatToggle) && <div className="bp-idle-tools">{endTools}</div>}
+            {!remote && (fullToggle || chatToggle) && <div className="bp-idle-tools">{endTools}</div>}
             <p className="bp-idle-title">{t('bp.idle')}</p>
-            <div className="bp-open">
-              <input className="bp-address" type="text" value={openUrl} placeholder={t('bp.addressHint')}
-                aria-label={t('bp.address')} spellCheck={false}
-                onChange={e => setOpenUrl(e.target.value)}
-                onKeyDown={e => {
-                  if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-                  e.preventDefault();
-                  void openFromIdle(openUrl);
-                }} />
-              <button type="button" className="bp-open-go"
-                onClick={() => void openFromIdle(openUrl)}>{t('bp.open')}</button>
-            </div>
+            {!remote && (
+              <div className="bp-open">
+                <input className="bp-address" type="text" value={openUrl} placeholder={t('bp.addressHint')}
+                  aria-label={t('bp.address')} spellCheck={false}
+                  onChange={e => setOpenUrl(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                    e.preventDefault();
+                    void openFromIdle(openUrl);
+                  }} />
+                <button type="button" className="bp-open-go"
+                  onClick={() => void openFromIdle(openUrl)}>{t('bp.open')}</button>
+              </div>
+            )}
           </div>
         )}
         {!remote && emptyView && (

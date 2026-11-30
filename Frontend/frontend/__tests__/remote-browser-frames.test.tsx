@@ -4,7 +4,7 @@
 import React from 'react'
 import { EventEmitter } from 'events'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 
 const remote = vi.hoisted(() => ({ on: false }))
 vi.mock('../renderer/lib/remote/transport', async (orig) => ({
@@ -160,6 +160,33 @@ describe('BrowserHost remote frame loop', () => {
     await f.host.shutdown()
     expect(f.loopTimers()).toBe(0)
   })
+
+  it('drops a capture that finishes after a retarget', async () => {
+    const f = hostFixture()
+    const agent = await agentTab(f, 4, 'https://agent.example/')
+    let resolveCapture!: (image: any) => void
+    agent.capturePage.mockImplementation(() => new Promise(resolve => { resolveCapture = resolve }))
+    await f.host.invoke({ op: 'remote-panel-visible', conversationId: 4, visible: true })
+    await agentTab(f, 5, 'https://other.example/')
+    await f.host.invoke({ op: 'remote-panel-visible', conversationId: 5, visible: true })
+    resolveCapture({ isEmpty: () => false, getSize: () => ({ width: 800, height: 600 }), resize: vi.fn(), toJPEG: () => Buffer.from('late') })
+    await flush()
+    expect(f.frames().some(p => p.conversationId === 4)).toBe(false)
+  })
+
+  it('never overlaps captures', async () => {
+    const f = hostFixture()
+    const agent = await agentTab(f, 4, 'https://agent.example/')
+    agent.capturePage.mockImplementation(() => new Promise(() => {}))
+    await f.host.invoke({ op: 'remote-panel-visible', conversationId: 4, visible: true })
+    await flush()
+    expect(agent.capturePage).toHaveBeenCalledTimes(1)
+    await f.tick()
+    await f.tick()
+    await f.tick()
+    expect(agent.capturePage).toHaveBeenCalledTimes(1)
+    await f.host.shutdown()
+  })
 })
 
 // ---- the desktop renderer's relay ----
@@ -220,6 +247,25 @@ describe('desktopRunner remote frames', () => {
       const first = post.mock.calls.find(c => String(c[0]).endsWith('/remote/ui-ipc-event'))![1]
       expect(first.args[0]).toMatchObject({ conversationId: 5, active: true })
       expect(first.args[0].frame).toMatch(/^data:image\/jpeg;base64,/)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('keeps a forwarded frame under the relay cap, sending none when nothing fits', async () => {
+    const big = new Uint8Array(900_000)
+    vi.stubGlobal('createImageBitmap', vi.fn(async () => ({ width: 4000, height: 3000, close: vi.fn() })))
+    vi.stubGlobal('OffscreenCanvas', class {
+      getContext() { return { drawImage: vi.fn() } }
+      async convertToBlob() { return { type: 'image/jpeg', arrayBuffer: async () => big.buffer } }
+    })
+    try {
+      subscribeRemoteEvents('browser-remote-frame', 'http://api', 'tok')
+      listeners.get('browser-remote-frame')!({ conversationId: 5, frame: 'data:image/jpeg;base64,AAAA' })
+      await vi.waitFor(() => expect(post.mock.calls.some(c => String(c[0]).endsWith('/remote/ui-ipc-event'))).toBe(true))
+      const body = post.mock.calls.find(c => String(c[0]).endsWith('/remote/ui-ipc-event'))![1]
+      expect(new TextEncoder().encode(JSON.stringify(body)).length).toBeLessThan(700_000)
+      expect(body.args[0].frame).toBe(null)
     } finally {
       vi.unstubAllGlobals()
     }
@@ -291,6 +337,66 @@ describe('BrowserPanel on the web remote', () => {
     await act(async () => { screen.getByText(translations.tr['bp.stop']).click(); await flush() })
     expect(ops('halt')).toEqual([{ op: 'halt', conversationId: 3 }])
     expect(onStop).toHaveBeenCalledTimes(1)
+  })
+
+  it('asks for capture only while its visible prop is true', async () => {
+    const { rerender, unmount } = render(<BrowserPanel {...props({ visible: false })} />)
+    await act(async () => { await flush() })
+    expect(ops('panel-visible')).toEqual([])
+    rerender(<BrowserPanel {...props({ visible: true })} />)
+    await act(async () => { await flush() })
+    expect(ops('panel-visible')).toEqual([{ op: 'panel-visible', conversationId: 3, visible: true }])
+    rerender(<BrowserPanel {...props({ visible: false })} />)
+    await act(async () => { await flush() })
+    expect(ops('panel-visible').at(-1)).toEqual({ op: 'panel-visible', conversationId: 3, visible: false })
+    unmount()
+  })
+
+  it('re-announces capture when the remote session is re-established', async () => {
+    render(<BrowserPanel {...props()} />)
+    await act(async () => { await flush() })
+    const { RemoteTransport } = await import('../renderer/lib/remote/transport')
+    invoke.mockClear()
+    await act(async () => { new RemoteTransport().handleStatus('ready') })
+    expect(ops('panel-visible')).toEqual([{ op: 'panel-visible', conversationId: 3, visible: true }])
+  })
+
+  it('shows the user-control badge from the agent-only status', async () => {
+    invoke.mockImplementation(async (_c: string, req: any) => (req?.op === 'status'
+      ? { active: true, conversationId: 3, url: 'https://x.example/', title: 'X', userControl: true } : { ok: true }))
+    render(<BrowserPanel {...props()} />)
+    await act(async () => { await flush() })
+    expect(screen.getByText(translations.tr['bp.userControlShort'])).toBeTruthy()
+  })
+
+  it('sends nothing from the read-only address', async () => {
+    render(<BrowserPanel {...props()} />)
+    await act(async () => { await flush() })
+    const address = screen.getByRole('combobox') as HTMLInputElement
+    invoke.mockClear()
+    act(() => {
+      address.focus()
+      fireEvent.keyDown(address, { key: 'Enter', code: 'Enter' })
+    })
+    await act(async () => { await flush() })
+    expect(ops('navigate')).toEqual([])
+    expect(ops('history')).toEqual([])
+  })
+
+  it('shows the idle text, not the waiting line, when the chat has no agent tab', async () => {
+    invoke.mockImplementation(async (_c: string, req: any) => (req?.op === 'status' ? { active: false, conversationId: 3 } : { ok: true }))
+    render(<BrowserPanel {...props()} />)
+    await act(async () => { await flush() })
+    expect(screen.getByText(translations.tr['bp.idle'])).toBeTruthy()
+    expect(screen.queryByText(translations.tr['bp.remoteWaiting'])).toBeNull()
+  })
+
+  it('shows the loading dot from the remote status', async () => {
+    invoke.mockImplementation(async (_c: string, req: any) => (req?.op === 'status'
+      ? { active: true, conversationId: 3, url: 'https://x.example/', title: 'X', loading: true } : { ok: true }))
+    const { container } = render(<BrowserPanel {...props()} />)
+    await act(async () => { await flush() })
+    expect(container.querySelector('.bp-dot[data-loading="true"]')).toBeTruthy()
   })
 
   it('keeps the desktop path on the desktop', async () => {

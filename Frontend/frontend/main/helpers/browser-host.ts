@@ -1312,16 +1312,28 @@ export class BrowserHost {
     const id = this.remoteFrameChat
     if (id === null || this.remoteFrameBusy) return
     this.remoteFrameBusy = true
+    let native: Promise<NativeImage> | null = null
+    let released = false
+    const release = () => { if (!released) { released = true; this.remoteFrameBusy = false } }
     try {
       const tab = this.agentTab(id)
-      const image = tab ? await this.captureImage(tab.view.webContents, this.isShown(tab)) : ''
-      // The loop was stopped or pointed at another chat while the capture ran.
-      if (this.remoteFrameChat !== id) return
+      let image = ''
+      let timedOut = false
+      if (tab) {
+        const capture = await this.captureRaw(tab.view.webContents, this.isShown(tab))
+        native = capture.native
+        image = capture.image
+        timedOut = capture.timedOut
+        // A timed-out capture still owns the native call: the next one waits for it to settle.
+        if (native) native.then(release, release)
+      }
+      // The loop was stopped or pointed at another chat while the capture ran; a capture that timed out sends nothing.
+      if (timedOut || this.remoteFrameChat !== id) return
       const win = this.deps.window()
       if (!win || win.isDestroyed()) return
       try { win.webContents.send(BROWSER_REMOTE_FRAME_CHANNEL, { conversationId: id, frame: image || null }) } catch { /* window closing */ }
     } finally {
-      this.remoteFrameBusy = false
+      if (!native) release()
     }
   }
 
@@ -2500,20 +2512,32 @@ export class BrowserHost {
    * hangs. A view that is not on screen is captured where it is (stayHidden), never brought forward.
    */
   private async captureImage(wc: WebContents, shown: boolean): Promise<string> {
+    return (await this.captureRaw(wc, shown)).image
+  }
+
+  /**
+   * captureImage's work, also reporting whether the JS timeout won and handing back the native promise: the remote
+   * loop keeps its busy flag until that promise settles, so a timed-out capture cannot overlap the next one.
+   */
+  private async captureRaw(wc: WebContents, shown: boolean): Promise<{ image: string; timedOut: boolean; native: Promise<NativeImage> | null }> {
     let timer: ReturnType<typeof setTimeout> | undefined
-    const timeout = new Promise<never>((_resolve, reject) => { timer = this.later(() => reject(new Error('capture_timeout')), CAPTURE_TIMEOUT_MS) })
+    const TIMED_OUT = Symbol('capture_timeout')
+    let native: Promise<NativeImage> | null = null
+    const timeout = new Promise<typeof TIMED_OUT>((resolve) => { timer = this.later(() => resolve(TIMED_OUT), CAPTURE_TIMEOUT_MS) })
     try {
-      const image = await Promise.race([shown ? wc.capturePage() : wc.capturePage(undefined, { stayHidden: true }), timeout])
-      if (image.isEmpty()) return ''
+      native = shown ? wc.capturePage() : wc.capturePage(undefined, { stayHidden: true })
+      const image = await Promise.race([native, timeout])
+      if (image === TIMED_OUT) return { image: '', timedOut: true, native }
+      if (image.isEmpty()) return { image: '', timedOut: false, native }
       const { width, height } = image.getSize()
       const longer = Math.max(width, height)
       const scaled = longer > MAX_CAPTURE_SIDE
         ? image.resize({ width: Math.max(1, Math.round(width * MAX_CAPTURE_SIDE / longer)), height: Math.max(1, Math.round(height * MAX_CAPTURE_SIDE / longer)), quality: 'good' })
         : image
       const jpeg = scaled.toJPEG(CAPTURE_JPEG_QUALITY)
-      return jpeg.length > 0 ? `data:image/jpeg;base64,${jpeg.toString('base64')}` : ''
+      return { image: jpeg.length > 0 ? `data:image/jpeg;base64,${jpeg.toString('base64')}` : '', timedOut: false, native }
     } catch {
-      return ''
+      return { image: '', timedOut: false, native }
     } finally {
       this.clear(timer)
     }
