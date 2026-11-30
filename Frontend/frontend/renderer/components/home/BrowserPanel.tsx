@@ -257,18 +257,10 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
   }, [conversationId, remote]);
   // A new chat starts with no picture.
   useEffect(() => { setRemoteFrame(null); }, [conversationId]);
-  // A picture belongs to the agent tab it was taken from: hiding the panel and a tab replaced behind it clear it, so
-  // an old picture is never shown again until a fresh frame arrives. A chat change is the effect above, not this.
-  const frameTab = useRef({ conversationId, url: state.url });
-  useEffect(() => {
-    // The status of the old chat is still on screen for a render after a chat change; it is not that chat's frame.
-    if (state.conversationId !== conversationId) return;
-    const prev = frameTab.current;
-    frameTab.current = { conversationId, url: state.url };
-    if (!remote) return;
-    if (prev.conversationId === conversationId && prev.url !== state.url) setRemoteFrame(null);
-  }, [remote, conversationId, state.url, state.conversationId]);
-  useEffect(() => { if (!visible) setRemoteFrame(null); }, [visible]);
+  // A picture belongs to the agent tab it was taken from: hiding the panel or closing the tab clears it, so an old
+  // picture never shows over a new tab. A navigation inside the tab keeps it: the agent navigates constantly and a
+  // cleared picture would blink to the waiting line on every page.
+  useEffect(() => { if (!visible || !state.active) setRemoteFrame(null); }, [visible, state.active]);
   // Remote: the PC captures the agent tab only while this panel is on screen for a chat. A hidden panel (the
   // workspace keeps it mounted) asks for nothing; a replaced remote session re-asks, since the desktop stopped its loop.
   useEffect(() => {

@@ -475,17 +475,30 @@ describe('BrowserPanel on the web remote', () => {
     expect(screen.getByText(translations.tr['bp.remoteWaiting'])).toBeTruthy()
   })
 
-  it('drops the picture when the agent tab behind it is replaced', async () => {
+  it('drops the picture when the agent tab closes, so a new tab never shows the old one', async () => {
     render(<BrowserPanel {...props()} />)
     await act(async () => { await flush() })
     act(() => { listeners.get('browser-remote-frame')!({ conversationId: 3, frame: 'data:image/jpeg;base64,OLD' }) })
     expect(screen.getByTestId('bp-remote-frame')).toBeTruthy()
+    act(() => { listeners.get('browser-live')!({ active: false, conversationId: 3, url: '', title: '', loading: false, userControl: false }) })
+    await act(async () => { await flush() })
     act(() => {
       listeners.get('browser-live')!({ active: true, conversationId: 3, url: 'https://new.example/', title: 'New', loading: false, userControl: false })
     })
     await act(async () => { await flush() })
     expect(screen.queryByTestId('bp-remote-frame')).toBeNull()
     expect(screen.getByText(translations.tr['bp.remoteWaiting'])).toBeTruthy()
+  })
+
+  it('keeps the picture while the agent navigates inside its tab', async () => {
+    render(<BrowserPanel {...props()} />)
+    await act(async () => { await flush() })
+    act(() => { listeners.get('browser-remote-frame')!({ conversationId: 3, frame: 'data:image/jpeg;base64,OLD' }) })
+    act(() => {
+      listeners.get('browser-live')!({ active: true, conversationId: 3, url: 'https://next.example/', title: 'Next', loading: true, userControl: false })
+    })
+    await act(async () => { await flush() })
+    expect(screen.getByTestId('bp-remote-frame')).toBeTruthy()
   })
 
   it('clears the picture when the chat changes', async () => {
