@@ -238,6 +238,11 @@ def test_ipc_lists():
     assert d.ipc_allowed("computer-use-live", [{"op": "panel-visible", "visible": True}])
     assert not d.ipc_allowed("computer-use-live", [{"op": "remote-panel-visible", "visible": True}])
     assert not d.ipc_allowed("browser-live", [])
+    # The remote Tarayıcı panel reports its visibility the same way; its bounds and tab ops stay desk-only.
+    assert d.ipc_allowed("browser-live", [{"op": "panel-visible", "conversationId": 5, "visible": True}])
+    assert not d.ipc_allowed("browser-live", [{"op": "remote-panel-visible", "visible": True}])
+    assert not d.ipc_allowed("browser-live", [{"op": "set-bounds", "conversationId": 5}])
+    assert d.ipc_event_allowed("browser-remote-frame")
     assert d.ipc_allowed("computer-use-live", [{"op": "status"}])
     assert not d.ipc_allowed("computer-use-live", [{"op": "open-panel"}])
     assert d.ipc_event_allowed("terminal-data-t1") and d.ipc_event_allowed("open-conversation")

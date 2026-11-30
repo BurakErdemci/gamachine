@@ -59,6 +59,10 @@ no Playwright, no browser extension.
   the panel geometry), `halt` and `answer-card`; they cannot open, navigate or take over a tab.
   The `browser-live` events the desktop forwards to a paired phone are cut down to the same
   agent-tab shape in `renderer/lib/remote/desktopRunner.ts`; the desktop panel keeps the full payload.
+  The remote Tarayıcı panel also shows a view-only picture of the agent tab (never a user tab): while a remote
+  panel is on screen (`browser-live` `remote-panel-visible`, from the browser's `panel-visible`) main captures the
+  agent tab about once a second and sends it as the `browser-remote-frame` event, downscaled by the desktop renderer
+  to fit the relay's frame cap; it stops when the last remote panel closes. Selection, bounds and focus never change.
 
 ## Several tabs per chat (v3, 30 Oct 2026)
 

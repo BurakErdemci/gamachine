@@ -12,6 +12,8 @@ import { mt, uiLanguage, type UiLang } from './main-i18n'
 // persist: keeps one login for every chat's tab and across app restarts.
 export const BROWSER_PARTITION = 'persist:gamachine-agent-browser'
 export const BROWSER_LIVE_CHANNEL = 'browser-live'
+// main -> renderer, for the web remote's view-only picture of the agent tab: {conversationId, frame: data URL | null}.
+export const BROWSER_REMOTE_FRAME_CHANNEL = 'browser-remote-frame'
 export const BROWSER_FULL_TOGGLE_CHANNEL = 'browser-full-toggle'
 /** Main to renderer: notes the user saved in annotate mode ({ conversationId, tabId, url, title, notes }). */
 export const BROWSER_NOTES_CHANNEL = 'browser-notes'
@@ -109,6 +111,7 @@ const NOTE_BOX_MARGIN = 8
 const MAX_CAPTURE_SIDE = 1600
 const CAPTURE_JPEG_QUALITY = 80
 const CAPTURE_TIMEOUT_MS = 4_000
+const REMOTE_FRAME_GAP_MS = 1_000
 const MAX_CLEAR_IDS = 200
 // A download that starts this soon after an agent command on its tab is the agent's (unless the user just clicked).
 const AGENT_COMMAND_MS = 3_000
@@ -1179,6 +1182,10 @@ export class BrowserHost {
   private stopped = false
   private historySaved: Promise<boolean> | null = null
   private pollTimer: ReturnType<typeof setTimeout> | null = null
+  /** The chat whose agent tab the remote's capture loop watches (null: no loop), the loop's timer and whether a capture is in flight. */
+  private remoteFrameChat: number | null = null
+  private remoteFrameTimer: ReturnType<typeof setTimeout> | null = null
+  private remoteFrameBusy = false
   /** The one comment box (an app-owned view above the tabs) and the tab whose pick it shows right now. */
   private noteBox: AppView | null = null
   private noteBoxLanguage: UiLang | null = null
@@ -1261,6 +1268,7 @@ export class BrowserHost {
       this.forgetClosed(() => true)
       if (this.pollTimer) this.clear(this.pollTimer)
       this.pollTimer = null
+      this.setRemoteFrames(null)
       this.destroyView()
       void this.report()
     }
@@ -1272,6 +1280,49 @@ export class BrowserHost {
       })
     }
     return Promise.all([this.historySaved, this.reports]).then(() => undefined)
+  }
+
+  // ---- remote frames ----
+
+  /**
+   * Starts, retargets (a chat id) or stops (null) the one loop that sends a picture of the chat's agent tab to the
+   * web remote about every REMOTE_FRAME_GAP_MS. It only reads: no user tab, no selection, bounds or focus change.
+   */
+  private setRemoteFrames(conversationId: number | null): void {
+    this.remoteFrameChat = conversationId
+    if (conversationId === null) {
+      if (this.remoteFrameTimer) this.clear(this.remoteFrameTimer)
+      this.remoteFrameTimer = null
+      return
+    }
+    if (this.remoteFrameTimer) return
+    void this.sendRemoteFrame()
+    const next = () => {
+      this.remoteFrameTimer = this.later(() => {
+        this.remoteFrameTimer = null
+        if (this.remoteFrameChat === null) return
+        void this.sendRemoteFrame()
+        next()
+      }, REMOTE_FRAME_GAP_MS)
+    }
+    next()
+  }
+
+  private async sendRemoteFrame(): Promise<void> {
+    const id = this.remoteFrameChat
+    if (id === null || this.remoteFrameBusy) return
+    this.remoteFrameBusy = true
+    try {
+      const tab = this.agentTab(id)
+      const image = tab ? await this.captureImage(tab.view.webContents, this.isShown(tab)) : ''
+      // The loop was stopped or pointed at another chat while the capture ran.
+      if (this.remoteFrameChat !== id) return
+      const win = this.deps.window()
+      if (!win || win.isDestroyed()) return
+      try { win.webContents.send(BROWSER_REMOTE_FRAME_CHANNEL, { conversationId: id, frame: image || null }) } catch { /* window closing */ }
+    } finally {
+      this.remoteFrameBusy = false
+    }
   }
 
   // ---- tabs and session ----
@@ -2947,6 +2998,11 @@ export class BrowserHost {
         } else if (this.visibleId === conversationId) {
           this.show(null)
         }
+        return { visible }
+      // The web remote's Tarayıcı panel is on screen (desktopRunner.ts turns its `panel-visible` into this): frames of the agent tab flow while it is.
+      case 'remote-panel-visible':
+        if (typeof visible !== 'boolean' || (id !== undefined && !positiveInt(id)) || (visible && !positiveInt(id))) break
+        this.setRemoteFrames(visible && !this.stopped ? conversationId : null)
         return { visible }
       // The renderer's full-screen state, for Esc pressed in the native views (escape()).
       case 'full':

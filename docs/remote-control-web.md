@@ -62,6 +62,9 @@ authenticated session:
   Desktop-only: API keys, provider sign-in, CLI install, remote pairing management,
   profile reset. Computer use and the agent browser (switches, settings, app grants, live
   view with downscaled frames) work remotely as at the desk (owner decision, 4 Nov 2026).
+  The Canlı > Tarayıcı panel shows a view-only picture of the chat's agent tab (about one frame a
+  second, never a user tab, downscaled like the computer-use frames); the PC captures it only while a
+  remote panel is on screen (`browser-live` `panel-visible`, event `browser-remote-frame`).
   A paired device that is taken can run terminal
   commands; the guards are pairing, the 90-day idle expiry and one-click device removal.
 - **Cards** keep their rules: risky cards need the hold on the page; approving a

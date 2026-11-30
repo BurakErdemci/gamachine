@@ -183,7 +183,10 @@ IPC_ALLOW = frozenset({
 IPC_OPS = {
     # settings/enable/disable/cards-off/cards-on: read and switch the agent browser, as in its settings page.
     # sites/history/clear-browsing-data and the removals site-remove/history-remove/history-clear: the same page's browsing-data controls (owner decision 4 Nov 2026).
-    "browser-live": frozenset({"status", "halt", "answer-card",
+    # panel-visible: the web remote's Tarayıcı panel is on screen; the desktop renderer turns it into
+    # `remote-panel-visible`, which makes main send downscaled frames of the agent tab (view only).
+    # set-bounds / panel-status / tab ops stay desk-only.
+    "browser-live": frozenset({"status", "halt", "answer-card", "panel-visible",
                                "settings", "enable", "disable", "cards-off", "cards-on",
                                "sites", "history", "clear-browsing-data",
                                "site-remove", "history-remove", "history-clear"}),
@@ -197,8 +200,9 @@ IPC_OPS = {
                                "remove-grant", "restart"}),
 }
 # main -> renderer events a browser may subscribe to. Terminal events carry the
-# terminal id in the channel name (`terminal-data-<id>`).
-IPC_EVENTS = frozenset({"browser-live", "computer-use-live", "open-conversation"})
+# terminal id in the channel name (`terminal-data-<id>`). browser-remote-frame carries the agent tab's
+# downscaled picture for the remote's Tarayıcı panel.
+IPC_EVENTS = frozenset({"browser-live", "browser-remote-frame", "computer-use-live", "open-conversation"})
 _IPC_EVENT_PREFIX = re.compile(r"(terminal-data|terminal-exit)-[A-Za-z0-9_-]{1,64}")
 
 _GATE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")

@@ -22,14 +22,16 @@ const OPS: Record<string, Set<string>> = {
   // `status` answers with the agent's page only; the panel's `panel-status` (every tab) is not on this list.
   // The settings ops are the agent browser's on/off, card switches and browsing data: sites, history, their removal and clear (owner decision 4 Nov 2026).
   'browser-live': new Set(['status', 'halt', 'answer-card', 'settings', 'enable', 'disable', 'cards-off', 'cards-on',
-    'sites', 'history', 'clear-browsing-data', 'site-remove', 'history-remove', 'history-clear']),
+    'sites', 'history', 'clear-browsing-data', 'site-remove', 'history-remove', 'history-clear',
+    // What a browser's `panel-visible` becomes (remoteIpcCall): main sends frames of the agent tab while a remote panel is on screen.
+    'remote-panel-visible']),
   // `remote-panel-visible` is what a browser's `panel-visible` becomes (remoteIpcCall); the raw op stays out,
   // so a browser never moves the desktop panel's own flag.
   'computer-use-live': new Set(['status', 'halt', 'halted', 'remote-panel-visible']),
   // Computer use's switches, app grants and driver restart; the ops that open native dialogs on the PC stay out.
   'computer-use': new Set(['status', 'enable', 'disable', 'cards-off', 'cards-on', 'remove-grant', 'restart']),
 };
-const EVENTS = new Set(['browser-live', 'computer-use-live', 'open-conversation']);
+const EVENTS = new Set(['browser-live', 'browser-remote-frame', 'computer-use-live', 'open-conversation']);
 const TERMINAL_EVENT = /^(terminal-data|terminal-exit)-[A-Za-z0-9_-]{1,64}$/;
 const REQUEST_ID = /^[0-9a-f]{16}$/;
 
@@ -42,6 +44,8 @@ export function remoteIpcAllowed(channel: string, args: unknown[]): boolean {
 }
 
 const LIVE = 'computer-use-live';
+const BROWSER = 'browser-live';
+const BROWSER_FRAME = 'browser-remote-frame';
 
 /**
  * The call as main should get it: a browser's Screen tab reports `panel-visible`, which main keeps
@@ -50,14 +54,24 @@ const LIVE = 'computer-use-live';
  */
 export function remoteIpcCall(channel: string, args: unknown[]): unknown[] {
   const first = args[0] as Record<string, unknown> | undefined;
-  if (channel !== LIVE || !first || typeof first !== 'object' || first.op !== 'panel-visible') return args;
-  return [{ op: 'remote-panel-visible', visible: first.visible }, ...args.slice(1)];
+  if (!first || typeof first !== 'object' || first.op !== 'panel-visible') return args;
+  if (channel === LIVE) return [{ op: 'remote-panel-visible', visible: first.visible }, ...args.slice(1)];
+  // The agent browser's panel: the same op, naming the chat whose agent tab is captured.
+  if (channel === BROWSER) return [{ op: 'remote-panel-visible', conversationId: first.conversationId, visible: first.visible }, ...args.slice(1)];
+  return args;
 }
 
 /** No browser watches the live view any more: main must not keep capturing for one. */
 function clearRemoteVisible(): void {
   try {
     void Promise.resolve(desktopIpc()?.invoke?.(LIVE, { op: 'remote-panel-visible', visible: false })).catch(() => {});
+  } catch { /* the desktop bridge is gone */ }
+}
+
+/** No browser watches the agent tab's picture any more: main must stop capturing it. */
+function clearBrowserFrames(): void {
+  try {
+    void Promise.resolve(desktopIpc()?.invoke?.(BROWSER, { op: 'remote-panel-visible', visible: false })).catch(() => {});
   } catch { /* the desktop bridge is gone */ }
 }
 
@@ -148,6 +162,7 @@ function unsubscribe(channel: string): void {
   subscriptions.delete(channel);
   off?.();
   if (off && channel === LIVE) clearRemoteVisible();
+  if (off && channel === BROWSER_FRAME) clearBrowserFrames();
 }
 
 /** The phone sees the agent's page only, as in `status`: the panel's other tabs (their addresses, titles, icons) stay on the desktop. */
@@ -259,7 +274,8 @@ function liveForwarder(channel: string, send: (args: unknown[]) => void): { push
     }
     if (alive && jpeg !== TIMED_OUT && latest.active !== false) {
       lastSent = liveNow();
-      send([{ ...latest, frame: jpeg }]);
+      // A browser picture carries the chat it was encoded from, not the newest event's (computer use keeps the newest state).
+      send([{ ...latest, ...(channel === BROWSER_FRAME ? { conversationId: live.conversationId } : {}), frame: jpeg }]);
     }
     schedule();
   };
@@ -313,9 +329,10 @@ export function subscribeRemoteEvents(channel: string, api: string, token: strin
       .then(res => { if (res?.data?.subscribed === false && generations.get(channel) === mine) unsubscribe(channel); })
       .catch(err => console.warn('[remote] forwarding an IPC event failed', err));
   };
-  const live = channel === 'computer-use-live' ? liveForwarder(channel, send) : null;
+  const live = channel === LIVE || channel === BROWSER_FRAME ? liveForwarder(channel, send) : null;
   const off = ipc.on(channel, (...args: unknown[]) => {
-    if (live) live.push(args);
+    // A frame event without a picture is `active: false`, so an encode still running does not bring an older picture back.
+    if (live) live.push(channel === BROWSER_FRAME ? [{ ...(args[0] as object), active: typeof (args[0] as any)?.frame === 'string' }] : args);
     else send(remoteEventArgs(channel, args));
   });
   subscriptions.set(channel, () => { stopped = true; live?.stop(); if (typeof off === 'function') off(); });
@@ -331,6 +348,7 @@ export async function restoreRemoteSubscriptions(api: string, token: string): Pr
     if (!Array.isArray(channels)) return;
     // A reload lost the listener that would have cleared it; no browser still watching means none is.
     if (!channels.includes(LIVE)) clearRemoteVisible();
+    if (!channels.includes(BROWSER_FRAME)) clearBrowserFrames();
     for (const channel of channels) {
       if (typeof channel === 'string') subscribeRemoteEvents(channel, api, token);
     }
