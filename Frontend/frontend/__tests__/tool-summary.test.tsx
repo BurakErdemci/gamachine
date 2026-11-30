@@ -33,6 +33,21 @@ describe('summarizeTools', () => {
     expect(parts.at(-1)!.values).toEqual({ sayi: 1 })
   })
 
+  it('counts browser and script steps under their own labels', () => {
+    const parts = summarizeTools([
+      { tool: 'mcp__gamachineScript__run_script' }, { tool: 'mcp__gamachineScript__run_script' }, { tool: 'mcp__gamachineScript__run_script' },
+      { tool: 'mcp__gamachineBrowser__browser_click' },
+      { tool: 'Bash', args: { command: 'ls' } },
+    ])
+    expect(parts.map(p => p.key)).toEqual(['tool.sum.ran', 'tool.sum.browser', 'tool.sum.script'])
+    expect(parts.map(p => p.values.sayi)).toEqual([1, 1, 3])
+  })
+
+  it('still counts Unity and computer tools under their own labels', () => {
+    expect(summarizeTools([{ tool: 'mcp__unityMCP__manage_scene' }]).map(p => p.key)).toEqual(['tool.sum.unity'])
+    expect(summarizeTools([{ tool: 'mcp__gamachineComputer__computer_click' }]).map(p => p.key)).toEqual(['tool.sum.computer'])
+  })
+
   it('names a single read by file', () => {
     expect(summarizeTools([READS[0]])[0]).toMatchObject({ key: 'tool.sum.readOne', code: 'A.cs' })
   })

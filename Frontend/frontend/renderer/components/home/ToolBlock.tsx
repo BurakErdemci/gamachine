@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
+import { isScriptTool } from '../../lib/scriptReply';
 import { browserStepLabel, describeComputerArgs, describeComputerOutput, unwrapComputerArgs, userStopped } from '../../lib/computerStep';
 
 interface ToolBlockProps {
@@ -11,7 +12,7 @@ interface ToolBlockProps {
   output?: string;
 }
 
-export type ToolKind = 'read' | 'wrote' | 'edited' | 'searched' | 'ran' | 'unity' | 'computer' | 'planned' | 'web' | 'other';
+export type ToolKind = 'read' | 'wrote' | 'edited' | 'searched' | 'ran' | 'unity' | 'computer' | 'browser' | 'script' | 'planned' | 'web' | 'other';
 
 // Claude Code built-ins plus the old MCP names still found in stored chats.
 const KIND: Record<string, ToolKind> = {
@@ -25,7 +26,7 @@ const KIND: Record<string, ToolKind> = {
 };
 
 export const toolKind = (tool: string): ToolKind =>
-  KIND[tool] ?? (tool.startsWith('mcp__gamachineComputer__') || tool.startsWith('computer_') || browserStepLabel(tool) !== null ? 'computer' : tool.startsWith('mcp__') ? 'unity' : 'other');
+  KIND[tool] ?? (isScriptTool(tool) ? 'script' : browserStepLabel(tool) !== null ? 'browser' : tool.startsWith('mcp__gamachineComputer__') || tool.startsWith('computer_') ? 'computer' : tool.startsWith('mcp__') ? 'unity' : 'other');
 
 /** The file or thing a step acted on: its path argument first, then the stream's summary. */
 export const toolTarget = (tc: { args?: any; summary?: string }): string | null => {
@@ -43,7 +44,9 @@ export const toolTarget = (tc: { args?: any; summary?: string }): string | null 
 export const ToolBlock = ({ tool, args, summary, success, output }: ToolBlockProps) => {
   const [open, setOpen] = useState(false);
   const { t } = useLang();
-  const kind = toolKind(tool);
+  const toolKindOf = toolKind(tool);
+  // Browser steps render as computer steps; a script step keeps the Unity verb it always had.
+  const kind = toolKindOf === 'browser' ? 'computer' : toolKindOf === 'script' ? 'unity' : toolKindOf;
   const isSuccess = success ?? true;
   const stopped = success === false && userStopped(tool, output);
   const unityName = tool.replace('mcp__unityMCP__', '').replace('mcp__', '');
