@@ -63,6 +63,8 @@ logger = logging.getLogger(__name__)
 
 # conversation_id → ClaudeSDKSession (canlı, isteklerin ötesinde yaşar)
 _SESSIONS: Dict[int, "ClaudeSDKSession"] = {}
+# Evicted sessions whose transport close() runs off the caller's path.
+_CLOSE_TASKS: Set[asyncio.Task] = set()
 
 # system/init'ten gelen slash komutları (chat'te '/' autocomplete için). Bir session
 # başlayınca dolar; backend süreci boyunca kalır. Frontend GET /slash-commands ile okur.
@@ -998,8 +1000,10 @@ class ClaudeSDKSession:
         self._started = False
         self._broken = False          # reader/transport öldü → get_session taze kurar
         self._turn_lock = asyncio.Lock()
+        self._lock_waiters: int = 0
         self._out_q: Optional[asyncio.Queue] = None
         self.session_id: Optional[str] = None
+        self._resumable: bool = False
         self.context_reading: Optional[dict] = None
         # İptal (Durdur) için: aktif tur boyunca bekleyen gate'ler + iptal sinyali
         self._cancel_event: Optional[asyncio.Event] = None
@@ -1955,6 +1959,8 @@ class ClaudeSDKSession:
                 await q.put({"type": "error", "message": _redact(str(error))})
             else:
                 await q.put({"type": "response", "content": final})
+                if self.session_id:
+                    self._resumable = True
                 await q.put({"type": "done", "session_id": self.session_id})
             await q.put(None)  # sentinel → stream() biter
         elif final and not error:
@@ -2374,27 +2380,31 @@ class ClaudeSDKSession:
         if self._broken:
             raise SessionBusyError("Claude session kopmuş (reader ölü).")
 
-        if lock_timeout <= 0:
-            # `lock_timeout=0` = "meşguldür de bekleme". Yan kanallar (rapor ucu)
-            # bunu kullanır: eskiden çağıran önce `session_busy()` sorup sonra
-            # buraya giriyordu, ve iki işlem arasında başlayan bir tur "anında
-            # busy" vaadini yalanlıyordu (denetim, 30 Ağu 2026).
-            #
-            # Kontrol ile alma arasında ASKIYA ALMA NOKTASI YOK: asyncio.Lock
-            # serbestken `acquire()` hiç await etmeden döner, yani bu iki satır
-            # event loop açısından bölünemez. (`wait_for(..., timeout=0)` burada
-            # ÇALIŞMAZ: coroutine'i henüz koşmamış bir task'a sarıp hemen iptal
-            # eder, yani kilit boşken bile TimeoutError üretirdi.)
-            if self._turn_lock.locked():
-                raise SessionBusyError("Bir tur akıyor.")
-            await self._turn_lock.acquire()
-        else:
-            # Kilidi SINIRLI bekle: önceki tur sıkıştıysa sonsuza dek "düşünüyor"da
-            # kalınmaz — SessionBusyError fırlar, AgentRunner session'ı resetleyip dener.
-            try:
-                await asyncio.wait_for(self._turn_lock.acquire(), timeout=lock_timeout)
-            except asyncio.TimeoutError:
-                raise SessionBusyError("Önceki tur kilidi bırakmadı.")
+        self._lock_waiters += 1
+        try:
+            if lock_timeout <= 0:
+                # `lock_timeout=0` = "meşguldür de bekleme". Yan kanallar (rapor ucu)
+                # bunu kullanır: eskiden çağıran önce `session_busy()` sorup sonra
+                # buraya giriyordu, ve iki işlem arasında başlayan bir tur "anında
+                # busy" vaadini yalanlıyordu (denetim, 30 Ağu 2026).
+                #
+                # Kontrol ile alma arasında ASKIYA ALMA NOKTASI YOK: asyncio.Lock
+                # serbestken `acquire()` hiç await etmeden döner, yani bu iki satır
+                # event loop açısından bölünemez. (`wait_for(..., timeout=0)` burada
+                # ÇALIŞMAZ: coroutine'i henüz koşmamış bir task'a sarıp hemen iptal
+                # eder, yani kilit boşken bile TimeoutError üretirdi.)
+                if self._turn_lock.locked():
+                    raise SessionBusyError("Bir tur akıyor.")
+                await self._turn_lock.acquire()
+            else:
+                # Kilidi SINIRLI bekle: önceki tur sıkıştıysa sonsuza dek "düşünüyor"da
+                # kalınmaz — SessionBusyError fırlar, AgentRunner session'ı resetleyip dener.
+                try:
+                    await asyncio.wait_for(self._turn_lock.acquire(), timeout=lock_timeout)
+                except asyncio.TimeoutError:
+                    raise SessionBusyError("Önceki tur kilidi bırakmadı.")
+        finally:
+            self._lock_waiters -= 1
 
         try:
             await self._drop_pending_injects(stale_only=True)
@@ -2600,26 +2610,40 @@ async def release_idle_session(conversation_id: int, idle_s: float = 0.0) -> boo
     """Close and evict a live Claude session when it is idle and has no active work.
 
     All checks and `_evict` run synchronously before any `await` so a new turn
-    cannot slip in between the check and eviction.
+    cannot slip in between the check and eviction. The transport close itself
+    runs on a tracked background task so callers and sweep cancellations never
+    wait on or abort it.
     """
     sess = _SESSIONS.get(conversation_id)
     if sess is None:
         return False
     if sess._turn_lock.locked():
         return False
+    if sess._lock_waiters > 0:
+        return False
     if sess._turn_active:
         return False
     if sess._active_tasks:
         return False
+    if sess._pending_injects:
+        return False
     if not sess.session_id:
+        return False
+    if not sess._resumable:
         return False
     if idle_s > 0 and time.time() - sess._last_cli_msg_at < idle_s:
         return False
     _evict(sess)
-    try:
-        await sess.close()
-    except Exception as e:
-        logger.warning(f"[ClaudeSDKSession:{conversation_id}] idle release close failed: {e}")
+
+    async def _close() -> None:
+        try:
+            await sess.close()
+        except Exception as e:
+            logger.warning(f"[ClaudeSDKSession:{conversation_id}] idle release close failed: {e}")
+
+    task = asyncio.create_task(_close())
+    _CLOSE_TASKS.add(task)
+    task.add_done_callback(_CLOSE_TASKS.discard)
     return True
 
 

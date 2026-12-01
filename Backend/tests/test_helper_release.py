@@ -1,14 +1,16 @@
 """Claude-only helper CLI session release: checked and evicted inside the
-provider in one step, swept periodically when idle, and Stop never waits."""
+provider in one step, closed off-caller, swept periodically when idle, and
+Stop runs children concurrently without blocking on cleanup."""
 import asyncio
 import time
 
 import pytest
+from claude_agent_sdk import ResultMessage, SystemMessage, UserMessage
 
 from agentic import subagents
 from providers import agy_session, claude_sdk_session as cs, codex_session
 from tests.test_subagents import (  # noqa: F401  (fixtures are used by name)
-    _Runner, _idle, _main, _post, _start, _until, env, network_guard,
+    CLAUDE, CODEX, _Runner, _idle, _main, _post, _start, _until, env, network_guard,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -18,21 +20,52 @@ class _Sess:
     """A stand-in registered in the real registry; only the fields the
     release check reads, plus a close() that records."""
 
-    def __init__(self, cid, sid="sess-1", idle_for=10_000.0):
+    def __init__(self, cid, sid="sess-1", idle_for=10_000.0, close_s=0.0):
         self.conversation_id = cid
         self.session_id = sid
+        self._resumable = True
+        self._lock_waiters = 0
+        self._pending_injects = []
         self._turn_lock = asyncio.Lock()
         self._turn_active = False
         self._active_tasks = {}
         self._last_cli_msg_at = time.time() - idle_for
         self._broken = False
+        self.close_s = close_s
         self.closed = False
 
     def _retire(self):
         pass
 
     async def close(self):
+        if self.close_s > 0:
+            await asyncio.sleep(self.close_s)
         self.closed = True
+
+
+class _FakeClient:
+    def __init__(self):
+        self.exited = 0
+        self.queried = []
+
+    async def __aexit__(self, *a):
+        self.exited += 1
+
+    async def query(self, m):
+        self.queried.append(m)
+
+    async def get_context_usage(self):
+        raise RuntimeError("context usage unavailable on fake transport")
+
+
+def _real_session(cid, sid="sess-1", idle_for=10_000.0, resumable=True):
+    s = cs.ClaudeSDKSession(cid)
+    s._client = _FakeClient()
+    s._started = True
+    s.session_id = sid
+    s._resumable = resumable
+    s._last_cli_msg_at = time.time() - idle_for
+    return s
 
 
 @pytest.fixture
@@ -44,7 +77,9 @@ def reg(monkeypatch):
 async def test_R1_idle_claude_session_is_released(reg):
     s = reg[901] = _Sess(901)
     assert await cs.release_idle_session(901, idle_s=60) is True
-    assert s.closed and 901 not in reg
+    assert 901 not in reg
+    await asyncio.sleep(0.05)
+    assert s.closed
 
 
 async def test_R2_busy_lock_blocks_release(reg):
@@ -70,7 +105,131 @@ async def test_R4_no_session_id_blocks_release(reg):
 async def test_R5_recent_activity_blocks_idle_release(reg):
     s = reg[906] = _Sess(906, idle_for=5.0)
     assert await cs.release_idle_session(906, idle_s=60) is False and not s.closed
-    assert await cs.release_idle_session(906, idle_s=0) is True and s.closed
+    assert await cs.release_idle_session(906, idle_s=0) is True
+    await asyncio.sleep(0.05)
+    assert s.closed
+
+
+async def test_absent_session_returns_false(reg):
+    assert await cs.release_idle_session(9999) is False
+
+
+async def test_resumable_guard_blocks_until_completed_turn(reg):
+    s = reg[910] = _Sess(910)
+    s._resumable = False
+    assert await cs.release_idle_session(910) is False
+    assert 910 in reg and not s.closed
+
+    # Real ClaudeSDKSession: init sets session_id, error turn leaves _resumable=False,
+    # only a normal done completion sets _resumable=True.
+    real = cs.ClaudeSDKSession(911)
+    assert real._resumable is False
+    reg[911] = real
+    real._started = True
+    real._last_cli_msg_at = time.time() - 10_000
+    await real._on_message(SystemMessage(subtype="init", data={"session_id": "init-sid"}))
+    assert real.session_id == "init-sid" and real._resumable is False
+    assert await cs.release_idle_session(911) is False and 911 in reg
+
+    real._out_q = asyncio.Queue()
+    real._begin_turn()
+    await real._finish_turn(error="failed before done")
+    real._out_q = None
+    assert real._resumable is False
+    assert await cs.release_idle_session(911) is False and 911 in reg
+
+    class _DoneClient(_FakeClient):
+        async def query(self, m):
+            await real._on_message(UserMessage(content=m, parent_tool_use_id=None))
+            await real._on_message(ResultMessage(
+                subtype="success", duration_ms=1, duration_api_ms=1, is_error=False,
+                num_turns=1, session_id="init-sid", result="ok"))
+
+    real._client = _DoneClient()
+    events = [ev async for ev in real.stream("go")]
+    assert any(ev.get("type") == "done" and ev.get("session_id") == "init-sid" for ev in events)
+    assert real._resumable is True
+    assert await cs.release_idle_session(911) is True
+    assert 911 not in reg
+    await asyncio.sleep(0.05)
+    assert real._client is None
+
+
+async def test_pending_injects_block_release(reg):
+    s = reg[912] = _Sess(912)
+    s._pending_injects = [{"text": "queued CLI text"}]
+    assert await cs.release_idle_session(912) is False
+    assert 912 in reg and not s.closed
+
+
+async def test_lock_waiters_block_release_and_protect_queued_stream(reg):
+    s = reg[913] = _Sess(913)
+    s._lock_waiters = 1
+    assert await cs.release_idle_session(913) is False
+    assert 913 in reg and not s.closed
+
+    # Real ClaudeSDKSession.stream() waiting on _turn_lock blocks release.
+    class _StreamClient(_FakeClient):
+        def __init__(self, sess):
+            super().__init__()
+            self.sess = sess
+
+        async def query(self, text):
+            self.queried.append((text, cs._SESSIONS.get(self.sess.conversation_id) is self.sess))
+            await self.sess._on_message(UserMessage(content=text, parent_tool_use_id=None))
+            await self.sess._on_message(ResultMessage(
+                subtype="success", duration_ms=1, duration_api_ms=1, is_error=False,
+                num_turns=1, session_id="sess-914", result=f"ans:{text}"))
+
+    old = _real_session(914, sid="sess-914", resumable=True)
+    client = _StreamClient(old)
+    old._client = client
+    reg[914] = old
+    assert old._lock_waiters == 0
+
+    await old._turn_lock.acquire()
+    waiter = asyncio.create_task(_collect_stream(old, "queued"))
+    await asyncio.sleep(0)
+    assert old._lock_waiters == 1
+    rel_task = asyncio.create_task(cs.release_idle_session(914))
+    old._turn_lock.release()
+    assert await rel_task is False
+    assert reg.get(914) is old
+    events = await asyncio.wait_for(waiter, 2.0)
+    assert any(e.get("content") == "ans:queued" for e in events)
+    assert client.queried == [("queued", True)]
+    assert old._lock_waiters == 0
+    assert await cs.release_idle_session(914) is True
+    await asyncio.sleep(0.05)
+    assert old._client is None
+
+
+async def _collect_stream(sess, text):
+    return [ev async for ev in sess.stream(text)]
+
+
+async def test_evict_happens_before_any_await(reg):
+    started = asyncio.Event()
+    allow_close = asyncio.Event()
+
+    class _BlockingCloseClient(_FakeClient):
+        async def __aexit__(self, *a):
+            started.set()
+            await allow_close.wait()
+
+    s = _real_session(915, sid="sess-915", resumable=True)
+    s._client = _BlockingCloseClient()
+    reg[915] = s
+    rel_task = asyncio.create_task(cs.release_idle_session(915, idle_s=60))
+    await asyncio.wait_for(started.wait(), 2.0)
+    assert 915 not in reg
+    fresh = cs.get_session(915)
+    assert fresh is not s and reg[915] is fresh
+    allow_close.set()
+    assert await asyncio.wait_for(rel_task, 2.0) is True
+    await asyncio.gather(*list(cs._CLOSE_TASKS), return_exceptions=True)
+    assert reg[915] is fresh and not fresh._retired
+    assert s._client is None
 
 
 async def test_R6_agent_stop_on_finished_helper_releases_only_claude(env, monkeypatch):
@@ -86,7 +245,7 @@ async def test_R6_agent_stop_on_finished_helper_releases_only_claude(env, monkey
     for mod in (codex_session, agy_session):
         monkeypatch.setattr(mod, "close_session", _other)
     parent = _main(env)
-    started = await _start(env, parent)
+    started = await _start(env, parent, model=CLAUDE)
     child = started["chat_id"]
     await _idle(parent, child)
     out = await _post(env, "/subagents/stop", conversation_id=parent, agent_id=started["agent_id"])
@@ -95,16 +254,53 @@ async def test_R6_agent_stop_on_finished_helper_releases_only_claude(env, monkey
     assert "released" in out["text"]
 
 
-async def test_R7_stop_says_not_released_when_release_refused(env, monkeypatch):
-    async def _no(cid, idle_s=0.0):
-        return False
-
-    monkeypatch.setattr(cs, "release_idle_session", _no)
+async def test_stop_text_has_no_busy_or_sweep_for_codex_agy_and_already_released(env, reg, monkeypatch):
+    monkeypatch.setattr(codex_session, "_SESSIONS", {})
+    monkeypatch.setattr(agy_session, "_SESSIONS", {})
     parent = _main(env)
-    started = await _start(env, parent)
-    await _idle(parent, started["chat_id"])
+    # 1. Codex helper: plain "is not running" text, no busy/sweep sentence.
+    codex_kid = await _start(env, parent, model=CODEX)
+    await _idle(parent, codex_kid["chat_id"])
+    codex_sess = codex_session.get_session(codex_kid["chat_id"])
+    out_codex = await _post(env, "/subagents/stop", conversation_id=parent, agent_id=codex_kid["agent_id"])
+    assert out_codex["text"] == f"Sub-agent #{codex_kid['agent_id']} is not running (done)."
+    assert codex_session._SESSIONS.get(codex_kid["chat_id"]) is codex_sess
+
+    # 2. agy helper: plain "is not running" text, agy session untouched.
+    agy_row = env.db.create_subagent(parent, 1, "agy-kid", "subscription", "agy", "high", subagents.DONE)
+    agy_sess = agy_session.get_session(agy_row["child_conv"])
+    out_agy = await _post(env, "/subagents/stop", conversation_id=parent, agent_id=agy_row["id"])
+    assert out_agy["text"] == f"Sub-agent #{agy_row['id']} is not running (done)."
+    assert agy_session._SESSIONS.get(agy_row["child_conv"]) is agy_sess
+
+    # 3. Claude helper: first stop releases; second stop (already released) has no busy/sweep text.
+    claude_kid = await _start(env, parent, model=CLAUDE)
+    cid = claude_kid["chat_id"]
+    await _idle(parent, cid)
+    reg[cid] = _Sess(cid)
+    first = await _post(env, "/subagents/stop", conversation_id=parent, agent_id=claude_kid["agent_id"])
+    assert "released" in first["text"]
+    second = await _post(env, "/subagents/stop", conversation_id=parent, agent_id=claude_kid["agent_id"])
+    assert second["text"] == f"Sub-agent #{claude_kid['agent_id']} is not running (done)."
+    await asyncio.sleep(0.05)
+
+
+async def test_close_is_not_awaited_by_agent_stop_and_survives_sweep_cancel(env, reg):
+    parent = _main(env)
+    started = await _start(env, parent, model=CLAUDE)
+    child = started["chat_id"]
+    await _idle(parent, child)
+    s = reg[child] = _Sess(child, close_s=1.5)
+    t0 = time.monotonic()
     out = await _post(env, "/subagents/stop", conversation_id=parent, agent_id=started["agent_id"])
-    assert "released" not in out["text"] and "is not running" in out["text"]
+    dt = time.monotonic() - t0
+    assert dt < 0.5 and child not in reg
+    assert "released" in out["text"]
+    assert isinstance(cs._CLOSE_TASKS, set) and cs._CLOSE_TASKS
+    # Cancelling the sweep via subagents.reset() must not cancel the in-flight close.
+    subagents.reset()
+    await asyncio.sleep(1.7)
+    assert s.closed
 
 
 async def test_R8_queued_input_or_running_row_blocks_release(env, monkeypatch):
@@ -115,7 +311,7 @@ async def test_R8_queued_input_or_running_row_blocks_release(env, monkeypatch):
 
     monkeypatch.setattr(cs, "release_idle_session", _claude)
     parent = _main(env)
-    started = await _start(env, parent)
+    started = await _start(env, parent, model=CLAUDE)
     child = started["chat_id"]
     await _idle(parent, child)
     mid = env.db.add_message(child, "user", "bekleyen")
@@ -135,7 +331,7 @@ async def test_R9_sweep_releases_idle_helpers_but_never_ordinary_chats(env, monk
 
     monkeypatch.setattr(cs, "release_idle_session", _claude)
     parent = _main(env)
-    started = await _start(env, parent)
+    started = await _start(env, parent, model=CLAUDE)
     child = started["chat_id"]
     await _idle(parent, child)
     monkeypatch.setattr(cs, "live_session_ids", lambda: [parent, child])
@@ -144,19 +340,46 @@ async def test_R9_sweep_releases_idle_helpers_but_never_ordinary_chats(env, monk
     assert all(cid != parent for cid, _ in seen)
 
 
-async def test_R10_parent_stop_does_not_wait_per_child(env):
+async def test_R10_parent_stop_stops_three_children_concurrently(env, monkeypatch):
     parent = _main(env)
     kids = []
     for _ in range(3):
-        st = await _start(env, parent)
+        st = await _start(env, parent, model=CLAUDE)
         _Runner.scripts[st["chat_id"]] = ["hang"]
         kids.append(st)
     await asyncio.sleep(0.05)
+    real = subagents._stop_row
+
+    async def slow_stop(row):
+        await asyncio.sleep(1.0)
+        await real(row)
+
+    monkeypatch.setattr(subagents, "_stop_row", slow_stop)
     t0 = time.monotonic()
-    await _post(env, "/subagents/stop", conversation_id=parent, agent_id=kids[0]["agent_id"])
-    from agentic import subagents as sa
-    await sa.stop_children(parent)
-    assert time.monotonic() - t0 < 2.0
+    assert await subagents.stop_children(parent) == 3
+    dt = time.monotonic() - t0
+    assert dt < 2.0
+
+
+async def test_stop_children_logs_error_and_continues_siblings(env, monkeypatch):
+    parent = _main(env)
+    k1 = await _start(env, parent, model=CLAUDE)
+    k2 = await _start(env, parent, model=CLAUDE)
+    _Runner.scripts[k1["chat_id"]] = ["hang"]
+    _Runner.scripts[k2["chat_id"]] = ["hang"]
+    await asyncio.sleep(0.05)
+    real = subagents._stop_row
+    stopped = []
+
+    async def flaky(row):
+        if row["id"] == k1["agent_id"]:
+            raise RuntimeError("stop failed")
+        await real(row)
+        stopped.append(row["id"])
+
+    monkeypatch.setattr(subagents, "_stop_row", flaky)
+    assert await subagents.stop_children(parent) == 2
+    assert stopped == [k2["agent_id"]]
 
 
 async def test_release_hook_error_does_not_raise_or_change_status(env, monkeypatch):
@@ -165,31 +388,63 @@ async def test_release_hook_error_does_not_raise_or_change_status(env, monkeypat
 
     monkeypatch.setattr(cs, "release_idle_session", _boom)
     parent = _main(env)
-    started = await _start(env, parent)
+    started = await _start(env, parent, model=CLAUDE)
     await _idle(parent, started["chat_id"])
     out = await _post(env, "/subagents/stop", conversation_id=parent, agent_id=started["agent_id"])
     assert out["status"] == "done"
     assert env.db.get_subagent(started["agent_id"])["status"] == "done"
-    assert "released" not in out["text"] and "is not running" in out["text"]
+    assert out["text"] == f"Sub-agent #{started['agent_id']} is not running (done)."
 
 
-async def test_released_helper_continues_on_stored_session(env, monkeypatch):
-    async def _claude(_cid, idle_s=0.0):
-        return True
-
-    monkeypatch.setattr(cs, "release_idle_session", _claude)
+async def test_released_helper_continues_on_stored_session(env, reg):
     parent = _main(env)
-    started = await _start(env, parent)
+    started = await _start(env, parent, model=CLAUDE)
     child = started["chat_id"]
     await _idle(parent, child)
+    s = reg[child] = _Sess(child, sid="sess-1")
     out = await _post(env, "/subagents/stop", conversation_id=parent, agent_id=started["agent_id"])
     assert "released" in out["text"]
+    assert child not in reg
+    await asyncio.sleep(0.05)
+    assert s.closed
     await _post(env, "/subagents/message", conversation_id=parent,
                 agent_id=started["agent_id"], text="Bir de testleri say.")
     await _idle(parent, child)
     assert _Runner.of(child)[-1] == "Bir de testleri say."
     last = [kw for kw in _Runner.kwargs if kw.get("conversation_id") == child][-1]
     assert last.get("resume_id") == "sess-1"
+
+
+async def test_one_sweep_task_per_process(env):
+    parent = _main(env)
+    started = await _start(env, parent, model=CLAUDE)
+    await _idle(parent, started["chat_id"])
+    first_task = subagents._SWEEP_TASK
+    assert first_task is not None and not first_task.done()
+    for _ in range(5):
+        subagents._ensure_sweep()
+    assert subagents._SWEEP_TASK is first_task
+    subagents.reset()
+    await asyncio.sleep(0)
+    assert first_task.done() and subagents._SWEEP_TASK is None
+
+
+async def test_sweep_survives_exception_in_one_pass(env, monkeypatch):
+    calls = []
+
+    async def flaky_sweep():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("transient sweep error")
+
+    monkeypatch.setattr(subagents, "SWEEP_S", 0.01)
+    monkeypatch.setattr(subagents, "sweep_once", flaky_sweep)
+    parent = _main(env)
+    started = await _start(env, parent, model=CLAUDE)
+    await _idle(parent, started["chat_id"])
+    await _until(lambda: len(calls) >= 3, timeout=3.0)
+    subagents.reset()
+    await asyncio.sleep(0)
 
 
 async def test_sweep_task_runs_periodically_and_cancels_on_reset(env, monkeypatch):
@@ -202,7 +457,7 @@ async def test_sweep_task_runs_periodically_and_cancels_on_reset(env, monkeypatc
     monkeypatch.setattr(subagents, "SWEEP_S", 0.02)
     monkeypatch.setattr(cs, "release_idle_session", _claude)
     parent = _main(env)
-    started = await _start(env, parent)
+    started = await _start(env, parent, model=CLAUDE)
     child = started["chat_id"]
     monkeypatch.setattr(cs, "live_session_ids", lambda: [child])
     await _idle(parent, child)

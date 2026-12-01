@@ -955,8 +955,6 @@ async def stop(parent: int, agent_id: Any) -> dict:
                     "agent_message continues it on its stored session.")
         else:
             text = f"Sub-agent #{row['id']} is not running ({row['status']})."
-            if _RELEASE_CHILD is not None:
-                text += " Its session is busy now; the sweep frees it after 15 idle minutes."
         return {"status": row["status"], "agent_id": row["id"], "text": text}
     await _stop_row(row)
     _ensure_sweep()
@@ -973,9 +971,14 @@ async def stop_children(parent: int) -> int:
     except Exception:
         logger.exception("[subagents] children of %s not read", parent)
         return 0
-    for row in rows:
-        await _stop_row(row)
+    async def _stop_one(row: dict) -> None:
+        try:
+            await _stop_row(row)
+        except Exception:
+            logger.exception("[subagents] child %s not stopped", row.get("child_conv"))
+
     if rows:
+        await asyncio.gather(*(_stop_one(row) for row in rows))
         _ensure_sweep()
     return len(rows)
 
