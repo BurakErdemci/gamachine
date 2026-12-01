@@ -110,7 +110,7 @@ LANE_NOTE = (
 
 _DB: Any = None
 _STOP_CHILD: Optional[Callable[[int], Awaitable[None]]] = None
-_RELEASE_CHILD: Optional[Callable[[int], Awaitable[None]]] = None
+_RELEASE_CHILD: Optional[Callable[[int, float], Awaitable[bool]]] = None
 _RESUME_CHILD: Optional[Callable[[int], None]] = None
 _LOCK = threading.Lock()
 # Automatic parent turns started by results since the parent's last user message.
@@ -147,6 +147,7 @@ SAID_MAX_CHARS = 160
 IDLE_NOTE_S = 90
 # Idle finished helpers release their CLI session after this many seconds.
 IDLE_RELEASE_S = 900
+SWEEP_S = 60
 # Open steps kept per turn: a provider that never reports some results must
 # not grow the record without bound.
 _OPEN_MAX = 16
@@ -163,10 +164,8 @@ _GATE_EVENTS = ("command_approval_needed", "question_needed")
 _now: Callable[[], float] = time.time
 # Child chat -> its current (or last, frozen) turn's record.
 _PROGRESS: Dict[int, dict] = {}
-# Idle safety net: child chat -> pending TimerHandle, release task, turn generation.
-_IDLE_TIMERS: Dict[int, asyncio.TimerHandle] = {}
-_IDLE_TASKS: Dict[int, asyncio.Task] = {}
-_IDLE_GEN: Dict[int, int] = {}
+# Single module-wide task sweeping idle Claude helper sessions.
+_SWEEP_TASK: Optional[asyncio.Task] = None
 
 
 class SubagentError(Exception):
@@ -181,6 +180,7 @@ class SubagentError(Exception):
 
 
 def _clear_state_locked() -> None:
+    global _SWEEP_TASK
     _FUSE.clear()
     _FUSE_NOTED.clear()
     _PAUSED.clear()
@@ -195,20 +195,13 @@ def _clear_state_locked() -> None:
     _LANE_STARTED.clear()
     _LANE_FAILED.clear()
     _ADMISSION_LOCKS.clear()
-    for handle in _IDLE_TIMERS.values():
+    sweep_task = _SWEEP_TASK
+    _SWEEP_TASK = None
+    if sweep_task is not None and not sweep_task.done():
         try:
-            handle.cancel()
+            sweep_task.cancel()
         except Exception:
             pass
-    _IDLE_TIMERS.clear()
-    for task in _IDLE_TASKS.values():
-        try:
-            if not task.done():
-                task.cancel()
-        except Exception:
-            pass
-    _IDLE_TASKS.clear()
-    _IDLE_GEN.clear()
 
 
 def _merging_error(lane_name: str) -> SubagentError:
@@ -221,7 +214,7 @@ def _merging_error(lane_name: str) -> SubagentError:
 
 def configure(db: Any, *, stop_child: Optional[Callable[[int], Awaitable[None]]] = None,
               resume_child: Optional[Callable[[int], None]] = None,
-              release_child: Optional[Callable[[int], Awaitable[None]]] = None) -> None:
+              release_child: Optional[Callable[[int, float], Awaitable[bool]]] = None) -> None:
     """Bind the database and the router's hooks (at router creation, once per
     process in the app). Sub-agents left `running` by a previous run are
     marked `interrupted`: nothing reruns them by itself."""
@@ -750,7 +743,6 @@ def message(parent: int, agent_id: Any, text: Any) -> dict:
         raise SubagentError(400, f"text is longer than {MESSAGE_MAX_CHARS} characters.", "bad_text")
     child = row["child_conv"]
     clean_text = text.strip()
-    _cancel_idle_release(child)
     main_project: Optional[str] = None
     lane_name: Optional[str] = None
     lane_ws: Optional[str] = None
@@ -860,91 +852,72 @@ def message(parent: int, agent_id: Any, text: Any) -> dict:
             "text": f"Sub-agent #{row['id']} \"{row['name']}\" {said}. Its result arrives by itself."}
 
 
-def _cancel_idle_release(child: int) -> None:
-    with _LOCK:
-        _IDLE_GEN[child] = _IDLE_GEN.get(child, 0) + 1
-        handle = _IDLE_TIMERS.pop(child, None)
-        task = _IDLE_TASKS.pop(child, None)
-    if handle is not None:
-        handle.cancel()
-    try:
-        cur = asyncio.current_task()
-    except RuntimeError:
-        cur = None
-    if task is not None and task is not cur and not task.done():
-        task.cancel()
-
-
-def _schedule_idle_release(child: int) -> None:
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    delay = max(0.0, float(IDLE_RELEASE_S))
-    with _LOCK:
-        prev = _IDLE_TIMERS.pop(child, None)
-        gen = _IDLE_GEN.get(child, 0) + 1
-        _IDLE_GEN[child] = gen
-        _IDLE_TIMERS[child] = loop.call_later(delay, _fire_idle_release, child, gen)
-    if prev is not None:
-        prev.cancel()
-
-
-def _fire_idle_release(child: int, gen: int) -> None:
-    with _LOCK:
-        _IDLE_TIMERS.pop(child, None)
-        if _IDLE_GEN.get(child, 0) != gen:
-            return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    task = loop.create_task(_run_idle_release(child, gen))
-    with _LOCK:
-        if _IDLE_GEN.get(child, 0) != gen:
-            task.cancel()
-            return
-        prev = _IDLE_TASKS.pop(child, None)
-        _IDLE_TASKS[child] = task
-    if prev is not None and not prev.done():
-        prev.cancel()
-
-
-async def _run_idle_release(child: int, gen: int) -> None:
-    try:
-        with _LOCK:
-            if _IDLE_GEN.get(child, 0) != gen:
-                return
-        await release(child)
-    finally:
-        with _LOCK:
-            cur = asyncio.current_task()
-            if _IDLE_TASKS.get(child) is cur:
-                _IDLE_TASKS.pop(child, None)
-
-
-async def release(child: int) -> None:
-    """Close a finished or stopped helper's live CLI session to free memory.
+async def release(child: int, idle_s: float = 0.0) -> bool:
+    """Release an idle Claude helper's live CLI session to free memory.
     Never changes the subagent row's status."""
     hook = _RELEASE_CHILD
-    if hook is None or turn_runner.busy(child):
-        return
+    if hook is None:
+        return False
     if _DB is not None:
         if _DB.count_turn_inputs(child) > 0:
-            return
+            return False
         row = _DB.get_subagent_by_child(child)
         if row is not None and row["status"] == RUNNING:
-            return
-    _cancel_idle_release(child)
+            return False
     try:
-        await hook(child)
+        return bool(await hook(child, idle_s))
     except Exception:
         logger.exception("[subagents] child %s session not released", child)
+        return False
+
+
+async def sweep_once() -> None:
+    from providers import claude_sdk_session
+
+    for cid in claude_sdk_session.live_session_ids():
+        if is_child(cid):
+            await release(cid, IDLE_RELEASE_S)
+
+
+async def _sweep_loop() -> None:
+    try:
+        while True:
+            await asyncio.sleep(SWEEP_S)
+            try:
+                await sweep_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("[subagents] idle session sweep failed")
+    except asyncio.CancelledError:
+        return
+    finally:
+        cur = asyncio.current_task()
+        with _LOCK:
+            global _SWEEP_TASK
+            if _SWEEP_TASK is cur:
+                _SWEEP_TASK = None
+
+
+def _ensure_sweep() -> None:
+    global _SWEEP_TASK
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    with _LOCK:
+        if _SWEEP_TASK is not None and not _SWEEP_TASK.done():
+            if _SWEEP_TASK.get_loop() is loop:
+                return
+            try:
+                _SWEEP_TASK.cancel()
+            except Exception:
+                pass
+        _SWEEP_TASK = loop.create_task(_sweep_loop())
 
 
 async def _stop_row(row: dict) -> None:
     child = row["child_conv"]
-    _cancel_idle_release(child)
     _DB.set_subagent_status(row["id"], STOPPED)
     try:
         _DB.claim_turn_inputs(child)  # queued messages are dropped, not run later
@@ -967,10 +940,6 @@ async def _stop_row(row: dict) -> None:
             logger.exception("[subagents] child %s not stopped", child)
     else:
         turn_runner.cancel_background_turns(child)
-    bg_tasks = [t for t, c in list(turn_runner._TASK_CONV.items()) if c == child and not t.done()]
-    if bg_tasks:
-        await asyncio.wait(bg_tasks, timeout=5.0)
-    await release(child)
     if lane_key is not None and record is not None:
         await _stop_lane_editor(lane_key, record)
 
@@ -978,12 +947,19 @@ async def _stop_row(row: dict) -> None:
 async def stop(parent: int, agent_id: Any) -> dict:
     row = _own_row(parent, agent_id)
     if row["status"] != RUNNING:
-        await release(row["child_conv"])
-        return {"status": row["status"], "agent_id": row["id"],
-                "text": (f"Sub-agent #{row['id']} is not running ({row['status']}); "
-                         "its CLI session was released to free memory. "
-                         "agent_message continues it on its stored session.")}
+        released = await release(row["child_conv"])
+        _ensure_sweep()
+        if released:
+            text = (f"Sub-agent #{row['id']} is not running ({row['status']}); "
+                    "its CLI session was released to free memory. "
+                    "agent_message continues it on its stored session.")
+        else:
+            text = f"Sub-agent #{row['id']} is not running ({row['status']})."
+            if _RELEASE_CHILD is not None:
+                text += " Its session is busy now; the sweep frees it after 15 idle minutes."
+        return {"status": row["status"], "agent_id": row["id"], "text": text}
     await _stop_row(row)
+    _ensure_sweep()
     return {"status": STOPPED, "agent_id": row["id"],
             "text": f"Sub-agent #{row['id']} \"{row['name']}\" stopped; its queued messages were dropped."}
 
@@ -999,6 +975,8 @@ async def stop_children(parent: int) -> int:
         return 0
     for row in rows:
         await _stop_row(row)
+    if rows:
+        _ensure_sweep()
     return len(rows)
 
 
@@ -1386,14 +1364,10 @@ def note_turn_start(conv: int) -> None:
     """A turn of this helper chat begins: a fresh record (the last one goes)."""
     now = _now()
     with _LOCK:
-        _IDLE_GEN[conv] = _IDLE_GEN.get(conv, 0) + 1
-        handle = _IDLE_TIMERS.pop(conv, None)
         _PROGRESS[conv] = {
             "started": now, "ended": None, "event_at": now, "phase": THINKING,
             "open": [], "done": 0, "failed": 0, "last": deque(maxlen=LAST_STEPS),
             "said": "", "tail": "", "gate": False, "seq": 0, "closed_seq": 0}
-    if handle is not None:
-        handle.cancel()
 
 
 def note_turn_end(conv: int) -> None:
@@ -1407,7 +1381,6 @@ def note_turn_end(conv: int) -> None:
 
 def forget_progress(conv: int) -> None:
     """A deleted chat."""
-    _cancel_idle_release(conv)
     with _LOCK:
         _PROGRESS.pop(conv, None)
         _LANE_STARTED.pop(conv, None)
@@ -1741,7 +1714,7 @@ def _finish_turn(row: dict, child: int, status: str, body: str, note: str) -> No
     _DB.set_subagent_status(row["id"], status, last_result=body + note)
     if status != RUNNING:
         _schedule_stop_lane(child)
-        _schedule_idle_release(child)
+        _ensure_sweep()
     _deliver({**row, "status": status}, body, note)
 
 

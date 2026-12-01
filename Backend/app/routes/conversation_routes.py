@@ -3302,18 +3302,12 @@ Max 300 kelime. Türkçe yaz.
         # as a user message lifts it in an ordinary chat.
         _computer_halted.discard(child_id)
 
-    async def _release_subagent_chat(child_id: int) -> None:
-        """Close a finished/stopped sub-agent's live provider sessions only;
-        shell jobs, wake_queue and stored CLI session ids stay untouched."""
-        from providers import agy_session, claude_sdk_session, codex_session
+    async def _release_subagent_chat(child_id: int, idle_s: float = 0.0) -> bool:
+        """Release an idle Claude sub-agent's live CLI session without touching
+        shell jobs, wake_queue, or stored CLI session ids."""
+        from providers import claude_sdk_session
 
-        for name, mod in (("claude", claude_sdk_session),
-                          ("codex", codex_session),
-                          ("agy", agy_session)):
-            try:
-                await mod.close_session(child_id)
-            except Exception as e:
-                logger.warning(f"[subagent-release] {name} session close failed for {child_id}: {e}")
+        return await claude_sdk_session.release_idle_session(child_id, idle_s)
 
     subagents.configure(db, stop_child=_stop_subagent_chat, resume_child=_resume_subagent_chat,
                         release_child=_release_subagent_chat)

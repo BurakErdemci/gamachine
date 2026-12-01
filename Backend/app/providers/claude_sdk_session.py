@@ -2592,6 +2592,37 @@ async def close_session(conversation_id: int):
     await sess.close()
 
 
+def live_session_ids() -> list:
+    return list(_SESSIONS.keys())
+
+
+async def release_idle_session(conversation_id: int, idle_s: float = 0.0) -> bool:
+    """Close and evict a live Claude session when it is idle and has no active work.
+
+    All checks and `_evict` run synchronously before any `await` so a new turn
+    cannot slip in between the check and eviction.
+    """
+    sess = _SESSIONS.get(conversation_id)
+    if sess is None:
+        return False
+    if sess._turn_lock.locked():
+        return False
+    if sess._turn_active:
+        return False
+    if sess._active_tasks:
+        return False
+    if not sess.session_id:
+        return False
+    if idle_s > 0 and time.time() - sess._last_cli_msg_at < idle_s:
+        return False
+    _evict(sess)
+    try:
+        await sess.close()
+    except Exception as e:
+        logger.warning(f"[ClaudeSDKSession:{conversation_id}] idle release close failed: {e}")
+    return True
+
+
 async def close_all_sessions():
     for cid in list(_SESSIONS.keys()):
         await close_session(cid)
