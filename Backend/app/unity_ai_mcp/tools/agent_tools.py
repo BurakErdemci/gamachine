@@ -147,7 +147,8 @@ def register_agent_tools(mcp: MCPServer) -> None:
 
     @mcp.tool(name=TOOL_STOP, description=(
         "Stops sub-agent `agent_id`: its running turn and its queued messages. Its approval "
-        "cards are refused. agent_message can continue it later."))
+        "cards are refused. On a finished helper, it releases the helper's CLI session to "
+        "free memory; agent_message still continues it on its stored session."))
     async def agent_stop_tool(agent_id: int) -> str:
         return await agent_stop(agent_id)
 
