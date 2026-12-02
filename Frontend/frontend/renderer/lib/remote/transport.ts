@@ -18,7 +18,7 @@ const MAX_IN_FLIGHT = 12
 /** The part of relay/public/net.js `Link` the transport uses. */
 export interface RemoteLink {
   /** Resolves with `{id, ok, result}` or `{id, ok: false, error}`; rejects on transport failure. */
-  request(type: string, params?: Record<string, unknown>): Promise<RemoteReply>
+  request(type: string, params?: Record<string, unknown>, opts?: { timeoutMs?: number }): Promise<RemoteReply>
 }
 
 export interface RemoteReply {
@@ -89,6 +89,7 @@ export interface HttpRequest {
   body?: string
   bytes?: Uint8Array
   contentType?: string
+  timeoutMs?: number
 }
 
 type StatusWatcher = (status: LinkStatus) => void
@@ -219,7 +220,7 @@ export class RemoteTransport {
   }
 
   /** One request; resolves with `result`, rejects with RemoteError carrying the desktop's code. */
-  async request(type: string, params: Record<string, unknown> = {}): Promise<any> {
+  async request(type: string, params: Record<string, unknown> = {}, opts?: { timeoutMs?: number }): Promise<any> {
     await this.waitReady()
     await this.takeSlot()
     let reply: RemoteReply
@@ -228,7 +229,7 @@ export class RemoteTransport {
       await this.waitReady()
       if (!this.link) throw new RemoteError('not_ready')
       try {
-        reply = await this.link.request(type, params)
+        reply = opts !== undefined ? await this.link.request(type, params, opts) : await this.link.request(type, params)
       } catch (err) {
         throw new RemoteError(err instanceof Error ? err.message : String(err))
       }
@@ -259,6 +260,9 @@ export class RemoteTransport {
     const params: Record<string, unknown> = { method: req.method.toUpperCase(), path: req.path }
     if (req.query && Object.keys(req.query).length) params.query = req.query
     if (req.contentType) params.content_type = req.contentType
+    if (typeof req.timeoutMs === 'number' && Number.isFinite(req.timeoutMs) && req.timeoutMs > 0) {
+      params.timeout_s = Math.ceil(req.timeoutMs / 1000)
+    }
     const bytes = req.bytes ?? (req.body !== undefined ? encoder.encode(req.body) : null)
     if (!bytes) return params
     if (bytes.length > INLINE_BODY_MAX) {
@@ -292,8 +296,11 @@ export class RemoteTransport {
    *  frame is read once more through ui_stream_open, which carries it in chunks; only for a GET,
    *  since the desktop has already run the request once. */
   async http(req: HttpRequest): Promise<{ status: number; content_type?: string; body?: unknown; body_b64?: string }> {
+    const opts = typeof req.timeoutMs === 'number' && Number.isFinite(req.timeoutMs) && req.timeoutMs > 0
+      ? { timeoutMs: Math.min(req.timeoutMs, 180_000) + 5_000 }
+      : undefined
     try {
-      return await this.request('ui_http', await this.httpParams(req))
+      return await this.request('ui_http', await this.httpParams(req), opts)
     } catch (err) {
       if (!(err instanceof RemoteError) || err.code !== 'too_large' || req.method.toUpperCase() !== 'GET') throw err
     }

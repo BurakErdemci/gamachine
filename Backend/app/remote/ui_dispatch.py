@@ -19,6 +19,7 @@ import binascii
 import contextvars
 import json
 import logging
+import math
 import re
 import secrets
 import time
@@ -43,6 +44,8 @@ UPLOAD_TOTAL_MAX = 32 * 1024 * 1024
 UPLOAD_TTL_S = 600.0
 IPC_TIMEOUT_S = 30.0
 HTTP_TIMEOUT_S = 30.0
+HTTP_TIMEOUT_MIN_S = 5.0
+HTTP_TIMEOUT_MAX_S = 180.0
 START_TIMEOUT_S = 60.0
 # After a reply is read in full the app task may still run the route's background
 # tasks; a part still running after this long is cancelled.
@@ -57,6 +60,14 @@ REMOTE_HEADER = b"x-gamachine-remote"
 # The paired device a dispatched request runs for; set only inside the request's
 # own task, so no HTTP client can claim it. Card routes record it as the answerer.
 REMOTE_DEVICE: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("remote_device", default=None)
+
+
+def http_timeout_s(req: dict) -> float:
+    """Clamped per-request HTTP timeout in seconds, falling back to HTTP_TIMEOUT_S."""
+    raw = req.get("timeout_s") if isinstance(req, dict) else None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        return HTTP_TIMEOUT_S
+    return max(HTTP_TIMEOUT_MIN_S, min(HTTP_TIMEOUT_MAX_S, float(raw)))
 
 # Registered by create_conversation_router: sweeps stale cards like the desktop
 # card route and returns its gate_expired body for an already-expired gate.
@@ -573,7 +584,7 @@ class UiDispatcher:
         call = _start_call(session, app, scope, body)
         read_all = False
         try:
-            status, ctype, data = await asyncio.wait_for(self._read_reply(call), HTTP_TIMEOUT_S)
+            status, ctype, data = await asyncio.wait_for(self._read_reply(call), http_timeout_s(req))
             read_all = True
         except asyncio.TimeoutError:
             raise rpc.RpcError("timeout")

@@ -86,7 +86,16 @@ export function createRemoteAxiosAdapter(transport: RemoteTransport, fallback: A
     let result: HttpResult
     try {
       const body = await bodyOf(config.data, typeof contentType === 'string' && contentType ? contentType : undefined)
-      result = await httpOrForbidden(transport, { method: config.method || 'get', path, query, ...body })
+      const timeoutMs = typeof config.timeout === 'number' && Number.isFinite(config.timeout) && config.timeout > 0
+        ? config.timeout
+        : undefined
+      result = await httpOrForbidden(transport, {
+        method: config.method || 'get',
+        path,
+        query,
+        ...body,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      })
     } catch (err) {
       const code = err instanceof RemoteError ? err.code : AxiosError.ERR_NETWORK
       throw new AxiosError(err instanceof Error ? err.message : String(err), code, config)

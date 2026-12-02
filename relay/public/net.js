@@ -355,11 +355,15 @@ export class Link {
   }
 
   // Resolves with the PC's reply object ({id, ok, result} or {id, ok:false, error}).
-  async request(type, params = {}) {
+  async request(type, params = {}, opts = {}) {
     const channel = this.channel;
     const ws = this.ws;
     if (!channel || !ws) throw new Error('not_ready');
     const id = ++this.seq;
+    const rawTimeout = opts?.timeoutMs;
+    const timeoutMs = typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? Math.min(rawTimeout, 185_000)
+      : this.requestTimeoutMs;
     const reply = new Promise((resolve, reject) => {
       let timer = null;
       const entry = {
@@ -371,7 +375,7 @@ export class Link {
         resolve: (v) => { clearTimeout(timer); this.pending.delete(id); resolve(v); },
         reject: (e) => { clearTimeout(timer); this.pending.delete(id); reject(e); },
       };
-      entry.arm(this.requestTimeoutMs);
+      entry.arm(timeoutMs);
       this.pending.set(id, entry);
     });
     // Sealing is async; chaining keeps frames on the wire in counter order,
