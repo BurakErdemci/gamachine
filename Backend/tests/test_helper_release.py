@@ -7,10 +7,10 @@ import time
 import pytest
 from claude_agent_sdk import ResultMessage, SystemMessage, UserMessage
 
-from agentic import subagents
+from agentic import subagents, turn_runner
 from providers import agy_session, claude_sdk_session as cs, codex_session
 from tests.test_subagents import (  # noqa: F401  (fixtures are used by name)
-    CLAUDE, CODEX, _Runner, _ep, _idle, _main, _post, _start, _until, env, network_guard,
+    CLAUDE, CODEX, _Runner, _ep, _http_turn, _idle, _main, _post, _start, _until, env, network_guard,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -557,3 +557,75 @@ async def test_list_marks_released_helper_and_clears_on_turn_start(env, monkeypa
     await _post(env, "/subagents/stop", conversation_id=parent, agent_id=kept_kid["agent_id"])
     after_no = await _ep(env.srouter, "/subagents/list")(conversation_id=parent, x_session_token="")
     assert "released" not in after_no["text"]
+
+
+async def _release_claude_helper(env, monkeypatch):
+    async def _yes(cid, idle_s=0.0):
+        return True
+
+    monkeypatch.setattr(cs, "release_idle_session", _yes)
+    parent = _main(env)
+    kid = await _start(env, parent, model=CLAUDE)
+    await _idle(parent, kid["chat_id"])
+    await _post(env, "/subagents/stop", conversation_id=parent, agent_id=kid["agent_id"])
+    return parent, kid
+
+
+async def test_direct_user_turn_on_released_helper_clears_released_mark(env, monkeypatch):
+    parent, kid = await _release_claude_helper(env, monkeypatch)
+    before = await _ep(env.srouter, "/subagents/list")(conversation_id=parent, x_session_token="")
+    assert "released; agent_message continues it" in before["text"]
+
+    cid = kid["chat_id"]
+    _Runner.scripts[cid] = ["hold", ("response", {"content": "x"}), ("done", {})]
+    t = asyncio.create_task(_http_turn(env, cid, "hello directly"))
+    try:
+        await _until(lambda: any("hello directly" in m for m in _Runner.of(cid)))
+        during = await _ep(env.srouter, "/subagents/list")(conversation_id=parent, x_session_token="")
+        assert turn_runner.busy(cid)
+        assert "released" not in during["text"], during["text"]
+    finally:
+        _Runner.holds.setdefault(cid, asyncio.Event()).set()
+        await t
+
+
+async def test_forget_progress_removes_released_mark(env, monkeypatch):
+    parent, kid = await _release_claude_helper(env, monkeypatch)
+    cid = kid["chat_id"]
+    before = await _ep(env.srouter, "/subagents/list")(conversation_id=parent, x_session_token="")
+    assert "released; agent_message continues it" in before["text"]
+
+    subagents.forget_progress(cid)
+    after = await _ep(env.srouter, "/subagents/list")(conversation_id=parent, x_session_token="")
+    assert "released" not in after["text"]
+    assert cid not in subagents._RELEASED
+
+
+async def test_reset_removes_released_mark(env, monkeypatch):
+    _, kid = await _release_claude_helper(env, monkeypatch)
+    cid = kid["chat_id"]
+    assert cid in subagents._RELEASED
+
+    subagents.reset()
+    assert cid not in subagents._RELEASED
+
+
+async def test_running_row_never_shows_released_mark(env):
+    parent = _main(env)
+    kid = await _start(env, parent, model=CLAUDE)
+    cid = kid["chat_id"]
+    await _idle(parent, cid)
+
+    _Runner.scripts[cid] = ["hold", ("response", {"content": "x"}), ("done", {})]
+    await _post(env, "/subagents/message", conversation_id=parent, agent_id=kid["agent_id"], text="keep running")
+    try:
+        await _until(lambda: env.db.get_subagent(kid["agent_id"])["status"] == subagents.RUNNING
+                     and cid in _Runner.holds)
+        with subagents._LOCK:
+            subagents._RELEASED.add(cid)
+        listed = await _ep(env.srouter, "/subagents/list")(conversation_id=parent, x_session_token="")
+        assert subagents.RUNNING in listed["text"]
+        assert "released" not in listed["text"]
+    finally:
+        _Runner.holds.setdefault(cid, asyncio.Event()).set()
+        await _idle(parent, cid)

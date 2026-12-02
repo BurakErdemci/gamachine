@@ -1374,11 +1374,18 @@ def _mcp_tool_name(raw: str, data: dict) -> str:
     return raw
 
 
+def forget_released(conv: int) -> None:
+    """A turn of this helper starts (also one typed straight into its chat) or the chat goes:
+    agent_list stops calling it released."""
+    with _LOCK:
+        _RELEASED.discard(conv)
+
+
 def note_turn_start(conv: int) -> None:
     """A turn of this helper chat begins: a fresh record (the last one goes)."""
     now = _now()
+    forget_released(conv)
     with _LOCK:
-        _RELEASED.discard(conv)
         _PROGRESS[conv] = {
             "started": now, "ended": None, "event_at": now, "phase": THINKING,
             "open": [], "done": 0, "failed": 0, "last": deque(maxlen=LAST_STEPS),
@@ -1396,11 +1403,11 @@ def note_turn_end(conv: int) -> None:
 
 def forget_progress(conv: int) -> None:
     """A deleted chat."""
+    forget_released(conv)
     with _LOCK:
         _PROGRESS.pop(conv, None)
         _LANE_STARTED.pop(conv, None)
         _LANE_FAILED.pop(conv, None)
-        _RELEASED.discard(conv)
 
 
 def _close_step(rec: dict, step: dict, ok: bool, now: float) -> None:

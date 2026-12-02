@@ -2801,6 +2801,7 @@ Max 300 kelime. Türkçe yaz.
             api_key = (db.get_api_key(user_id, provider_type) or "")
             workspace_path = db.get_last_workspace(user_id) or ""
             if subagents.is_child(turn.conversation_id):
+                subagents.forget_released(turn.conversation_id)
                 # A sub-agent works in the folder its parent had at start, not
                 # in whatever project the user opened since.
                 workspace_path = db.get_conversation_workspace(turn.conversation_id) or workspace_path
