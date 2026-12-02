@@ -13,6 +13,13 @@ run_script runs a short JavaScript program in a sandbox; the program calls your 
 - The time limit covers finding the tools as well: a tool server that does not answer ends the run with a timeout instead of holding it.
 - Await every call (or use Promise.all): a call the script did not await and that had not started when it returned is not run and is reported as "not run"; one that had started is waited for before the reply.
 - Other limits: 200 tool calls, 64 MB memory, 300 s per call. The reply is capped at about 6 KB, errors included; the full text goes to .gamachine/script-runs/ in the workspace (the newest 50 files are kept; without a workspace, Gamachine's temp folder) and the reply names the file. An error reply lists the calls that already ran, in order, so nothing is redone blindly.
+- Example (CLI agents with the unityai server): read several files at once and bring back only the lines you need, instead of reading each file into your context:
+  ```js
+  const files = ["Assets/Scripts/Player.cs", "Assets/Scripts/Enemy.cs", "Assets/Scripts/Spawner.cs"];
+  const texts = await Promise.all(files.map(path => tools.read_file({ path, max_lines: 2000 })));
+  return files.map((file, i) => ({ file, hits: texts[i].split("\n").filter(l => /speed|health/i.test(l)) }));
+  ```
+  The same shape works for any tool: Promise.all over the inputs, then return a count, a filtered list or the few fields you need.
 - Without Electron or a `node` on PATH (for example a Docker backend) run_script answers that it is unavailable.
 
 Sources: Backend/app/script_tool.py, Backend/script_runner/runner.mjs, Backend/app/unity_ai_mcp/tools/script_tools.py, Backend/app/unity_ai_mcp/script_server.py, Backend/app/browser_use/server.py.
