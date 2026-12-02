@@ -87,6 +87,7 @@ def _report_family(model_name: str) -> Optional[str]:
 scope_plan_store: dict = {}        # conversation_id → {plan, original_prompt}
 continuation_store: dict = {}      # conversation_id → {plan, all_files, next_start, original_prompt}
 BATCH_SIZE = 10
+_COMPACT_TASKS: set[asyncio.Task] = set()
 
 # --- RATE LIMITING: Kullanıcı başına dakikada max istek ---
 CHAT_RATE_LIMIT: defaultdict = defaultdict(list)
@@ -2278,42 +2279,43 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         user_id, _ = require_conversation_owner(db, x_session_token, conv_id)
         _refuse_side_chat(conv_id)
 
-        messages = db.get_conversation_messages(conv_id)
-        msg_count = len(messages)
-        logger.info(f"[Compact] conv_id={conv_id} | {msg_count} mesaj bulundu")
+        async def _run():
+            messages = db.get_conversation_messages(conv_id)
+            msg_count = len(messages)
+            logger.info(f"[Compact] conv_id={conv_id} | {msg_count} mesaj bulundu")
 
-        if msg_count <= 6:
-            # ⚠️ ERKEN DÖNMEDEN ÖNCE oturum yine de sıfırlanır. DB'nin kısa olması
-            # CLI bağlamının da küçük olduğu ANLAMINA GELMİYOR: bir önceki compact
-            # DB'yi temizlemiş olabilir ve CLI oturumu tıka basa dolu kalabilir —
-            # canlı ölçülen arıza tam buydu (bkz `_cli_bagalamini_sifirla`).
-            _kept = await _cli_baglamini_kucult(db, conv_id)
-            if _kept:
-                db.add_message(conv_id, "system", _kept)
-            logger.info(f"[Compact] Sohbet çok kısa ({msg_count} mesaj), "
-                        "özet üretilmedi; CLI oturumu yine de sıfırlandı.")
-            return {"status": "success",
-                    "message": translate_detail("Sohbet zaten kısaydı; özet üretilmedi ama bağlam sıfırlandı.", x_ui_lang)}
+            if msg_count <= 6:
+                # ⚠️ ERKEN DÖNMEDEN ÖNCE oturum yine de sıfırlanır. DB'nin kısa olması
+                # CLI bağlamının da küçük olduğu ANLAMINA GELMİYOR: bir önceki compact
+                # DB'yi temizlemiş olabilir ve CLI oturumu tıka basa dolu kalabilir —
+                # canlı ölçülen arıza tam buydu (bkz `_cli_bagalamini_sifirla`).
+                _kept = await _cli_baglamini_kucult(db, conv_id)
+                if _kept:
+                    db.add_message(conv_id, "system", _kept)
+                logger.info(f"[Compact] Sohbet çok kısa ({msg_count} mesaj), "
+                            "özet üretilmedi; CLI oturumu yine de sıfırlandı.")
+                return {"status": "success",
+                        "message": translate_detail("Sohbet zaten kısaydı; özet üretilmedi ama bağlam sıfırlandı.", x_ui_lang)}
 
-        through_id = messages[-1]["id"]
-        prior = db.get_memory(conv_id) or ""
-        if not isinstance(prior, str):
-            prior = ""
+            through_id = messages[-1]["id"]
+            prior = db.get_memory(conv_id) or ""
+            if not isinstance(prior, str):
+                prior = ""
 
-        _chat = chat_model.chat_model(db, user_id, conv_id)
-        provider_type, model_name = _chat["provider_type"], _chat["model_name"]
-        api_key = (db.get_api_key(user_id, provider_type) or "")
-        workspace_path = db.get_last_workspace(user_id) or ""
-        logger.info(f"[Compact] Provider: {provider_type}/{model_name}")
+            _chat = chat_model.chat_model(db, user_id, conv_id)
+            provider_type, model_name = _chat["provider_type"], _chat["model_name"]
+            api_key = (db.get_api_key(user_id, provider_type) or "")
+            workspace_path = db.get_last_workspace(user_id) or ""
+            logger.info(f"[Compact] Provider: {provider_type}/{model_name}")
 
-        history_text = "\n".join(
-            f"{'Kullanıcı' if m['role'] == 'user' else 'AI'}: {m['content'][:500]}"
-            for m in messages[-20:]
-        )
+            history_text = "\n".join(
+                f"{'Kullanıcı' if m['role'] == 'user' else 'AI'}: {m['content'][:500]}"
+                for m in messages[-20:]
+            )
 
-        prior_block = (f"ÖNCEKİ ÖZET (kararlarını ve önemli detaylarını yeni özete taşı):\n{prior}\n\n"
-                       if prior else "")
-        compact_prompt = f"""Aşağıdaki sohbeti kısa ve öz bir şekilde özetle.
+            prior_block = (f"ÖNCEKİ ÖZET (kararlarını ve önemli detaylarını yeni özete taşı):\n{prior}\n\n"
+                           if prior else "")
+            compact_prompt = f"""Aşağıdaki sohbeti kısa ve öz bir şekilde özetle.
 Kullanıcının ne istediğini, hangi konularda konuşulduğunu, alınan kararları ve önemli teknik detayları belirt.
 Max 300 kelime. Türkçe yaz.
 
@@ -2322,76 +2324,81 @@ Max 300 kelime. Türkçe yaz.
 
 ÖZET:"""
 
-        async def _ai_summary() -> str:
-            if provider_type in api_compaction.API_PROVIDERS:
-                # API chats: the loop's own summariser over the whole history, on
-                # the chat's model (the one auto-compaction uses), not the last
-                # 20 messages cut to 500 chars.
-                from providers import model_catalog
-                prompt = api_compaction.summary_prompt(
-                    api_compaction.render_turns(api_compaction.history_turns(messages, drop_last=False)),
-                    prior=prior,
-                    budget_chars=2 * model_catalog.context_window(provider_type, model_name))
-                return await api_compaction.summarize(provider_type, api_key, model_name, prompt)
-            provider = AIProviderManager.get_provider(
-                {"provider_type": provider_type, "model_name": model_name, "api_key": api_key}
-            )
-            if inspect.isasyncgenfunction(provider.analyze_code):
-                s = ""
-                _events = provider.analyze_code(compact_prompt, 800, cwd=workspace_path or None)
-                try:
-                    async for ev in _events:
-                        if not isinstance(ev, dict):
-                            continue
-                        if ev.get("type") == "error":
-                            raise RuntimeError(ev.get("content") or ev.get("message") or "provider error")
-                        if ev.get("type") == "final":
-                            return ev.get("text", "") or s
-                        elif ev.get("type") == "delta":
-                            s += ev.get("text", "")
-                    return s
-                finally:
-                    await _events.aclose()
-            return await asyncio.to_thread(provider.analyze_code, compact_prompt, 800)
+            async def _ai_summary() -> str:
+                if provider_type in api_compaction.API_PROVIDERS:
+                    # API chats: the loop's own summariser over the whole history, on
+                    # the chat's model (the one auto-compaction uses), not the last
+                    # 20 messages cut to 500 chars.
+                    from providers import model_catalog
+                    prompt = api_compaction.summary_prompt(
+                        api_compaction.render_turns(api_compaction.history_turns(messages, drop_last=False)),
+                        prior=prior,
+                        budget_chars=2 * model_catalog.context_window(provider_type, model_name))
+                    return await api_compaction.summarize(provider_type, api_key, model_name, prompt)
+                provider = AIProviderManager.get_provider(
+                    {"provider_type": provider_type, "model_name": model_name, "api_key": api_key}
+                )
+                if inspect.isasyncgenfunction(provider.analyze_code):
+                    s = ""
+                    _events = provider.analyze_code(compact_prompt, 800, cwd=workspace_path or None)
+                    try:
+                        async for ev in _events:
+                            if not isinstance(ev, dict):
+                                continue
+                            if ev.get("type") == "error":
+                                raise RuntimeError(ev.get("content") or ev.get("message") or "provider error")
+                            if ev.get("type") == "final":
+                                return ev.get("text", "") or s
+                            elif ev.get("type") == "delta":
+                                s += ev.get("text", "")
+                        return s
+                    finally:
+                        await _events.aclose()
+                return await asyncio.to_thread(provider.analyze_code, compact_prompt, 800)
 
-        t0 = _time.time()
-        summary = ""
-        try:
-            summary = (await asyncio.wait_for(_ai_summary(), timeout=120)) or ""
-            logger.info(f"[Compact] AI özeti: {len(summary)} kr | {round(_time.time() - t0, 1)}s")
-        except Exception as exc:
-            logger.warning(f"[Compact] AI özetleme başarısız ({exc}) → mekanik özete düşülüyor")
+            t0 = _time.time()
+            summary = ""
+            try:
+                summary = (await asyncio.wait_for(_ai_summary(), timeout=120)) or ""
+                logger.info(f"[Compact] AI özeti: {len(summary)} kr | {round(_time.time() - t0, 1)}s")
+            except Exception as exc:
+                logger.warning(f"[Compact] AI özetleme başarısız ({exc}) → mekanik özete düşülüyor")
 
-        if not summary.strip():
-            # Mekanik fallback: AI'sız kaba özet — compact yine de çalışsın.
-            tail = [
-                f"- {'Kullanıcı' if m['role'] == 'user' else 'AI'}: {(m.get('content') or '')[:220]}"
-                for m in messages[-12:] if (m.get("content") or "").strip()
-            ]
-            summary = ("(Otomatik kayıt — AI özeti alınamadı)\n"
-                       + (f"Önceki özet:\n{prior}\n" if prior else "")
-                       + "Sohbetin son mesajları:\n"
-                       + "\n".join(tail))
+            if not summary.strip():
+                # Mekanik fallback: AI'sız kaba özet — compact yine de çalışsın.
+                tail = [
+                    f"- {'Kullanıcı' if m['role'] == 'user' else 'AI'}: {(m.get('content') or '')[:220]}"
+                    for m in messages[-12:] if (m.get("content") or "").strip()
+                ]
+                summary = ("(Otomatik kayıt — AI özeti alınamadı)\n"
+                           + (f"Önceki özet:\n{prior}\n" if prior else "")
+                           + "Sohbetin son mesajları:\n"
+                           + "\n".join(tail))
 
-        if db.compact_conversation(conv_id, summary, through_id=through_id,
-                                   **_inflight_keep(conv_id)) is False:
-            logger.info("[Compact] A newer compaction already covered this snapshot.")
+            if db.compact_conversation(conv_id, summary, through_id=through_id,
+                                       **_inflight_keep(conv_id)) is False:
+                logger.info("[Compact] A newer compaction already covered this snapshot.")
 
-        # The stored API reading measured the uncompacted history; until the next
-        # request measures again, the gauge falls back to the estimate.
-        from agentic.agent_runner import _API_CONTEXT_READINGS
-        _API_CONTEXT_READINGS.pop(conv_id, None)
+            # The stored API reading measured the uncompacted history; until the next
+            # request measures again, the gauge falls back to the estimate.
+            from agentic.agent_runner import _API_CONTEXT_READINGS
+            _API_CONTEXT_READINGS.pop(conv_id, None)
 
-        # Sonraki tur, özetlenmiş küçük bağlamla başlar: canlı Claude oturumu
-        # yerinde özetlenir, yoksa TEMİZ bir CLI oturumu açılır.
-        _kept = await _cli_baglamini_kucult(db, conv_id)
-        if _kept:
-            # The client re-reads the messages after a summary: the row shows now.
-            db.add_message(conv_id, "system", _kept)
-            return {"status": "success", "summary": summary, "notice": _kept}
+            # Sonraki tur, özetlenmiş küçük bağlamla başlar: canlı Claude oturumu
+            # yerinde özetlenir, yoksa TEMİZ bir CLI oturumu açılır.
+            _kept = await _cli_baglamini_kucult(db, conv_id)
+            if _kept:
+                # The client re-reads the messages after a summary: the row shows now.
+                db.add_message(conv_id, "system", _kept)
+                return {"status": "success", "summary": summary, "notice": _kept}
 
-        logger.info("[Compact] DB güncellendi + CLI bağlamı küçültüldü.")
-        return {"status": "success", "summary": summary}
+            logger.info("[Compact] DB güncellendi + CLI bağlamı küçültüldü.")
+            return {"status": "success", "summary": summary}
+
+        task = asyncio.ensure_future(_run())
+        _COMPACT_TASKS.add(task)
+        task.add_done_callback(_COMPACT_TASKS.discard)
+        return await asyncio.shield(task)
 
     @router.post("/chat-stream")
     async def chat_stream(request: ChatRequest, x_session_token: str = Header(alias="X-Session-Token"),
