@@ -2650,3 +2650,6 @@ async def release_idle_session(conversation_id: int, idle_s: float = 0.0) -> boo
 async def close_all_sessions():
     for cid in list(_SESSIONS.keys()):
         await close_session(cid)
+    pending = [t for t in list(_CLOSE_TASKS) if not t.done()]
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)

@@ -10,7 +10,7 @@ from claude_agent_sdk import ResultMessage, SystemMessage, UserMessage
 from agentic import subagents
 from providers import agy_session, claude_sdk_session as cs, codex_session
 from tests.test_subagents import (  # noqa: F401  (fixtures are used by name)
-    CLAUDE, CODEX, _Runner, _idle, _main, _post, _start, _until, env, network_guard,
+    CLAUDE, CODEX, _Runner, _ep, _idle, _main, _post, _start, _until, env, network_guard,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -44,11 +44,14 @@ class _Sess:
 
 
 class _FakeClient:
-    def __init__(self):
+    def __init__(self, hold=None):
+        self.hold = hold
         self.exited = 0
         self.queried = []
 
     async def __aexit__(self, *a):
+        if self.hold is not None:
+            await self.hold.wait()
         self.exited += 1
 
     async def query(self, m):
@@ -71,6 +74,7 @@ def _real_session(cid, sid="sess-1", idle_for=10_000.0, resumable=True):
 @pytest.fixture
 def reg(monkeypatch):
     monkeypatch.setattr(cs, "_SESSIONS", {})
+    monkeypatch.setattr(cs, "_CLOSE_TASKS", set())
     return cs._SESSIONS
 
 
@@ -467,3 +471,89 @@ async def test_sweep_task_runs_periodically_and_cancels_on_reset(env, monkeypatc
     subagents.reset()
     await asyncio.sleep(0)
     assert task.cancelled() or task.done()
+
+
+async def test_close_all_sessions_waits_for_in_flight_release_close(reg):
+    hold = asyncio.Event()
+    s = _real_session(920, sid="sess-920", resumable=True)
+    client = _FakeClient(hold=hold)
+    s._client = client
+    reg[920] = s
+    assert await cs.release_idle_session(920) is True
+    await asyncio.sleep(0.05)
+    asyncio.get_running_loop().call_later(0.2, hold.set)
+    await asyncio.wait_for(cs.close_all_sessions(), timeout=5.0)
+    assert [t for t in cs._CLOSE_TASKS if not t.done()] == []
+    assert client.exited == 1
+
+
+async def test_lock_waiters_returns_to_zero_on_busy_timeout_and_cancels(reg):
+    s = _real_session(921, sid="sess-921", resumable=True)
+    reg[921] = s
+    await s._turn_lock.acquire()
+
+    # 1. lock_timeout=0 busy raise
+    with pytest.raises(cs.SessionBusyError):
+        await _collect_stream_kw(s, "x", lock_timeout=0)
+    assert s._lock_waiters == 0
+
+    # 2 & 3. lock_timeout timeout and cancel while waiting
+    t_timeout = asyncio.create_task(_collect_stream_kw(s, "x", lock_timeout=0.2))
+    t_cancel = asyncio.create_task(_collect_stream_kw(s, "x", lock_timeout=30))
+    await asyncio.sleep(0.05)
+    assert s._lock_waiters == 2
+    t_cancel.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_cancel
+    with pytest.raises(cs.SessionBusyError):
+        await t_timeout
+    assert s._lock_waiters == 0
+
+    # 4. cancel right after the lock is released, before the waiter wakes
+    t_race = asyncio.create_task(_collect_stream_kw(s, "x", lock_timeout=30))
+    await asyncio.sleep(0.02)
+    assert s._lock_waiters == 1
+    s._turn_lock.release()
+    t_race.cancel()
+    await asyncio.sleep(0.05)
+    assert s._lock_waiters == 0
+    assert not s._turn_lock.locked()
+
+
+async def _collect_stream_kw(sess, text, **kw):
+    return [ev async for ev in sess.stream(text, **kw)]
+
+
+async def test_idle_release_is_five_minutes():
+    assert subagents.IDLE_RELEASE_S == 300
+
+
+async def test_list_marks_released_helper_and_clears_on_turn_start(env, monkeypatch):
+    parent = _main(env)
+
+    async def _yes(cid, idle_s=0.0):
+        return True
+
+    monkeypatch.setattr(cs, "release_idle_session", _yes)
+    released_kid = await _start(env, parent, model=CLAUDE)
+    await _idle(parent, released_kid["chat_id"])
+    before = await _ep(env.srouter, "/subagents/list")(conversation_id=parent, x_session_token="")
+    assert "released" not in before["text"]
+
+    await _post(env, "/subagents/stop", conversation_id=parent, agent_id=released_kid["agent_id"])
+    after_stop = await _ep(env.srouter, "/subagents/list")(conversation_id=parent, x_session_token="")
+    assert "done - released; agent_message continues it" in after_stop["text"]
+
+    subagents.note_turn_start(released_kid["chat_id"])
+    after_start = await _ep(env.srouter, "/subagents/list")(conversation_id=parent, x_session_token="")
+    assert "released" not in after_start["text"]
+
+    async def _no(cid, idle_s=0.0):
+        return False
+
+    monkeypatch.setattr(cs, "release_idle_session", _no)
+    kept_kid = await _start(env, parent, model=CLAUDE)
+    await _idle(parent, kept_kid["chat_id"])
+    await _post(env, "/subagents/stop", conversation_id=parent, agent_id=kept_kid["agent_id"])
+    after_no = await _ep(env.srouter, "/subagents/list")(conversation_id=parent, x_session_token="")
+    assert "released" not in after_no["text"]

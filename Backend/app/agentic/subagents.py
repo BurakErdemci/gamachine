@@ -48,7 +48,7 @@ import sys
 import threading
 import time
 from collections import deque
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 
 import httpx
 
@@ -146,7 +146,7 @@ SAID_MAX_CHARS = 160
 # agent_list adds "no activity for N min" from this many seconds without an event.
 IDLE_NOTE_S = 90
 # Idle finished helpers release their CLI session after this many seconds.
-IDLE_RELEASE_S = 900
+IDLE_RELEASE_S = 300
 SWEEP_S = 60
 # Open steps kept per turn: a provider that never reports some results must
 # not grow the record without bound.
@@ -166,6 +166,8 @@ _now: Callable[[], float] = time.time
 _PROGRESS: Dict[int, dict] = {}
 # Single module-wide task sweeping idle Claude helper sessions.
 _SWEEP_TASK: Optional[asyncio.Task] = None
+# Child conversation ids whose CLI session was released and not started again.
+_RELEASED: Set[int] = set()
 
 
 class SubagentError(Exception):
@@ -195,6 +197,7 @@ def _clear_state_locked() -> None:
     _LANE_STARTED.clear()
     _LANE_FAILED.clear()
     _ADMISSION_LOCKS.clear()
+    _RELEASED.clear()
     sweep_task = _SWEEP_TASK
     _SWEEP_TASK = None
     if sweep_task is not None and not sweep_task.done():
@@ -865,10 +868,14 @@ async def release(child: int, idle_s: float = 0.0) -> bool:
         if row is not None and row["status"] == RUNNING:
             return False
     try:
-        return bool(await hook(child, idle_s))
+        released = bool(await hook(child, idle_s))
     except Exception:
         logger.exception("[subagents] child %s session not released", child)
         return False
+    if released:
+        with _LOCK:
+            _RELEASED.add(child)
+    return released
 
 
 async def sweep_once() -> None:
@@ -1239,9 +1246,13 @@ def list_text(parent: int) -> str:
     rows = _DB.list_subagents(parent)
     if not rows:
         return "No sub-agents in this chat."
+    with _LOCK:
+        released = set(_RELEASED)
     lines = []
     for r in rows:
         line = f"#{r['id']} \"{r['name']}\" {r['model_name']} (effort {r['effort']}): {r['status']}"
+        if r["status"] != RUNNING and r.get("child_conv") in released:
+            line += " - released; agent_message continues it"
         if r.get("last_result"):
             line += f" - {_preview(r['last_result'])}"
         lines.append(line)
@@ -1367,6 +1378,7 @@ def note_turn_start(conv: int) -> None:
     """A turn of this helper chat begins: a fresh record (the last one goes)."""
     now = _now()
     with _LOCK:
+        _RELEASED.discard(conv)
         _PROGRESS[conv] = {
             "started": now, "ended": None, "event_at": now, "phase": THINKING,
             "open": [], "done": 0, "failed": 0, "last": deque(maxlen=LAST_STEPS),
@@ -1388,6 +1400,7 @@ def forget_progress(conv: int) -> None:
         _PROGRESS.pop(conv, None)
         _LANE_STARTED.pop(conv, None)
         _LANE_FAILED.pop(conv, None)
+        _RELEASED.discard(conv)
 
 
 def _close_step(rec: dict, step: dict, ok: bool, now: float) -> None:
