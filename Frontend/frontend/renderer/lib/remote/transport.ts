@@ -92,6 +92,13 @@ export interface HttpRequest {
   timeoutMs?: number
 }
 
+// Desktop HTTP_TIMEOUT_S is 30 s; only carry timeouts that extend it, never shorten it.
+function longTimeoutMs(req: HttpRequest): number | undefined {
+  return typeof req.timeoutMs === 'number' && Number.isFinite(req.timeoutMs) && req.timeoutMs > 30_000
+    ? req.timeoutMs
+    : undefined
+}
+
 type StatusWatcher = (status: LinkStatus) => void
 // Page-level watchers that must re-ask the desktop for something after a session is replaced: a
 // mounted remote panel's capture restarts only when it says so again.
@@ -260,8 +267,9 @@ export class RemoteTransport {
     const params: Record<string, unknown> = { method: req.method.toUpperCase(), path: req.path }
     if (req.query && Object.keys(req.query).length) params.query = req.query
     if (req.contentType) params.content_type = req.contentType
-    if (typeof req.timeoutMs === 'number' && Number.isFinite(req.timeoutMs) && req.timeoutMs > 0) {
-      params.timeout_s = Math.ceil(req.timeoutMs / 1000)
+    const timeoutMs = longTimeoutMs(req)
+    if (timeoutMs !== undefined) {
+      params.timeout_s = Math.ceil(timeoutMs / 1000)
     }
     const bytes = req.bytes ?? (req.body !== undefined ? encoder.encode(req.body) : null)
     if (!bytes) return params
@@ -296,9 +304,8 @@ export class RemoteTransport {
    *  frame is read once more through ui_stream_open, which carries it in chunks; only for a GET,
    *  since the desktop has already run the request once. */
   async http(req: HttpRequest): Promise<{ status: number; content_type?: string; body?: unknown; body_b64?: string }> {
-    const opts = typeof req.timeoutMs === 'number' && Number.isFinite(req.timeoutMs) && req.timeoutMs > 0
-      ? { timeoutMs: Math.min(req.timeoutMs, 180_000) + 5_000 }
-      : undefined
+    const timeoutMs = longTimeoutMs(req)
+    const opts = timeoutMs !== undefined ? { timeoutMs: Math.min(timeoutMs, 180_000) + 5_000 } : undefined
     try {
       return await this.request('ui_http', await this.httpParams(req), opts)
     } catch (err) {

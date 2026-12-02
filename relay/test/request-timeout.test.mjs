@@ -76,3 +76,17 @@ test('request without opts uses timeouts.request', { timeout: 1500 }, async () =
   const elapsed = Date.now() - t0;
   assert.ok(elapsed >= 40 && elapsed < 1000, `expected ~60ms default timeout, got ${elapsed}ms`);
 });
+
+test('request with opts.timeoutMs above 185_000 is capped at 185_000', { timeout: 1500 }, async (t) => {
+  const link = await connectedLink({ request: 10_000 });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let settled = false;
+  const pending = link.request('ui_http', {}, { timeoutMs: 500_000 }).finally(() => {
+    settled = true;
+  });
+  t.mock.timers.tick(184_999);
+  await Promise.resolve();
+  assert.equal(settled, false);
+  t.mock.timers.tick(1);
+  await assert.rejects(() => pending, { message: 'timeout' });
+});

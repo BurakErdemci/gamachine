@@ -44,7 +44,6 @@ UPLOAD_TOTAL_MAX = 32 * 1024 * 1024
 UPLOAD_TTL_S = 600.0
 IPC_TIMEOUT_S = 30.0
 HTTP_TIMEOUT_S = 30.0
-HTTP_TIMEOUT_MIN_S = 5.0
 HTTP_TIMEOUT_MAX_S = 180.0
 START_TIMEOUT_S = 60.0
 # After a reply is read in full the app task may still run the route's background
@@ -63,11 +62,19 @@ REMOTE_DEVICE: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
 
 
 def http_timeout_s(req: dict) -> float:
-    """Clamped per-request HTTP timeout in seconds, falling back to HTTP_TIMEOUT_S."""
+    """Clamped per-request HTTP timeout in seconds, never shortening HTTP_TIMEOUT_S."""
     raw = req.get("timeout_s") if isinstance(req, dict) else None
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+    if isinstance(raw, bool):
         return HTTP_TIMEOUT_S
-    return max(HTTP_TIMEOUT_MIN_S, min(HTTP_TIMEOUT_MAX_S, float(raw)))
+    if isinstance(raw, int):
+        if raw > HTTP_TIMEOUT_MAX_S:
+            return HTTP_TIMEOUT_MAX_S
+        if raw < HTTP_TIMEOUT_S:
+            return HTTP_TIMEOUT_S
+        return float(raw)
+    if not isinstance(raw, float) or not math.isfinite(raw):
+        return HTTP_TIMEOUT_S
+    return max(HTTP_TIMEOUT_S, min(HTTP_TIMEOUT_MAX_S, raw))
 
 # Registered by create_conversation_router: sweeps stale cards like the desktop
 # card route and returns its gate_expired body for an already-expired gate.

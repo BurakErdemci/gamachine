@@ -35,9 +35,12 @@ class FakeSession:
     ({"timeout_s": "60"}, 30.0),
     ({"timeout_s": math.nan}, 30.0),
     ({"timeout_s": math.inf}, 30.0),
-    ({"timeout_s": 1}, 5.0),
+    ({"timeout_s": 1}, 30.0),
+    ({"timeout_s": 5}, 30.0),
+    ({"timeout_s": 29}, 30.0),
     ({"timeout_s": 60}, 60.0),
     ({"timeout_s": 500}, 180.0),
+    ({"timeout_s": 10**309}, 180.0),
 ])
 def test_http_timeout_s_clamps_and_falls_back(req, expected):
     assert d.http_timeout_s(req) == expected
