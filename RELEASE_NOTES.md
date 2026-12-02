@@ -29,7 +29,7 @@ cannot verify the new Mac update signature. From 4.0.4 on, the app updates itsel
 
 ---
 
-Fixes from the first days of real use of helpers and Unity lanes, plus the agent browser and the computer live view.
+Fixes from the first days of real use of helpers and Unity lanes, helpers that give their memory back, a working `/compact` and the agent's browser on the web remote, plus fixes to the agent browser tools and the computer live view.
 
 ### Unity lanes: nothing of yours or a helper's is lost
 - **A lane merge no longer deletes a helper's new files outside `Assets/` and `Packages/`.** 4.1.0 treated them as Unity noise and removed them, even when the merge was refused. Now only Unity and IDE output (`Logs/`, `Temp/`, `UserSettings/`, `obj/`, `Library/`, project files at the root and similar) counts as noise, and it is cleaned only after a merge that really happened.
@@ -42,6 +42,13 @@ Fixes from the first days of real use of helpers and Unity lanes, plus the agent
 - **The live status tells the truth.** A call that finished long ago no longer shows as "now"; MCP calls show as `server.tool`; a lane that is still opening shows "Lane starting (Unity)" with the time so far, and a failed start says why.
 - **The helper tab has its own close button** and returns you to the tab you were on; the helper strip stays above the chat, also in an empty chat and while you scroll.
 - **The helper strip folds to one line** with the button at its right end, and remembers it. Folded, it keeps a short count and still shows every helper that is asking or failed.
+- **A finished Claude helper gives its memory back.** Each Claude helper keeps a CLI process of about 0.7 GB. Stopping a helper that has finished now closes that process, and a finished or stopped helper left alone for 5 minutes is closed by itself. `agent_message` continues it on its stored session, and `agent_list` marks it "released; agent_message continues it". A helper with a turn running, queued messages or one still waiting for the lock is never closed.
+- **Step summaries count browser and script steps under their own labels** instead of calling every MCP call a Unity step and a browser step a computer step.
+
+### Web remote
+- **The agent's browser shows on the web remote.** The Browser tab used to stay grey there; it now shows a downscaled live picture of the agent's tab, read-only, with the address bar and Stop. Pictures are taken only while the tab is visible, and a capture that hangs no longer freezes them.
+- **`/compact` from the web remote finishes.** The page gave up after 20 s and the desktop after 30 s, so a longer summary showed an error and could leave the chat summarized but the Claude session full. A request now carries its own time limit to the desktop (up to 180 s, never shorter than before), and a compact runs to the end even when the remote connection drops.
+- **The web remote page is up to date again,** so chat images no longer reload and make the thread jump on every update (fixed on the desktop on 4 November; the remote page had not been republished since).
 
 ### App
 - **Tables no longer break words letter by letter** in narrow panels; a wide table scrolls sideways.
