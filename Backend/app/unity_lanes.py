@@ -1353,36 +1353,99 @@ def recover_apply(project: str, name: str, operation_id: str) -> Optional[dict]:
             "unity": {"verdict": "clean"}, "recovered_commit": sha, "text": text}
 
 
-def _verify_apply(project: str, record: LaneRecord, ctx: dict, base: str, head: str,
-                  timeout_s: int) -> Optional[dict]:
-    """Only commit the exact provisional merge Unity saw. Never reset a user's intervening edit."""
-    tree = _git_out(project, "write-tree")
-    files = _git_names(project, "diff", "--cached", "--name-only", "--no-renames")
+def _apply_marker(project: str) -> str:
+    path = os.path.join(project, ".git", "gamachine-apply.json")
+    _plain_path(project, path)
+    return path
 
-    def refresh():
-        try:
-            result = ctx["refresh"]()
-            if isinstance(result, dict) and isinstance(result.get("verdict"), str):
-                return result
-        except Exception as exc:
-            return {"verdict": "unknown", "reason": str(exc)}
-        return {"verdict": "unknown", "reason": "No Unity verdict returned."}
 
+def _restore_apply(project: str, base: str, tree: str) -> None:
+    if _git_out(project, "rev-parse", "HEAD") != base:
+        raise LaneError("Main moved during apply. Inspect the project before retrying.")
+    paths = _git_names(project, "diff", "--no-renames", "--name-only", base, tree)
+    if paths is None:
+        raise LaneError("Cannot determine the files to restore.")
+    for path in paths:
+        _plain_path(project, os.path.join(project, path))
+    restored = _git(project, "read-tree", "-m", "-u", tree, base)
+    if restored.returncode:
+        raise LaneError(f"Cannot restore provisional files: {restored.stderr.strip()}")
+
+
+def _recover_pending(project: str) -> None:
+    marker = _apply_marker(project)
+    if not os.path.lexists(marker):
+        return
+    with open(marker, encoding="utf-8") as fh:
+        pending = json.load(fh)
+    base, tree = pending["base"], pending["tree"]
+    if not all(re.fullmatch(r"[0-9a-f]{40,64}", oid) for oid in (base, tree)):
+        raise LaneError("Invalid pending lane revisions.")
+    # The ref update may have succeeded just before the process died.
+    if not recover_apply(project, pending["lane"], pending["operation_id"]):
+        _restore_apply(project, base, tree)
+    os.unlink(marker)
+
+
+def _apply_editorless(project, record, ctx, base, head, timeout_s):
+    # Compute the result without creating MERGE_HEAD. Persist the rollback
+    # coordinates before the first checkout, so even a process exit is retryable.
+    result = _git(project, "merge-tree", "--write-tree", base, head, timeout=timeout_s, utf8=True)
+    if result.returncode:
+        return _refused([], "Cannot prepare the lane tree: " + (result.stderr or result.stdout).strip())
+    tree = result.stdout.strip()
+    files = _git_names(project, "diff", "--name-only", "--no-renames", base, tree)
+    if files is None or _git_out(project, "rev-parse", "HEAD") != base:
+        return _refused([], "Cannot confirm the main revision and incoming paths.")
+    for path in files:
+        _plain_path(project, os.path.join(project, path))
+    marker = _apply_marker(project)
+    with open(marker, "x", encoding="utf-8") as fh:
+        json.dump({"base": base, "tree": tree, "lane": record.name,
+                   "operation_id": ctx["operation_id"]}, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    try:
+        checkout = _git(project, "read-tree", "-m", "-u", base, tree, timeout=timeout_s)
+        if checkout.returncode:
+            return _refused(files, "Cannot check out the lane tree: " + checkout.stderr.strip())
+        refusal = _verify_apply(project, record, ctx, base, head, tree, files, timeout_s)
+        if not refusal:
+            os.unlink(marker)
+            return None
+    finally:
+        if os.path.lexists(marker):
+            _recover_pending(project)
+    ctx["rollback_unity"] = _refresh_verdict(ctx)
+    return refusal
+
+
+def _refresh_verdict(ctx):
+    try:
+        result = ctx["refresh"]()
+        if isinstance(result, dict) and isinstance(result.get("verdict"), str):
+            return result
+    except Exception as exc:
+        return {"verdict": "unknown", "reason": str(exc)}
+    return {"verdict": "unknown", "reason": "No Unity verdict returned."}
+
+
+def _verify_apply(project, record, ctx, base, head, tree, files, timeout_s):
+    """Publish exactly the provisional tree Unity saw, only if main has not moved."""
     def unchanged():
         if (not tree or files is None or _git_out(project, "rev-parse", "HEAD") != base
-                or _git_out(project, "rev-parse", "MERGE_HEAD") != head
                 or _git_out(project, "write-tree") != tree):
             return False
         modified = _git_names(project, "diff", "--name-only", "--no-renames")
         return modified is not None and not set(files).intersection(modified)
 
     def interrupted():
-        return _refused(files or [], "The pending merge changed during apply. Inspect the main "
-                        "working tree before continuing. No automatic reset was attempted.", "interrupted")
+        return _refused(files, "Main changed during apply. Review the preserved edits before retrying.",
+                        "interrupted")
 
     if not unchanged():
         return interrupted()
-    report = ctx["unity"] = refresh()
+    report = ctx["unity"] = _refresh_verdict(ctx)
     if not unchanged():
         return interrupted()
     if report["verdict"] == "clean":
@@ -1396,7 +1459,6 @@ def _verify_apply(project: str, record: LaneRecord, ctx: dict, base: str, head: 
                 commit = _git(project, "update-ref", "-m", f"Apply Unity lane {record.name}",
                               "HEAD", commit.stdout.strip(), base, timeout=timeout_s, utf8=True)
                 if commit.returncode == 0:
-                    _git(project, "merge", "--quit")
                     return None
         except (OSError, subprocess.TimeoutExpired) as exc:
             reason = f"Could not finish the merge commit: {exc}"
@@ -1404,9 +1466,6 @@ def _verify_apply(project: str, record: LaneRecord, ctx: dict, base: str, head: 
             reason = (commit.stderr or commit.stdout).strip()
     else:
         reason = "Unity did not confirm a clean compile. " + json.dumps(report, ensure_ascii=False)[:2500]
-    if not unchanged() or _git(project, "merge", "--abort").returncode:
-        return interrupted()
-    ctx["rollback_unity"] = refresh()
     return _refused(files, reason + " The merge was aborted and the lane retained. "
                     "Check for any Unity-generated files.", "apply_failed")
 
@@ -1422,6 +1481,10 @@ def merge_lane(project: str, record: LaneRecord, *, timeout_s: int = 300,
     if record.editorless and (not operation_id or refresh is None):
         return _refused([], "Editorless apply needs an operation id and a Unity refresh callback.")
     with _merge_lock_for(project):
+        try:
+            _recover_pending(project)
+        except (OSError, ValueError, KeyError, LaneError) as exc:
+            return _refused([], f"Cannot recover the previous apply: {exc}", "interrupted")
         ctx: dict = {"before_remove": before_remove, "refresh": refresh,
                      "before_empty_cleanup": before_empty_cleanup,
                      "operation_id": operation_id, "owners": owners or {}}
@@ -1596,6 +1659,18 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
         }
 
     _ensure_excluded(project)
+    if record.editorless:
+        refusal = _apply_editorless(project, record, undo, base, head_sha, timeout_s)
+        if refusal:
+            return refusal
+    else:
+        refusal = _merge_editor_lane(project, record, timeout_s)
+        if refusal:
+            return refusal
+    return _after_merge(project, record, undo, head_sha, noise, dirty)
+
+
+def _merge_editor_lane(project, record, timeout_s):
     yaml_exe = _yaml_merge_exe(project)
     attr_path: Optional[str] = None
     merge_args: List[str] = []
@@ -1614,12 +1689,7 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
                 "-c", f"core.attributesFile={attr_path}",
             ])
         merge_args.extend(["merge", "--no-ff", "--no-overwrite-ignore"])
-        if record.editorless:
-            if not head_sha or _git_out(project, "rev-parse", "HEAD") != base:
-                return _refused([], "The branch changed before apply. Retry.")
-            merge_args.extend(["--no-commit", head_sha])
-        else:
-            merge_args.extend(["-m", f"Merge Unity lane {record.name}", record.branch])
+        merge_args.extend(["-m", f"Merge Unity lane {record.name}", record.branch])
         try:
             merge_res = _git(project, *merge_args, timeout=timeout_s)
         except subprocess.TimeoutExpired:
@@ -1649,10 +1719,8 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
         err = (merge_res.stderr or merge_res.stdout or "").strip()
         return _refused([], f"Birleştirme reddedildi: {err}" if err else "Birleştirme reddedildi.")
 
-    if record.editorless:
-        refusal = _verify_apply(project, record, undo, base, head_sha, timeout_s)
-        if refusal:
-            return refusal
+
+def _after_merge(project, record, undo, head_sha, noise, dirty):
     files_res = _git(project, "diff", "--name-only", "HEAD^1", "HEAD")
     files = ([_unquote_git_path(ln) for ln in files_res.stdout.splitlines() if ln.strip()]
              if files_res.returncode == 0 else [])

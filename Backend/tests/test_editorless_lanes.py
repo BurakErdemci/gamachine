@@ -427,3 +427,31 @@ def test_formatter_cannot_change_the_verified_merge_tree(project):
     assert result["result"] == "merged"
     assert trees == [ul._git_out(project, "rev-parse", "HEAD^{tree}")]
     assert (Path(project) / "Assets/a.txt").read_text() == "helper"
+
+
+@pytest.mark.parametrize("abrupt", [False, True])
+def test_interrupt_restores_main_and_retry_is_safe(project, monkeypatch, abrupt):
+    rec = ul.create_lane(project, "interrupt", editorless=True)
+    (Path(rec.dir) / "Assets/a.txt").write_text("helper")
+    (Path(rec.dir) / "Assets/b.txt").write_text("new")
+    _git(rec.dir, "add", "Assets")
+    _git(rec.dir, "commit", "-m", "Lane changes")
+    before = ul._git_out(project, "rev-parse", "HEAD")
+    def interrupt():
+        assert (Path(project) / "Assets/b.txt").exists()
+        if abrupt:
+            # Simulate no finally block running until a new backend takes over.
+            scoped.setattr(ul, "_recover_pending", lambda *_: None)
+        raise KeyboardInterrupt()
+    with monkeypatch.context() as scoped, pytest.raises(KeyboardInterrupt):
+        ul.merge_lane(project, rec, operation_id="stop", refresh=interrupt)
+    if not abrupt:
+        assert not ul._git_out(project, "status", "--porcelain")
+    retry = ul.merge_lane(project, rec, operation_id="stop", refresh=lambda: {"verdict": "errors"})
+    assert retry["kind"] == "apply_failed"
+    assert ul._git_out(project, "rev-parse", "HEAD") == before
+    assert not ul._git_out(project, "status", "--porcelain")
+    assert not (Path(project) / "Assets/b.txt").exists()
+    assert (Path(project) / "Assets/a.txt").read_text() == "x"
+    assert not (Path(project) / ".git/MERGE_HEAD").exists()
+    assert (Path(rec.dir) / "Assets/b.txt").read_text() == "new"
