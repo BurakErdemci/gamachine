@@ -213,6 +213,7 @@ class FakeProc:
 @pytest.fixture
 def lane(project, monkeypatch):
     monkeypatch.setattr(ul, "resolve_unity_exe", lambda d: "UNITY")
+    monkeypatch.setattr(ul, "_supports_test_prefs", lambda exe: True)
     return ul.create_lane(project, "one")
 
 
@@ -220,6 +221,12 @@ def test_start_editor_refuses_on_memory(lane):
     with pytest.raises(ul.LaneError):
         ul.start_editor(lane, free_bytes=GB, popen=lambda *a, **k: FakeProc())
     assert lane.state == "created"
+
+
+def test_start_editor_requires_lane_id_for_session_local_mcp(lane):
+    lane.name = "  "
+    with pytest.raises(ul.LaneError, match="MCP"):
+        ul.start_editor(lane, free_bytes=10 * GB, popen=lambda *a, **kw: pytest.fail("spawned"))
 
 
 def test_start_editor_spawn(lane):
@@ -236,6 +243,9 @@ def test_start_editor_spawn(lane):
     assert seen["kw"]["env"]["GAMACHINE_LANE_ID"] == "one"
     if sys.platform == "win32":
         assert seen["kw"]["creationflags"] & 0x08000000
+        assert seen["argv"].count("-useTestPrefs") == 1
+    else:
+        assert "-useTestPrefs" not in seen["argv"]
     assert lane.pid == 4242 and lane.state == "starting"
     if lane.job is not None:
         lane.job.close()
@@ -590,6 +600,78 @@ def _lane_reg_bytes(path, *, backslashes=False, trailing_slash=False, upper=Fals
     if upper:
         text = text.upper()
     return (text + "\x00").encode("utf-8")
+
+
+def test_windows_lane_leaves_live_editor_prefs_alone(project, tmp_path, monkeypatch):
+    import contextlib
+    import types
+
+    lane = ul.create_lane(project, "one")
+    exe = tmp_path / "Unity.exe"
+    exe.write_bytes(b"launcher")
+    normal = r"Software\Unity Technologies\Unity Editor 5.x"
+    testing = normal + " Automated Testing"
+    exe.with_suffix(".dll").write_bytes(b"-useTestPrefs\0" + testing.encode() + b"\0")
+    monkeypatch.setattr(ul, "resolve_unity_exe", lambda d: str(exe))
+    monkeypatch.setattr(ul.process_tree, "new_job_object_for", lambda proc: None)
+    monkeypatch.setattr(ul, "_registry", ul._WinRegistry())
+    monkeypatch.setattr(sys, "platform", "win32")
+    path = "LastUsedProjectPath_h1"
+    color = "Scene/Background_h2"
+    url = "MCPForUnity.HttpUrl_h3"
+    count = "unity.editor_session_count_h4"
+    stores = {
+        normal: {path: b"main", color: b"red", url: b"main-url", count: 42},
+        testing: {path: b"previous-test"},
+    }
+    opened = []
+
+    def open_key(root, name, reserved, access):
+        opened.append(name)
+        return contextlib.nullcontext(stores[name])
+
+    def enum_value(store, idx):
+        if idx >= len(store):
+            raise OSError
+        key, value = list(store.items())[idx]
+        return key, value, 3 if isinstance(value, bytes) else 4
+
+    monkeypatch.setitem(sys.modules, "winreg", types.SimpleNamespace(
+        HKEY_CURRENT_USER=1, KEY_READ=2, KEY_SET_VALUE=4, REG_BINARY=3,
+        OpenKey=open_key, EnumValue=enum_value,
+        SetValueEx=lambda store, name, _, kind, value: store.update({name: value}),
+    ))
+
+    def spawn(argv, **kwargs):
+        assert "-batchmode" in argv and kwargs["env"]["GAMACHINE_LANE_ID"] == "one"
+        assert "-cleanTestPrefs" not in argv
+        target = stores[testing if "-useTestPrefs" in argv else normal]
+        # Even a direct EditorPrefs write outside the MCP wrapper belongs to the test store.
+        target.update({path: _lane_reg_bytes(lane.dir), color: b"blue", url: b"lane-url", count: 1})
+        return FakeProc()
+
+    ul.start_editor(lane, free_bytes=10 * GB, popen=spawn)
+    assert stores[normal] == {path: b"main", color: b"red", url: b"main-url", count: 42}
+    stores[normal][color] = b"green"
+    del stores[normal][count]
+    stores[normal][path] = _lane_reg_bytes(lane.dir)
+    ul.wait_ready(lane, lambda: [{"hash": ul.expected_instance_hash(lane.dir)}])
+    stores[testing][path] = _lane_reg_bytes(lane.dir)
+    ul.stop_editor(lane)
+    assert stores[normal] == {path: _lane_reg_bytes(lane.dir), color: b"green", url: b"main-url"}
+    assert stores[testing][path] == b"previous-test"
+    assert set(opened) == {testing}
+
+
+def test_windows_lane_refuses_unknown_prefs_support(project, tmp_path, monkeypatch):
+    lane = ul.create_lane(project, "one")
+    exe = tmp_path / "Unity.exe"
+    exe.write_bytes(b"-useTestPrefs\0")
+    monkeypatch.setattr(ul, "resolve_unity_exe", lambda d: str(exe))
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(ul.LaneError, match="EditorPrefs"):
+        ul.start_editor(lane, free_bytes=10 * GB, popen=lambda *a, **kw: pytest.fail("spawned"))
+    assert lane.proc is None and lane.state == "created"
 
 
 def test_hub_snapshot_taken_at_start_editor(lane, monkeypatch):

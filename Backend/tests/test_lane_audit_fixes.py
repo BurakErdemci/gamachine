@@ -84,6 +84,7 @@ class _FakeProc:
 
 @pytest.fixture
 def lane_env(env, tmp_path, monkeypatch):
+    monkeypatch.setattr(ul, "_supports_test_prefs", lambda exe: True)
     proj = _make_git_project(tmp_path)
     env.db.save_workspace(1, proj)
     hub = tmp_path / "hub"
@@ -369,6 +370,7 @@ async def test_failed_start_preserves_preexisting_worktree(lane_env):
 # ── 7. Hub values with two lanes ─────────────────────────────────────────────
 
 def test_hub_values_restored_with_two_concurrent_lanes_both_orders(tmp_path, monkeypatch):
+    monkeypatch.setattr(ul, "_supports_test_prefs", lambda exe: True)
     proj = tmp_path / "proj"
     hub = tmp_path / "hub"
     exe = ul._exe_under(str(hub), "6000.1.2f1")

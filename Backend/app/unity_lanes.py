@@ -364,12 +364,14 @@ def create_lane(project: str, name: str) -> LaneRecord:
 
 # ---------------------------------------------------------------- hub registry
 
-_HUB_KEY = r"Software\Unity Technologies\Unity Editor 5.x"
+# -useTestPrefs redirects native EditorPrefs here. Even the Hub path repair must
+# stay off the interactive editor's key: a path match cannot identify its writer.
+_HUB_KEY = r"Software\Unity Technologies\Unity Editor 5.x Automated Testing"
 _HUB_PREFIXES = ("LastUsedProjectPath_", "kWorkspacePath_", "kProjectBasePath_")
 
 
 class _WinRegistry:
-    """Thin HKCU registry wrapper for Unity Editor 5.x last-project values; no-op off Windows."""
+    """Last-project values in Unity's test store only. No-op off Windows."""
 
     def read_all(self) -> Dict[str, bytes]:
         if sys.platform != "win32":
@@ -504,6 +506,23 @@ def lane_log_path(directory: str) -> str:
     return os.path.join(directory, "Logs", "gamachine-lane.log")
 
 
+def _supports_test_prefs(exe: str) -> bool:
+    """Reject unknown Windows builds before they can silently ignore the switch."""
+    import mmap
+
+    # Unity 6000.6 ships the option and registry path in Unity.dll. Older
+    # installations may have a monolithic editor. Never launch a trial process
+    # to discover support: it could already have overwritten interactive prefs.
+    for image in (os.path.join(os.path.dirname(exe), "Unity.dll"), exe):
+        try:
+            with open(image, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                if data.find(b"-useTestPrefs\0") >= 0 and data.find(_HUB_KEY.encode("ascii") + b"\0") >= 0:
+                    return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
 def start_editor(record: LaneRecord, *, free_bytes: Optional[int] = None, running: int = 0,
                  starting: int = 0, popen: Callable = subprocess.Popen) -> LaneRecord:
     if record.proc is not None and record.proc.poll() is None:
@@ -513,6 +532,15 @@ def start_editor(record: LaneRecord, *, free_bytes: Optional[int] = None, runnin
         raise LaneError(reason)
     exe = resolve_unity_exe(record.dir)
     log = lane_log_path(record.dir)
+    # McpPrefs keeps URL overrides session-local only with BOTH batch mode and
+    # a lane id. Unity itself also writes preferences before managed code runs.
+    if not record.name or not record.name.strip():
+        raise LaneError("A lane ID is required to isolate MCP preferences.")
+    argv = [exe, "-batchmode", "-projectPath", record.dir, "-logFile", log]
+    if sys.platform == "win32":
+        if not _supports_test_prefs(exe):
+            raise LaneError("Cannot verify EditorPrefs isolation in this Unity installation.")
+        argv.append("-useTestPrefs")
     os.makedirs(os.path.dirname(log), exist_ok=True)
     env = build_spawn_env(overrides={ENV_ALLOW_BATCH: "1", ENV_LANE_ID: record.name})
     kwargs = {}
@@ -538,8 +566,7 @@ def start_editor(record: LaneRecord, *, free_bytes: Optional[int] = None, runnin
                 for k, v in current_reg.items():
                     if k not in snap and not _is_lane_registry_value(v):
                         snap[k] = bytes(v)
-    proc = popen([exe, "-batchmode", "-projectPath", record.dir, "-logFile", log],
-                 env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    proc = popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                  stderr=subprocess.DEVNULL, **kwargs)
     if scope is not None:
         with _HUB_LOCK:
