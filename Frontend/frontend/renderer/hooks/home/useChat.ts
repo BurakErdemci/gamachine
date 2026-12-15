@@ -80,6 +80,8 @@ type PendingCommand = {
 type PendingQuestion = { questions: any[]; gateId: string; messageId: number };
 type ThinkingLevel = 'auto' | 'off' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
+export type UserFileAttachment = { name: string; path: string } | { name: string; data: string };
+
 /**
  * A message the user sent while its chat's turn was running. It carries every
  * argument of the send as it stood at that moment, so it goes out unchanged
@@ -93,7 +95,7 @@ export type QueuedMessage = {
   draft: string;
   code: string; lang: string; genMode: GenerationMode; thinkingLevel: ThinkingLevel;
   setPendingGenFiles: (val: any) => void; setPendingDelete: (val: any) => void;
-  images?: string[]; videos?: any[]; ultracode: boolean;
+  images?: string[]; videos?: any[]; files?: UserFileAttachment[]; ultracode: boolean;
   /** Written on a phone (remote control); the bubble shows its device. */
   remote?: RemoteOrigin;
   /** The browser notes and pages the composer held when it was queued; they join the message (text, tab, picture) only when it is sent. */
@@ -948,6 +950,7 @@ export const useChat = (
     remote?: RemoteOrigin,
     // Set when a queued message is sent: the chips it was queued with (the composer's belong to the next message).
     queuedChips?: readonly BrowserChip[],
+    files?: UserFileAttachment[],
   ) => {
     if (!user || !API) return;
     const requested = targetOverride ?? activeConvIdRef.current;
@@ -962,7 +965,7 @@ export const useChat = (
         const item: QueuedMessage = {
           id: ++eventSeqRef.current, text: messageContent, draft: draft ?? messageContent,
           code, lang, genMode, thinkingLevel, setPendingGenFiles, setPendingDelete,
-          images, videos, ultracode, remote, ...(chips.length > 0 ? { chips } : {}),
+          images, videos, files, ultracode, remote, ...(chips.length > 0 ? { chips } : {}),
         };
         patchConv(keyOf(requested), r => ({ queue: [...r.queue, item] }));
         if (targetOverride == null) setChatInput('');
@@ -1133,6 +1136,7 @@ export const useChat = (
           generation_mode: genMode, generation_confirmed: false,
           images: images,
           videos: videosToSend,
+          ...(files && files.length > 0 ? { files } : {}),
           // effort_level: birleşik seçicinin TAM değeri (auto/off/minimal/low..max).
           // Backend her provider dalında effort_caps kayıtçısıyla gerçek parametreye çevirir.
           effort_level: thinkingLevel,
@@ -1497,6 +1501,7 @@ export const useChat = (
       next.text, next.code, next.lang, next.genMode, next.thinkingLevel,
       next.setPendingGenFiles, next.setPendingDelete,
       next.images, next.ultracode, next.videos, 'user', convId, undefined, next.remote, next.chips ?? [],
+      next.files,
     );
     return true;
   }, [patchConv, rt]);
@@ -1510,7 +1515,7 @@ export const useChat = (
     const m = (aiConfig?.model_name || '').toLowerCase();
     const liveTurn = aiConfig?.provider_type === 'subscription'
       && !(m.startsWith('gemini') || m.startsWith('agy-'));
-    return liveTurn && !item.remote && !item.code && !item.images?.length && !item.videos?.length
+    return liveTurn && !item.remote && !item.code && !item.images?.length && !item.videos?.length && !item.files?.length
       && !item.chips?.length && !/\[File Attached: /.test(item.draft) && !!item.text.trim();
   }, [aiConfig?.provider_type, aiConfig?.model_name]);
 

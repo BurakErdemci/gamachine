@@ -1,0 +1,238 @@
+import React, { useState } from 'react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
+import axios from 'axios'
+import { AnimatedChatInput } from '../renderer/components/ui/animated-ai-chat'
+import { LangContext, ceviriUygula, tr, en, type Lang } from '../renderer/lib/i18n'
+import { useChat } from '../renderer/hooks/home/useChat'
+
+vi.mock('axios', () => {
+  const post = vi.fn()
+  const get = vi.fn()
+  const del = vi.fn()
+  const put = vi.fn()
+  return { default: { post, get, delete: del, put }, post, get }
+})
+
+const mockedAxios = axios as unknown as { post: ReturnType<typeof vi.fn>; get: ReturnType<typeof vi.fn> }
+
+afterEach(() => {
+  cleanup()
+  delete (window as any).ipc
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+function Host({ onSendMessage }: { onSendMessage: (...args: any[]) => void }) {
+  const [value, setValue] = useState('')
+  return <AnimatedChatInput value={value} setValue={setValue} onSendMessage={onSendMessage} isLoading={false} />
+}
+
+function makeSizedFile(name: string, size: number, type = 'application/octet-stream'): File {
+  const f = new File(['x'], name, { type })
+  Object.defineProperty(f, 'size', { value: size })
+  return f
+}
+
+describe('composer user file attachments', () => {
+  it('allows any file type in the hidden file picker', () => {
+    const { container } = render(<Host onSendMessage={vi.fn()} />)
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement
+    expect(input).not.toBeNull()
+    expect(input.getAttribute('accept')).toBeNull()
+  })
+
+  it('keeps path for non-image files on desktop and sends in files field without altering text', () => {
+    ;(window as any).ipc = { pathForFile: (f: File) => `C:\\docs\\${f.name}` }
+    const onSendMessage = vi.fn()
+    const { container } = render(<Host onSendMessage={onSendMessage} />)
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement
+    fireEvent.change(box, { target: { value: 'review spec' } })
+
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement
+    const file = new File(['# spec'], 'spec.md', { type: 'text/markdown' })
+    fireEvent.change(input, { target: { files: [file] } })
+
+    expect(container.querySelectorAll('.composer-att')).toHaveLength(1)
+    fireEvent.keyDown(box, { key: 'Enter' })
+
+    expect(onSendMessage).toHaveBeenCalledTimes(1)
+    expect(onSendMessage.mock.calls[0][0]).toBe('review spec')
+    expect(onSendMessage.mock.calls[0][0]).not.toContain('[File Attached:')
+    expect(onSendMessage.mock.calls[0][3]).toEqual([{ name: 'spec.md', path: 'C:\\docs\\spec.md' }])
+  })
+
+  it('reads non-image files as data-URI when no path is available (phone/browser)', async () => {
+    const onSendMessage = vi.fn()
+    const { container } = render(<Host onSendMessage={onSendMessage} />)
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement
+    fireEvent.change(box, { target: { value: 'from phone' } })
+
+    fireEvent.drop(box, {
+      dataTransfer: {
+        getData: () => '',
+        files: [new File(['hello data'], 'note.txt', { type: 'text/plain' })],
+      },
+    })
+
+    expect(container.querySelectorAll('.composer-att')).toHaveLength(1)
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30))
+    })
+
+    fireEvent.keyDown(box, { key: 'Enter' })
+    expect(onSendMessage).toHaveBeenCalledTimes(1)
+    expect(onSendMessage.mock.calls[0][0]).toBe('from phone')
+    expect(onSendMessage.mock.calls[0][3]).toHaveLength(1)
+    expect(onSendMessage.mock.calls[0][3][0].name).toBe('note.txt')
+    expect(onSendMessage.mock.calls[0][3][0].data).toMatch(/^data:text\/plain;base64,/)
+  })
+
+  it('handles paste of non-image files like drop', () => {
+    ;(window as any).ipc = { pathForFile: (f: File) => `C:\\clip\\${f.name}` }
+    const onSendMessage = vi.fn()
+    const { container } = render(<Host onSendMessage={onSendMessage} />)
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement
+    const file = new File(['abc'], 'pasted.json', { type: 'application/json' })
+
+    fireEvent.paste(box, {
+      clipboardData: {
+        items: [{ kind: 'file', type: 'application/json', getAsFile: () => file }],
+        files: [file],
+      },
+    })
+
+    expect(container.querySelectorAll('.composer-att')).toHaveLength(1)
+    fireEvent.keyDown(box, { key: 'Enter' })
+    expect(onSendMessage).toHaveBeenCalledTimes(1)
+    expect(onSendMessage.mock.calls[0][3]).toEqual([{ name: 'pasted.json', path: 'C:\\clip\\pasted.json' }])
+  })
+
+  it('caps files at 10 per message and shows error in TR and EN', () => {
+    const many = Array.from({ length: 12 }, (_, i) => new File(['x'], `f${i}.txt`, { type: 'text/plain' }))
+    for (const lang of ['tr', 'en'] as Lang[]) {
+      cleanup()
+      ;(window as any).ipc = { pathForFile: (f: File) => `C:\\d\\${f.name}` }
+      const onSendMessage = vi.fn()
+      const { container } = render(
+        <LangContext.Provider value={{ lang, setLang: () => {}, t: (k, v) => ceviriUygula(lang, k, v) }}>
+          <Host onSendMessage={onSendMessage} />
+        </LangContext.Provider>
+      )
+      const box = screen.getByRole('textbox')
+      fireEvent.drop(box, { dataTransfer: { getData: () => '', files: many } })
+      expect(container.querySelectorAll('.composer-att')).toHaveLength(10)
+      const note = container.querySelector('[data-file-error-note]')
+      expect(note).not.toBeNull()
+      expect(note!.className).toContain('is-error')
+      expect(note!.textContent).toBe(lang === 'tr' ? tr['composer.fileLimit'] : en['composer.fileLimit'])
+      fireEvent.keyDown(box, { key: 'Enter' })
+      expect(onSendMessage.mock.calls[0][3]).toHaveLength(10)
+    }
+  })
+
+  it('rejects files over 30 MB on desktop with composer error note', () => {
+    for (const lang of ['tr', 'en'] as Lang[]) {
+      cleanup()
+      ;(window as any).ipc = { pathForFile: (f: File) => `C:\\d\\${f.name}` }
+      const onSendMessage = vi.fn()
+      const { container } = render(
+        <LangContext.Provider value={{ lang, setLang: () => {}, t: (k, v) => ceviriUygula(lang, k, v) }}>
+          <Host onSendMessage={onSendMessage} />
+        </LangContext.Provider>
+      )
+      const box = screen.getByRole('textbox')
+      const oversized = makeSizedFile('huge.bin', 30 * 1024 * 1024 + 1)
+      fireEvent.drop(box, { dataTransfer: { getData: () => '', files: [oversized] } })
+      expect(container.querySelectorAll('.composer-att')).toHaveLength(0)
+      const note = container.querySelector('[data-file-error-note]')
+      expect(note).not.toBeNull()
+      expect(note!.textContent).toBe(lang === 'tr' ? tr['composer.fileTooLarge'] : en['composer.fileTooLarge'])
+    }
+  })
+
+  it('limits phone web remote files to 20 MB total raw bytes to stay under 32 MiB upload cap', () => {
+    vi.stubGlobal('location', { protocol: 'https:', hostname: 'remote.example.com' })
+    const onSendMessage = vi.fn()
+    const { container } = render(
+      <LangContext.Provider value={{ lang: 'en', setLang: () => {}, t: (k, v) => ceviriUygula('en', k, v) }}>
+        <Host onSendMessage={onSendMessage} />
+      </LangContext.Provider>
+    )
+    const box = screen.getByRole('textbox')
+    const ok12 = makeSizedFile('part1.bin', 12 * 1024 * 1024)
+    const extra10 = makeSizedFile('part2.bin', 10 * 1024 * 1024)
+    fireEvent.drop(box, { dataTransfer: { getData: () => '', files: [ok12, extra10] } })
+    expect(container.querySelectorAll('.composer-att')).toHaveLength(1)
+    const note = container.querySelector('[data-file-error-note]')
+    expect(note).not.toBeNull()
+    expect(note!.textContent).toBe(en['composer.filePhoneLimit'])
+  })
+
+  it('keeps sidebar drag as [File Attached: path] without placing it into files', () => {
+    const onSendMessage = vi.fn()
+    render(<Host onSendMessage={onSendMessage} />)
+    const box = screen.getByRole('textbox')
+    fireEvent.change(box, { target: { value: 'check' } })
+    fireEvent.drop(box, {
+      dataTransfer: {
+        getData: (t: string) =>
+          t === 'application/x-gamachine-file'
+            ? JSON.stringify({ path: 'Assets/Player.cs', name: 'Player.cs', isDirectory: false })
+            : '',
+        files: [],
+      },
+    })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    expect(onSendMessage).toHaveBeenCalledTimes(1)
+    expect(onSendMessage.mock.calls[0][0]).toBe('check\n\n[File Attached: Assets/Player.cs]')
+    expect(onSendMessage.mock.calls[0][3]).toBeUndefined()
+  })
+
+  it('includes files in POST /chat-stream JSON body via useChat.sendMessage', async () => {
+    mockedAxios.get.mockResolvedValue({ data: { conversations: [], messages: [] } })
+    mockedAxios.post.mockResolvedValue({ data: { id: 42 } })
+
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/chat-stream')) {
+        const chunk = new TextEncoder().encode('data: {"type":"done","stop_reason":"complete"}\n\n')
+        let readOnce = false
+        return {
+          ok: true,
+          body: {
+            getReader: () => ({
+              read: async () => {
+                if (!readOnce) {
+                  readOnce = true
+                  return { done: false, value: chunk }
+                }
+                return { done: true }
+              },
+            }),
+          },
+        }
+      }
+      return { ok: true, body: { getReader: () => ({ read: async () => ({ done: true }) }) } }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { result } = renderHook(() =>
+      useChat('http://127.0.0.1:59999', { id: 1, name: 'u', sessionToken: 'tok' } as any,
+        { provider_type: 'anthropic', model_name: 'claude-sonnet-4-6' } as any, '/ws', vi.fn(), vi.fn(), (s) => s)
+    )
+
+    const files = [{ name: 'doc.txt', data: 'data:text/plain;base64,aGk=' }]
+    await act(async () => {
+      await result.current.sendMessage(
+        'see attached', '', 'en', 'auto', 'medium', vi.fn(), vi.fn(),
+        undefined, false, undefined, 'user', 42, undefined, undefined, undefined, files,
+      )
+    })
+
+    const chatCall = fetchMock.mock.calls.find(c => String(c[0]).endsWith('/chat-stream'))
+    expect(chatCall).toBeDefined()
+    const body = JSON.parse((chatCall![1] as RequestInit).body as string)
+    expect(body.files).toEqual(files)
+    expect(body.message).toBe('see attached')
+  })
+})

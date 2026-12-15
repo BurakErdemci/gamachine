@@ -18,6 +18,8 @@ import type { Conversation } from "../home/types";
 import { mentionQueryAt, mentionTargets, findMentions, mentionLabel } from "../../lib/chatMentions";
 import { chipLabel, dismissBrowserChip, noteNumber, useBrowserChips } from "../../lib/browserNotes";
 import { MessageQueue, type MessageQueueProps, type QueueItemView } from "./message-queue";
+import { isRemotePage } from "../../lib/remote/transport";
+import type { UserFileAttachment } from "../../hooks/home/useChat";
 
 interface UseAutoResizeTextareaProps {
     minHeight: number;
@@ -84,7 +86,16 @@ interface CommandSuggestion {
 }
 
 
-type ComposerAttachment = { name: string, data: string, type: 'image' | 'file' | 'video', path?: string, url?: string };
+type ComposerAttachment = {
+    name: string;
+    data: string;
+    type: 'image' | 'file' | 'video';
+    path?: string;
+    url?: string;
+    size?: number;
+    source?: 'sidebar';
+    pendingId?: string;
+};
 
 /** A half-written message: the text and the attachments waiting to go with it. */
 export interface ComposerDraft { text: string; attachments: ComposerAttachment[] }
@@ -95,6 +106,21 @@ export interface ComposerDraft { text: string; attachments: ComposerAttachment[]
  */
 /** Mirrors ChatRequest.videos max_length in Backend/app/schemas.py; a longer send fails with HTTP 422. */
 const MAX_VIDEOS = 5;
+/** Mirrors ChatRequest.files max_length and per-file size limit in Backend/app/schemas.py. */
+const MAX_FILES = 10;
+const MAX_FILE_BYTES = 30 * 1024 * 1024;
+/**
+ * Phone web remote streams /chat-stream through RemoteTransport.upload (UPLOAD_TOTAL_MAX = 32 MiB
+ * in lib/remote/transport.ts and Backend/app/remote/ui_dispatch.py). Base64 data-URI encoding
+ * expands raw bytes by ~4/3 plus JSON/message overhead, so 20 MiB raw stays within 32 MiB.
+ */
+const MAX_PHONE_FILES_BYTES = 20 * 1024 * 1024;
+
+type FileErrorKey =
+    | 'composer.fileLimit'
+    | 'composer.fileTooLarge'
+    | 'composer.filePhoneLimit'
+    | 'composer.fileReadError';
 
 /** Keeps at most MAX_VIDEOS video attachments (first ones win); other attachments pass through untouched. */
 function capVideos(list: ComposerAttachment[]): { list: ComposerAttachment[]; cut: boolean } {
@@ -141,7 +167,7 @@ export function AnimatedChatInput({
 }: {
     value: string;
     setValue: (val: string) => void;
-    onSendMessage: (val: string, images?: string[], videos?: any[]) => void;
+    onSendMessage: (val: string, images?: string[], videos?: any[], files?: UserFileAttachment[]) => void;
     onCommand?: (cmd: string) => boolean;
     onStop?: () => void;
     isLoading: boolean;
@@ -437,6 +463,20 @@ export function AnimatedChatInput({
     useEffect(() => {
         if (videoCountRef.current < MAX_VIDEOS) setVideoCapNotice(false);
     }, [attachments]);
+    // Files held right now (excluding sidebar drags, which inline via [File Attached: path]);
+    // bumped synchronously so multi-file drops/pastes count each file.
+    const userFiles = attachments.filter(a => a.type === 'file' && a.source !== 'sidebar');
+    const fileCountRef = useRef(0);
+    fileCountRef.current = userFiles.length;
+    const phoneFileBytesRef = useRef(0);
+    phoneFileBytesRef.current = userFiles.reduce((sum, a) => sum + (a.size ?? 0), 0);
+    const fileSeqRef = useRef(0);
+    const [fileError, setFileError] = useState<FileErrorKey | null>(null);
+    useEffect(() => {
+        if (fileError === 'composer.fileLimit' && fileCountRef.current < MAX_FILES) {
+            setFileError(null);
+        }
+    }, [attachments, fileError]);
     const draftKeyRef = useRef(draftKey);
     draftKeyRef.current = draftKey;
 
@@ -469,13 +509,49 @@ export function AnimatedChatInput({
             };
             reader.readAsDataURL(file);
         } else {
-            // Non-image external file (experimental)
-            setAttachments(prev => [...prev, { name: file.name, data: '', type: 'file' }]);
+            if (fileCountRef.current >= MAX_FILES) {
+                setFileError('composer.fileLimit');
+                return;
+            }
+            const onPhone = isRemotePage();
+            const size = typeof file.size === 'number' ? file.size : 0;
+            if (onPhone) {
+                if (size > MAX_PHONE_FILES_BYTES || phoneFileBytesRef.current + size > MAX_PHONE_FILES_BYTES) {
+                    setFileError('composer.filePhoneLimit');
+                    return;
+                }
+            } else if (size > MAX_FILE_BYTES) {
+                setFileError('composer.fileTooLarge');
+                return;
+            }
+            const filePath = !onPhone ? ((window as any).ipc?.pathForFile?.(file) || '') : '';
+            fileCountRef.current += 1;
+            phoneFileBytesRef.current += size;
+            if (filePath) {
+                setAttachments(prev => [...prev, { name: file.name, data: '', type: 'file', path: filePath, size }]);
+            } else {
+                // Phone browser or no local path: read as data-URI (slot added synchronously for count/UI).
+                const pendingId = `f-${++fileSeqRef.current}`;
+                setAttachments(prev => [...prev, { name: file.name, data: '', type: 'file', size, pendingId }]);
+                const reader = new FileReader();
+                reader.onload = (e) => {
+                    const base64Data = (e.target?.result as string) || '';
+                    setAttachments(prev => prev.map(a =>
+                        a.pendingId === pendingId ? { ...a, data: base64Data } : a
+                    ));
+                };
+                reader.onerror = () => {
+                    setAttachments(prev => prev.filter(a => a.pendingId !== pendingId));
+                    setFileError('composer.fileReadError');
+                };
+                reader.readAsDataURL(file);
+            }
         }
     };
 
     const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
         const files = Array.from(e.target.files || []);
+        if (files.length > 0) setFileError(null);
         files.forEach(processFile);
         if (fileInputRef.current) fileInputRef.current.value = '';
     };
@@ -509,13 +585,17 @@ export function AnimatedChatInput({
     }));
 
     const handlePaste = (e: React.ClipboardEvent) => {
-        const items = Array.from(e.clipboardData.items);
-        items.forEach(item => {
-            if (item.type.startsWith('image/')) {
-                const file = item.getAsFile();
-                if (file) processFile(file);
-            }
-        });
+        const items = Array.from(e.clipboardData?.items || []);
+        const itemFiles = items
+            .filter(item => item.kind === 'file' || item.type.startsWith('image/'))
+            .map(item => item.getAsFile())
+            .filter((f): f is File => Boolean(f));
+        const files = itemFiles.length > 0 ? itemFiles : Array.from(e.clipboardData?.files || []);
+        if (files.length > 0) {
+            e.preventDefault();
+            setFileError(null);
+            files.forEach(processFile);
+        }
     };
 
     const handleDrop = (e: React.DragEvent) => {
@@ -531,8 +611,8 @@ export function AnimatedChatInput({
                 if (!entry.isDirectory) {
                     // Add as attachment immediately
                     setAttachments(prev => {
-                        if (prev.some(a => a.path === entry.path)) return prev;
-                        return [...prev, { name: entry.name, data: '', type: 'file', path: entry.path }];
+                        if (prev.some(a => a.path === entry.path && a.source === 'sidebar')) return prev;
+                        return [...prev, { name: entry.name, data: '', type: 'file', path: entry.path, source: 'sidebar' }];
                     });
                     return;
                 }
@@ -542,6 +622,7 @@ export function AnimatedChatInput({
         // 2. External File Drop (from OS)
         const files = Array.from(e.dataTransfer.files);
         if (files.length > 0) {
+            setFileError(null);
             files.forEach(processFile);
         }
     };
@@ -570,6 +651,7 @@ export function AnimatedChatInput({
         const restored = capVideos(drafts.get(draftKey)?.attachments ?? []);
         setAttachments(restored.list);
         setVideoCapNotice(restored.cut);
+        setFileError(null);
     }, [drafts, draftKey]);
     // Text set from outside (a welcome card, a reset) never passes through onChange, so the box
     // is sized here once React has written it; without this a card's prompt stayed one line high.
@@ -801,21 +883,28 @@ export function AnimatedChatInput({
                 .slice(0, MAX_VIDEOS);
             const fileAttachments = attachments.filter(a => a.type === 'file');
 
-            if (fileAttachments.length > 0) {
-                // If there are file attachments, we need their content. 
-                // Since AnimatedChatInput doesn't have IPC, home.tsx will handle the content loading 
-                // via onSendMessage or we can pass the paths and let the parent handle it.
-                // For now, let's just pass images and let the parent see the paths if needed.
-                // But wait, the onSendMessage signature only takes (val, images).
-                // I'll update it in home.tsx to handle attachments too or just append paths to finalMsg.
-                const paths = fileAttachments.filter(a => a.path).map(a => `[File Attached: ${a.path}]`).join('\n');
-                if (paths) finalMsg += (finalMsg ? '\n\n' : '') + paths;
-            }
+            // Sidebar-dragged files stay in message text as `[File Attached: <path>]`.
+            const sidebarPaths = fileAttachments
+                .filter(a => a.source === 'sidebar' && a.path)
+                .map(a => `[File Attached: ${a.path}]`)
+                .join('\n');
+            if (sidebarPaths) finalMsg += (finalMsg ? '\n\n' : '') + sidebarPaths;
 
-            onSendMessage(finalMsg, images, videos);
+            // User-picked/dropped/pasted files go in the structured `files` field.
+            const filesToSend: UserFileAttachment[] = fileAttachments
+                .filter(a => a.source !== 'sidebar')
+                .map((a): UserFileAttachment | null => {
+                    if (a.path) return { name: a.name, path: a.path };
+                    if (a.data) return { name: a.name, data: a.data };
+                    return null;
+                })
+                .filter((x): x is UserFileAttachment => x !== null);
+
+            onSendMessage(finalMsg, images, videos, filesToSend.length > 0 ? filesToSend : undefined);
             setInternalValue("");
             setValue("");
             setAttachments([]);
+            setFileError(null);
             adjustHeight(true);
         }
     };
@@ -830,6 +919,9 @@ export function AnimatedChatInput({
             ...(item.images ?? []).map((data, i) => ({ name: `image-${i + 1}`, data, type: 'image' as const })),
             ...(item.videos ?? []).map((v: any) => ({
                 name: v.name || v.url || v.path || 'video', data: '', type: 'video' as const, path: v.path, url: v.url,
+            })),
+            ...(((item as any).files ?? []) as UserFileAttachment[]).map((f: any) => ({
+                name: f.name, data: f.data ?? '', type: 'file' as const, path: f.path,
             })),
         ];
         if (restored.length > 0) {
@@ -999,7 +1091,6 @@ export function AnimatedChatInput({
                     type="file"
                     ref={fileInputRef}
                     onChange={handleFileChange}
-                    accept="image/*"
                     className="hidden"
                     multiple
                 />
@@ -1116,10 +1207,13 @@ export function AnimatedChatInput({
                 )}
             </div>
 
-            {(resolvedMentions.length > 0 || voice.state === 'transcribing' || voice.error || videoCapNotice) && (
+            {(resolvedMentions.length > 0 || voice.state === 'transcribing' || voice.error || videoCapNotice || fileError) && (
                 <div className="composer-notes">
                     {videoCapNotice && (
                         <span data-video-cap-note className="composer-note is-error">{t('composer.videoLimit')}</span>
+                    )}
+                    {fileError && (
+                        <span data-file-error-note className="composer-note is-error">{t(fileError)}</span>
                     )}
                     {resolvedMentions.length > 0 && (
                         <div

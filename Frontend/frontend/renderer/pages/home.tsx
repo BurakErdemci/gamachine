@@ -43,7 +43,7 @@ import { useAppInitialization } from '../hooks/home/useAppInitialization';
 import { useAuth } from '../hooks/home/useAuth';
 import { useDisplayName } from '../hooks/home/useDisplayName';
 import { useFileSystem } from '../hooks/home/useFileSystem';
-import { useChat } from '../hooks/home/useChat';
+import { useChat, type UserFileAttachment } from '../hooks/home/useChat';
 import { useAutoChatTitles } from '../hooks/home/useAutoChatTitles';
 import { useDictationSettings } from '../hooks/home/useDictationSettings';
 import { useUsageLimits } from '../hooks/home/useUsageLimits';
@@ -762,12 +762,12 @@ export default function Home() {
     if (hedef) openInPanel(hedef);
   };
 
-  const handleSendMessage = async (msg?: string, images?: string[], videos?: any[]) => {
+  const handleSendMessage = async (msg?: string, images?: string[], videos?: any[], files?: UserFileAttachment[]) => {
     // `??`, not `||`: an image-only send passes '' and must not pick up the parent's copy, which
     // typing never updates (a card's deleted prompt went out with the image).
     const draft = msg ?? chat.chatInput;
     let input = draft.trim();
-    if (!input && (!images || images.length === 0) && (!videos || videos.length === 0) && !hasBrowserChips(chat.activeConvId)) return;
+    if (!input && (!images || images.length === 0) && (!videos || videos.length === 0) && (!files || files.length === 0) && !hasBrowserChips(chat.activeConvId)) return;
 
     // Send-gate: aktif bulut sağlayıcının API key'i yoksa göndermeyi engelle (net uyarı +
     // Ayarlar). Optimistic model seçimiyle beraber → keyless modele geçilse bile sessizce
@@ -805,7 +805,7 @@ export default function Home() {
     // Diskteki açık dosyayı her mesajda yeniden modele basma. Ajan gerektiğinde
     // dosyayı kendisi okuyabilir; yalnız kaydedilmemiş buffer ayrıca gönderilir.
     const unsavedEditorContext = getUnsavedEditorContext(fs.code, fs.isDirty);
-    chat.sendMessage(input, unsavedEditorContext, lang, chat.generationMode, thinkingLevel, fs.setPendingGenFiles, fs.setPendingDelete, images, ultracode, videos, 'user', undefined, draft);
+    chat.sendMessage(input, unsavedEditorContext, lang, chat.generationMode, thinkingLevel, fs.setPendingGenFiles, fs.setPendingDelete, images, ultracode, videos, 'user', undefined, draft, undefined, undefined, files);
   };
 
   const toggleSideChat = async (convId: number) => {
