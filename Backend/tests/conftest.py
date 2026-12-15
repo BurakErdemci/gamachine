@@ -156,6 +156,7 @@ def _provider_configs_off_real_home(monkeypatch, tmp_path):
         "GAMACHINE_DATA_DIR": profile / ".unity_architect_ai",
     }.items():
         monkeypatch.setenv(key, str(path))
+    return profile
 
 
 @pytest.fixture(autouse=True)

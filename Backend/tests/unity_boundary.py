@@ -99,8 +99,6 @@ class UnityBoundary:
 
     def _install(self, monkeypatch):
         platform.uname()  # cached now: on Windows a cold uname() may run `ver` through subprocess
-        monkeypatch.setenv("HOME", self.home)
-        monkeypatch.setenv("USERPROFILE", self.home)
         bin_dir = os.path.join(self.home, ".local", "bin")
         os.makedirs(bin_dir)
         for name in ("uvx", "uv"):
@@ -302,8 +300,8 @@ class _Response(io.BytesIO):
 
 
 @pytest.fixture
-def unity_os(monkeypatch, tmp_path_factory):
-    """The Unity OS boundary for one test; its home is a fresh temporary directory."""
-    boundary = UnityBoundary(monkeypatch, tmp_path_factory.mktemp("unity-home"))
+def unity_os(monkeypatch, _provider_configs_off_real_home):
+    """The Unity OS boundary shares the isolated provider home for the test."""
+    boundary = UnityBoundary(monkeypatch, _provider_configs_off_real_home)
     yield boundary
     boundary.check()
