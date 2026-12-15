@@ -340,6 +340,7 @@ def test_terminal_patch_and_notification_show_one_result(monkeypatch, kind, noti
     results = [e for e in out if e["type"] == "tool_result"]
     assert len(results) == 1 and results[0]["success"]
     assert "work" in results[0]["summary"]
+    assert "done" in results[0]["summary"]
     assert sess._done_tasks == ["work"]
 
 
@@ -392,7 +393,9 @@ def test_late_end_cannot_consume_a_reused_task_id(monkeypatch, identity):
         await sess._on_message(tag(_started("id", "local_agent", is_backgrounded=True), "old"))
         await sess._on_message(_updated("id", {"status": "killed"}))
         await sess._on_message(tag(_started("id", "local_agent", is_backgrounded=True), "new"))
-        await sess._on_message(tag(_notification("id", "stopped"), "old"))
+        old = tag(_notification("id", "stopped"), "old")
+        old.summary = "first run stopped"
+        await sess._on_message(old)
         assert sess.trusted_background_task
         await sess._on_message(tag(_updated("id", {"status": "failed"}), "old"))
         assert sess.trusted_background_task
@@ -400,7 +403,34 @@ def test_late_end_cannot_consume_a_reused_task_id(monkeypatch, identity):
         assert not sess.trusted_background_task
 
     asyncio.run(run())
-    assert [e["success"] for e in out if e["type"] == "tool_result"] == [False, True]
+    results = [e for e in out if e["type"] == "tool_result"]
+    assert [e["success"] for e in results] == [False, True]
+    assert "first run stopped" in results[0]["summary"]
+    assert "done" in results[1]["summary"]
+
+
+@pytest.mark.parametrize("retire", [False, True])
+def test_terminal_patch_without_notification_has_one_fallback(monkeypatch, retire):
+    import asyncio
+    sess = _session(monkeypatch, task=False)
+    monkeypatch.setattr(css, "_TASK_NOTIFICATION_WAIT_S", 0)
+
+    async def run():
+        sess._out_q = asyncio.Queue()
+        await sess._on_message(_started("work", "local_agent", is_backgrounded=True))
+        await sess._on_message(_updated("work", {"status": "killed"}))
+        assert not sess.trusted_background_task
+        if retire:
+            sess._retire()
+        await asyncio.sleep(0.01)
+        await sess._on_message(_notification("work", "stopped"))
+        assert not sess._pending_task_results
+        events = [sess._out_q.get_nowait() for _ in range(sess._out_q.qsize())]
+        results = [e for e in events if e["type"] == "tool_result"]
+        assert len(results) == 1 and "killed" in results[0]["summary"]
+        assert not results[0]["success"]
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("patch,status,ok", [

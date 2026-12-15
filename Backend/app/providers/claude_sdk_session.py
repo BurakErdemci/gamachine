@@ -37,6 +37,7 @@ import time
 import unicodedata
 import uuid
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncGenerator, Callable, Dict, List, Literal, Optional, Set, Tuple
 
@@ -165,14 +166,42 @@ def _task_identity(msg) -> Tuple[Optional[str], Optional[str]]:
     return (raw.get("run_id"), getattr(msg, "tool_use_id", None) or raw.get("tool_use_id"))
 
 
-def _different_run(meta: Optional[dict], msg) -> bool:
+def _same_run(meta: Optional[dict], msg) -> Optional[bool]:
     # A resumed agent can reuse its task id. Older CLI updates may carry
     # neither identifier, so compare the strongest one shared by both events.
     run, tool = _task_identity(msg)
     previous_run, previous_tool = (meta or {}).get("identity", (None, None))
     if run and previous_run:
-        return run != previous_run
-    return bool(tool and previous_tool and tool != previous_tool)
+        return run == previous_run
+    if tool and previous_tool:
+        return tool == previous_tool
+    return None
+
+
+# Terminal patches close ownership immediately. Only the visible result waits
+# for the accompanying notification, which the CLI may omit (e.g. TaskStop).
+_TASK_NOTIFICATION_WAIT_S = 1.0
+
+
+@dataclass(eq=False)
+class _PendingTaskResult:
+    task_id: str
+    meta: dict
+    desc: str
+    status: str
+    timer: Optional[asyncio.TimerHandle] = None
+    restarted: bool = False
+
+    def matches(self, msg) -> bool:
+        if self.task_id != msg.task_id:
+            return False
+        same = _same_run(self.meta, msg)
+        return same if same is not None else not self.restarted
+
+    def fallback(self) -> dict:
+        ok = self.status == "completed"
+        return {"type": "tool_result", "tool": "Subagent", "task_id": self.task_id, "success": ok,
+                "summary": f"{'✅' if ok else '❌'} {self.desc}: {self.status}"}
 
 
 def _set_backgrounded(meta: Dict[str, Any], is_backgrounded: Any) -> None:
@@ -1068,6 +1097,7 @@ class ClaudeSDKSession:
         # Tasks that already ended (task_id → desc): the CLI sends TaskUpdated
         # AND TaskNotification for one task, and only the first end counts.
         self._ended_tasks: Dict[str, str] = {}
+        self._pending_task_results: List[_PendingTaskResult] = []
         self._task_meta: Dict[str, Dict[str, Any]] = {}  # task_id → {kind, started_at}
         # Bumped on every start/end; /wake-stream-all publishes the change.
         self.bg_tasks_version = 0
@@ -1299,6 +1329,8 @@ class ClaudeSDKSession:
         next turn's notice and clear the row. Tasks that already finished and
         wait for the wake-once rule wake the chat now: the grace timer dies with
         the session (audit B7, 4 Nov 2026)."""
+        for pending in list(self._pending_task_results):
+            self._expire_task_result(pending)
         if self._done_tasks:
             self._drain_state = None
             self._queue_wake("tasks_done")
@@ -1601,11 +1633,14 @@ class ClaudeSDKSession:
             asyncio.create_task(self.close())
 
     async def _emit(self, ev: dict):
-        """Aktif tur SSE'sine bas; SSE yoksa sessizce düş (metin zaten _final_text'te
-        birikiyor; tur bitince DB'ye kaydedilir)."""
+        self._publish(ev)
+
+    def _publish(self, ev: dict) -> None:
+        # The stream queue is unbounded. Timer and retirement callbacks must
+        # choose the destination and deliver before a new session can take over.
         q = self._out_q
         if q is not None:
-            await q.put(ev)
+            q.put_nowait(ev)
         elif self._agent_tap is not None:
             # An unprompted CLI turn: the ring is how the desktop and the
             # browser remote follow it live (turn_live frames).
@@ -1888,6 +1923,15 @@ class ClaudeSDKSession:
         if tool == "Bash":
             return "bash"
         return "other"
+
+    def _take_task_result(self, pending: _PendingTaskResult) -> None:
+        self._pending_task_results.remove(pending)
+        if pending.timer is not None:
+            pending.timer.cancel()
+
+    def _expire_task_result(self, pending: _PendingTaskResult) -> None:
+        self._take_task_result(pending)
+        self._publish(pending.fallback())
 
     def _task_ended(self, task_id: str, status: Optional[str]) -> Tuple[str, bool]:
         """Drop a finished task; a Stop's casualty is kept apart from real finishes.
@@ -2225,6 +2269,16 @@ class ClaudeSDKSession:
         # Task yaşam döngüsü — SystemMessage ALT SINIFLARI, önce bunlar kontrol edilir.
         if isinstance(msg, TaskStartedMessage):
             desc = msg.description or "arka plan görevi"
+            # Keep distinguishable runs separate even when their notifications
+            # arrive out of order. Without ids, a restart is the last boundary.
+            for pending in list(self._pending_task_results):
+                if pending.task_id != msg.task_id:
+                    continue
+                if _same_run(pending.meta, msg) is False:
+                    pending.restarted = True
+                else:
+                    self._take_task_result(pending)
+                    await self._emit(pending.fallback())
             self._ended_tasks.pop(msg.task_id, None)
             self._active_tasks[msg.task_id] = desc
             # Raw CLI fields (measured 7 Nov 2026; SDK 0.2.163 keeps them only
@@ -2242,8 +2296,8 @@ class ClaudeSDKSession:
                               "detail": f"🤖 Görev başladı: {desc}",
                               "tokens": self._turn_tokens})
             return
-        if isinstance(msg, (TaskProgressMessage, TaskNotificationMessage, TaskUpdatedMessage)):
-            if _different_run(self._task_meta.get(msg.task_id), msg):
+        if isinstance(msg, (TaskProgressMessage, TaskUpdatedMessage)):
+            if _same_run(self._task_meta.get(msg.task_id), msg) is False:
                 return
         if isinstance(msg, TaskProgressMessage):
             u = msg.usage or {}
@@ -2254,11 +2308,15 @@ class ClaudeSDKSession:
                               "tokens": u.get("total_tokens") or self._turn_tokens})
             return
         if isinstance(msg, TaskNotificationMessage):
-            # A terminal patch may already have shown this result. A notification
-            # without a start still deserves one result, but must not wake the chat.
-            if msg.task_id in self._ended_tasks:
-                return
-            desc, counted = self._task_ended(msg.task_id, msg.status)
+            pending = next((p for p in self._pending_task_results if p.matches(msg)), None)
+            if pending is not None:
+                self._take_task_result(pending)
+                desc, counted = pending.desc, False
+            else:
+                if (msg.task_id in self._ended_tasks
+                        or _same_run(self._task_meta.get(msg.task_id), msg) is False):
+                    return
+                desc, counted = self._task_ended(msg.task_id, msg.status)
             ok = msg.status == "completed"
             icon = "✅" if ok else ("🛑" if msg.status == "stopped" else "❌")
             await self._emit({"type": "tool_result", "tool": "Subagent", "task_id": msg.task_id, "success": ok,
@@ -2288,9 +2346,10 @@ class ClaudeSDKSession:
                 meta["ended"] = True
             if msg.status in TERMINAL_TASK_STATUSES and msg.task_id in self._active_tasks:
                 desc, _ = self._task_ended(msg.task_id, msg.status)
-                ok = msg.status == "completed"
-                await self._emit({"type": "tool_result", "tool": "Subagent", "task_id": msg.task_id, "success": ok,
-                                  "summary": f"{'✅' if ok else '❌'} {desc}: {msg.status}"})
+                pending = _PendingTaskResult(msg.task_id, meta or {}, desc, msg.status)
+                self._pending_task_results.append(pending)
+                pending.timer = asyncio.get_running_loop().call_later(
+                    _TASK_NOTIFICATION_WAIT_S, self._expire_task_result, pending)
                 self._maybe_tasks_drained()
             return
 
