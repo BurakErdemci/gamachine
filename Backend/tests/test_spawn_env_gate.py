@@ -308,6 +308,10 @@ def _scan_app() -> Tuple[List[_Site], List[_Site]]:
 # ⚠️ Buraya bir satır eklemek "bu sızıntı kabul edildi" demektir. Gerekçesi
 # ölçüme ya da somut bir arıza yönüne dayanmayan satır eklenmeyecek.
 _EXEMPT: Dict[Tuple[str, str], Tuple[int, str]] = {
+    ("app/providers/agy_session.py", "AgyStreamSession._spawn"): (
+        1, 'AgyProvider.chat_env wraps build_spawn_env(family="agy"). For the chat profile it '
+           "sets HOME, USERPROFILE and GAMACHINE_TOKEN_DIR and drops GEMINI_CONFIG_DIR without "
+           "copying os.environ."),
     ("app/unity_compile_check.py", "_run_csc"): (
         1, "compile_check's csc runner: its env parameter is built by build_spawn_env(...) in "
            "the caller (compile_check) and only gains TEMP/TMP/TMPDIR/DOTNET_CLI_HOME pointing "
