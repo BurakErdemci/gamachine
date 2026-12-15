@@ -696,13 +696,20 @@ export function eventLine(ev) {
   return { text: String(ev.kind || t('event.unknown')), error: false };
 }
 
-// A markdown image (an agent's show_image, or a path it wrote) is a chip on the phone:
-// the page shows plain text only and the picture itself stays on the desktop.
+// A markdown image (an agent's show_image, or a path it wrote) or a stored file link
+// (send_file -> [📎 name](gamachine-file:<id>)) is a chip on the v1 text-only page:
+// the page shows plain text only and the asset itself stays on the desktop.
 const MARKDOWN_IMAGE = /!\[([^\]\n]*)\]\([^)\n]*\)/g;
+const MARKDOWN_FILE = /\[([^\]\n]*)\]\(gamachine-file:[A-Za-z0-9-]{8,64}\)/g;
 
 export function messageText(m) {
   if (typeof m.text !== 'string') return m.truncated ? t('chat.messageTooLong') : '';
-  const text = m.text.replace(MARKDOWN_IMAGE, (_, alt) => '[🖼 ' + (alt.trim() || 'görüntü') + ']');
+  const text = m.text
+    .replace(MARKDOWN_IMAGE, (_, alt) => '[🖼 ' + (alt.trim() || 'görüntü') + ']')
+    .replace(MARKDOWN_FILE, (_, label) => {
+      const clean = label.replace(/^\s*📎\s*/, '').trim();
+      return '[📎 ' + (clean || 'dosya') + ']';
+    });
   return m.truncated ? t('chat.messageShortened', { text }) : text;
 }
 

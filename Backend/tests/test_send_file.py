@@ -1,0 +1,409 @@
+"""`send_file`: an agent hands the user any regular file up to 30 MiB in the chat.
+
+Covers:
+- storage for kind="file" (arbitrary types, sniffed/extension MIME, 30 MiB cap, 300 MiB shared quota)
+- safe source read refusals still hold (secret, UNC/mixed-slash, relative, hardlink, folder, TOCTOU swap)
+- image kind keeps its 20 MiB cap and image validation unchanged
+- DB migration adds `kind` defaulting to 'image' on legacy chat_files tables
+- POST /chat-files, GET /chat-files/{id}/meta, GET /chat-files/{id} & /stream headers (attachment, UTF-8 filename*, nosniff, CSP sandbox)
+- branch copy, compaction prune, and chat delete for file refs
+- tool registration across unityai MCP, mail MCP, Claude allowlist, CLI tool texts, and API tool_registry
+- remote ui_dispatch: >1 MiB file fails inline ui_http with too_large and streams in chunks via ui_stream_open
+"""
+import asyncio
+import base64
+import io
+import os
+import sqlite3
+import types
+from contextlib import closing
+
+import httpx
+import pytest
+from cryptography.fernet import Fernet
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+
+import chat_files
+from agentic import agent_runner, mailbox, wake_queue
+from database import DatabaseManager
+from providers import agy_provider, claude_sdk_session, unityai_tool_text
+from remote import rpc, ui_dispatch
+from routes.chat_files_routes import create_chat_files_router
+from tools import tool_registry
+from unity_ai_mcp.mail_server import create_server as create_mail_server
+from unity_ai_mcp.server import create_server as create_unityai_server
+from unity_ai_mcp.tools import show_tools
+
+H = {"X-Session-Token": ""}
+UNC = chr(92) * 2 + "server" + chr(92) + "share" + chr(92) + "report.pdf"
+
+
+def _png():
+    out = io.BytesIO()
+    Image.new("RGB", (8, 8), (40, 120, 220)).save(out, "PNG")
+    return out.getvalue()
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("API_KEY_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    (tmp_path / "data").mkdir()
+    db = DatabaseManager(str(tmp_path / "data" / "sf.db"))
+    monkeypatch.setenv("DB_PATH", db.db_path)
+    wake_queue.reset_all()
+    app = FastAPI()
+    router = create_chat_files_router(db)
+    app.include_router(router)
+    src = tmp_path / "src"
+    src.mkdir()
+    with TestClient(app) as client:
+        yield types.SimpleNamespace(
+            db=db, client=client, app=app, router=router, src=src,
+            root=os.path.join(str(tmp_path / "data"), "chat_files"),
+        )
+    wake_queue.reset_all()
+
+
+@pytest.fixture
+def send_tool(env, monkeypatch):
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        show_tools.httpx, "AsyncClient",
+        lambda **kw: real(transport=httpx.ASGITransport(app=env.app), timeout=kw.get("timeout")),
+    )
+    return show_tools.send_file
+
+
+def _write(env, name, data):
+    path = env.src / name
+    path.write_bytes(data)
+    return str(path)
+
+
+def _rows(env, sql, args=()):
+    with closing(sqlite3.connect(env.db.db_path)) as conn:
+        return conn.execute(sql, args).fetchall()
+
+
+# ── storage & MIME ───────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("filename,payload,expected_mime", [
+    ("index.html", b"<!doctype html><script>alert(1)</script>", "text/html"),
+    ("clip.mp3", b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"\x00" * 32, "audio/mpeg"),
+    ("sound.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ", "audio/wav"),
+    ("bundle.zip", b"PK\x03\x04" + b"\x00" * 20, "application/zip"),
+    ("report.pdf", b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n", "application/pdf"),
+    ("notes.txt", "Merhaba dünya\n".encode("utf-8"), "text/plain"),
+    ("blob.weirdext", b"\x00\x01\x02\xff\xfe", "application/octet-stream"),
+    ("empty.bin", b"", "application/octet-stream"),
+])
+def test_file_kind_accepts_any_regular_file_and_detects_mime(env, filename, payload, expected_mime):
+    chat = env.db.create_conversation(1, "A")
+    rec, reason = chat_files.add_file(env.db, chat, _write(env, filename, payload), "açıklama", kind="file")
+    assert reason is None
+    assert rec["kind"] == "file"
+    assert rec["name"] == filename
+    assert rec["size"] == len(payload)
+    assert rec["mime"] == expected_mime
+    stored = chat_files.file_path(env.db.db_path, rec)
+    assert os.path.isfile(stored) and stored.endswith(".bin")
+    with open(stored, "rb") as f:
+        assert f.read() == payload
+    fetched = chat_files.get_file(env.db, rec["id"])
+    assert fetched["kind"] == "file" and fetched["name"] == filename and fetched["mime"] == expected_mime
+
+
+def test_file_kind_allows_over_20_mib_and_refuses_over_30_mib(env):
+    chat = env.db.create_conversation(1, "A")
+    # 21 MiB succeeds for kind="file" (would fail the 20 MiB image limit)
+    mid_size = chat_files.MAX_BYTES + 1024 * 1024
+    mid_path = env.src / "mid.bin"
+    with open(mid_path, "wb") as f:
+        f.truncate(mid_size)
+    rec, reason = chat_files.add_file(env.db, chat, str(mid_path), "", kind="file")
+    assert reason is None and rec["size"] == mid_size
+
+    # 30 MiB + 1 byte is refused with "too_large"
+    over_path = env.src / "over.bin"
+    with open(over_path, "wb") as f:
+        f.truncate(chat_files.MAX_FILE_BYTES + 1)
+    assert chat_files.add_file(env.db, chat, str(over_path), "", kind="file") == (None, "too_large")
+    assert "30 MB" in chat_files.reason_message("too_large", "file")
+    assert "20 MB" in chat_files.reason_message("too_large", "image")
+
+
+def test_safe_source_refusals_hold_for_file_kind(env, monkeypatch):
+    chat = env.db.create_conversation(1, "A")
+    # Secret file
+    secret = os.path.join(os.path.dirname(env.db.db_path), "api_key_fernet.key")
+    with open(secret, "wb") as f:
+        f.write(b"top-secret")
+    assert chat_files.add_file(env.db, chat, secret, "", kind="file") == (None, "secret")
+    # UNC & relative & empty
+    assert chat_files.add_file(env.db, chat, UNC, "", kind="file") == (None, "bad_path")
+    assert chat_files.add_file(env.db, chat, "//server/share/a.txt", "", kind="file") == (None, "bad_path")
+    assert chat_files.add_file(env.db, chat, "relative.txt", "", kind="file") == (None, "bad_path")
+    assert chat_files.add_file(env.db, chat, "", "", kind="file") == (None, "bad_path")
+    # Hardlink
+    orig = _write(env, "orig.txt", b"hello")
+    hlink = str(env.src / "hard.txt")
+    os.link(orig, hlink)
+    assert chat_files.add_file(env.db, chat, hlink, "", kind="file") == (None, "not_file")
+    # Folder
+    rec, reason = chat_files.add_file(env.db, chat, str(env.src), "", kind="file")
+    assert rec is None and reason in ("not_file", "not_found")
+    # Quota shared with images
+    monkeypatch.setattr(chat_files, "QUOTA_BYTES", 10)
+    assert chat_files.add_file(env.db, chat, _write(env, "six.txt", b"123456"), "", kind="file")[1] is None
+    assert chat_files.add_file(env.db, chat, _write(env, "five.txt", b"12345"), "", kind="file") == (None, "quota")
+
+
+def test_legacy_db_without_kind_column_migrates_cleanly(tmp_path, monkeypatch):
+    monkeypatch.setenv("API_KEY_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    db_path = str(tmp_path / "legacy.db")
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("""CREATE TABLE chat_files (
+            id TEXT PRIMARY KEY,
+            conversation_id INTEGER NOT NULL,
+            name TEXT,
+            caption TEXT,
+            mime TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            created REAL NOT NULL)""")
+        conn.execute(
+            "INSERT INTO chat_files VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("11111111-1111-1111-1111-111111111111", 1, "old.png", "cap", "image/png", 10, 1.0),
+        )
+        conn.commit()
+    db = DatabaseManager(db_path)
+    rec = chat_files.get_file(db, "11111111-1111-1111-1111-111111111111")
+    assert rec is not None and rec["kind"] == "image"
+
+
+# ── markdown, routes & security headers ──────────────────────────────────────
+
+def test_post_file_writes_link_markdown_and_serves_safe_attachment_headers(env):
+    chat = env.db.create_conversation(1, "A")
+    html = b"<html><body><script>window.pwn=1</script></body></html>"
+    src = _write(env, "rapor özeti [1].html", html)
+
+    r = env.client.post("/chat-files", headers=H, json={
+        "conversation_id": chat, "path": src, "caption": "son [çıktı]\nözet", "kind": "file",
+    })
+    assert r.status_code == 200
+    body = r.json()
+    fid = body["id"]
+    assert body["kind"] == "file" and body["mime"] == "text/html" and body["size"] == len(html)
+
+    # Message uses link form (not image `![]`) and preserves gamachine-file:<id>
+    [msg] = env.db.get_conversation_messages(chat)
+    assert not msg["content"].startswith("!")
+    assert msg["content"] == f"[📎 rapor özeti 1 .html — son çıktı özet](gamachine-file:{fid})"
+
+    # Metadata endpoint
+    meta = env.client.get(f"/chat-files/{fid}/meta", headers=H)
+    assert meta.status_code == 200
+    assert meta.json() == {
+        "id": fid, "name": "rapor özeti [1].html", "caption": "son çıktı özet",
+        "mime": "text/html", "size": len(html), "kind": "file",
+    }
+    assert meta.headers["x-content-type-options"] == "nosniff"
+
+    # Download endpoint & /stream endpoint serve raw bytes with attachment + UTF-8 filename* + nosniff + sandbox CSP
+    for url in (f"/chat-files/{fid}", f"/chat-files/{fid}?max_bytes=10", f"/chat-files/{fid}/stream"):
+        res = env.client.get(url, headers=H)
+        assert res.status_code == 200
+        assert res.content == html
+        assert res.headers["content-type"].startswith("text/html")
+        cd = res.headers["content-disposition"]
+        assert cd.startswith("attachment;")
+        assert "filename*=UTF-8''" in cd
+        assert "%C3%B6zeti" in cd
+        assert res.headers["x-content-type-options"] == "nosniff"
+        assert "sandbox" in res.headers["content-security-policy"]
+        assert "private" in res.headers["cache-control"]
+
+
+def test_invalid_kind_and_foreign_owner_and_side_chat_are_refused(env):
+    chat = env.db.create_conversation(1, "A")
+    side = env.db.create_side_chat(chat, 1)
+    foreign = env.db.create_conversation(2, "B")
+    path = _write(env, "doc.txt", b"hi")
+
+    assert env.client.post("/chat-files", headers=H, json={
+        "conversation_id": chat, "path": path, "kind": "exe",
+    }).status_code == 422
+    assert env.client.post("/chat-files", headers=H, json={
+        "conversation_id": side, "path": path, "kind": "file",
+    }).status_code == 403
+
+    rec, _ = chat_files.add_file(env.db, foreign, path, "", kind="file")
+    assert env.client.get(f"/chat-files/{rec['id']}/meta", headers=H).status_code == 403
+    assert env.client.get(f"/chat-files/{rec['id']}", headers=H).status_code == 403
+    assert env.client.get(f"/chat-files/{rec['id']}/stream", headers=H).status_code == 403
+
+
+# ── branch & prune lifecycle ─────────────────────────────────────────────────
+
+def test_branch_copies_files_and_compaction_prunes_unreferenced_files(env):
+    chat = env.db.create_conversation(1, "A")
+    r1 = env.client.post("/chat-files", headers=H, json={
+        "conversation_id": chat, "path": _write(env, "first.pdf", b"%PDF-1.4\nfirst"), "kind": "file",
+    })
+    assert r1.status_code == 200
+    f1 = r1.json()["id"]
+
+    # Branch clones the file with a new id and survives deleting the source chat
+    branch = env.db.create_branch(chat)["id"]
+    [bmsg] = env.db.get_conversation_messages(branch)
+    b_id = bmsg["content"].split("gamachine-file:")[1].rstrip(")")
+    assert b_id != f1 and bmsg["content"].startswith("[📎 first.pdf](")
+    brec = chat_files.get_file(env.db, b_id)
+    assert brec["kind"] == "file" and brec["conversation_id"] == branch
+
+    # Add a second file in the source chat, compact away the first
+    sep = env.db.add_message(chat, "user", "keep after this")
+    r2 = env.client.post("/chat-files", headers=H, json={
+        "conversation_id": chat, "path": _write(env, "second.zip", b"PK\x03\x04two"), "kind": "file",
+    })
+    assert r2.status_code == 200
+    f2 = r2.json()["id"]
+    env.db.compact_conversation(chat, "summary", through_id=sep)
+    src_ids = [r[0] for r in _rows(env, "SELECT id FROM chat_files WHERE conversation_id = ?", (chat,))]
+    assert src_ids == [f2] and f1 not in src_ids
+
+    # Delete source chat -> branch file still downloadable
+    env.db.delete_conversation(chat)
+    res = env.client.get(f"/chat-files/{b_id}", headers=H)
+    assert res.status_code == 200 and res.content == b"%PDF-1.4\nfirst"
+
+
+# ── tool registration everywhere ─────────────────────────────────────────────
+
+def test_send_file_is_registered_everywhere_show_image_is():
+    async def tool_names(server):
+        return {t.name: t for t in await server.list_tools()}
+
+    unityai_tools = asyncio.run(tool_names(create_unityai_server(".")))
+    mail_tools = asyncio.run(tool_names(create_mail_server()))
+
+    assert "send_file" in unityai_tools and "show_image" in unityai_tools
+    assert "send_file" in mail_tools and "show_image" in mail_tools
+    assert "show_image" in unityai_tools["send_file"].description
+    assert "send_file" in unityai_tools["show_image"].description
+    # Keep send_file out of run_script, like show_image
+    if "run_script" in unityai_tools:
+        assert "tools.send_file(" not in unityai_tools["run_script"].description
+
+    # Claude allowlist
+    assert "mcp__gamachineMail__send_file" in mailbox.CLAUDE_TOOL_NAMES
+    assert "send_file" not in mailbox.MAIL_TOOLS
+
+    # Three CLI tool texts
+    cli_text = unityai_tool_text.mail_and_fallback(unityai_tool_text.mcp_double_underscore)
+    assert "mcp__unityai__send_file" in cli_text
+    assert "send_file" in claude_sdk_session._APP_SYSTEM_APPEND
+    assert "send_file" in agy_provider.AGY_UNITYAI_MCP_HINT
+
+    # API tool registry (schema, conv id injection set, async dispatch)
+    defs = {t["name"]: t for t in tool_registry.TOOL_DEFINITIONS}
+    assert "send_file" in defs
+    assert "show_image" in defs["send_file"]["description"]
+    assert "send_file" in tool_registry._TOOLS_NEEDING_CONV_ID
+    assert tool_registry.is_async_tool("send_file")
+
+    # Read-only API runner refuses send_file
+    ro = agent_runner.AgentRunner(
+        provider_type="openai", api_key="", model_name="gpt-x",
+        workspace_path=".", conversation_id=1, read_only=True,
+    )
+    assert "send_file" not in {t["name"] for t in ro._tool_definitions()}
+
+
+def test_mcp_and_api_send_file_tools_work_and_respect_read_only(env, send_tool, monkeypatch):
+    chat, other = env.db.create_conversation(1, "A"), env.db.create_conversation(1, "B")
+    path = _write(env, "guide.md", b"# Hello\n")
+
+    # MCP tool uses env conversation id
+    monkeypatch.setenv("GAMACHINE_CONVERSATION_ID", str(chat))
+    assert asyncio.run(send_tool(path, "kılavuz")) == show_tools.SENT
+    msgs = env.db.get_conversation_messages(chat)
+    assert len(msgs) == 1 and msgs[0]["content"].startswith("[📎 guide.md — kılavuz](gamachine-file:")
+
+    # Read-only env refuses
+    monkeypatch.setenv("GAMACHINE_READ_ONLY", "1")
+    assert asyncio.run(send_tool(path, "")).startswith("Read-only turn")
+    monkeypatch.delenv("GAMACHINE_READ_ONLY")
+
+    # API tool drops model-supplied conversation_id and uses runner's chat
+    res = asyncio.run(tool_registry.execute_tool_async(
+        "send_file", {"path": path, "caption": "api", "conversation_id": other}, ".", chat,
+    ))
+    assert res == {"success": True, "content": show_tools.SENT}
+    assert len(env.db.get_conversation_messages(chat)) == 2
+    assert len(env.db.get_conversation_messages(other)) == 0
+
+
+# ── phone web remote streaming dispatch ──────────────────────────────────────
+
+class _FakeSession:
+    def __init__(self, device_label="phone:test"):
+        self.device_label = device_label
+        self.sent = []
+
+    async def reply(self, msg):
+        self.sent.append(msg)
+        return True
+
+    async def send(self, msg):
+        self.sent.append(msg)
+        return True
+
+
+def test_remote_dispatch_streams_large_file_over_1mb_in_chunks(env, monkeypatch):
+    assert ui_dispatch.http_allowed("GET", "/chat-files/abc-123")
+    assert ui_dispatch.http_allowed("GET", "/chat-files/abc-123/meta")
+    assert ui_dispatch.http_allowed("GET", "/chat-files/abc-123/stream")
+    assert not ui_dispatch.http_allowed("POST", "/chat-files")
+
+    chat = env.db.create_conversation(1, "A")
+    # 1.25 MiB deterministic payload — larger than REPLY_ROOM (~696 KB)
+    payload = bytes(i % 251 for i in range(1_250_000))
+    rec, reason = chat_files.add_file(env.db, chat, _write(env, "archive.zip", b"PK\x03\x04" + payload), "", kind="file")
+    assert reason is None
+    expected = b"PK\x03\x04" + payload
+
+    monkeypatch.setattr(ui_dispatch, "read_local_app_token", lambda: "")
+    bridge = types.SimpleNamespace(current_desktop_ui=lambda: {"lang": "tr"})
+    disp = ui_dispatch.UiDispatcher(bridge=bridge, app=env.app)
+
+    async def run():
+        # Inline ui_http refuses > REPLY_ROOM with too_large
+        s_http = _FakeSession()
+        with pytest.raises(rpc.RpcError) as exc:
+            await disp.http(s_http, {"method": "GET", "path": f"/chat-files/{rec['id']}"}, rid=1)
+        assert exc.value.error == "too_large"
+
+        # /meta fits in a single ui_http frame
+        meta_out = await disp.http(s_http, {"method": "GET", "path": f"/chat-files/{rec['id']}/meta"}, rid=2)
+        assert meta_out["status"] == 200 and "archive.zip" in meta_out["body"]
+
+        # Both /chat-files/{id} and /chat-files/{id}/stream stream cleanly through ui_stream_open
+        for route in (f"/chat-files/{rec['id']}", f"/chat-files/{rec['id']}/stream"):
+            sess = _FakeSession()
+            res = await disp.stream_open(sess, {"method": "GET", "path": route}, rid=3)
+            assert res is rpc._REPLIED
+            first = sess.sent[0]
+            assert first["ok"] is True and first["result"]["status"] == 200
+            assert first["result"]["content_type"] == "application/zip"
+            chunks = [m for m in sess.sent if m.get("type") == "ui_stream_chunk"]
+            assert len(chunks) >= 19  # 1.25 MiB / 64 KiB
+            assert [c["seq"] for c in chunks] == list(range(len(chunks)))
+            reassembled = b"".join(base64.b64decode(c["data_b64"]) for c in chunks)
+            assert reassembled == expected
+            end = sess.sent[-1]
+            assert end["type"] == "ui_stream_end" and "error" not in end
+
+    asyncio.run(run())

@@ -110,9 +110,10 @@ _ALLOW: List[Tuple[Tuple[str, ...], str]] = [
     (("POST",), r"/conversations"),
     (("GET",), rf"/conversations/{_ID}"),
     (("GET",), rf"/conversations/{_ID}/(messages|model|context-usage)"),
-    # An image an agent showed in a chat (chat_files.py); the browser asks for it
-    # with ?max_bytes so it fits one reply frame. The POST is the agent tool's.
-    (("GET",), rf"/chat-files/{_ID}"),
+    # Images and files an agent shared in a chat (chat_files.py): images ask with
+    # ?max_bytes to fit one reply frame; general files read /meta via ui_http and
+    # stream raw bytes via /stream (or ui_stream_open on /{id}). POST is tool-only.
+    (("GET",), rf"/chat-files/{_ID}(/(meta|stream))?"),
     (("GET",), rf"/session-report/{_ID}/{_ID}"),
     (("PUT", "DELETE"), rf"/conversations/{_ID}"),
     (("POST", "DELETE"), rf"/conversations/{_ID}/side"),
