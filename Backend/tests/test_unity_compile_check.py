@@ -1261,6 +1261,55 @@ def test_run_csc_timeout_kills_tree_and_closes_pipe(tmp_path):
     assert not alive, f"grandchild {pid} survived the timeout"
 
 
+def test_compile_check_only_launches_bundled_roslyn(monkeypatch, tmp_path):
+    _, dotnet, cscs = _patch_fake_hub(monkeypatch, tmp_path)
+    lane, _ = _make_lane_pair(tmp_path)
+    launches = []
+    jobs = []
+
+    class Compiler:
+        stdout = None
+        returncode = 0
+
+        def __init__(self, argv, **kwargs):
+            launches.append(argv)
+
+        def communicate(self, timeout):
+            return b"", None
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(ucc.subprocess, "Popen", Compiler)
+    monkeypatch.setattr(ucc.process_tree, "new_job_object_for", jobs.append)
+    result = ucc.compile_check(str(lane))
+    assert result.verdict == "no_errors_found"
+    assert len(jobs) == len(launches) == 3
+    for argv in launches:
+        assert argv[:-1] == [str(dotnet), "exec", str(cscs[-1]), "/nostdlib", "/noconfig", "/utf8output"]
+        assert argv[-1].startswith("@") and argv[-1].endswith(".rsp")
+
+
+def test_compile_check_rejects_extra_response_file(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, ref = _make_lane_pair(tmp_path)
+    extra = ref / "Library/Bee/artifacts/efgh2222.dag/Assembly-CSharp.rsp2"
+    extra.write_text("-define:EXTRA\n")
+    result = ucc.compile_check(str(lane), runner=_ok_runner())
+    assert result.verdict == "unity_needed" and "rsp2" in result.reason
+
+
+def test_compile_check_external_file_package_is_not_replayed(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    root = _make_fake_project(tmp_path / "Project")
+    (tmp_path / "Shared").mkdir()
+    (tmp_path / "Shared/Api.cs").write_text("class Api {}")
+    (root / "Packages/manifest.json").write_text('{"dependencies":{"pkg":"file:../../Shared"}}')
+    _backdate(tmp_path)
+    result = ucc.compile_check(str(root), runner=_ok_runner())
+    assert result.verdict == "unity_needed" and "outside project" in result.reason
+
+
 # ---------------------------------------------------------------- opt-in live test
 
 _LIVE_PROJECT = os.environ.get("GAMACHINE_COMPILE_CHECK_LIVE", "").strip()
