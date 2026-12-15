@@ -177,6 +177,82 @@ def test_a_send_after_stop_joins_the_running_turn_and_keeps_the_subagent(runner_
     assert events[-1].type == "done"
 
 
+@pytest.mark.parametrize("partial", [True, False])
+def test_detached_turn_can_start_helpers_after_the_send_stops_following(runner_env, monkeypatch, partial):
+    from agentic import approval_policy
+    from claude_agent_sdk import StreamEvent
+    from routes import subagent_routes
+
+    monkeypatch.setattr(ar, "_BUSY_FOLLOW_S", 0)
+    monkeypatch.setattr(approval_policy, "conversation_turn_in_flight", lambda cid: False)
+
+    async def main():
+        detached, release = asyncio.Event(), asyncio.Event()
+
+        async def read_context():
+            detached.set()
+            await release.wait()
+
+        sess = _session()
+        cs._SESSIONS[CID] = sess
+        sess._reader_task = asyncio.get_running_loop().create_future()
+        sess._refresh_context_reading = read_context
+        stream, _ = await _open_stream(sess)
+        await sess._on_message(_started("bg", "local_agent", is_backgrounded=True))
+        await sess.cancel_turn()
+        stream.cancel()
+        try:
+            # The listener is gone but stream() still holds the turn lock.
+            await asyncio.wait_for(detached.wait(), 2)
+            assert sess._out_q is None and not sess.trusted_unprompted_turn
+            events = [e async for e in runner_env()._run_claude_session("next")]
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await stream
+
+        assert events[-1].type == "done" and sess._client.queries[-1] == "next"
+        await sess._on_message(_echo(cs._STOP_NOTE))
+        await sess._on_message(_echo("next"))
+        await sess._on_message(StreamEvent("m", "s", {"type": "message_start"}, parent_tool_use_id="bg"))
+        assert not subagent_routes._turn_in_flight(CID)
+        await sess._on_message(StreamEvent("m", "s", {"type": "message_start"})
+                               if partial else _assistant("Starting a helper"))
+        assert subagent_routes._turn_in_flight(CID)
+        assert not subagent_routes._turn_in_flight(CID + 1)
+        sess._reader_task.set_result(None)
+        assert not subagent_routes._turn_in_flight(CID)
+        sess._reader_task = asyncio.get_running_loop().create_future()
+        await sess._on_message(_result())
+        assert sess.trusted_background_task
+        assert not subagent_routes._turn_in_flight(CID)
+
+    asyncio.run(main())
+
+
+def test_failed_stream_query_cannot_start_helpers(runner_env):
+    from routes import subagent_routes
+
+    async def fail(text):
+        raise RuntimeError("query failed")
+
+    async def main():
+        sess = _session()
+        cs._SESSIONS[CID] = sess
+        sess._reader_task = asyncio.get_running_loop().create_future()
+        # Even unpaid Results and reply evidence from an earlier turn cannot
+        # make a failed opening query look live.
+        sess._begin_turn()
+        await sess._on_message(_assistant("previous"))
+        await sess._finish_turn()
+        sess._client.query = fail
+        with pytest.raises(RuntimeError, match="query failed"):
+            await anext(sess.stream("never delivered"))
+        assert not subagent_routes._turn_in_flight(CID)
+
+    asyncio.run(main())
+
+
 def test_a_send_that_cannot_join_waits_for_the_lock_then_runs(runner_env):
     async def main():
         sess = await _busy_session_with_subagent(turn_running=False)

@@ -1028,6 +1028,7 @@ class ClaudeSDKSession:
         self._reader_task: Optional[asyncio.Task] = None
         self._turn_active = False
         self._turn_unprompted = False  # the running turn was begun by the CLI itself
+        self._main_reply_started = False
         self._final_text = ""          # tur boyunca biriken asistan metni (TextBlock'lardan)
         self._last_result_text = ""    # son ResultMessage.result (slash komut çıktıları için)
         # Text after the turn's last tool call: what a mail reply forwards,
@@ -1911,6 +1912,19 @@ class ClaudeSDKSession:
                 and not self._broken and rt is not None and not rt.done())
 
     @property
+    def trusted_stream_turn(self) -> bool:
+        """The main CLI has answered this stream's query and still owes its Result.
+
+        A Stop can outlive both the listener and the runner following a new
+        message. Neither a queued query nor traffic from a helper proves that
+        the main model is running.
+        """
+        rt = self._reader_task
+        return (self._turn_active and not self._turn_unprompted and self._main_reply_started
+                and self._owed_results > 0 and self.is_live and not self._retired
+                and rt is not None and not rt.done())
+
+    @property
     def trusted_background_task(self) -> bool:
         """A background task of this session provably runs: the reader is alive,
         the session unbroken and not retired, and a task the CLI explicitly
@@ -1934,6 +1948,7 @@ class ClaudeSDKSession:
 
     def _begin_turn(self, unprompted: bool = False):
         self._turn_unprompted = unprompted
+        self._main_reply_started = False
         if self._drain_state == "grace":
             # Tasks finished with no turn running. The CLI continuing by itself
             # IS the continuation; a user/wake turn sees the notification
@@ -2122,6 +2137,17 @@ class ClaudeSDKSession:
         self._schedule_grace(_TASKS_DONE_GRACE_S)
 
     # ── Mesaj çevirici + tur durum makinesi ──────────────────────────────
+    def _on_main_reply(self):
+        # Both message_start and a complete AssistantMessage can be the first
+        # evidence of a reply. Their callers filter out subagent traffic.
+        self._opening_echo = None
+        if self._owed_results == 0:
+            self._owed_results = 1
+        if not self._turn_active:
+            self._begin_turn(unprompted=True)
+        self._main_reply_started = True
+        self._cancel_grace()
+
     async def _on_message(self, msg):
         from claude_agent_sdk import (
             AssistantMessage, RateLimitEvent, ResultMessage, StreamEvent, SystemMessage,
@@ -2271,15 +2297,7 @@ class ClaudeSDKSession:
                 await self._emit({"type": "status",
                                   "detail": f"⚠️ Claude API: {_err_tr} — CLI otomatik yeniden deniyor…",
                                   "tokens": self._turn_tokens})
-            self._opening_echo = None
-            if self._owed_results == 0:
-                self._owed_results = 1
-            if not self._turn_active:
-                # Tur kapandıktan SONRA gelen asistan mesajı = otonom devam turu
-                # (a finished background task, measured 4 Nov 2026). Open it so its
-                # Result saves the text and the ring shows it live.
-                self._begin_turn(unprompted=True)
-            self._cancel_grace()  # asistan aktif → otonom devam başladı, bitirme sayacı dursun
+            self._on_main_reply()
             for b in msg.content:
                 if isinstance(b, TextBlock):
                     sep = block_break(self._final_text) if b.text else ""
@@ -2424,15 +2442,8 @@ class ClaudeSDKSession:
         elif et in ("content_block_stop", "message_stop"):
             await self._flush_deltas()
         elif et == "message_start":
-            self._opening_echo = None
-            if self._owed_results == 0:
-                self._owed_results = 1
-            if not self._turn_active:
-                # The CLI started a turn nobody asked for: its deltas come
-                # before its AssistantMessage, so the turn opens here.
-                self._begin_turn(unprompted=True)
+            self._on_main_reply()
             self._msg_tokens_seen = 0
-            self._cancel_grace()  # yeni model mesajı başladı → otonom devam geldi
         elif et == "message_delta":
             out = ((e.get("usage") or {}).get("output_tokens"))
             if isinstance(out, int) and out > 0:

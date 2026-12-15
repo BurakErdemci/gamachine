@@ -32,11 +32,13 @@ def _turn_in_flight(conv_id: int) -> bool:
     if conversation_turn_in_flight(conv_id):
         return True
     try:
-        # A Claude continuation turn never enters AgentRunner.run (same rule
-        # as conversation_routes._verified_mcp_owner).
+        # A Claude continuation can bypass AgentRunner. A stream turn can
+        # outlive it after Stop. A background task alone grants neither.
         from providers.claude_sdk_session import peek_session
         sess = peek_session(conv_id)
-        return sess is not None and sess.trusted_unprompted_turn is True
+        return sess is not None and (
+            sess.trusted_unprompted_turn is True or sess.trusted_stream_turn is True
+        )
     except Exception:
         return False
 
