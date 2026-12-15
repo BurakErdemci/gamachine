@@ -216,3 +216,27 @@ def test_connector_claim_from_a_background_task_stays_unowned(env, monkeypatch):
     r = response.json()
     assert r.get("ok") is not True
     assert "turn is running" in str(r)
+
+
+def _unity_card(env, gate_id):
+    # A delete is critical, so balanced opens the card.
+    approval_mode.set_mode("balanced", source="test")
+    r = env.client.post("/mcp-approval-request", json={
+        "gate_id": gate_id, "tool": "manage_gameobject", "conversation_id": CID,
+        "params": {"action": "delete"}, "workspace_path": ""}).json()
+    assert r["status"] == "ok", r
+    return owner(env, gate_id)
+
+
+def test_unity_mcp_card_from_a_background_task_is_owned(env, monkeypatch):
+    _session(monkeypatch)
+    assert _unity_card(env, "unity-bg") == CID
+    # Owned means the chat's Stop answers it, as for a running turn.
+    assert env.client.post(f"/chat-stop/{CID}").status_code == 200
+    assert "unity-bg" not in env.client.get("/mcp-pending").json()["pending"]
+    assert env.client.get("/mcp-approval-result/unity-bg").json()["approved"] is False
+
+
+def test_unity_mcp_card_without_a_task_stays_unowned(env, monkeypatch):
+    _session(monkeypatch, task=False)
+    assert _unity_card(env, "unity-idle") is None

@@ -3397,9 +3397,9 @@ Max 300 kelime. Türkçe yaz.
         and finds it non-empty after the call. A caller that needs the turn's
         mail depth passes allow_unprompted=False: the CLI's own continuation
         turn has no registry entry, so its depth would read as 0.
-        Only the computer-use card passes allow_background_task=True: there a
-        live background task of the chat's Claude session also vouches. Every
-        other gate (browser, connectors, MCP cards, mail) keeps the turn rule.
+        Only the computer-use and Unity MCP cards pass allow_background_task=True:
+        there a live background task of the chat's Claude session also vouches.
+        Every other gate (browser, connectors, batch-step, mail) keeps the turn rule.
         """
         if claimed is None:
             return _UNKNOWN_OWNER, "no conversation_id in the body"
@@ -3591,7 +3591,7 @@ Max 300 kelime. Türkçe yaz.
                 "gate_id": gate_id,
             }
         mcp_owner, why_unowned = _verified_mcp_owner(
-            body.get("conversation_id"), x_session_token)
+            body.get("conversation_id"), x_session_token, allow_background_task=True)
         _register_gate(gate_id, mcp_owner, kind="external")
         _mcp_pending[gate_id] = {
             "tool": body.get("tool"),
