@@ -57,6 +57,19 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
             }
         }
 
+        private sealed class LocalHelpers : PlaytestCase
+        {
+            private int OnThreshold() => 3;
+            private bool OnTarget(int ticks) => ticks >= OnThreshold();
+            protected override void Step() => Finish(OnTarget(Steps));
+        }
+
+        private sealed class GlobalHelper : PlaytestCase
+        {
+            private float OnThreshold() => Time.timeScale;
+            protected override void Step() => Finish(OnThreshold() > 0);
+        }
+
         private sealed class FrameCounter : PlaytestCase
         {
             private int frames;
@@ -113,6 +126,13 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
             Assert.IsNull(FixtureRules.CheckScripts(new HashSet<Type> { typeof(Landing), typeof(Query) }));
         }
 
+        [Test]
+        public void ValueHelpersWithMessageLikeNamesCanShare()
+        {
+            Assert.IsNull(FixtureRules.CheckScripts(new HashSet<Type> { typeof(LocalHelpers) }));
+        }
+
+        [TestCase(typeof(GlobalHelper), "Time.get_timeScale")]
         [TestCase(typeof(GlobalQuery), "Physics.Raycast")]
         [TestCase(typeof(FrameCounter), "Update")]
         [TestCase(typeof(FrameChild), "LateUpdate")]

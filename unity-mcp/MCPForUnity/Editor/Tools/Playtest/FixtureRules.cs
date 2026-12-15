@@ -65,16 +65,24 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 {
                     if (type.BaseType == typeof(PlaytestCase) && method.Name == "FixedUpdate")
                         return "Use Step instead of hiding FixedUpdate";
-                    // Local writes are still timing-dependent when Unity delivers frame,
-                    // rendering or other unverified messages between fixed ticks.
-                    if (method.Name == "Update" || method.Name == "LateUpdate" ||
-                        method.Name.StartsWith("On", StringComparison.Ordinal))
+                    if (IsUnverifiedCallback(method))
                         return "Unverified callback: " + type.Name + "." + method.Name;
                     var reason = CheckBody(method, scripts);
                     if (reason != null) return reason;
                 }
             }
             return null;
+        }
+
+        private static bool IsUnverifiedCallback(MethodBase method)
+        {
+            // Frame messages can change local state between fixed ticks. An On-prefixed
+            // value helper still goes through the same body check as every other method.
+            if (method.Name == "Update" || method.Name == "LateUpdate") return true;
+            if (!(method is MethodInfo info) || !method.Name.StartsWith("On", StringComparison.Ordinal))
+                return false;
+            var result = info.ReturnType;
+            return result == typeof(void) || (!result.IsValueType && result != typeof(string));
         }
 
         // Only permit known instance-local operations and pure math. A helper library,
