@@ -80,7 +80,7 @@ def _real_session(cid, sid="sess-1", idle_for=10_000.0, resumable=True):
 @pytest.fixture
 def reg(monkeypatch):
     monkeypatch.setattr(cs, "_SESSIONS", {})
-    monkeypatch.setattr(cs, "_CLOSE_TASKS", set())
+    monkeypatch.setattr(cs, "_CLOSE_TASKS", {})
     return cs._SESSIONS
 
 
@@ -237,7 +237,7 @@ async def test_evict_happens_before_any_await(reg):
     assert fresh is not s and reg[915] is fresh
     allow_close.set()
     assert await asyncio.wait_for(rel_task, 2.0)
-    await asyncio.gather(*list(cs._CLOSE_TASKS), return_exceptions=True)
+    await asyncio.gather(*cs._CLOSE_TASKS.values(), return_exceptions=True)
     assert reg[915] is fresh and not fresh._retired
     assert s._client is None
 
@@ -307,7 +307,7 @@ async def test_close_is_not_awaited_by_agent_stop_and_survives_sweep_cancel(env,
     assert dt < 0.5 and child not in reg
     assert "CLI session is closing" in out["text"]
     assert child not in subagents._RELEASED
-    assert isinstance(cs._CLOSE_TASKS, set) and cs._CLOSE_TASKS
+    assert cs._CLOSE_TASKS[s] and not cs._CLOSE_TASKS[s].done()
     # Cancelling the sweep via subagents.reset() must not cancel the in-flight close.
     subagents.reset()
     await asyncio.sleep(1.7)
@@ -490,7 +490,7 @@ async def test_close_all_sessions_waits_for_in_flight_release_close(reg):
     await asyncio.sleep(0.05)
     asyncio.get_running_loop().call_later(0.2, hold.set)
     await asyncio.wait_for(cs.close_all_sessions(), timeout=5.0)
-    assert [t for t in cs._CLOSE_TASKS if not t.done()] == []
+    assert not cs._CLOSE_TASKS
     assert client.exited == 1
 
 

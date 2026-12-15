@@ -265,6 +265,68 @@ async def test_agent_close_on_other_chat_or_child_refuses_and_needs_no_running_t
     assert sess.closed
 
 
+async def test_agent_close_retains_failed_process_after_helper_restarts(env, reg):
+    parent = _main(env)
+    kid = await _start(env, parent, model=CLAUDE)
+    child = kid["chat_id"]
+    await _idle(parent, child)
+    closing = asyncio.Event()
+    allow_close = asyncio.Event()
+
+    class Process:
+        returncode = None
+        kill_attempts = 0
+        can_exit = False
+
+        def kill(self):
+            self.kill_attempts += 1
+            if not self.can_exit:
+                raise PermissionError("Process still running")
+
+        async def wait(self):
+            assert self.can_exit
+            self.returncode = 1
+            return self.returncode
+
+    process = Process()
+
+    class Client:
+        _transport = types.SimpleNamespace(_process=process)
+
+        async def __aexit__(self, *args):
+            closing.set()
+            await allow_close.wait()
+            self._transport = None
+
+    old = reg[child] = cs.ClaudeSDKSession(child)
+    old._client = Client()
+    old._started = True
+    old.session_id = "sess-old"
+    old._resumable = True
+    reply = asyncio.create_task(
+        _post(env, "/subagents/close", conversation_id=parent, agent_id=kid["agent_id"])
+    )
+    try:
+        await asyncio.wait_for(closing.wait(), 2)
+        subagents.note_turn_start(child)
+        replacement = cs.get_session(child)
+    finally:
+        allow_close.set()
+        outcome = await asyncio.wait_for(reply, 2)
+
+    assert outcome["released"] is False
+    assert replacement is not old and reg[child] is replacement
+    assert child not in subagents._RELEASED
+
+    await cs.close_all_sessions()
+    assert process.kill_attempts == 1 and process.returncode is None
+    process.can_exit = True
+    await cs.close_all_sessions()
+    assert process.kill_attempts == 2 and process.returncode == 1
+    await cs.close_all_sessions()
+    assert process.kill_attempts == 2
+
+
 async def test_agent_close_double_close_is_a_noop(env, reg, monkeypatch):
     parent = _main(env)
     kid = await _start(env, parent, model=CLAUDE)

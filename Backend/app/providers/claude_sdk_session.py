@@ -64,8 +64,8 @@ logger = logging.getLogger(__name__)
 
 # conversation_id → ClaudeSDKSession (canlı, isteklerin ötesinde yaşar)
 _SESSIONS: Dict[int, "ClaudeSDKSession"] = {}
-# Evicted sessions whose transport close() runs off the caller's path.
-_CLOSE_TASKS: Set[asyncio.Task] = set()
+# Retired sessions stay tracked by identity until shutdown is confirmed.
+_CLOSE_TASKS: Dict["ClaudeSDKSession", asyncio.Task[bool]] = {}
 
 # system/init'ten gelen slash komutları (chat'te '/' autocomplete için). Bir session
 # başlayınca dolar; backend süreci boyunca kalır. Frontend GET /slash-commands ile okur.
@@ -2628,7 +2628,7 @@ def _discard(conversation_id: int, sess: "ClaudeSDKSession") -> None:
 def get_session(conversation_id: int, **kwargs) -> ClaudeSDKSession:
     """conversation_id için canlı session'ı getir; yoksa (veya kopmuşsa) oluştur."""
     sess = _SESSIONS.get(conversation_id)
-    if sess is not None and (sess._broken or sess._retired):
+    if sess is not None and sess._broken:
         sess.close_reason = "oturum koptu"
         _discard(conversation_id, sess)
         sess = None
@@ -2684,7 +2684,29 @@ async def close_session(conversation_id: int):
 
 
 def live_session_ids() -> list:
-    return list(_SESSIONS.keys())
+    return list(_SESSIONS.keys() | {sess.conversation_id for sess in _CLOSE_TASKS})
+
+
+def _close_retired_session(sess: ClaudeSDKSession) -> asyncio.Task[bool]:
+    task = _CLOSE_TASKS.get(sess)
+    if task is not None and not task.done():
+        return task
+
+    async def _close() -> bool:
+        try:
+            return await sess.close()
+        except Exception as e:
+            logger.warning(f"[ClaudeSDKSession:{sess.conversation_id}] idle release close failed: {e}")
+            return False
+
+    def forget_after_exit(task: asyncio.Task[bool]) -> None:
+        if _CLOSE_TASKS.get(sess) is task and not task.cancelled() and task.result():
+            _CLOSE_TASKS.pop(sess)
+
+    task = asyncio.create_task(_close())
+    _CLOSE_TASKS[sess] = task
+    task.add_done_callback(forget_after_exit)
+    return task
 
 
 async def release_idle_session(
@@ -2696,46 +2718,35 @@ async def release_idle_session(
     cannot slip in between the check and eviction. The transport close itself
     runs on a tracked background task. Its result confirms whether the CLI exited.
     """
-    sess = _SESSIONS.get(conversation_id)
-    if sess is None or not (sess.is_live or sess._retired):
-        return False
-    if sess._turn_lock.locked():
-        return False
-    if sess._lock_waiters > 0:
-        return False
-    if sess._turn_active:
-        return False
-    if sess._active_tasks:
-        return False
-    if sess._pending_injects:
-        return False
-    if not sess.session_id:
-        return False
-    if not sess._resumable:
-        return False
-    if idle_s > 0 and time.time() - sess._last_cli_msg_at < idle_s:
-        return False
-    _evict(sess)
+    retiring = [sess for sess in _CLOSE_TASKS if sess.conversation_id == conversation_id]
+    sess = peek_session(conversation_id)
+    if sess is not None:
+        if sess._turn_lock.locked() or sess._lock_waiters > 0 or sess._turn_active:
+            return False
+        if sess._active_tasks or sess._pending_injects or not sess.session_id or not sess._resumable:
+            return False
+        if idle_s > 0 and time.time() - sess._last_cli_msg_at < idle_s:
+            return False
+        _evict(sess)
+        retiring.append(sess)
 
-    async def _close() -> bool:
-        try:
-            if await sess.close():
-                return True
-        except Exception as e:
-            logger.warning(f"[ClaudeSDKSession:{conversation_id}] idle release close failed: {e}")
-        # A later close can retry cleanup. Never replace a newly resumed session.
-        _SESSIONS.setdefault(conversation_id, sess)
+    if not retiring:
         return False
+    tasks = [_close_retired_session(sess) for sess in retiring]
+    if len(tasks) == 1:
+        return tasks[0]
 
-    task = asyncio.create_task(_close())
-    _CLOSE_TASKS.add(task)
-    task.add_done_callback(_CLOSE_TASKS.discard)
-    return task
+    async def _all_exited() -> bool:
+        return all(await asyncio.gather(*tasks))
+
+    return asyncio.create_task(_all_exited())
 
 
 async def close_all_sessions():
     for cid in list(_SESSIONS.keys()):
         await close_session(cid)
-    pending = [t for t in list(_CLOSE_TASKS) if not t.done()]
+    pending = [task for task in _CLOSE_TASKS.values() if not task.done()]
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
+    for sess in list(_CLOSE_TASKS):
+        await asyncio.shield(_close_retired_session(sess))
