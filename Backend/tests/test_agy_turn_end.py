@@ -567,16 +567,21 @@ class TestLongestReplayAndRecords(_Harness):
         events = await self.failing_turn(answer(1, QUOTA_TEXT[:25]), failed_result("ENOSPC full"))
         self.assertEqual(self.streamed(events), QUOTA_TEXT[:25])
 
-    async def test_record_is_keyed_by_conversation_and_cwd(self):
-        await self.fail_with_quota()
-        key = (11, os.path.abspath(agy_session.get_session(11).cwd))
-        self.assertEqual(list(agy_session._QUOTA_FAILURES), [key])
+    async def test_record_is_keyed_by_conversation_workspace_and_profile(self):
+        with patch.dict(os.environ, {"GAMACHINE_AGY_GLOBAL_MCP": "0"}):
+            await self.fail_with_quota()
+        cwd = agy_session.get_session(11).cwd
+        records = copy.deepcopy(agy_session._QUOTA_FAILURES)
+        self.assertEqual(len(records), 1)
         other = make_repo(self)
-        self.plans.append({"turns": [[TURNS[0][0], answer(1, QUOTA_TEXT), success(QUOTA_TEXT)]]})
-        events = await asyncio.wait_for(self.collect(
-            agy_session.get_session(11), cwd=other, language="en"), 5)
-        self.assertEqual(self.streamed(events), QUOTA_TEXT)
-        self.assertEqual(list(agy_session._QUOTA_FAILURES), [key])
+        for workspace, global_mcp in ((other, "0"), (cwd, "1")):
+            with self.subTest(workspace=workspace, global_mcp=global_mcp):
+                self.plans.append({"turns": [[TURNS[0][0], answer(1, QUOTA_TEXT), success(QUOTA_TEXT)]]})
+                with patch.dict(os.environ, {"GAMACHINE_AGY_GLOBAL_MCP": global_mcp}):
+                    events = await asyncio.wait_for(self.collect(
+                        agy_session.get_session(11), cwd=workspace, language="en"), 5)
+                self.assertEqual(self.streamed(events), QUOTA_TEXT)
+                self.assertEqual(agy_session._QUOTA_FAILURES, records)
 
     async def test_a_side_turn_is_never_filtered(self):
         await self.fail_with_quota()

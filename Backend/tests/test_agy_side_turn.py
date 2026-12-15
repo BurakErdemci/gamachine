@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import agy_step_gate as gate
@@ -24,7 +25,7 @@ from providers import agy_provider, agy_session
 from providers.agy_provider import AgyProvider, STEP_GATE_KEY, STEP_GATE_TOOLS
 from agy_step_gate import MAIN_HOOK_MATCHERS
 from providers.cli_base import BaseCLIProvider
-from tests.test_agy_stream_session import TURNS, FakeProcess
+from tests.test_agy_stream_session import SESSION_ID, TURNS, FakeProcess
 
 LAUNCHER = r"C:\x\unityai.cmd"
 SIDE_ID = 77
@@ -365,6 +366,25 @@ class TestSideTurn(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1].type, "done")
         self.assertEqual(len(self.processes), 1)
         self.assertEqual(self.sent(self.processes[0])[1], runner.side_turn.text(full=False))
+        self.assert_back_to_published()
+
+    async def test_side_turn_keeps_files_with_fresh_and_resumed_prompts(self):
+        files = [{"name": "spec.txt", "data": "data:text/plain;base64,aGVsbG8="}]
+        runner = self.side_runner(files=files, resume_id=SESSION_ID)
+        with patch.dict(os.environ, {"GAMACHINE_AGY_GLOBAL_MCP": "0"}):
+            first = await self.collect(runner._run_inner("q"))
+            followup = await self.collect(runner._run_inner("q"))
+
+        self.assertEqual([first[-1].type, followup[-1].type], ["done", "done"])
+        self.assertEqual(self.spawn_modes, ["side"])
+        self.assertIsNone(agy_session.peek_session(MAIN_ID))
+        fresh, resumed = self.sent(self.processes[0])
+        for prompt, full in ((fresh, True), (resumed, False)):
+            self.assertTrue(prompt.startswith(runner.side_turn.text(full=full)))
+            self.assertIn("spec.txt", prompt)
+        self.assertNotIn("ANA GEÇMİŞ", resumed)
+        attachments = Path(self.tmp.name) / ".gamachine_tmp" / "attachments"
+        self.assertEqual(list(attachments.iterdir()), [])
         self.assert_back_to_published()
 
     async def test_side_turn_is_refused_while_any_chat_runs_a_main_agy_turn(self):

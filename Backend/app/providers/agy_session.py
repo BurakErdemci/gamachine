@@ -1,5 +1,6 @@
 """Persistent Antigravity stream-json sessions, one subprocess per conversation."""
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -13,7 +14,7 @@ from datetime import datetime, timedelta
 from typing import AsyncGenerator, Dict, Optional
 
 from agy_step_gate import BALANCED_MODE, SIDE_MODE
-from .agy_provider import AgyProvider, AgyStepGateError, _gate_write_failed, gate_state_path
+from .agy_provider import AgyProvider, AgyStepGateError, _gate_write_failed, chat_profile_home, gate_state_path
 from .cli_base import BaseCLIProvider, _CREATE_NO_WINDOW, build_spawn_env
 from .saglayici_sahipligi import SaglayiciSahipligi, oturumu_kapat
 from .text_blocks import block_break
@@ -21,8 +22,9 @@ from secret_redaction import redact_secrets
 from spawn_env import conversation_env
 
 _SESSIONS: Dict[int, "AgyStreamSession"] = {}
-# Retain an init UUID even if a process dies before done can reach the disk store.
+# Retain init IDs by conversation, workspace and profile even if the child dies before done.
 _RESUME_IDS: Dict[tuple, str] = {}
+_PROFILE_TOKEN_PREFIX = "agy-profile:"
 _USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens",
                "thinking_tokens", "total_tokens")
 _DRAIN_MAX_LINES = 200
@@ -887,6 +889,22 @@ def _redact_event(value, _depth: int = 0):
         return _REDACTION_FAILED
 
 
+def _resume_prefix(home: str) -> str:
+    key = hashlib.sha256(os.fsencode(os.path.normcase(home))).hexdigest()
+    return f"{_PROFILE_TOKEN_PREFIX}{key}:"
+
+
+def _resume_from_token(token: Optional[str], home: Optional[str]) -> Optional[str]:
+    if not token:
+        return None
+    if home is None:
+        return None if token.startswith(_PROFILE_TOKEN_PREFIX) else token
+    prefix = _resume_prefix(home)
+    if token.startswith(prefix):
+        return token[len(prefix):] or None
+    return None
+
+
 class AgyStreamSession(SaglayiciSahipligi):
     """Own the process, its stderr reader, and its serialized stdin turns."""
 
@@ -897,7 +915,11 @@ class AgyStreamSession(SaglayiciSahipligi):
         # process lives (see _start).
         self.conversation_id = conversation_id
         self.cwd = os.path.abspath(cwd)
-        self.session_id = resume_id if conversation_id >= 0 else None
+        self._profile_home = chat_profile_home(self.cwd)
+        self.session_id = None
+        if conversation_id >= 0:
+            self.session_id = (_RESUME_IDS.get(self._resume_key)
+                               or _resume_from_token(resume_id, self._profile_home))
         self.model = None
         self._model_slug = None
         self._switches = (False, False)
@@ -985,11 +1007,21 @@ class AgyStreamSession(SaglayiciSahipligi):
         return (not self._kapandi and self._active_process is not None
                 and self._active_process.returncode is None)
 
+    @property
+    def _resume_key(self) -> tuple:
+        return self.conversation_id, self.cwd, self._profile_home
+
+    def resume_token(self, session_id: str) -> str:
+        """Mark a private store's ID for persistence."""
+        if self._profile_home is not None:
+            return _resume_prefix(self._profile_home) + session_id
+        return session_id
+
     def _remember_id(self, session_id) -> None:
         if isinstance(session_id, str) and session_id:
             self.session_id = session_id
             if self.conversation_id >= 0:
-                _RESUME_IDS[(self.conversation_id, self.cwd)] = session_id
+                _RESUME_IDS[self._resume_key] = session_id
 
     async def _drain_stderr(self, process) -> None:
         while True:
@@ -1130,8 +1162,8 @@ class AgyStreamSession(SaglayiciSahipligi):
     async def close(self, *, preserve_resume: bool = False) -> None:
         self._retire_gate()
         if not preserve_resume and self.conversation_id >= 0:
-            _RESUME_IDS.pop((self.conversation_id, self.cwd), None)
-            _QUOTA_FAILURES.pop((self.conversation_id, self.cwd), None)
+            _RESUME_IDS.pop(self._resume_key, None)
+            _QUOTA_FAILURES.pop(self._resume_key, None)
         await oturumu_kapat(self)
         await self._stop_process(force=True)
         with _gate_lock():
@@ -1159,8 +1191,11 @@ class AgyStreamSession(SaglayiciSahipligi):
         # The servers are registered in the profile at spawn only, so a
         # switch flip needs a new child to take effect.
         switches = _switch_state()
+        provider = AgyProvider(binary_name=model)
+        profile_home = provider.configure_chat_home(cwd)
+        store_changed = self.cwd != cwd or self._profile_home != profile_home
         if self._active_process is not None and (
-            not self.is_live or self.cwd != cwd
+            not self.is_live or store_changed
             or self._model_slug != model_slug
             or self._switches != switches
         ):
@@ -1168,6 +1203,8 @@ class AgyStreamSession(SaglayiciSahipligi):
         if self._kapandi:
             raise RuntimeError("agy session was stopped.")
         if self.is_live:
+            if store_changed:
+                raise RuntimeError("agy could not stop the child for the previous conversation store.")
             self.model = model
             if mode == SIDE_MODE:
                 # A main child spawned since this one narrowed hooks.json.
@@ -1189,11 +1226,11 @@ class AgyStreamSession(SaglayiciSahipligi):
                 await self._stop_process(force=True)
                 raise AgyStepGateError(_gate_write_failed(gate_state_path(), "yazılamadı"))
             return ""
-        if self.cwd != cwd:
-            self.session_id = (_RESUME_IDS.get((self.conversation_id, cwd))
+        if store_changed:
+            self.cwd = cwd
+            self._profile_home = profile_home
+            self.session_id = (_RESUME_IDS.get(self._resume_key)
                                if self.conversation_id >= 0 else None)
-        self.cwd = cwd
-        provider = AgyProvider(binary_name=model)
         provider._resume_uuid = self.session_id
         command = provider._resolve_exec(provider._build_cmd(thinking_level=thinking_level, workspace=cwd))
         # The spawn section: other chats' turns run beside this one, so the
@@ -1209,7 +1246,6 @@ class AgyStreamSession(SaglayiciSahipligi):
             # Stopped while another chat's spawn held the section.
             raise RuntimeError("agy session was stopped.")
         # These existing helpers are mocked by the fake-process tests.
-        provider.configure_chat_home(cwd)
         provider._write_mcp_config(cwd)
         provider._register_agy_workspace(cwd)
         token = object()
@@ -1336,13 +1372,16 @@ class AgyStreamSession(SaglayiciSahipligi):
     async def stream(self, message: str, *, model: str = "gemini-3.8-flash",
                      cwd: Optional[str] = None, side: bool = False,
                      language: str = "tr", thinking_level: str = "auto",
-                     agent_guide: str = "") -> AsyncGenerator[dict, None]:
+                     agent_guide: str = "",
+                     resumed_message: Optional[str] = None) -> AsyncGenerator[dict, None]:
         """One turn. `side`: a read-only side question (Burak, 27 Sep 2026):
         refused while a main agy turn runs or waits in any chat, run with the
         state file on SIDE_MODE, stopped after SIDE_TURN_TIMEOUT_S or when
         another agy turn starts; `language` picks the text of those stop
         messages. Turns of different chats run at the same time; turns of one
-        chat take its turn lock for the complete turn, not the process life."""
+        chat take its turn lock for the complete turn, not the process life.
+        Choose resumed_message after resolving the active conversation store.
+        """
         self._last_used = time.monotonic()
         agent_guide = agent_guide or getattr(self, "agent_guide", "")
         if agent_guide and not side:
@@ -1379,7 +1418,7 @@ class AgyStreamSession(SaglayiciSahipligi):
         # Side turns keep their 83a7c6b6 behaviour: no filter, no summary.
         replay = _ReplayFilter()
         replay_record = None
-        replay_key = (self.conversation_id, os.path.abspath(cwd or self.cwd))
+        replay_key = None
         idle_limit = None if side else BaseCLIProvider._AGY_IDLE_LIMIT
 
         def text_event(text):
@@ -1436,10 +1475,6 @@ class AgyStreamSession(SaglayiciSahipligi):
                 started = loop.time()
                 turn_started = True
                 workspace = os.path.abspath(cwd or self.cwd)
-                if not side and self.conversation_id >= 0:
-                    replay_record = take_quota_replay(replay_key)
-                    if replay_record is not None:
-                        replay = _ReplayFilter(replay_record["texts"])
                 snapshot = None
                 if not side:
                     # A kept child's stderr may still hold an earlier turn's
@@ -1454,6 +1489,13 @@ class AgyStreamSession(SaglayiciSahipligi):
                 previous_process = self._active_process
                 instructions = await self._start(model, workspace, thinking_level)
                 process = self._active_process
+                if not side and self.conversation_id >= 0:
+                    replay_key = self._resume_key
+                    replay_record = take_quota_replay(replay_key)
+                    if replay_record is not None:
+                        replay = _ReplayFilter(replay_record["texts"])
+                if self.session_id and resumed_message is not None:
+                    message = resumed_message
                 if snapshot is not None:
                     # Taken before the prompt, so nothing in it is this turn's.
                     # A slow git only costs the file list, never the turn.
@@ -1649,7 +1691,7 @@ class AgyStreamSession(SaglayiciSahipligi):
             # failure it is that failure's replay, otherwise it streams.
             if (held := replay.end()) and not quota:
                 yield text_event(held)
-            if quota and self.conversation_id >= 0:
+            if quota and replay_key is not None:
                 extra = _dedupe_tail(str(exc), tail)
                 record_quota_failure(replay_key, [
                     str(exc), extra if quota_info(extra) else "",
@@ -1736,8 +1778,7 @@ def get_session(conversation_id: int, *, resume_id: Optional[str] = None,
     if session is None or session._kapandi:
         # A closed session left registered by a failed kill (see _retire_gate)
         # cannot run turns; its child stays in _GATED_CHILDREN either way.
-        known_id = _RESUME_IDS.get((conversation_id, os.path.abspath(cwd)), resume_id)
-        session = AgyStreamSession(conversation_id, resume_id=known_id, cwd=cwd)
+        session = AgyStreamSession(conversation_id, resume_id=resume_id, cwd=cwd)
         _SESSIONS[conversation_id] = session
     return session
 

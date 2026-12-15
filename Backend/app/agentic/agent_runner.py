@@ -499,6 +499,7 @@ class AgentEvent:
     def __init__(self, event_type: str, data: dict):
         self.type = event_type  # thinking | tool_call | tool_result | response | error | done
         self.data = data
+        self.resume_id = (data or {}).get("session_id")
         self.timestamp = time.time()
 
     def to_sse(self) -> str:
@@ -3010,7 +3011,7 @@ class AgentRunner:
     # ═══════════════════════════════════════════════
     async def _run_agy_session(self, user_message: str) -> AsyncGenerator[AgentEvent, None]:
         """Send one stdin turn to the conversation's persistent agy process."""
-        from providers.agy_session import _RESUME_IDS, get_session
+        from providers.agy_session import get_session
         from secret_redaction import redact_secrets
 
         session = get_session(
@@ -3031,39 +3032,34 @@ class AgentRunner:
                 })
                 return
             message = user_message
+            resumed_message = None
             if side_turn is not None:
                 # A side question runs in the side chat's own agy session (keyed
                 # by the side id), never the main chat's, whose agy history it
                 # would enter (Burak, 27 Sep 2026). A resumed side conversation
                 # already holds the history and the earlier side Q/A.
-                cwd = os.path.abspath(self.workspace_path or ".")
-                resume_uuid = (session.session_id if session.cwd == cwd
-                               else _RESUME_IDS.get((self.conversation_id, cwd)))
-                message = side_turn.text(full=not resume_uuid)
+                message = side_turn.text(full=True)
+                resumed_message = side_turn.text(full=False)
             elif self.context:
-                # Fresh agy conversation = no id for _start to resume: the id comes
-                # from resume_id/_RESUME_IDS (get_session) or the first turn's init
-                # event, and _start re-reads the store when the workspace changed.
-                # A resumed conversation already holds its own history on disk.
-                cwd = os.path.abspath(self.workspace_path or ".")
-                resume_uuid = (session.session_id if session.cwd == cwd
-                               else _RESUME_IDS.get((self.conversation_id, cwd)))
-                if not resume_uuid:
-                    message = f"{user_message}\n\n{_HANDOFF_HEADER}\n{self.context}"
+                message = f"{user_message}\n\n{_HANDOFF_HEADER}\n{self.context}"
+                resumed_message = user_message
+            attachments = ""
             if image_paths:
-                message += "\n\nAttached images; open these files to inspect them:\n"
-                message += "\n".join(f"- {path}" for path in image_paths)
-            if _file_suffix:
-                message += _file_suffix
+                attachments = "\n\nAttached images; open these files to inspect them:\n"
+                attachments += "\n".join(f"- {path}" for path in image_paths)
+            attachments += _file_suffix
+            if resumed_message is not None:
+                resumed_message += attachments
             # The agy session sends the guide and the notes its process lacks.
             session.turn_notes = () if _is_slash_command(user_message) else self._turn_notes()
             turn_complete = False
             session.agent_guide = self._with_subagents(self._agent_guide)
             try:
                 async with contextlib.aclosing(session.stream(
-                    message, model=self.model_name, cwd=self.workspace_path or ".",
+                    message + attachments, model=self.model_name, cwd=self.workspace_path or ".",
                     side=side_turn is not None, language=self.language,
                     thinking_level=self.effort_level or self.thinking_level or "auto",
+                    resumed_message=resumed_message,
                 )) as events:
                     async for event in events:
                         payload = dict(event)
@@ -3073,7 +3069,10 @@ class AgentRunner:
                                       or payload.get("text") or "agy session failed without details.")
                             payload["message"] = redact_secrets(str(detail))
                         turn_complete = event_type == "done"
-                        yield _normalize_session_event(event_type, payload)
+                        normalized = _normalize_session_event(event_type, payload)
+                        if turn_complete and normalized.resume_id:
+                            normalized.resume_id = session.resume_token(normalized.resume_id)
+                        yield normalized
                         if event_type == "error":
                             return
             except (asyncio.CancelledError, GeneratorExit):

@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import os
+import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -445,11 +446,12 @@ class TestAgyStreamSession(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(REAL_GLOBAL_AUTO_MODE())
 
     async def test_restart_uses_uuid_from_existing_disk_store_interface(self):
-        session = agy_session.get_session(11, resume_id=SESSION_ID)
-        await self.collect(session)
+        with patch.dict(os.environ, {"GAMACHINE_AGY_GLOBAL_MCP": "1"}):
+            session = agy_session.get_session(11, resume_id=SESSION_ID)
+            await self.collect(session)
+            await self.collect(session)
         argv = self.spawns[0][0]
         self.assertEqual(argv[argv.index("--conversation") + 1], SESSION_ID)
-        await self.collect(session)
         self.assertEqual(len(self.spawns), 1)
 
     async def test_timeout_closes_process_and_emits_one_error(self):
@@ -773,16 +775,70 @@ class TestAgyStreamSession(unittest.IsolatedAsyncioTestCase):
 
     async def test_resumed_session_does_not_get_context_again(self):
         runner = self.runner(resume_id=SESSION_ID)
-        events = [e async for e in runner._run_agy_session("new user turn")]
+        with patch.dict(os.environ, {"GAMACHINE_AGY_GLOBAL_MCP": "1"}):
+            events = [e async for e in runner._run_agy_session("new user turn")]
         self.assertEqual(events[-1].type, "done")
         self.assertIn(SESSION_ID, self.spawns[0][0])
         self.assertEqual(self.sent(0), "new user turn")
 
+    async def test_legacy_agy_resume_id_starts_with_handoff_in_private_profile(self):
+        runner = self.runner(resume_id=SESSION_ID)
+        with patch.dict(os.environ, {"GAMACHINE_AGY_GLOBAL_MCP": "0"}):
+            events = [e async for e in runner._run_agy_session("new user turn")]
+        self.assertEqual(events[-1].type, "done")
+        self.assertNotIn("--conversation", self.spawns[0][0])
+        self.assertIn(runner.context, self.sent(0))
+
+    async def test_agy_replaces_live_child_and_resumes_only_the_matching_profile(self):
+        runner = self.runner()
+        with patch.dict(os.environ, {"GAMACHINE_AGY_GLOBAL_MCP": "1"}):
+            await self.collect(agy_session.get_session(11))
+        with patch.dict(os.environ, {"GAMACHINE_AGY_GLOBAL_MCP": "0"}):
+            private = [e async for e in runner._run_agy_session("switch to private")]
+        with patch.dict(os.environ, {"GAMACHINE_AGY_GLOBAL_MCP": "1"}):
+            global_again = [e async for e in runner._run_agy_session("back to global")]
+
+        self.assertEqual([private[-1].type, global_again[-1].type], ["done", "done"])
+        self.assertEqual(len(self.spawns), 3)
+        self.assertIsNotNone(self.processes[0].returncode)
+        self.assertIsNotNone(self.processes[1].returncode)
+        self.assertNotIn("--conversation", self.spawns[1][0])
+        self.assertIn(runner.context, self.sent(0, process=1))
+        self.assertIn(SESSION_ID, self.spawns[2][0])
+        self.assertEqual(self.sent(0, process=2), "back to global")
+
+    async def test_agy_private_resume_token_survives_backend_restart(self):
+        from database import DatabaseManager
+
+        with tempfile.TemporaryDirectory() as scratch:
+            db = DatabaseManager(str(Path(scratch) / "conversations.db"))
+            with patch.dict(os.environ, {"GAMACHINE_AGY_GLOBAL_MCP": "0"}):
+                first = [e async for e in self.runner()._run_agy_session("first turn")]
+                token = first[-1].resume_id
+                db.save_cli_session(11, "agy", token, ".")
+                await agy_session.close_all_sessions()
+                saved = db.get_cli_session(11, "agy", ".")
+                resumed = [e async for e in self.runner(resume_id=saved)._run_agy_session("resumed turn")]
+            await agy_session.close_all_sessions()
+            with patch.dict(os.environ, {"GAMACHINE_AGY_GLOBAL_MCP": "1"}):
+                runner = self.runner(resume_id=saved)
+                global_turn = [e async for e in runner._run_agy_session("global turn")]
+
+        self.assertEqual([first[-1].type, resumed[-1].type, global_turn[-1].type], ["done"] * 3)
+        self.assertEqual(json.loads(first[-1].to_sse().removeprefix("data: "))["session_id"], SESSION_ID)
+        self.assertEqual(saved, token)
+        self.assertIn(SESSION_ID, self.spawns[1][0])
+        self.assertEqual(self.sent(0, process=1), "resumed turn")
+        self.assertNotIn("--conversation", self.spawns[2][0])
+        self.assertIn(runner.context, self.sent(0, process=2))
+
     async def test_session_resumed_from_store_after_close_does_not_get_context(self):
-        agy_session._RESUME_IDS[(11, os.path.abspath("."))] = SESSION_ID
+        session = agy_session.get_session(11)
+        await self.collect(session)
+        await session.close(preserve_resume=True)
         events = [e async for e in self.runner()._run_agy_session("new user turn")]
         self.assertEqual(events[-1].type, "done")
-        self.assertEqual(self.sent(0), "new user turn")
+        self.assertEqual(self.sent(0, process=1), "new user turn")
 
     async def test_empty_context_adds_nothing(self):
         events = [e async for e in self.runner(context="")._run_agy_session("new user turn")]

@@ -2196,7 +2196,7 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
                 async for event in runner.run(req.message):
                     entry.add(event)
                     if event.type == "done":
-                        _sid = (event.data or {}).get("session_id")
+                        _sid = event.resume_id
                         # Only while the side row exists: a closed side chat
                         # must not leave a cli_sessions row behind.
                         if _sid and _side_main_of(side_id) is not None:
@@ -2969,7 +2969,7 @@ Max 300 kelime. Türkçe yaz.
                     # açılışta transcript'i yeniden enjekte etmek yerine resume
                     # edebilmenin tek koşulu bu.
                     if event.type == "done":
-                        _sid = (event.data or {}).get("session_id")
+                        _sid = event.resume_id
                         if _sid:
                             db.save_cli_session(turn.conversation_id, _oturum_anahtari,
                                                 _sid, workspace_path)

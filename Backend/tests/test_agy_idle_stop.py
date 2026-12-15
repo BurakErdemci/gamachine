@@ -72,7 +72,7 @@ class TestIdleStop(_Harness):
         self.assertFalse(session.is_live)
         self.assertIs(agy_session.peek_session(11), session)
         self.assertEqual(session.session_id, SESSION_ID)
-        self.assertEqual(agy_session._RESUME_IDS[(11, session.cwd)], SESSION_ID)
+        self.assertEqual(agy_session._RESUME_IDS[session._resume_key], SESSION_ID)
         self.assertFalse(session._kapandi)
 
     async def test_a_recently_used_child_is_untouched(self):
@@ -318,7 +318,7 @@ class TestBackgroundWorkGuard(_Harness):
         self.assertEqual(self.ended, [])
         self.assertTrue(session.is_live)
         self.assertIs(agy_session.peek_session(11), session)
-        self.assertEqual(agy_session._RESUME_IDS[(11, session.cwd)], SESSION_ID)
+        self.assertEqual(agy_session._RESUME_IDS[session._resume_key], SESSION_ID)
         self.assertFalse(BaseCLIProvider._AGY_LOCK.locked())
 
     async def test_background_work_keeps_the_child(self):

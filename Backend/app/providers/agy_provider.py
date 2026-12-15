@@ -113,6 +113,13 @@ def _gate_dir() -> str:
     return os.path.join(os.path.expanduser("~"), ".unity_architect_ai", "agy")
 
 
+def chat_profile_home(workspace: str) -> Optional[str]:
+    if os.environ.get("GAMACHINE_AGY_GLOBAL_MCP") == "1":
+        return None
+    key = hashlib.sha256(os.fsencode(os.path.normcase(os.path.abspath(workspace)))).hexdigest()[:20]
+    return os.path.join(_gate_dir(), "profiles", key)
+
+
 def link_agy_login_files(home: str, gemini_dir: str) -> None:
     """Share only POSIX sign-in files with an isolated agy profile."""
     for relative in ("oauth_creds.json", "google_accounts.json", "installation_id",
@@ -577,16 +584,14 @@ class AgyProvider(BaseCLIProvider):
 
     _chat_home: Optional[str] = None
 
-    def configure_chat_home(self, workspace: str) -> None:
+    def configure_chat_home(self, workspace: str) -> Optional[str]:
         """Keep agy's conversation store stable across restarts, separate from user MCPs.
 
         Each workspace needs its own config: a child can read it after the next
         workspace's spawn lock has already been released.
         """
-        if os.environ.get("GAMACHINE_AGY_GLOBAL_MCP") == "1":
-            return
-        key = hashlib.sha256(os.fsencode(os.path.normcase(os.path.abspath(workspace)))).hexdigest()[:20]
-        self._chat_home = os.path.join(_gate_dir(), "profiles", key)
+        self._chat_home = chat_profile_home(workspace)
+        return self._chat_home
 
     def chat_env(self, env: dict) -> dict:
         if self._chat_home:
