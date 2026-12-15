@@ -858,7 +858,7 @@ def unityai_timeout_override() -> List[str]:
 
 
 def _configured_codex_mcp_names() -> Set[str]:
-    """Kullanıcının global Codex config'indeki MCP adlarını güvenle oku.
+    """Read enabled MCP server names from the user's Codex config.
 
     Thread config'inde mevcut olmayan bir MCP için yalnız
     ``default_tools_approval_mode`` vermek, transport alanı bulunmadığından
@@ -873,7 +873,10 @@ def _configured_codex_mcp_names() -> Set[str]:
         with open(os.path.join(codex_home, "config.toml"), "rb") as fh:
             config = tomllib.load(fh)
         servers = config.get("mcp_servers", {})
-        return set(servers) if isinstance(servers, dict) else set()
+        if not isinstance(servers, dict):
+            return set()
+        return {name for name, entry in servers.items()
+                if isinstance(entry, dict) and entry.get("enabled") is not False}
     except Exception as exc:
         logger.debug("[CodexSession] Codex MCP config adları okunamadı: %s", exc)
         return set()

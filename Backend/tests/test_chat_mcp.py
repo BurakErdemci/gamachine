@@ -129,6 +129,26 @@ def test_codex_preserves_catalog_and_script_boundary(monkeypatch, computer_on, b
             assert result.is_error and "Read-only" in result.content[0].text
 
 
+@pytest.mark.parametrize("computer_on,browser_on", [(True, False), (False, True), (True, True)])
+def test_codex_disabled_unityai_keeps_standalone_desktop(monkeypatch, tmp_path, computer_on, browser_on):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text(
+        '[mcp_servers.unityai]\ncommand = "unused"\nenabled = false\n', encoding="utf-8",
+    )
+    monkeypatch.setattr(computer.settings, "enabled_now", lambda: computer_on)
+    monkeypatch.setattr(browser.settings, "enabled_now", lambda: browser_on)
+    monkeypatch.setattr(codex_session.connectors_registration, "codex_thread_entry", lambda env: None)
+
+    config = codex_session._trusted_mcp_config([CONVERSATION_ENV])["mcp_servers"]
+
+    expected = {name for enabled, name in ((computer_on, computer.SERVER_NAME),
+                                           (browser_on, browser.SERVER_NAME)) if enabled}
+    assert set(config) == expected
+    for entry in config.values():
+        assert entry["command"]
+        assert entry["env_vars"] == [CONVERSATION_ENV]
+
+
 @pytest.fixture
 def agy_home(monkeypatch, tmp_path, desktop):
     for key in ("HOME", "USERPROFILE"):
