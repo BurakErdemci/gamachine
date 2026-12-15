@@ -36,6 +36,7 @@ import posixpath
 import time
 import unicodedata
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, AsyncGenerator, Callable, Dict, List, Literal, Optional, Set, Tuple
 
@@ -1232,12 +1233,11 @@ class ClaudeSDKSession:
         orphans: List[int] = []
         # SDK shutdown can clear the transport's process reference even if the
         # subprocess has not exited. Keep the handle until its exit is observed.
-        process = self._unclosed_process
+        transport = getattr(self._client, "_transport", None)
+        sdk_process = getattr(transport, "_process", None)
+        process = self._unclosed_process or sdk_process
         close_failed = False
         if self._client is not None:
-            if process is None:
-                transport = getattr(self._client, "_transport", None)
-                process = getattr(transport, "_process", None)
             if process is not None and (self._active_tasks or self._tasks_at_close):
                 # The SDK close ends claude.exe only; its background children
                 # would be orphaned and keep running. Collect them while their
@@ -1251,6 +1251,15 @@ class ClaudeSDKSession:
             except Exception as e:
                 close_failed = True
                 logger.warning(f"[ClaudeSDKSession:{self.conversation_id}] kapatma hatası: {e}")
+        if process is not None and process is not sdk_process and process.returncode is None:
+            # A retry must reach the original process even after the SDK drops it.
+            try:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await asyncio.wait_for(process.wait(), timeout=3)
+            except Exception:
+                logger.warning("[ClaudeSDKSession:%s] detached CLI did not exit", self.conversation_id,
+                               exc_info=True)
         if orphans:
             try:
                 await process_tree.kill_pids(orphans)

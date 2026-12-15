@@ -168,6 +168,45 @@ async def test_agent_close_requires_observed_cli_exit(env, reg, shutdown_raises)
     assert child in subagents._RELEASED
 
 
+async def test_agent_close_retries_using_detached_process(env, reg):
+    parent = _main(env)
+    kid = await _start(env, parent, model=CLAUDE)
+    child = kid["chat_id"]
+    await _idle(parent, child)
+
+    class Process:
+        returncode = None
+        killed = False
+
+        def kill(self):
+            self.killed = True
+
+        async def wait(self):
+            assert self.killed
+            self.returncode = 1
+            return self.returncode
+
+    process = Process()
+
+    class Client:
+        _transport = types.SimpleNamespace(_process=process)
+
+        async def __aexit__(self, *args):
+            self._transport = None
+
+    session = reg[child] = cs.ClaudeSDKSession(child)
+    session._client = Client()
+    session._started = True
+    session.session_id = "sess-retry"
+    session._resumable = True
+
+    first = await _post(env, "/subagents/close", conversation_id=parent, agent_id=kid["agent_id"])
+    assert first["released"] is False and not process.killed
+    second = await _post(env, "/subagents/close", conversation_id=parent, agent_id=kid["agent_id"])
+    assert process.killed and process.returncode == 1
+    assert second["released"] is True
+
+
 async def test_agent_close_waits_for_exit_without_marking_a_resumed_helper(env, reg):
     parent = _main(env)
     kid = await _start(env, parent, model=CLAUDE)
