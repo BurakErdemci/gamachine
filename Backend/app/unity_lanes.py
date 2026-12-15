@@ -280,6 +280,18 @@ def _install_package(directory: str) -> bool:
 
 
 def _ensure_excluded(project: str) -> None:
+    # Linked worktrees and submodules can share Git metadata outside this
+    # checkout. Keep our excludes and recovery record local to the project.
+    dot_git = os.path.join(project, ".git")
+    _plain_path(project, dot_git)
+    if os.path.isfile(dot_git):
+        path = os.path.join(lanes_root(project), ".gitignore")
+        _plain_path(project, path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if not os.path.exists(path):
+            with open(path, "x", encoding="utf-8", newline="\n") as fh:
+                fh.write("*\n")
+        return
     common = _git_out(project, "rev-parse", "--git-common-dir")
     if not common:
         raise LaneError("Git dizini bulunamadı.")
@@ -1354,7 +1366,10 @@ def recover_apply(project: str, name: str, operation_id: str) -> Optional[dict]:
 
 
 def _apply_marker(project: str) -> str:
-    path = os.path.join(project, ".git", "gamachine-apply.json")
+    dot_git = os.path.join(project, ".git")
+    _plain_path(project, dot_git)
+    directory = lanes_root(project) if os.path.isfile(dot_git) else dot_git
+    path = os.path.join(directory, "gamachine-apply.json")
     _plain_path(project, path)
     return path
 

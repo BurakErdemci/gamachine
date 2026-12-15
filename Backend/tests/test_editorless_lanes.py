@@ -496,3 +496,31 @@ def test_recreated_user_file_survives_a_lane_deletion(project):
     assert dst.read_text() == "user"
     assert not (Path(project) / "Assets/b.txt").exists()
     assert _git(project, "status", "--porcelain").stdout.splitlines() == [" M Assets/a.txt"]
+
+
+@pytest.mark.parametrize("layout", ["separate", "linked"])
+def test_pointer_project_keeps_lane_files_local(project, tmp_path, layout):
+    root = Path(project)
+    if layout == "linked":
+        root = tmp_path / "linked"
+        _git(project, "worktree", "add", "-b", "linked", str(root))
+        exclude = Path(project) / ".git/info/exclude"
+    else:
+        _git(project, "init", "--separate-git-dir", str(root / ".git-data"))
+        (root / ".gitignore").write_text("/.git-data/\n")
+        _git(root, "add", ".gitignore")
+        _git(root, "commit", "-m", "Ignore private metadata")
+        exclude = root / ".git-data/info/exclude"
+    assert (root / ".git").is_file()
+    before = exclude.read_bytes()
+    rec = ul.create_lane(str(root), "layout", editorless=True)
+    (Path(rec.dir) / "Assets/new.txt").write_text("new")
+    seen = []
+    def refresh():
+        seen.append((root / "Assets/new.txt").read_text())
+        return {"verdict": "clean"}
+    result = ul.merge_lane(str(root), rec, operation_id="layout", commit_pending=True, refresh=refresh)
+    assert result["result"] == "merged" and seen == ["new"]
+    assert not Path(rec.dir).exists() and not Path(ul._apply_marker(str(root))).exists()
+    assert not _git(root, "status", "--porcelain").stdout
+    assert exclude.read_bytes() == before
