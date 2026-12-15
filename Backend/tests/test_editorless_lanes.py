@@ -267,6 +267,7 @@ def test_failed_unity_restores_main_and_keeps_pending_work(project, verdict):
 def test_intervening_user_edit_is_never_reset(project):
     rec = ul.create_lane(project, "race", editorless=True)
     (Path(rec.dir) / "Assets/a.txt").write_text("helper")
+    (Path(rec.dir) / "Assets/b.txt").write_text("new")
     dst = Path(project) / "Assets/a.txt"
     def refresh():
         dst.write_text("user")
@@ -274,6 +275,16 @@ def test_intervening_user_edit_is_never_reset(project):
     result = ul.merge_lane(project, rec, commit_pending=True, operation_id="race", refresh=refresh)
     assert result["kind"] == "interrupted"
     assert dst.read_text() == "user" and Path(rec.dir).is_dir()
+    assert not (Path(project) / "Assets/b.txt").exists()
+    assert not (Path(project) / ".git/MERGE_HEAD").exists()
+    assert _git(project, "status", "--porcelain").stdout.splitlines() == [" M Assets/a.txt"]
+    retry = ul.merge_lane(project, rec, commit_pending=True, operation_id="race",
+                          refresh=lambda: pytest.fail("must reconcile the user edit first"))
+    assert retry["files"] == ["Assets/a.txt"] and dst.read_text() == "user"
+    _git(project, "restore", "Assets/a.txt")
+    retry = ul.merge_lane(project, rec, commit_pending=True, operation_id="race",
+                          refresh=lambda: {"verdict": "clean"})
+    assert retry["result"] == "merged"
 
 
 def test_ownership_even_when_git_would_merge_separate_lines(project):

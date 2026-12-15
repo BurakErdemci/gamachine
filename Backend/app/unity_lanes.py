@@ -1367,9 +1367,22 @@ def _restore_apply(project: str, base: str, tree: str) -> None:
         raise LaneError("Cannot determine the files to restore.")
     for path in paths:
         _plain_path(project, os.path.join(project, path))
-    restored = _git(project, "read-tree", "-m", "-u", tree, base)
-    if restored.returncode:
-        raise LaneError(f"Cannot restore provisional files: {restored.stderr.strip()}")
+    staged = _git_names(project, "diff", "--cached", "--name-only", "--no-renames", tree)
+    edited = _git_names(project, "diff", "--name-only", "--no-renames")
+    deleted = _git_names(project, "diff", "--name-only", "--no-renames", "--diff-filter=D", base, tree)
+    if staged is None or edited is None or deleted is None:
+        raise LaneError("Cannot distinguish provisional files from user edits.")
+    # Recreating a file deleted by the lane is an untracked edit. A staged
+    # user change owns both the index entry and the file on disk.
+    keep = set(edited) | {p for p in deleted if os.path.lexists(os.path.join(project, p))}
+    owned = set(paths) - set(staged)
+    for group, flags in ((owned & keep, []), (owned - keep, ["--worktree"])):
+        names = sorted(group)
+        for i in range(0, len(names), _PENDING_ADD_CHUNK):
+            restored = _git(project, "--literal-pathspecs", "restore", f"--source={base}",
+                            "--staged", *flags, "--", *names[i:i + _PENDING_ADD_CHUNK])
+            if restored.returncode:
+                raise LaneError(f"Cannot restore provisional files: {restored.stderr.strip()}")
 
 
 def _recover_pending(project: str) -> None:
@@ -1585,6 +1598,9 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
         return denied
     overlap = _main_overlap(project, record, dirty)
     if overlap:
+        if record.editorless:
+            return _refused(overlap, "Local edits on main overlap this lane. Reconcile before retrying: "
+                            + ", ".join(overlap), "ownership_conflict")
         return _refused(overlap, (
             "Kullanıcının klasöründe şu yollarda yerel değişiklik, yoksayılan dosya ya da "
             f"dosya/klasör çakışması var, birleştirme bunların üzerine yazardı: {', '.join(overlap)}; "
