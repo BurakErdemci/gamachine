@@ -146,6 +146,71 @@ def test_the_sdk_request_timeout_reads_the_same_and_keeps_the_session(server):
     assert len(fake.sessions) == 1
 
 
+def _unexpected_playtest_argument(field, value):
+    message = (f"1 validation error for call[run_playtest]\n{field}\n"
+               f"  Unexpected keyword argument [type=unexpected_keyword_argument, input_value='{value}', input_type=str]\n"
+               "    For further information visit https://errors.pydantic.dev/2.13/v/unexpected_keyword_argument")
+    return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text=message)])
+
+
+@pytest.mark.parametrize("supports_id", [False, True])
+def test_playtest_uses_advertised_fixture_schema_on_first_call(server, supports_id):
+    fake, _ = server
+    tool = _tool("run_playtest", "playtest")
+    properties = tool.input_schema["properties"]
+    properties["fixtures"] = {"type": "array"}
+    if supports_id:
+        properties["job_id"] = {"type": "string"}
+    fake.tools = [tool]
+    assert umt.load_unity_tools()
+    fake.call_impl = mock.AsyncMock(side_effect=fake._text)
+    args = {"fixtures": ["Assets/A.prefab"]}
+    assert umt.call_unity_tool("run_playtest", args)["success"]
+    fake.call_impl.assert_awaited_once()
+    sent = fake.call_impl.await_args.args[1]
+    assert sent["fixtures"] == args["fixtures"]
+    assert ("job_id" in sent) == supports_id
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_playtest_legacy_server_accepts_the_fixture_once_without_job_id(server, timeout):
+    fake, _ = server
+    sent = []
+
+    async def legacy(name, params):
+        sent.append(params)
+        if "job_id" in params:
+            return _unexpected_playtest_argument("job_id", params["job_id"])
+        if timeout:
+            from mcp.shared.exceptions import MCPError
+            raise MCPError(code=types.REQUEST_TIMEOUT, message="SDK timeout")
+        return await fake._text(name, params)
+
+    fake.call_impl = legacy
+    args = {"fixtures": ["Assets/A.prefab"], "sequential": True}
+    result = umt.call_unity_tool_with_arguments("run_playtest", args)
+    assert len(sent) == 2 and len(sent[0]["job_id"]) == 32
+    assert sent[1] == args and "job_id" not in args
+    if timeout:
+        assert not result["success"] and "job_id" not in result and "job_id" not in result["error"]
+    else:
+        assert result == {"success": True, "result": "run_playtest ok"}
+
+
+@pytest.mark.parametrize("field,value", [("sequential", None), ("job_id", "different")])
+def test_playtest_does_not_repeat_a_start_for_unrelated_errors(server, field, value):
+    fake, _ = server
+    sent = []
+
+    async def reject(name, params):
+        sent.append(params)
+        return _unexpected_playtest_argument(field, value or params["job_id"])
+
+    fake.call_impl = reject
+    result = umt.call_unity_tool("run_playtest", {"fixtures": ["Assets/A.prefab"]})
+    assert not result["success"] and len(sent) == 1
+
+
 def test_playtest_timeout_identifies_the_submitted_fixture_job(server):
     fake, _ = server
     sent = []

@@ -36,7 +36,7 @@ After changes are in the same project, refresh and check compile_status. Use edi
 {"fixtures":["Assets/Playtests/Landing.prefab","Assets/Playtests/Door.prefab"]}
 ```
 
-Use run_playtest with that argument object. Omit path, glob and seed_override. Add "sequential": true for a baseline. If Gamachine times out, pass the reported job_id with action=status. The ID identifies the request even if acceptance is unknown. Unity keeps only the latest job. Trust results only when data.job_id matches the original request.
+Use run_playtest with that argument object. Omit path, glob and seed_override. Add "sequential": true for a baseline. If Gamachine times out, pass the reported job_id with action=status. The ID identifies the request even if acceptance is unknown. Unity keeps only the latest job. Trust results only when data.job_id matches the original request. Older servers assign their own ID, so a timeout without an ID leaves the outcome unknown.
 
 Match data.results by zero-based index, including repeated paths. Check passed, message, steps, mode and solo_reason. The runner checks compiled behaviours and references before grouping. Unknown calls and unsupported components run solo in fresh Play sessions. A shared error or stall discards group verdicts and retries each alone. Invalid fixtures fail individually. This is for trusted project code. The watchdog requires a responsive Unity main thread.
 

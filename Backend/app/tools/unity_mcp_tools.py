@@ -652,6 +652,25 @@ def _result_to_dict(result) -> Dict[str, Any]:
     return out
 
 
+def _legacy_fixture_schema() -> bool:
+    # Avoid even an approval prompt for an argument the installed server rejects.
+    for tool in get_unity_tool_definitions():
+        if tool["name"] == "run_playtest":
+            fields = tool["parameters"]["properties"]
+            return "fixtures" in fields and "job_id" not in fields
+    return False
+
+
+def _rejected_fixture_id(reply: Dict[str, Any], fixture_id: str) -> bool:
+    # FastMCP rejects unknown arguments before dispatch. Match the generated
+    # value as well as the field so an unrelated tool failure cannot replay a start.
+    return not reply["success"] and reply["result"].splitlines()[:3] == [
+        "1 validation error for call[run_playtest]",
+        "job_id",
+        f"  Unexpected keyword argument [type=unexpected_keyword_argument, input_value='{fixture_id}', input_type=str]",
+    ]
+
+
 def call_unity_tool(tool_name: str, params: Dict[str, Any],
                     timeout: float = CALL_TIMEOUT_S,
                     conversation_id: Optional[int] = None) -> Dict[str, Any]:
@@ -664,10 +683,18 @@ def call_unity_tool(tool_name: str, params: Dict[str, Any],
     fixture_id = None
     if (tool_name == "run_playtest" and params.get("fixtures") is not None
             and (params.get("action") or "start") == "start"):
-        fixture_id = secrets.token_hex(16)
-        params = {**params, "job_id": fixture_id}
+        params = {key: value for key, value in params.items() if key != "job_id"}
+        if not _legacy_fixture_schema():
+            fixture_id = secrets.token_hex(16)
     try:
-        return _result_to_dict(_client.call_tool(tool_name, params, timeout=timeout, meta=meta))
+        request = {**params, "job_id": fixture_id} if fixture_id else params
+        reply = _result_to_dict(_client.call_tool(tool_name, request, timeout=timeout, meta=meta))
+        if fixture_id and _rejected_fixture_id(reply, fixture_id):
+            # Older servers generate their own ID. Never advertise the rejected
+            # one for recovery if the legacy call times out.
+            fixture_id = None
+            return _result_to_dict(_client.call_tool(tool_name, params, timeout=timeout, meta=meta))
+        return reply
     except BaseException as exc:  # noqa: BLE001 - ExceptionGroup is a BaseException subclass too
         # A cancelled caller must stay cancelled; reporting it as a tool failure
         # would let the cancelled turn carry on.
