@@ -19,6 +19,40 @@ namespace MCPForUnity.Editor.Tools.Playtest
         private const int MaxCases = 10;
         private const double RunSeconds = 60;
 
+        // These settings can survive a domain reload. Store vector components because
+        // Unity's Vector.normalized property would recurse under Json.NET.
+        internal sealed class RuntimeSettings
+        {
+            public float scale, fixedDt, captureDt;
+            public bool background;
+            public float gravityX, gravityY, gravityZ, gravity2DX, gravity2DY;
+
+            internal static RuntimeSettings Capture()
+            {
+                var gravity = UnityEngine.Physics.gravity;
+                var gravity2D = Physics2D.gravity;
+                return new RuntimeSettings
+                {
+                    scale = Time.timeScale, fixedDt = Time.fixedDeltaTime, captureDt = Time.captureDeltaTime,
+                    background = Application.runInBackground,
+                    gravityX = gravity.x, gravityY = gravity.y, gravityZ = gravity.z,
+                    gravity2DX = gravity2D.x, gravity2DY = gravity2D.y
+                };
+            }
+
+            internal void Restore()
+            {
+                if (Time.timeScale != scale) Time.timeScale = scale;
+                if (Time.fixedDeltaTime != fixedDt) Time.fixedDeltaTime = fixedDt;
+                if (Time.captureDeltaTime != captureDt) Time.captureDeltaTime = captureDt;
+                if (Application.runInBackground != background) Application.runInBackground = background;
+                var gravity = new Vector3(gravityX, gravityY, gravityZ);
+                var gravity2D = new Vector2(gravity2DX, gravity2DY);
+                if (!UnityEngine.Physics.gravity.Equals(gravity)) UnityEngine.Physics.gravity = gravity;
+                if (!Physics2D.gravity.Equals(gravity2D)) Physics2D.gravity = gravity2D;
+            }
+        }
+
         internal sealed class Job
         {
             public string id = Guid.NewGuid().ToString("N"), original, phase;
@@ -29,10 +63,12 @@ namespace MCPForUnity.Editor.Tools.Playtest
             public JObject[] results;
             public List<int[]> queue = new List<int[]>();
             public int[] current;
+            public RuntimeSettings settings;
 
             // Index is the identity. A helper can submit the same path more than once.
             public void Schedule()
             {
+                settings = RuntimeSettings.Capture();
                 var together = new List<int>();
                 for (int i = 0; i < paths.Length; i++)
                 {
@@ -274,12 +310,15 @@ namespace MCPForUnity.Editor.Tools.Playtest
             job.phase = "exit";
             job.deadline = Now + RunSeconds;
             Save();
+            job.settings?.Restore();
             if (EditorApplication.isPlayingOrWillChangePlaymode) EditorApplication.ExitPlaymode();
             else CompleteExit();
         }
 
         private static void CompleteExit()
         {
+            // OnDisable and OnDestroy may have changed the settings again on exit.
+            job.settings?.Restore();
             job.phase = "ready";
             job.current = null;
             Save();
@@ -288,6 +327,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
         private static void Finish(string error)
         {
             Application.logMessageReceived -= OnLog;
+            job.settings?.Restore();
             job.phase = "done";
             job.error = error;
             job.elapsed = Now - job.started;

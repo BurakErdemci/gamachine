@@ -4,6 +4,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using UnityEditor;
+using UnityEngine;
 
 namespace MCPForUnityTests.Editor.Tools.Playtest
 {
@@ -52,6 +53,53 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
             Assert.IsNull(restored.results[0]);
             Assert.IsNull(restored.results[1]);
             StringAssert.Contains("timed out", restored.reasons[0]);
+        }
+
+        [Test]
+        public void SoloSettingsCannotLeakPastReloadIntoTheNextSession()
+        {
+            float scale = Time.timeScale, fixedDt = Time.fixedDeltaTime, captureDt = Time.captureDeltaTime;
+            bool background = Application.runInBackground;
+            var gravity = UnityEngine.Physics.gravity;
+            var gravity2D = Physics2D.gravity;
+            try
+            {
+                job.reasons[0] = job.reasons[1] = "Solo";
+                job.Schedule();
+                job.current = job.queue[0];
+                job.queue.RemoveAt(0);
+                job.phase = "exit";
+                var saved = JsonConvert.SerializeObject(job);
+                Time.timeScale = 0;
+                Time.fixedDeltaTime = 0.05f;
+                Time.captureDeltaTime = 0.1f;
+                Application.runInBackground = !background;
+                UnityEngine.Physics.gravity = new Vector3(1, 2, 3);
+                Physics2D.gravity = new Vector2(4, 5);
+
+                job = JsonConvert.DeserializeObject<FixtureRunner.Job>(saved);
+                JobField.SetValue(null, job);
+                typeof(FixtureRunner).GetMethod("Changed", Private).Invoke(null,
+                    new object[] { PlayModeStateChange.EnteredEditMode });
+
+                Assert.AreEqual("ready", job.phase);
+                CollectionAssert.AreEqual(new[] { 1 }, job.queue[0]);
+                Assert.AreEqual(scale, Time.timeScale);
+                Assert.AreEqual(fixedDt, Time.fixedDeltaTime);
+                Assert.AreEqual(captureDt, Time.captureDeltaTime);
+                Assert.AreEqual(background, Application.runInBackground);
+                Assert.AreEqual(gravity, UnityEngine.Physics.gravity);
+                Assert.AreEqual(gravity2D, Physics2D.gravity);
+            }
+            finally
+            {
+                Time.timeScale = scale;
+                Time.fixedDeltaTime = fixedDt;
+                Time.captureDeltaTime = captureDt;
+                Application.runInBackground = background;
+                UnityEngine.Physics.gravity = gravity;
+                Physics2D.gravity = gravity2D;
+            }
         }
 
         [Test]
