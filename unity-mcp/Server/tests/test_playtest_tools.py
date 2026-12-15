@@ -570,11 +570,29 @@ LOST = {"success": False, "error": "Unity plugin session abc disconnected while 
         "hint": "retry"}
 
 
-def test_fixture_start_loss_never_adopts_another_helpers_result(unity):
-    unity.responses = [LOST, _done("other")]
+@pytest.mark.parametrize("first", [LOST, _running("mine")])
+@pytest.mark.parametrize("failed", [False, True])
+def test_fixture_start_loss_never_adopts_another_helpers_result(unity, monkeypatch, first, failed):
+    monkeypatch.setattr("services.tools.run_playtest.uuid4", lambda: SimpleNamespace(hex="mine"))
+    other = _done("other", [{"scenario": "Assets/Other.prefab", "passed": True}])
+    if failed:
+        other.update(success=False, error="Other job failed")
+    unity.responses = [first, other]
     result = run(run_playtest(CTX, fixtures=["Assets/a.prefab"]))
     assert result["success"] is False and "matching result" in result["error"]
+    assert not result.get("data")
     assert [params["action"] for _, params in unity.calls] == ["fixtures", "status"]
+
+
+def test_fixture_errors_preserve_only_identified_verdicts(unity, monkeypatch):
+    monkeypatch.setattr("services.tools.run_playtest.uuid4", lambda: SimpleNamespace(hex="mine"))
+    failed = {**_done("mine", [{"passed": True}]), "success": False, "error": "Restore failed"}
+    unity.responses = [_running("mine"), failed, NO_JOB]
+    assert run(run_playtest(CTX, fixtures=["Assets/a.prefab"])) == failed
+    assert run(run_playtest(CTX, fixtures=["Assets/a.prefab"])) == NO_JOB
+    del failed["data"]["job_id"]
+    unity.responses = [failed]
+    assert not run(run_playtest(CTX, fixtures=["Assets/a.prefab"])).get("data")
 
 
 STARTED = {"success": True, "message": "Play session started.", "data": {

@@ -41,6 +41,15 @@ def _job_id(response: dict[str, Any]) -> str | None:
     return data.get("job_id") if isinstance(data, dict) else None
 
 
+def _fixture_result(result: dict[str, Any], expected: str) -> dict[str, Any]:
+    # A rejected start has no job. A failed job can still carry completed verdicts.
+    if result.get("success") is False and result.get("data") is None:
+        return result
+    if _job_id(result) != expected:
+        return error("Fixture job changed or start was lost. No matching result. Check run_playtest status.")
+    return result
+
+
 def _confirm_new_job(previous_job: str | None):
     # After a lost start reply, `status` reports whatever job Unity holds: the new one if
     # the start arrived, the previous one (or none) if it did not.
@@ -128,9 +137,7 @@ async def run_playtest(
 
     if fixtures is not None:
         result = await send_long(ctx, "run_playtest", params, timeout_s=RUN_TIMEOUT_S)
-        if result.get("success") is not False and _job_id(result) != params["job_id"]:
-            return error("Fixture job changed or start was lost. No matching result. Check run_playtest status.")
-        return result
+        return _fixture_result(result, params["job_id"])
 
     before = await send_or_transport_failure(ctx, "run_playtest", {"action": POLL_ACTION})
     previous_job = None if is_transport_failure(before) else _job_id(before)
