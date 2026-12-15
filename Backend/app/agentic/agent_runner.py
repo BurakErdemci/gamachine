@@ -2420,54 +2420,61 @@ class AgentRunner:
         message = ("".join(blocks) + "\n" + user_message) if blocks else user_message
         return message, warnings
 
-    def _prepare_cli_files(self, tag: str, turn_dir: Optional[str] = None):
-        """Materialize user files for CLI providers; returns (entries, dir, suffix, warnings, errors)."""
-        from providers._attachments import materialize_files, format_cli_files_suffix
+    @contextlib.contextmanager
+    def _staged_cli_files(self, tag: str):
+        from providers._attachments import cleanup_dir, format_cli_files_suffix, materialize_files, materialize_images
 
-        entries, active_dir, errors = materialize_files(
-            self.files, self.workspace_path, tag, turn_dir=turn_dir,
-            language=getattr(self, "language", "tr"),
-        )
-        warnings = [
-            AgentEvent("warning", {
-                "code": err["code"],
-                "message": err["message"],
-                "detail": err["name"],
-            })
-            for err in errors
-        ]
-        suffix = format_cli_files_suffix(entries)
-        if errors:
-            refused_lines = "\n".join(
-                f"[DOSYA EKLENEMEDİ: {err['name']} — {err['message']}]"
-                for err in errors
+        image_paths, active_dir = materialize_images(self.images, self.workspace_path, tag)
+        try:
+            entries, active_dir, errors = materialize_files(
+                self.files, self.workspace_path, tag, turn_dir=active_dir,
+                language=getattr(self, "language", "tr"),
             )
-            suffix = f"{suffix}\n\n{refused_lines}" if suffix else f"\n\n{refused_lines}"
-        return entries, active_dir, suffix, warnings, errors
+            warnings = [
+                AgentEvent("warning", {
+                    "code": err["code"],
+                    "message": err["message"],
+                    "detail": err["name"],
+                })
+                for err in errors
+            ]
+            suffix = format_cli_files_suffix(entries)
+            if errors:
+                refused_lines = "\n".join(
+                    f"[DOSYA EKLENEMEDİ: {err['name']} — {err['message']}]"
+                    for err in errors
+                )
+                suffix = f"{suffix}\n\n{refused_lines}" if suffix else f"\n\n{refused_lines}"
+            yield image_paths, entries, suffix, warnings, errors
+        finally:
+            cleanup_dir(active_dir)
 
-    def _prepare_api_files(self, tag: str):
-        """Materialize user files and format API text/binary blocks; returns (entries, blocks, dir, warnings, errors)."""
-        from providers._attachments import materialize_files, build_api_file_blocks
+    @contextlib.contextmanager
+    def _staged_api_files(self, tag: str):
+        from providers._attachments import build_api_file_blocks, cleanup_dir, materialize_files
 
         entries, active_dir, errors = materialize_files(
             self.files, self.workspace_path, tag,
             language=getattr(self, "language", "tr"),
         )
-        blocks = build_api_file_blocks(entries)
-        warnings = [
-            AgentEvent("warning", {
-                "code": err["code"],
-                "message": err["message"],
-                "detail": err["name"],
-            })
-            for err in errors
-        ]
-        if errors:
-            blocks.extend(
-                f"[DOSYA EKLENEMEDİ: {err['name']} — {err['message']}]"
+        try:
+            blocks = build_api_file_blocks(entries)
+            warnings = [
+                AgentEvent("warning", {
+                    "code": err["code"],
+                    "message": err["message"],
+                    "detail": err["name"],
+                })
                 for err in errors
-            )
-        return entries, blocks, active_dir, warnings, errors
+            ]
+            if errors:
+                blocks.extend(
+                    f"[DOSYA EKLENEMEDİ: {err['name']} — {err['message']}]"
+                    for err in errors
+                )
+            yield entries, blocks, warnings, errors
+        finally:
+            cleanup_dir(active_dir)
 
     async def run(self, user_message: str) -> AsyncGenerator[AgentEvent, None]:
         """Turun MODUNU kaydeder, sonra asıl döngüyü çalıştırır.
@@ -2494,8 +2501,9 @@ class AgentRunner:
                 provider_type=self.provider_type, model_name=self.model_name,
                 language=getattr(self, "language", "tr"), read_only=bool(getattr(self, "read_only", False)))
             try:
-                async for _event in self._run_inner(user_message):
-                    yield _event
+                async with contextlib.aclosing(self._run_inner(user_message)) as events:
+                    async for event in events:
+                        yield event
             finally:
                 harness_notes.reset_run_context(_harness_token)
 
@@ -2519,14 +2527,11 @@ class AgentRunner:
             user_message = _side.text(full=True)
             self.context = _SIDE_API_CONTEXT
         if self.provider_type == "google":
-            async for event in self._run_gemini(user_message):
-                yield event
+            stream = self._run_gemini(user_message)
         elif self.provider_type == "anthropic":
-            async for event in self._run_anthropic(user_message):
-                yield event
+            stream = self._run_anthropic(user_message)
         elif self.provider_type in ("openai", "openrouter", "deepseek", "groq", "moonshot", "z-ai", "nvidia"):
-            async for event in self._run_openai(user_message):
-                yield event
+            stream = self._run_openai(user_message)
         elif self.provider_type == "subscription":
             # claude-* → kalıcı interaktif SDK session (native onay + AskUserQuestion + skill/slash).
             # codex (gpt-*) → kalıcı app-server session (native onay). agy → disk-resume CLI.
@@ -2543,20 +2548,18 @@ class AgentRunner:
                 _LAST_SUB_PROVIDER[self.conversation_id] = _cur
 
             if _cur == "codex":
-                async for event in self._run_codex_session(user_message):
-                    yield event
+                stream = self._run_codex_session(user_message)
             elif _cur == "agy":
-                async for event in self._run_agy_session(user_message):
-                    yield event
+                stream = self._run_agy_session(user_message)
             elif _cur in ("cursor", "copilot", "opencode", "kimi"):
-                async for event in self._run_oneshot_cli_session(user_message, _cur):
-                    yield event
+                stream = self._run_oneshot_cli_session(user_message, _cur)
             else:
-                async for event in self._run_claude_session(user_message):
-                    yield event
+                stream = self._run_claude_session(user_message)
         else:
             # Diğer provider'lar için basit fallback (function calling yok)
-            async for event in self._run_simple(user_message):
+            stream = self._run_simple(user_message)
+        async with contextlib.aclosing(stream) as events:
+            async for event in events:
                 yield event
 
     # ═══════════════════════════════════════════════
@@ -2658,30 +2661,27 @@ class AgentRunner:
         yield AgentEvent("status", {"detail": "🗜️ Eski turlar özetlendi, devam ediliyor"})
 
     async def _api_turns(self, adapter, user_message, toolset):
-        from providers._attachments import cleanup_dir
-
         preflight = adapter.preflight(self)
         if preflight is not None:
             yield preflight
             return
-        file_entries, file_blocks, file_dir, file_warnings, file_errors = self._prepare_api_files(
-            f"api_conv{self.conversation_id}")
-        for w in file_warnings:
-            yield w
-        if file_errors and not file_entries and not user_message.strip() and not (self.images or []):
-            cleanup_dir(file_dir)
-            yield AgentEvent("error", {
-                "code": "user_file_refused",
-                "message": "; ".join(e["message"] for e in file_errors),
-            })
-            return
-        self._api_file_blocks = tuple(file_blocks)
-        try:
-            async for event in self._api_turns_inner(adapter, user_message, toolset):
-                yield event
-        finally:
-            self._api_file_blocks = ()
-            cleanup_dir(file_dir)
+        with self._staged_api_files(f"api_conv{self.conversation_id}") as staged:
+            file_entries, file_blocks, file_warnings, file_errors = staged
+            for warning in file_warnings:
+                yield warning
+            if file_errors and not file_entries and not user_message.strip() and not (self.images or []):
+                yield AgentEvent("error", {
+                    "code": "user_file_refused",
+                    "message": "; ".join(e["message"] for e in file_errors),
+                })
+                return
+            self._api_file_blocks = tuple(file_blocks)
+            try:
+                async with contextlib.aclosing(self._api_turns_inner(adapter, user_message, toolset)) as turns:
+                    async for event in turns:
+                        yield event
+            finally:
+                self._api_file_blocks = ()
 
     async def _api_turns_inner(self, adapter, user_message, toolset):
         from secret_redaction import redact_secrets
@@ -2928,79 +2928,75 @@ class AgentRunner:
     async def _run_simple(self, user_message: str) -> AsyncGenerator[AgentEvent, None]:
         """Function calling desteklemeyen provider'lar için basit akış."""
         from ai_providers import AIProviderManager
-        from providers._attachments import cleanup_dir
 
-        file_entries, file_blocks, file_dir, file_warnings, file_errors = self._prepare_api_files(
-            f"simple_conv{self.conversation_id}")
-        for w in file_warnings:
-            yield w
-        if file_errors and not file_entries and not user_message.strip() and not (self.images or []):
-            cleanup_dir(file_dir)
-            yield AgentEvent("error", {
-                "code": "user_file_refused",
-                "message": "; ".join(e["message"] for e in file_errors),
-            })
-            return
+        with self._staged_api_files(f"simple_conv{self.conversation_id}") as staged:
+            file_entries, file_blocks, file_warnings, file_errors = staged
+            for w in file_warnings:
+                yield w
+            if file_errors and not file_entries and not user_message.strip() and not (self.images or []):
+                yield AgentEvent("error", {
+                    "code": "user_file_refused",
+                    "message": "; ".join(e["message"] for e in file_errors),
+                })
+                return
 
-        yield AgentEvent("thinking", {"text": "Direkt yanıt hazırlıyorum..."})
+            yield AgentEvent("thinking", {"text": "Direkt yanıt hazırlıyorum..."})
 
-        try:
-            logger.info(f"[AgentRunner] Starting simple run for provider: {self.provider_type}")
-            provider = AIProviderManager.get_provider({
-                "provider_type": self.provider_type,
-                "api_key": self.api_key,
-                "model_name": self.model_name,
-            })
-            provider._agent_guide = self._agent_guide
-            provider._language = getattr(self, "language", "tr")
+            try:
+                logger.info(f"[AgentRunner] Starting simple run for provider: {self.provider_type}")
+                provider = AIProviderManager.get_provider({
+                    "provider_type": self.provider_type,
+                    "api_key": self.api_key,
+                    "model_name": self.model_name,
+                })
+                provider._agent_guide = self._agent_guide
+                provider._language = getattr(self, "language", "tr")
 
-            if file_blocks:
-                joined = "\n\n".join(file_blocks)
-                user_message = f"{user_message}\n\n{joined}" if user_message else joined
-            _notes = [text for _, text in self._turn_notes() if text]
-            if _notes and not _is_slash_command(user_message):
-                user_message = "\n\n".join(_notes + [user_message])
-            prompt = f"{_PRODUCT_PROMPT}\n\n[BAĞLAM]\n{self.context}\n\n[KULLANICI]\n{user_message}"
+                if file_blocks:
+                    joined = "\n\n".join(file_blocks)
+                    user_message = f"{user_message}\n\n{joined}" if user_message else joined
+                _notes = [text for _, text in self._turn_notes() if text]
+                if _notes and not _is_slash_command(user_message):
+                    user_message = "\n\n".join(_notes + [user_message])
+                prompt = f"{_PRODUCT_PROMPT}\n\n[BAĞLAM]\n{self.context}\n\n[KULLANICI]\n{user_message}"
 
-            if self.provider_type == "subscription":
-                # Pass the mode to subscription agents. Fail closed: every
-                # mode but auto (balanced, and any unknown value) is
-                # interactive.
-                interactive = (getattr(self, 'generation_mode', 'balanced') != 'auto')
-                full_text = ""
-                async for event in provider.analyze_code_with_thinking(prompt, thinking_level=self.thinking_level, cwd=self.workspace_path, interactive=interactive):
-                    if event["type"] == "tool_call":
-                        yield AgentEvent("tool_call", {"tool": event["tool"], "summary": event["summary"]})
-                    elif event["type"] == "thinking":
-                        yield AgentEvent("thinking", {"text": event["text"]})
-                    elif event["type"] == "error":
-                        yield AgentEvent("error", {"message": event["content"]})
-                    elif event["type"] == "final":
-                        full_text = event["text"]
-                
-                yield AgentEvent("response", {"content": full_text})
-            else:
-                if self.thinking_level != "off" and hasattr(provider, "analyze_code_with_thinking"):
-                    logger.info(f"[AgentRunner] Requesting thinking response (Level: {self.thinking_level}) at {self.workspace_path}")
-                    text, thinking, duration = await asyncio.to_thread(
-                        provider.analyze_code_with_thinking, prompt, thinking_level=self.thinking_level, cwd=self.workspace_path
-                    )
-                    if thinking:
-                        yield AgentEvent("thinking", {"text": thinking, "duration_ms": duration})
+                if self.provider_type == "subscription":
+                    # Pass the mode to subscription agents. Fail closed: every
+                    # mode but auto (balanced, and any unknown value) is
+                    # interactive.
+                    interactive = (getattr(self, 'generation_mode', 'balanced') != 'auto')
+                    full_text = ""
+                    async for event in provider.analyze_code_with_thinking(prompt, thinking_level=self.thinking_level, cwd=self.workspace_path, interactive=interactive):
+                        if event["type"] == "tool_call":
+                            yield AgentEvent("tool_call", {"tool": event["tool"], "summary": event["summary"]})
+                        elif event["type"] == "thinking":
+                            yield AgentEvent("thinking", {"text": event["text"]})
+                        elif event["type"] == "error":
+                            yield AgentEvent("error", {"message": event["content"]})
+                        elif event["type"] == "final":
+                            full_text = event["text"]
+
+                    yield AgentEvent("response", {"content": full_text})
                 else:
-                    logger.info(f"[AgentRunner] Requesting standard analysis from {self.provider_type} at {self.workspace_path}")
-                    text = await asyncio.to_thread(provider.analyze_code, prompt, thinking_level=self.thinking_level, cwd=self.workspace_path)
+                    if self.thinking_level != "off" and hasattr(provider, "analyze_code_with_thinking"):
+                        logger.info(f"[AgentRunner] Requesting thinking response (Level: {self.thinking_level}) at {self.workspace_path}")
+                        text, thinking, duration = await asyncio.to_thread(
+                            provider.analyze_code_with_thinking, prompt, thinking_level=self.thinking_level, cwd=self.workspace_path
+                        )
+                        if thinking:
+                            yield AgentEvent("thinking", {"text": thinking, "duration_ms": duration})
+                    else:
+                        logger.info(f"[AgentRunner] Requesting standard analysis from {self.provider_type} at {self.workspace_path}")
+                        text = await asyncio.to_thread(provider.analyze_code, prompt, thinking_level=self.thinking_level, cwd=self.workspace_path)
 
-                logger.info(f"[AgentRunner] Response received ({len(text) if text else 0} chars).")
-                yield AgentEvent("response", {"content": text})
+                    logger.info(f"[AgentRunner] Response received ({len(text) if text else 0} chars).")
+                    yield AgentEvent("response", {"content": text})
 
-            yield _done_event(1)
+                yield _done_event(1)
 
-        except Exception as e:
-            logger.error(f"[AgentRunner] Error in simple run: {str(e)}", exc_info=True)
-            yield AgentEvent("error", {"message": str(e)})
-        finally:
-            cleanup_dir(file_dir)
+            except Exception as e:
+                logger.error(f"[AgentRunner] Error in simple run: {str(e)}", exc_info=True)
+                yield AgentEvent("error", {"message": str(e)})
 
     # ═══════════════════════════════════════════════
     # AGY KALICI SESSION (disk-resume + conversation-db okuma)
@@ -3008,7 +3004,6 @@ class AgentRunner:
     async def _run_agy_session(self, user_message: str) -> AsyncGenerator[AgentEvent, None]:
         """Send one stdin turn to the conversation's persistent agy process."""
         from providers.agy_session import _RESUME_IDS, get_session
-        from providers._attachments import materialize_images, cleanup_dir
         from secret_redaction import redact_secrets
 
         session = get_session(
@@ -3018,77 +3013,72 @@ class AgentRunner:
         side_turn = getattr(self, "side_turn", None)
         if side_turn is None:
             session.auto_approve = (self.generation_mode == "auto")
-        image_paths, attachment_dir = materialize_images(
-            self.images, self.workspace_path, f"agy_conv{self.conversation_id}")
-        file_entries, attachment_dir, _file_suffix, _file_warnings, _file_errors = self._prepare_cli_files(
-            f"agy_conv{self.conversation_id}", turn_dir=attachment_dir)
-        for _w in _file_warnings:
-            yield _w
-        if _file_errors and not file_entries and not user_message.strip() and not image_paths:
-            cleanup_dir(attachment_dir)
-            yield AgentEvent("error", {
-                "code": "user_file_refused",
-                "message": "; ".join(e["message"] for e in _file_errors),
-            })
-            return
-        message = user_message
-        if side_turn is not None:
-            # A side question runs in the side chat's own agy session (keyed
-            # by the side id), never the main chat's, whose agy history it
-            # would enter (Burak, 27 Sep 2026). A resumed side conversation
-            # already holds the history and the earlier side Q/A.
-            cwd = os.path.abspath(self.workspace_path or ".")
-            resume_uuid = (session.session_id if session.cwd == cwd
-                           else _RESUME_IDS.get((self.conversation_id, cwd)))
-            message = side_turn.text(full=not resume_uuid)
-        elif self.context:
-            # Fresh agy conversation = no id for _start to resume: the id comes
-            # from resume_id/_RESUME_IDS (get_session) or the first turn's init
-            # event, and _start re-reads the store when the workspace changed.
-            # A resumed conversation already holds its own history on disk.
-            cwd = os.path.abspath(self.workspace_path or ".")
-            resume_uuid = (session.session_id if session.cwd == cwd
-                           else _RESUME_IDS.get((self.conversation_id, cwd)))
-            if not resume_uuid:
-                message = f"{user_message}\n\n{_HANDOFF_HEADER}\n{self.context}"
-        if image_paths:
-            message += "\n\nAttached images; open these files to inspect them:\n"
-            message += "\n".join(f"- {path}" for path in image_paths)
-        if _file_suffix:
-            message += _file_suffix
-        # The agy session sends the guide and the notes its process lacks.
-        session.turn_notes = () if _is_slash_command(user_message) else self._turn_notes()
-        turn_complete = False
-        session.agent_guide = self._with_subagents(self._agent_guide)
-        try:
-            async with contextlib.aclosing(session.stream(
-                message, model=self.model_name, cwd=self.workspace_path or ".",
-                side=side_turn is not None, language=self.language,
-                thinking_level=self.effort_level or self.thinking_level or "auto",
-            )) as events:
-                async for event in events:
-                    payload = dict(event)
-                    event_type = payload.pop("type", "text")
-                    if event_type == "error":
-                        detail = (payload.get("message") or payload.get("content")
-                                  or payload.get("text") or "agy session failed without details.")
-                        payload["message"] = redact_secrets(str(detail))
-                    turn_complete = event_type == "done"
-                    yield _normalize_session_event(event_type, payload)
-                    if event_type == "error":
-                        return
-        except (asyncio.CancelledError, GeneratorExit):
-            if not turn_complete:
-                await session.close()
-            raise
-        except Exception as exc:
-            payload = {"message": f"agy session failed: {redact_secrets(str(exc))}"}
-            if getattr(exc, "code", None):
-                # A coded error (AgyStepGateError) lets the UI use its own language.
-                payload.update(exc.params, code=exc.code)
-            yield AgentEvent("error", payload)
-        finally:
-            cleanup_dir(attachment_dir)
+        with self._staged_cli_files(f"agy_conv{self.conversation_id}") as staged:
+            image_paths, file_entries, _file_suffix, _file_warnings, _file_errors = staged
+            for _w in _file_warnings:
+                yield _w
+            if _file_errors and not file_entries and not user_message.strip() and not image_paths:
+                yield AgentEvent("error", {
+                    "code": "user_file_refused",
+                    "message": "; ".join(e["message"] for e in _file_errors),
+                })
+                return
+            message = user_message
+            if side_turn is not None:
+                # A side question runs in the side chat's own agy session (keyed
+                # by the side id), never the main chat's, whose agy history it
+                # would enter (Burak, 27 Sep 2026). A resumed side conversation
+                # already holds the history and the earlier side Q/A.
+                cwd = os.path.abspath(self.workspace_path or ".")
+                resume_uuid = (session.session_id if session.cwd == cwd
+                               else _RESUME_IDS.get((self.conversation_id, cwd)))
+                message = side_turn.text(full=not resume_uuid)
+            elif self.context:
+                # Fresh agy conversation = no id for _start to resume: the id comes
+                # from resume_id/_RESUME_IDS (get_session) or the first turn's init
+                # event, and _start re-reads the store when the workspace changed.
+                # A resumed conversation already holds its own history on disk.
+                cwd = os.path.abspath(self.workspace_path or ".")
+                resume_uuid = (session.session_id if session.cwd == cwd
+                               else _RESUME_IDS.get((self.conversation_id, cwd)))
+                if not resume_uuid:
+                    message = f"{user_message}\n\n{_HANDOFF_HEADER}\n{self.context}"
+            if image_paths:
+                message += "\n\nAttached images; open these files to inspect them:\n"
+                message += "\n".join(f"- {path}" for path in image_paths)
+            if _file_suffix:
+                message += _file_suffix
+            # The agy session sends the guide and the notes its process lacks.
+            session.turn_notes = () if _is_slash_command(user_message) else self._turn_notes()
+            turn_complete = False
+            session.agent_guide = self._with_subagents(self._agent_guide)
+            try:
+                async with contextlib.aclosing(session.stream(
+                    message, model=self.model_name, cwd=self.workspace_path or ".",
+                    side=side_turn is not None, language=self.language,
+                    thinking_level=self.effort_level or self.thinking_level or "auto",
+                )) as events:
+                    async for event in events:
+                        payload = dict(event)
+                        event_type = payload.pop("type", "text")
+                        if event_type == "error":
+                            detail = (payload.get("message") or payload.get("content")
+                                      or payload.get("text") or "agy session failed without details.")
+                            payload["message"] = redact_secrets(str(detail))
+                        turn_complete = event_type == "done"
+                        yield _normalize_session_event(event_type, payload)
+                        if event_type == "error":
+                            return
+            except (asyncio.CancelledError, GeneratorExit):
+                if not turn_complete:
+                    await session.close()
+                raise
+            except Exception as exc:
+                payload = {"message": f"agy session failed: {redact_secrets(str(exc))}"}
+                if getattr(exc, "code", None):
+                    # A coded error (AgyStepGateError) lets the UI use its own language.
+                    payload.update(exc.params, code=exc.code)
+                yield AgentEvent("error", payload)
 
     # ═══════════════════════════════════════════════
     # CURSOR / COPILOT / OPENCODE / KIMI — one-shot CLI
@@ -3204,140 +3194,135 @@ class AgentRunner:
         sess.ctx_injected = (cli_key != "kimi")
 
         # Görseller: dosyaya yaz + yolu prompt'a enjekte (CLI read aracıyla açar).
-        from providers._attachments import materialize_images, cleanup_dir
-        _img_paths, _att_dir = materialize_images(
-            self.images, self.workspace_path, f"{cli_key}_conv{self.conversation_id}")
-        _file_entries, _att_dir, _file_suffix, _file_warnings, _file_errors = self._prepare_cli_files(
-            f"{cli_key}_conv{self.conversation_id}", turn_dir=_att_dir)
-        for _w in _file_warnings:
-            yield _w
-        if _file_errors and not _file_entries and not user_message.strip() and not _img_paths:
-            cleanup_dir(_att_dir)
-            yield AgentEvent("error", {
-                "code": "user_file_refused",
-                "message": "; ".join(e["message"] for e in _file_errors),
-            })
-            return
-        if _img_paths:
-            _lines = "\n".join(f"- {p}" for p in _img_paths)
-            enriched_prompt += ("\n\n[EKLİ GÖRSELLER] Kullanıcı bu turda görsel ekledi. "
-                                "İncelemen için (read aracıyla aç):\n" + _lines)
-        if _file_suffix:
-            enriched_prompt += _file_suffix
-
-        if _notes:
-            enriched_prompt = "\n\n".join(_notes + [enriched_prompt])
-
-        # Effort seviyesi provider'a attr olarak geçer (agy _resume_uuid deseni):
-        # copilot _build_cmd --effort'a, opencode _register_mcp opencode.json'a çevirir.
-        provider._effort_level = self.effort_level or self.thinking_level or "auto"
-
-        final_text = ""
-        got_error = False
-        reset_session = False
-        _turn_ok = False
-        _cancelled = False
-        try:
-            for attempt in (1, 2):
-                got_error = False
-                _plan_error = False
-                sess.active_provider = provider
-                async for event in provider.analyze_code(
-                    enriched_prompt,
-                    thinking_level="medium" if self.use_thinking else "off",
-                    cwd=self.workspace_path or ".",
-                    interactive=True,
-                ):
-                    etype = event.get("type")
-                    _reading = getattr(provider, "context_reading", None)
-                    if isinstance(_reading, dict) and _reading is not sess.context_reading:
-                        sess.context_reading = _reading
-                        sess.context_reading_at = time.monotonic()
-                    if etype == "session_meta":
-                        _sid = event.get("session_id")
-                        if _sid and not sess.session_id:
-                            sess.session_id = _sid
-                            logger.info(f"[{cli_key}Session] conv={self.conversation_id} resume anahtarı: {_sid}")
-                    elif etype == "delta":
-                        yield AgentEvent("text", {"content": event.get("text", "")})
-                    elif etype == "thinking":
-                        yield AgentEvent("thinking", {"text": event.get("text", "")})
-                    elif etype == "warning":
-                        yield AgentEvent("warning", {k: event[k] for k in ("message", "code", "detail")
-                                                     if k in event})
-                    elif etype == "final":
-                        final_text = event.get("text", "")
-                    elif etype == "error":
-                        _msg = event.get("content", "")
-                        if event.get("reset_session"):
-                            reset_session = True
-                        if attempt == 1 and _can_fallback and _PLAN_ERR.search(_msg):
-                            # Plan bu modeli desteklemiyor → hatayı GÖSTERME, Auto ile tekrarla.
-                            _plan_error = True
-                        else:
-                            got_error = True
-                            from providers.oneshot_cli import (
-                                QUOTA_ERROR_RE as _QRE,
-                                UPSTREAM_ERROR_RE as _URE,
-                                opencode_access_message,
-                            )
-                            _access = (opencode_access_message(_msg)
-                                       if cli_key == "opencode" else None)
-                            if _access:
-                                _msg = _access + "\n\n" + _msg[:300]
-                            elif _QRE.search(_msg):
-                                _msg = (f"⏳ {cli_key.capitalize()} kullanım hakkın dolmuş görünüyor "
-                                        f"(plan kotası). Kota yenilenene kadar başka bir sağlayıcı "
-                                        f"seçebilirsin (örn. NVIDIA ücretsiz havuzu veya OpenCode).\n\n"
-                                        + _msg[:200])
-                            elif cli_key == "opencode" and _URE.search(_msg):
-                                _msg = (
-                                    "⏳ Kimi/OpenCode sağlayıcısı isteği geçici olarak "
-                                    "reddetti. Bu genellikle sağlayıcı yoğunluğu veya rate "
-                                    "limit nedeniyle olur; birkaç dakika sonra tekrar dene. "
-                                    "Oturum bağlamı korundu.\n\n" + _msg[:200]
-                                )
-                            yield AgentEvent("error", {"message": _msg})
-
-                if not _plan_error:
-                    # Adlı model başarıyla çalıştıysa planın desteklediğini öğren
-                    # (upgrade sonrası soluk modeller kendiliğinden açılır).
-                    if attempt == 1 and not got_error and _can_fallback:
-                        set_named_models_cap(cli_key, True)
-                    break
-
-                # ── Auto fallback (yalnız cursor/copilot, tek sefer) ──
-                set_named_models_cap(cli_key, False)
-                logger.info(f"[{cli_key}Session] plan kısıtı → auto fallback (model={self.model_name})")
-                yield AgentEvent("thinking", {
-                    "text": (f"ℹ️ Aboneliğin bu modeli desteklemiyor — **Auto** ile devam ediyorum. "
-                             f"(Kalıcı çözüm: model seçiciden {cli_key.capitalize()} Auto'yu seç.)")
+        with self._staged_cli_files(f"{cli_key}_conv{self.conversation_id}") as staged:
+            _img_paths, _file_entries, _file_suffix, _file_warnings, _file_errors = staged
+            for _w in _file_warnings:
+                yield _w
+            if _file_errors and not _file_entries and not user_message.strip() and not _img_paths:
+                yield AgentEvent("error", {
+                    "code": "user_file_refused",
+                    "message": "; ".join(e["message"] for e in _file_errors),
                 })
-                provider = _make_provider(f"{cli_key}-auto")
-                if cli_key == "copilot":
-                    # --session-id yoksa YARATIR, varsa devam eder (CLI help'inden) —
-                    # ilk tur patladıysa session hiç doğmamış olabilir, --resume ölürdü.
-                    provider.fresh_session_id = sess.session_id
-                    provider.resume_session_id = None
-                else:
-                    provider.resume_session_id = sess.session_id
-            _turn_ok = not got_error
-        except (asyncio.CancelledError, GeneratorExit):
-            # SSE bağlantısı kesildiğinde sonraki tur yarım OpenCode/Cursor/Copilot
-            # session'ını resume etmesin. Tam transcript temiz session'a verilecek.
-            sess.session_id = None
-            sess.ctx_injected = False
-            _cancelled = True
-            raise
-        finally:
-            if not _turn_ok:
-                _briefing.forget()
-                if not _cancelled:
-                    # The history may never have reached the CLI: say it again.
-                    sess.ctx_injected = _ctx_before
-            if sess.active_provider is provider:
-                sess.active_provider = None
-            cleanup_dir(_att_dir)
+                return
+            if _img_paths:
+                _lines = "\n".join(f"- {p}" for p in _img_paths)
+                enriched_prompt += ("\n\n[EKLİ GÖRSELLER] Kullanıcı bu turda görsel ekledi. "
+                                    "İncelemen için (read aracıyla aç):\n" + _lines)
+            if _file_suffix:
+                enriched_prompt += _file_suffix
+
+            if _notes:
+                enriched_prompt = "\n\n".join(_notes + [enriched_prompt])
+
+            # Effort seviyesi provider'a attr olarak geçer (agy _resume_uuid deseni):
+            # copilot _build_cmd --effort'a, opencode _register_mcp opencode.json'a çevirir.
+            provider._effort_level = self.effort_level or self.thinking_level or "auto"
+
+            final_text = ""
+            got_error = False
+            reset_session = False
+            _turn_ok = False
+            _cancelled = False
+            try:
+                for attempt in (1, 2):
+                    got_error = False
+                    _plan_error = False
+                    sess.active_provider = provider
+                    async for event in provider.analyze_code(
+                        enriched_prompt,
+                        thinking_level="medium" if self.use_thinking else "off",
+                        cwd=self.workspace_path or ".",
+                        interactive=True,
+                    ):
+                        etype = event.get("type")
+                        _reading = getattr(provider, "context_reading", None)
+                        if isinstance(_reading, dict) and _reading is not sess.context_reading:
+                            sess.context_reading = _reading
+                            sess.context_reading_at = time.monotonic()
+                        if etype == "session_meta":
+                            _sid = event.get("session_id")
+                            if _sid and not sess.session_id:
+                                sess.session_id = _sid
+                                logger.info(f"[{cli_key}Session] conv={self.conversation_id} resume anahtarı: {_sid}")
+                        elif etype == "delta":
+                            yield AgentEvent("text", {"content": event.get("text", "")})
+                        elif etype == "thinking":
+                            yield AgentEvent("thinking", {"text": event.get("text", "")})
+                        elif etype == "warning":
+                            yield AgentEvent("warning", {k: event[k] for k in ("message", "code", "detail")
+                                                         if k in event})
+                        elif etype == "final":
+                            final_text = event.get("text", "")
+                        elif etype == "error":
+                            _msg = event.get("content", "")
+                            if event.get("reset_session"):
+                                reset_session = True
+                            if attempt == 1 and _can_fallback and _PLAN_ERR.search(_msg):
+                                # Plan bu modeli desteklemiyor → hatayı GÖSTERME, Auto ile tekrarla.
+                                _plan_error = True
+                            else:
+                                got_error = True
+                                from providers.oneshot_cli import (
+                                    QUOTA_ERROR_RE as _QRE,
+                                    UPSTREAM_ERROR_RE as _URE,
+                                    opencode_access_message,
+                                )
+                                _access = (opencode_access_message(_msg)
+                                           if cli_key == "opencode" else None)
+                                if _access:
+                                    _msg = _access + "\n\n" + _msg[:300]
+                                elif _QRE.search(_msg):
+                                    _msg = (f"⏳ {cli_key.capitalize()} kullanım hakkın dolmuş görünüyor "
+                                            f"(plan kotası). Kota yenilenene kadar başka bir sağlayıcı "
+                                            f"seçebilirsin (örn. NVIDIA ücretsiz havuzu veya OpenCode).\n\n"
+                                            + _msg[:200])
+                                elif cli_key == "opencode" and _URE.search(_msg):
+                                    _msg = (
+                                        "⏳ Kimi/OpenCode sağlayıcısı isteği geçici olarak "
+                                        "reddetti. Bu genellikle sağlayıcı yoğunluğu veya rate "
+                                        "limit nedeniyle olur; birkaç dakika sonra tekrar dene. "
+                                        "Oturum bağlamı korundu.\n\n" + _msg[:200]
+                                    )
+                                yield AgentEvent("error", {"message": _msg})
+
+                    if not _plan_error:
+                        # Adlı model başarıyla çalıştıysa planın desteklediğini öğren
+                        # (upgrade sonrası soluk modeller kendiliğinden açılır).
+                        if attempt == 1 and not got_error and _can_fallback:
+                            set_named_models_cap(cli_key, True)
+                        break
+
+                    # ── Auto fallback (yalnız cursor/copilot, tek sefer) ──
+                    set_named_models_cap(cli_key, False)
+                    logger.info(f"[{cli_key}Session] plan kısıtı → auto fallback (model={self.model_name})")
+                    yield AgentEvent("thinking", {
+                        "text": (f"ℹ️ Aboneliğin bu modeli desteklemiyor — **Auto** ile devam ediyorum. "
+                                 f"(Kalıcı çözüm: model seçiciden {cli_key.capitalize()} Auto'yu seç.)")
+                    })
+                    provider = _make_provider(f"{cli_key}-auto")
+                    if cli_key == "copilot":
+                        # --session-id yoksa YARATIR, varsa devam eder (CLI help'inden) —
+                        # ilk tur patladıysa session hiç doğmamış olabilir, --resume ölürdü.
+                        provider.fresh_session_id = sess.session_id
+                        provider.resume_session_id = None
+                    else:
+                        provider.resume_session_id = sess.session_id
+                _turn_ok = not got_error
+            except (asyncio.CancelledError, GeneratorExit):
+                # SSE bağlantısı kesildiğinde sonraki tur yarım OpenCode/Cursor/Copilot
+                # session'ını resume etmesin. Tam transcript temiz session'a verilecek.
+                sess.session_id = None
+                sess.ctx_injected = False
+                _cancelled = True
+                raise
+            finally:
+                if not _turn_ok:
+                    _briefing.forget()
+                    if not _cancelled:
+                        # The history may never have reached the CLI: say it again.
+                        sess.ctx_injected = _ctx_before
+                if sess.active_provider is provider:
+                    sess.active_provider = None
 
         if reset_session:
             # SIGKILL/timeout sonrası CLI'ın disk oturumu yarım kalmış olabilir.
@@ -3559,143 +3544,134 @@ class AgentRunner:
         # (SDK ContentBlock union'ında ImageBlock yok → blok sessizce düşer). Bu yüzden
         # agy ile aynı yol: görseli temp'e yaz + mesaja yol enjekte → Claude kendi Read
         # aracıyla açar (Read görselleri görsel olarak modele sunar). Auto modda otomatik.
-        from providers._attachments import materialize_images, cleanup_dir
-        _img_paths, _att_dir = materialize_images(
-            self.images, self.workspace_path, f"claude_conv{self.conversation_id}")
-        _file_entries, _att_dir, _file_suffix, _file_warnings, _file_errors = self._prepare_cli_files(
-            f"claude_conv{self.conversation_id}", turn_dir=_att_dir)
-        for _w in _file_warnings:
-            yield _w
-        if _file_errors and not _file_entries and not user_message.strip() and not _img_paths:
-            cleanup_dir(_att_dir)
-            yield AgentEvent("error", {
-                "code": "user_file_refused",
-                "message": "; ".join(e["message"] for e in _file_errors),
-            })
-            return
-        _img_suffix = ""
-        if _img_paths:
-            _lines = "\n".join(f"- {p}" for p in _img_paths)
-            _img_suffix = ("\n\n[EKLİ GÖRSELLER] Kullanıcı bu turda görsel ekledi. "
-                           "İncelemen için Read aracıyla aç:\n" + _lines)
+        with self._staged_cli_files(f"claude_conv{self.conversation_id}") as staged:
+            _img_paths, _file_entries, _file_suffix, _file_warnings, _file_errors = staged
+            for _w in _file_warnings:
+                yield _w
+            if _file_errors and not _file_entries and not user_message.strip() and not _img_paths:
+                yield AgentEvent("error", {
+                    "code": "user_file_refused",
+                    "message": "; ".join(e["message"] for e in _file_errors),
+                })
+                return
+            _img_suffix = ""
+            if _img_paths:
+                _lines = "\n".join(f"- {p}" for p in _img_paths)
+                _img_suffix = ("\n\n[EKLİ GÖRSELLER] Kullanıcı bu turda görsel ekledi. "
+                               "İncelemen için Read aracıyla aç:\n" + _lines)
 
-        # Sıkışmış/kopuk session'da bir kez otomatik reset + yeniden dene: "Durdur"
-        # sonrası ya da CLI çökmesi sonrası kullanıcı mesajı asla "düşünüyor"da kalmaz.
-        for _attempt in (1, 2):
-            session = get_session(self.conversation_id, **_session_kwargs)
+            # Sıkışmış/kopuk session'da bir kez otomatik reset + yeniden dene: "Durdur"
+            # sonrası ya da CLI çökmesi sonrası kullanıcı mesajı asla "düşünüyor"da kalmaz.
+            for _attempt in (1, 2):
+                session = get_session(self.conversation_id, **_session_kwargs)
 
-            # Oto mod → onay sormadan otomatik izin; Adım/Plan modu → her işlemde onay kartı.
-            # Session kalıcı olduğu için mod her turda güncellenir (kullanıcı ortada değiştirebilir).
-            session.auto_approve = (self.generation_mode == "auto")
+                # Oto mod → onay sormadan otomatik izin; Adım/Plan modu → her işlemde onay kartı.
+                # Session kalıcı olduğu için mod her turda güncellenir (kullanıcı ortada değiştirebilir).
+                session.auto_approve = (self.generation_mode == "auto")
 
-            # İlk turda proje bağlamını ekle; sonraki turlarda session zaten hatırlıyor.
-            message = user_message
-            # ⚠️ `resume` varken transcript AYRICA enjekte EDİLMEZ: CLI kendi tam
-            # geçmişini zaten geri yüklüyor, üstüne bir de bizim özetimizi koymak
-            # modele aynı konuşmayı İKİ KEZ gösterirdi (ve 20.000 karakteri boşa
-            # harcardı). Kimlik yoksa eski yol aynen sürüyor.
-            # A session kept over a CLI switch (`_reset_session_for`) gets the
-            # transcript a fresh one would, once.
-            _handoff = getattr(session, "_handoff_pending", False)
-            if _handoff:
-                session._handoff_pending = False
-            _full = _handoff or (not session.session_id and not self.resume_id)
-            if getattr(self, "side_turn", None) is not None:
-                message = self.side_turn.text(full=_full)
-            elif self.context and _full:
-                message = f"{user_message}\n\n{_HANDOFF_HEADER}\n{self.context}"
-            # Ultracode (Claude-only): SDK'da option YOK → tek yol mesaja keyword enjeksiyonu.
-            # CLI bu kelimeyi görünce çok-ajanlı ultracode akışını tetikler (belgesiz; sürüme bağlı).
-            if self.ultracode:
-                message = f"{message}\n\nultracode"
-            # Ekli görsel ve dosya yolları (varsa) mesaja eklenir → Claude Read ile açar.
-            message = f"{message}{_img_suffix}{_file_suffix}"
-            # The close above (or a reset) killed background tasks: the new
-            # session's model hears it in this turn, never after a delay.
-            # A slash command takes and carries no note: the reset notice stays
-            # queued for the next ordinary message.
-            if not _is_slash_command(user_message):
-                _reset_notice = take_reset_notice(self.conversation_id)
-                if _reset_notice:
-                    self.session_reset_notice = "\n".join(filter(None, (self.session_reset_notice, _reset_notice)))
-                if self.session_reset_notice:
-                    message = f"{self.session_reset_notice}\n\n{message}"
-                # The guide sits in the system prompt; the notes say what changed.
-                _, _notes = agent_guide.briefing_of(session).turn(notes=self._turn_notes())
-                if _notes:
-                    message = "\n\n".join(_notes + [message])
-                if _defer_note:
-                    message = f"{_defer_note}\n\n{message}"
+                # İlk turda proje bağlamını ekle; sonraki turlarda session zaten hatırlıyor.
+                message = user_message
+                # ⚠️ `resume` varken transcript AYRICA enjekte EDİLMEZ: CLI kendi tam
+                # geçmişini zaten geri yüklüyor, üstüne bir de bizim özetimizi koymak
+                # modele aynı konuşmayı İKİ KEZ gösterirdi (ve 20.000 karakteri boşa
+                # harcardı). Kimlik yoksa eski yol aynen sürüyor.
+                # A session kept over a CLI switch (`_reset_session_for`) gets the
+                # transcript a fresh one would, once.
+                _handoff = getattr(session, "_handoff_pending", False)
+                if _handoff:
+                    session._handoff_pending = False
+                _full = _handoff or (not session.session_id and not self.resume_id)
+                if getattr(self, "side_turn", None) is not None:
+                    message = self.side_turn.text(full=_full)
+                elif self.context and _full:
+                    message = f"{user_message}\n\n{_HANDOFF_HEADER}\n{self.context}"
+                # Ultracode (Claude-only): SDK'da option YOK → tek yol mesaja keyword enjeksiyonu.
+                # CLI bu kelimeyi görünce çok-ajanlı ultracode akışını tetikler (belgesiz; sürüme bağlı).
+                if self.ultracode:
+                    message = f"{message}\n\nultracode"
+                # Ekli görsel ve dosya yolları (varsa) mesaja eklenir → Claude Read ile açar.
+                message = f"{message}{_img_suffix}{_file_suffix}"
+                # The close above (or a reset) killed background tasks: the new
+                # session's model hears it in this turn, never after a delay.
+                # A slash command takes and carries no note: the reset notice stays
+                # queued for the next ordinary message.
+                if not _is_slash_command(user_message):
+                    _reset_notice = take_reset_notice(self.conversation_id)
+                    if _reset_notice:
+                        self.session_reset_notice = "\n".join(filter(None, (self.session_reset_notice, _reset_notice)))
+                    if self.session_reset_notice:
+                        message = f"{self.session_reset_notice}\n\n{message}"
+                    # The guide sits in the system prompt; the notes say what changed.
+                    _, _notes = agent_guide.briefing_of(session).turn(notes=self._turn_notes())
+                    if _notes:
+                        message = "\n\n".join(_notes + [message])
+                    if _defer_note:
+                        message = f"{_defer_note}\n\n{message}"
 
-            _yielded = 0
-            try:
-                _errored = False
-                async for ev in session.stream(message):
-                    _yielded += 1
-                    etype = ev.pop("type", "text")
-                    _errored = _errored or etype == "error"
-                    yield _normalize_session_event(etype, ev)
-                if _errored:
+                _yielded = 0
+                try:
+                    _errored = False
+                    async for ev in session.stream(message):
+                        _yielded += 1
+                        etype = ev.pop("type", "text")
+                        _errored = _errored or etype == "error"
+                        yield _normalize_session_event(etype, ev)
+                    if _errored:
+                        agent_guide.briefing_of(session).forget()
+                        session._handoff_pending = _handoff
+                    return
+                except (asyncio.CancelledError, GeneratorExit):
+                    # A turn that did not end normally may not have reached the model.
                     agent_guide.briefing_of(session).forget()
                     session._handoff_pending = _handoff
-                cleanup_dir(_att_dir)
-                return
-            except (asyncio.CancelledError, GeneratorExit):
-                # A turn that did not end normally may not have reached the model.
-                agent_guide.briefing_of(session).forget()
-                session._handoff_pending = _handoff
-                cleanup_dir(_att_dir)
-                raise
-            except Exception as e:
-                # The notes may never have reached the model: say them again.
-                agent_guide.briefing_of(session).forget()
-                session._handoff_pending = _handoff
-                if (isinstance(e, SessionBusyError) and _yielded == 0
-                        and getattr(self, "task_wake", False) and not session._broken):
-                    # A wake never resets the session: the route queues it again.
-                    logger.info(f"[ClaudeSession] wake deferred, session busy ({e})")
-                    cleanup_dir(_att_dir)
-                    yield _done_event(0, "wake_deferred")
+                    raise
+                except Exception as e:
+                    # The notes may never have reached the model: say them again.
+                    agent_guide.briefing_of(session).forget()
+                    session._handoff_pending = _handoff
+                    if (isinstance(e, SessionBusyError) and _yielded == 0
+                            and getattr(self, "task_wake", False) and not session._broken):
+                        # A wake never resets the session: the route queues it again.
+                        logger.info(f"[ClaudeSession] wake deferred, session busy ({e})")
+                        yield _done_event(0, "wake_deferred")
+                        return
+                    if (isinstance(e, SessionBusyError) and _attempt == 1 and _yielded == 0
+                            and getattr(session, "_active_tasks", None)
+                            and not getattr(session, "_broken", False)):
+                        # A reset here kills the background tasks (audit RL-1):
+                        # the message joins the running turn or waits for it.
+                        async for ev in self._claude_busy_with_background(session, message):
+                            yield ev
+                        # The running turn took the message, transcript included.
+                        session._handoff_pending = False
+                        return
+                    # The reset below would kill background tasks: the turn ends with
+                    # the error instead and the user resends.
+                    _keep_bg = _yielded == 0 and bool(getattr(session, "_active_tasks", None))
+                    # Event akmadan patladıysa (busy/kopuk) güvenle resetleyip tekrar dene;
+                    # akış ortasında patladıysa retry çift metin basar → direkt hata göster.
+                    if _attempt == 1 and _yielded == 0 and not _keep_bg:
+                        logger.warning(f"[ClaudeSession] session sıkışmış/kopuk ({e}) → reset + retry")
+                        yield AgentEvent("status", {
+                            "detail": "⚠️ Claude session yanıt vermedi — yeniden başlatılıyor…",
+                        })
+                        try:
+                            await close_session(self.conversation_id)
+                        except Exception:
+                            logger.exception("[ClaudeSession] reset sırasında close hatası")
+                        continue
+                    logger.exception("[ClaudeSession] stream hatası")
+                    # ⚠️ `redact_secrets` ŞART: bu metin SSE ile tarayıcıya gidiyor ve
+                    # oturum yapılandırması artık unityMCP `X-API-Key`'ini taşıyor.
+                    # Log tarafı global bir filtreyle korunuyor (`install_log_redaction`),
+                    # ama o filtre bu olay nesnesine uğramıyor — koruma sanılan yerde
+                    # yoktu (denetim bulgusu, `raw-secret-exception-to-client`).
+                    from secret_redaction import redact_secrets as _redact
+                    _error = f"Claude session hatası: {_redact(str(e))}"
+                    if _keep_bg:
+                        _error += _BG_KEPT_SUFFIX
+                    yield AgentEvent("error", {"message": _error})
                     return
-                if (isinstance(e, SessionBusyError) and _attempt == 1 and _yielded == 0
-                        and getattr(session, "_active_tasks", None)
-                        and not getattr(session, "_broken", False)):
-                    # A reset here kills the background tasks (audit RL-1):
-                    # the message joins the running turn or waits for it.
-                    async for ev in self._claude_busy_with_background(session, message):
-                        yield ev
-                    # The running turn took the message, transcript included.
-                    session._handoff_pending = False
-                    cleanup_dir(_att_dir)
-                    return
-                # The reset below would kill background tasks: the turn ends with
-                # the error instead and the user resends.
-                _keep_bg = _yielded == 0 and bool(getattr(session, "_active_tasks", None))
-                # Event akmadan patladıysa (busy/kopuk) güvenle resetleyip tekrar dene;
-                # akış ortasında patladıysa retry çift metin basar → direkt hata göster.
-                if _attempt == 1 and _yielded == 0 and not _keep_bg:
-                    logger.warning(f"[ClaudeSession] session sıkışmış/kopuk ({e}) → reset + retry")
-                    yield AgentEvent("status", {
-                        "detail": "⚠️ Claude session yanıt vermedi — yeniden başlatılıyor…",
-                    })
-                    try:
-                        await close_session(self.conversation_id)
-                    except Exception:
-                        logger.exception("[ClaudeSession] reset sırasında close hatası")
-                    continue
-                logger.exception("[ClaudeSession] stream hatası")
-                cleanup_dir(_att_dir)
-                # ⚠️ `redact_secrets` ŞART: bu metin SSE ile tarayıcıya gidiyor ve
-                # oturum yapılandırması artık unityMCP `X-API-Key`'ini taşıyor.
-                # Log tarafı global bir filtreyle korunuyor (`install_log_redaction`),
-                # ama o filtre bu olay nesnesine uğramıyor — koruma sanılan yerde
-                # yoktu (denetim bulgusu, `raw-secret-exception-to-client`).
-                from secret_redaction import redact_secrets as _redact
-                _error = f"Claude session hatası: {_redact(str(e))}"
-                if _keep_bg:
-                    _error += _BG_KEPT_SUFFIX
-                yield AgentEvent("error", {"message": _error})
-                return
 
     async def _claude_busy_with_background(self, session, message: str) -> AsyncGenerator[AgentEvent, None]:
         """The turn lock is held and background tasks run: never reset.
@@ -3968,69 +3944,64 @@ class AgentRunner:
 
         # Görseller Codex'e native 'localImage' input item'ı olarak gider → dosya yolu
         # gerekiyor. Base64'leri tura özel temp klasörüne yaz; tur sonunda temizle.
-        from providers._attachments import materialize_images, cleanup_dir
-        image_paths, _att_dir = materialize_images(
-            self.images, self.workspace_path, f"codex_conv{self.conversation_id}")
-        file_entries, _att_dir, _file_suffix, _file_warnings, _file_errors = self._prepare_cli_files(
-            f"codex_conv{self.conversation_id}", turn_dir=_att_dir)
-        for _w in _file_warnings:
-            yield _w
-        if _file_errors and not file_entries and not user_message.strip() and not image_paths:
-            cleanup_dir(_att_dir)
-            yield AgentEvent("error", {
-                "code": "user_file_refused",
-                "message": "; ".join(e["message"] for e in _file_errors),
-            })
-            return
-        if _file_suffix:
-            message = f"{message}{_file_suffix}"
-        from providers.oneshot_cli import CODEX_PLAN_ERROR_RE, QUOTA_ERROR_RE
-        _turn_ok = False
-        _failed = False
-        try:
-            async for ev in session.stream(message, image_paths=image_paths):
-                etype = ev.pop("type", "text")
-                if etype == "error":
+        with self._staged_cli_files(f"codex_conv{self.conversation_id}") as staged:
+            image_paths, file_entries, _file_suffix, _file_warnings, _file_errors = staged
+            for _w in _file_warnings:
+                yield _w
+            if _file_errors and not file_entries and not user_message.strip() and not image_paths:
+                yield AgentEvent("error", {
+                    "code": "user_file_refused",
+                    "message": "; ".join(e["message"] for e in _file_errors),
+                })
+                return
+            if _file_suffix:
+                message = f"{message}{_file_suffix}"
+            from providers.oneshot_cli import CODEX_PLAN_ERROR_RE, QUOTA_ERROR_RE
+            _turn_ok = False
+            _failed = False
+            try:
+                async for ev in session.stream(message, image_paths=image_paths):
+                    etype = ev.pop("type", "text")
+                    if etype == "error":
+                        _briefing.forget()
+                        _failed = True
+                        _msg = str(ev.get("message", ""))
+                        if CODEX_PLAN_ERROR_RE.search(_msg):
+                            # Codex'in account/plan sinyali tutarsız: hatayı açıkla fakat
+                            # modeli kalıcı olarak kilitleme; sonraki turda yeniden denenebilir.
+                            ev["message"] = (
+                                f"Codex bu turda **{self.model_name}** modelini hesabın için "
+                                f"kabul etmedi. Başka bir Codex modeli deneyebilir veya erişim "
+                                f"yenilendiğinde bu modeli tekrar seçebilirsin.\n\n{_msg[:200]}")
+                        elif QUOTA_ERROR_RE.search(_msg):
+                            ev["message"] = (
+                                "⏳ Codex kullanım hakkın dolmuş görünüyor (plan kotası). "
+                                "Kota yenilenene kadar başka bir sağlayıcı seçebilirsin "
+                                "(örn. NVIDIA ücretsiz havuzu veya OpenCode).\n\n" + _msg[:200])
+                    if etype == "done" and ev.get("stop_reason") == "cancelled":
+                        _failed = True
+                    yield _normalize_session_event(etype, ev)
+                _turn_ok = not _failed
+            except Exception as e:
+                logger.exception("[CodexSession] stream hatası")
+                # ⚠️ `redact_secrets` ŞART — gerekçe Claude yolundaki ikiziyle (bkz.
+                # `_run_claude_session` istisna dalı) birebir aynı: bu metin SSE ile
+                # tarayıcıya gidiyor ve oturum yapılandırması unityMCP `X-API-Key`'ini
+                # taşıyor. Claude yolu bunu yapıyordu, Codex yolu YAPMIYORDU — yani
+                # sınıf kapatılmış sanılıyordu ama yalnız raporun adını verdiği yol
+                # kapanmıştı. İki yolu birden koruyan test:
+                # `tests/test_session_hata_redaksiyonu.py`.
+                from secret_redaction import redact_secrets as _redact
+                yield AgentEvent("error", {"message": f"Codex session hatası: {_redact(str(e))}"})
+            finally:
+                if not _turn_ok:
+                    # The thread may never have taken this turn (error, cancel, close):
+                    # send guide and notes again.
                     _briefing.forget()
-                    _failed = True
-                    _msg = str(ev.get("message", ""))
-                    if CODEX_PLAN_ERROR_RE.search(_msg):
-                        # Codex'in account/plan sinyali tutarsız: hatayı açıkla fakat
-                        # modeli kalıcı olarak kilitleme; sonraki turda yeniden denenebilir.
-                        ev["message"] = (
-                            f"Codex bu turda **{self.model_name}** modelini hesabın için "
-                            f"kabul etmedi. Başka bir Codex modeli deneyebilir veya erişim "
-                            f"yenilendiğinde bu modeli tekrar seçebilirsin.\n\n{_msg[:200]}")
-                    elif QUOTA_ERROR_RE.search(_msg):
-                        ev["message"] = (
-                            "⏳ Codex kullanım hakkın dolmuş görünüyor (plan kotası). "
-                            "Kota yenilenene kadar başka bir sağlayıcı seçebilirsin "
-                            "(örn. NVIDIA ücretsiz havuzu veya OpenCode).\n\n" + _msg[:200])
-                if etype == "done" and ev.get("stop_reason") == "cancelled":
-                    _failed = True
-                yield _normalize_session_event(etype, ev)
-            _turn_ok = not _failed
-        except Exception as e:
-            logger.exception("[CodexSession] stream hatası")
-            # ⚠️ `redact_secrets` ŞART — gerekçe Claude yolundaki ikiziyle (bkz.
-            # `_run_claude_session` istisna dalı) birebir aynı: bu metin SSE ile
-            # tarayıcıya gidiyor ve oturum yapılandırması unityMCP `X-API-Key`'ini
-            # taşıyor. Claude yolu bunu yapıyordu, Codex yolu YAPMIYORDU — yani
-            # sınıf kapatılmış sanılıyordu ama yalnız raporun adını verdiği yol
-            # kapanmıştı. İki yolu birden koruyan test:
-            # `tests/test_session_hata_redaksiyonu.py`.
-            from secret_redaction import redact_secrets as _redact
-            yield AgentEvent("error", {"message": f"Codex session hatası: {_redact(str(e))}"})
-        finally:
-            if not _turn_ok:
-                # The thread may never have taken this turn (error, cancel, close):
-                # send guide and notes again.
-                _briefing.forget()
-                # A turn that injected the transcript leaves the flag False, also on a
-                # restarted thread; a live thread keeps True.
-                session._ctx_injected = not first_turn
-                session._handoff_pending = _handoff
-            cleanup_dir(_att_dir)
+                    # A turn that injected the transcript leaves the flag False, also on a
+                    # restarted thread; a live thread keeps True.
+                    session._ctx_injected = not first_turn
+                    session._handoff_pending = _handoff
 
     def _summarize_result(self, tool_name: str, result: dict) -> str:
         """Tool sonucunu kısa özetle."""

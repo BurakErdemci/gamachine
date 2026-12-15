@@ -13,6 +13,7 @@ ile başladığı için asset importer'ı tetiklemez, VCS'de görünmez). Tur bi
 Video işi geldiğinde: kareler de `data:image/...` listesi olarak aynı hatta verilecek.
 """
 import base64
+from contextlib import ExitStack
 import ctypes
 from dataclasses import dataclass
 import logging
@@ -170,43 +171,47 @@ def materialize_images(images: Optional[List[str]], workspace: Optional[str],
         return [], None
     turn_id = f"{tag}_{uuid.uuid4().hex[:8]}"
     turn_dir = os.path.join(_attach_root(workspace), turn_id)
-    try:
-        os.makedirs(turn_dir, exist_ok=True)
-    except Exception:
-        logger.warning("[attachments] temp klasör oluşturulamadı", exc_info=True)
+    with ExitStack() as cleanup:
+        try:
+            os.makedirs(turn_dir, exist_ok=False)
+        except Exception:
+            logger.warning("[attachments] temp klasör oluşturulamadı", exc_info=True)
+            return [], None
+        cleanup.callback(cleanup_dir, turn_dir)
+
+        paths: List[str] = []
+        for i, uri in enumerate(images):
+            parsed = parse_data_uri(uri)
+            if not parsed:
+                continue
+            media, b64 = parsed
+            try:
+                ham = base64.b64decode(b64)
+            except Exception as e:
+                logger.warning(f"[attachments] görsel {i} çözülemedi (atlandı): {e}")
+                continue
+
+            veri = kucult(ham)
+            if veri is None:
+                logger.warning(f"[attachments] görsel {i} çok büyük ve küçültülemedi — atlandı")
+                continue
+            # Uzantı İÇERİKTEN okunuyor, `media` başlığından ya da "değişti mi"
+            # kimlik karşılaştırmasından değil: küçültme çıktısı şeffaflığa göre PNG
+            # ya da JPEG olabiliyor, ve yanlış uzantı ajanın dosyayı yanlış çözmesine
+            # yol açıyor. Başlık zaten kullanıcıdan geliyor, içerikle uyuşma garantisi yok.
+            ext = _uzanti(veri) or _EXT.get(media, "png")
+            p = os.path.join(turn_dir, f"img_{i}.{ext}")
+            try:
+                with open(p, "wb") as f:
+                    f.write(veri)
+                paths.append(os.path.abspath(p))
+            except Exception as e:
+                # Bozuk base64 kullanıcı kaynaklı olabilir → tam traceback yerine kısa not.
+                logger.warning(f"[attachments] görsel {i} yazılamadı (atlandı): {e}")
+        if paths:
+            cleanup.pop_all()
+            return paths, turn_dir
         return [], None
-
-    paths: List[str] = []
-    for i, uri in enumerate(images):
-        parsed = parse_data_uri(uri)
-        if not parsed:
-            continue
-        media, b64 = parsed
-        try:
-            ham = base64.b64decode(b64)
-        except Exception as e:
-            logger.warning(f"[attachments] görsel {i} çözülemedi (atlandı): {e}")
-            continue
-
-        veri = kucult(ham)
-        if veri is None:
-            logger.warning(f"[attachments] görsel {i} çok büyük ve küçültülemedi — atlandı")
-            continue
-        # Uzantı İÇERİKTEN okunuyor, `media` başlığından ya da "değişti mi"
-        # kimlik karşılaştırmasından değil: küçültme çıktısı şeffaflığa göre PNG
-        # ya da JPEG olabiliyor, ve yanlış uzantı ajanın dosyayı yanlış çözmesine
-        # yol açıyor. Başlık zaten kullanıcıdan geliyor, içerikle uyuşma garantisi yok.
-        ext = _uzanti(veri) or _EXT.get(media, "png")
-        p = os.path.join(turn_dir, f"img_{i}.{ext}")
-        try:
-            with open(p, "wb") as f:
-                f.write(veri)
-            paths.append(os.path.abspath(p))
-        except Exception as e:
-            # Bozuk base64 kullanıcı kaynaklı olabilir → tam traceback yerine kısa not.
-            logger.warning(f"[attachments] görsel {i} yazılamadı (atlandı): {e}")
-
-    return paths, (turn_dir if paths else None)
 
 
 def cleanup_dir(turn_dir: Optional[str]) -> None:
@@ -434,138 +439,145 @@ def materialize_files(
     entries: List[MaterializedFile] = []
     errors: List[dict] = []
 
-    def _ensure_dir() -> Optional[str]:
-        nonlocal active_dir
-        if active_dir is None:
-            active_dir = os.path.join(_attach_root(workspace), f"{tag}_{uuid.uuid4().hex[:8]}")
-        try:
-            os.makedirs(active_dir, exist_ok=True)
+    with ExitStack() as cleanup:
+        def _ensure_dir() -> Optional[str]:
+            nonlocal active_dir
+            if active_dir is not None:
+                return active_dir
+            candidate = os.path.join(_attach_root(workspace), f"{tag}_{uuid.uuid4().hex[:8]}")
+            try:
+                os.makedirs(candidate, exist_ok=False)
+            except OSError:
+                logger.warning("[attachments] temp klasör oluşturulamadı", exc_info=True)
+                return None
+            cleanup.callback(cleanup_dir, candidate)
+            active_dir = candidate
             return active_dir
-        except Exception:
-            logger.warning("[attachments] temp klasör oluşturulamadı", exc_info=True)
-            return None
 
-    for idx, item in enumerate(files):
-        if idx >= MAX_USER_FILES:
-            errors.append({
-                "name": str(item.get("name", "?")) if isinstance(item, dict) else "?",
-                "code": "user_file_refused",
-                "message": _pick_msg(
-                    language,
-                    f"En fazla {MAX_USER_FILES} dosya eklenebilir.",
-                    f"At most {MAX_USER_FILES} files can be attached.",
-                ),
-            })
-            break
-        if not isinstance(item, dict):
-            errors.append({
-                "name": "?",
-                "code": "user_file_refused",
-                "message": _pick_msg(language, "Geçersiz dosya eki.", "Invalid file attachment."),
-            })
-            continue
-        raw_name = item.get("name")
-        if not isinstance(raw_name, str) or not raw_name.strip() or "\x00" in raw_name:
-            errors.append({
-                "name": "?",
-                "code": "user_file_refused",
-                "message": _pick_msg(language, "Geçersiz dosya adı.", "Invalid file name."),
-            })
-            continue
-        display_name = sanitize_filename(raw_name)
-        has_path = "path" in item and item["path"] is not None
-        has_data = "data" in item and item["data"] is not None
-        if has_path == has_data:
-            errors.append({
-                "name": display_name,
-                "code": "user_file_refused",
-                "message": _pick_msg(
-                    language,
-                    f"'{display_name}' dosyası geçersiz (path veya data alanlarından tam biri gerekli).",
-                    f"File '{display_name}' is invalid (exactly one of path or data is required).",
-                ),
-            })
-            continue
+        for idx, item in enumerate(files):
+            if idx >= MAX_USER_FILES:
+                errors.append({
+                    "name": str(item.get("name", "?")) if isinstance(item, dict) else "?",
+                    "code": "user_file_refused",
+                    "message": _pick_msg(
+                        language,
+                        f"En fazla {MAX_USER_FILES} dosya eklenebilir.",
+                        f"At most {MAX_USER_FILES} files can be attached.",
+                    ),
+                })
+                break
+            if not isinstance(item, dict):
+                errors.append({
+                    "name": "?",
+                    "code": "user_file_refused",
+                    "message": _pick_msg(language, "Geçersiz dosya eki.", "Invalid file attachment."),
+                })
+                continue
+            raw_name = item.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip() or "\x00" in raw_name:
+                errors.append({
+                    "name": "?",
+                    "code": "user_file_refused",
+                    "message": _pick_msg(language, "Geçersiz dosya adı.", "Invalid file name."),
+                })
+                continue
+            display_name = sanitize_filename(raw_name)
+            has_path = "path" in item and item["path"] is not None
+            has_data = "data" in item and item["data"] is not None
+            if has_path == has_data:
+                errors.append({
+                    "name": display_name,
+                    "code": "user_file_refused",
+                    "message": _pick_msg(
+                        language,
+                        f"'{display_name}' dosyası geçersiz (path veya data alanlarından tam biri gerekli).",
+                        f"File '{display_name}' is invalid (exactly one of path or data is required).",
+                    ),
+                })
+                continue
 
-        if has_path:
-            real, err = validate_local_file_path(item["path"], workspace, language=language)
-            if err or real is None:
-                errors.append({
-                    "name": display_name,
-                    "code": "user_file_refused",
-                    "message": f"{display_name}: {err}",
-                })
-                continue
-            target_dir = _ensure_dir()
-            if target_dir is None:
-                errors.append({
-                    "name": display_name,
-                    "code": "user_file_refused",
-                    "message": _pick_msg(
-                        language,
-                        f"{display_name}: Geçici ek klasörü oluşturulamadı.",
-                        f"{display_name}: Could not create temporary attachments directory.",
-                    ),
-                })
-                continue
-            dest = _unique_dest(target_dir, display_name)
-            try:
-                shutil.copyfile(real, dest)
-                size = os.path.getsize(dest)
-                entries.append(MaterializedFile(name=display_name, path=os.path.abspath(dest), size=size))
-            except OSError:
-                errors.append({
-                    "name": display_name,
-                    "code": "user_file_refused",
-                    "message": _pick_msg(
-                        language,
-                        f"{display_name}: Dosya kopyalanamadı veya okunamadı.",
-                        f"{display_name}: File could not be read or copied.",
-                    ),
-                })
-        else:
-            try:
-                raw_bytes = decode_file_data_uri_checked(item["data"])
-            except ValueError:
-                errors.append({
-                    "name": display_name,
-                    "code": "user_file_refused",
-                    "message": _pick_msg(
-                        language,
-                        f"{display_name}: Dosya verisi geçersiz veya 30 MB sınırını aşıyor.",
-                        f"{display_name}: File data is invalid or exceeds the 30 MB limit.",
-                    ),
-                })
-                continue
-            target_dir = _ensure_dir()
-            if target_dir is None:
-                errors.append({
-                    "name": display_name,
-                    "code": "user_file_refused",
-                    "message": _pick_msg(
-                        language,
-                        f"{display_name}: Geçici ek klasörü oluşturulamadı.",
-                        f"{display_name}: Could not create temporary attachments directory.",
-                    ),
-                })
-                continue
-            dest = _unique_dest(target_dir, display_name)
-            try:
-                with open(dest, "wb") as f:
-                    f.write(raw_bytes)
-                entries.append(MaterializedFile(name=display_name, path=os.path.abspath(dest), size=len(raw_bytes)))
-            except OSError:
-                errors.append({
-                    "name": display_name,
-                    "code": "user_file_refused",
-                    "message": _pick_msg(
-                        language,
-                        f"{display_name}: Dosya yazılamadı.",
-                        f"{display_name}: File could not be written.",
-                    ),
-                })
+            if has_path:
+                real, err = validate_local_file_path(item["path"], workspace, language=language)
+                if err or real is None:
+                    errors.append({
+                        "name": display_name,
+                        "code": "user_file_refused",
+                        "message": f"{display_name}: {err}",
+                    })
+                    continue
+                target_dir = _ensure_dir()
+                if target_dir is None:
+                    errors.append({
+                        "name": display_name,
+                        "code": "user_file_refused",
+                        "message": _pick_msg(
+                            language,
+                            f"{display_name}: Geçici ek klasörü oluşturulamadı.",
+                            f"{display_name}: Could not create temporary attachments directory.",
+                        ),
+                    })
+                    continue
+                dest = _unique_dest(target_dir, display_name)
+                try:
+                    shutil.copyfile(real, dest)
+                    size = os.path.getsize(dest)
+                    entries.append(MaterializedFile(name=display_name, path=os.path.abspath(dest), size=size))
+                except OSError:
+                    errors.append({
+                        "name": display_name,
+                        "code": "user_file_refused",
+                        "message": _pick_msg(
+                            language,
+                            f"{display_name}: Dosya kopyalanamadı veya okunamadı.",
+                            f"{display_name}: File could not be read or copied.",
+                        ),
+                    })
+            else:
+                try:
+                    raw_bytes = decode_file_data_uri_checked(item["data"])
+                except ValueError:
+                    errors.append({
+                        "name": display_name,
+                        "code": "user_file_refused",
+                        "message": _pick_msg(
+                            language,
+                            f"{display_name}: Dosya verisi geçersiz veya 30 MB sınırını aşıyor.",
+                            f"{display_name}: File data is invalid or exceeds the 30 MB limit.",
+                        ),
+                    })
+                    continue
+                target_dir = _ensure_dir()
+                if target_dir is None:
+                    errors.append({
+                        "name": display_name,
+                        "code": "user_file_refused",
+                        "message": _pick_msg(
+                            language,
+                            f"{display_name}: Geçici ek klasörü oluşturulamadı.",
+                            f"{display_name}: Could not create temporary attachments directory.",
+                        ),
+                    })
+                    continue
+                dest = _unique_dest(target_dir, display_name)
+                try:
+                    with open(dest, "wb") as f:
+                        f.write(raw_bytes)
+                    entries.append(MaterializedFile(name=display_name, path=os.path.abspath(dest), size=len(raw_bytes)))
+                except OSError:
+                    errors.append({
+                        "name": display_name,
+                        "code": "user_file_refused",
+                        "message": _pick_msg(
+                            language,
+                            f"{display_name}: Dosya yazılamadı.",
+                            f"{display_name}: File could not be written.",
+                        ),
+                    })
 
-    return entries, (active_dir if (entries or turn_dir) else None), errors
+        if entries:
+            cleanup.pop_all()
+            return entries, active_dir, errors
+        return entries, turn_dir, errors
 
 
 def format_cli_files_suffix(entries: List[MaterializedFile]) -> str:

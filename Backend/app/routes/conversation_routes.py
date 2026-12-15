@@ -2913,6 +2913,7 @@ Max 300 kelime. Türkçe yaz.
             # tap feeds the turn-event ring for all of them.
             tap = turn_events.TurnTap(turn.conversation_id, _turn_agent, model_name,
                                       "wake" if ticketed_wake else ("user" if turn.http else turn.origin))
+            runner_events = None
             try:
                 tap.start()
                 # Labels the answer being streamed with the agent that runs it,
@@ -2922,7 +2923,8 @@ Max 300 kelime. Türkçe yaz.
                     # The client drew its own text for this row; this is the
                     # stored one, so the screen shows what the chat really got.
                     yield f"data: {json.dumps({'type': 'wake_message', 'content': mail_note})}\n\n"
-                async for event in runner.run(_msg):
+                runner_events = runner.run(_msg)
+                async for event in runner_events:
                     if event.type == "user_injected":
                         # A message sent into this turn reached the agent:
                         # the text so far, then that message, then the rest.
@@ -3099,6 +3101,8 @@ Max 300 kelime. Türkçe yaz.
                         _end_turn_reply(turn.conversation_id, _turn_user_row, None, "stopped")
                     else:
                         _turn_reply_detached[turn.conversation_id] = _turn_user_row
+                if runner_events is not None:
+                    await runner_events.aclose()
 
         return stream
 

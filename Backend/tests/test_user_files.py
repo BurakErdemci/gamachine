@@ -29,6 +29,7 @@ from providers._attachments import (
     sanitize_filename,
 )
 from schemas import ChatRequest
+from tests.test_turn_runner import _frames, _idle, _open, _Runner, db, router
 
 
 def _b64_uri(raw: bytes, mime: str = "text/plain") -> str:
@@ -431,3 +432,85 @@ def test_api_adapters_receive_file_blocks_and_cleanup(tmp_path):
 
 async def _collect_gen(gen):
     return [ev async for ev in gen]
+
+
+@pytest.mark.parametrize("partial", [False, True], ids=["empty", "partial"])
+def test_failed_copy_leaves_no_staging_directory(tmp_path, monkeypatch, partial):
+    source = tmp_path / "source.txt"
+    source.write_text("source", encoding="utf-8")
+
+    def fail_copy(_source, dest):
+        if partial:
+            with open(dest, "wb") as output:
+                output.write(b"partial copy")
+        raise OSError("copy failed")
+
+    monkeypatch.setattr("providers._attachments.shutil.copyfile", fail_copy)
+    entries, directory, errors = materialize_files(
+        [{"name": "source.txt", "path": str(source)}], str(tmp_path), "test")
+    cleanup_dir(directory)
+    assert not entries
+    assert errors[0]["code"] == "user_file_refused"
+    assert not list((tmp_path / ".gamachine_tmp" / "attachments").iterdir())
+
+
+@pytest.mark.parametrize("provider", ["api", "simple", "agy", "oneshot", "claude", "codex"])
+def test_closing_turn_at_file_warning_cleans_staging(tmp_path, monkeypatch, provider):
+    from ai_providers import AIProviderManager
+    from providers import agy_session, claude_sdk_session, codex_session, oneshot_cli
+    from providers.codex_provider import CodexProvider
+    from unity_ai_mcp.unity_mcp_manager import unity_mcp_manager
+
+    files = [{"name": "ok.txt", "data": _b64_uri(b"ok")},
+             {"name": "absent.txt", "path": str(tmp_path / "absent.txt")}]
+    runner = AgentRunner("openai", "fake", "gpt-4o", str(tmp_path), conversation_id=101, files=files)
+    fake_session = py_types.SimpleNamespace(
+        cwd=str(tmp_path), session_id=None, thread_id=None, is_live=False, ctx_injected=False, _ctx_injected=False,
+        context_reading=None, active_provider=None, auto_approve=True)
+    for module in (agy_session, claude_sdk_session, codex_session, oneshot_cli):
+        monkeypatch.setattr(module, "get_session", lambda *args, **kwargs: fake_session)
+    monkeypatch.setattr(claude_sdk_session, "peek_session", lambda *_: None)
+    monkeypatch.setattr(AIProviderManager, "get_provider", lambda *_: py_types.SimpleNamespace())
+    monkeypatch.setattr(unity_mcp_manager, "mcp_url", lambda: None)
+    monkeypatch.setattr(CodexProvider, "_write_mcp_config", lambda *_: None)
+    monkeypatch.setattr("subprocess.run", mock.Mock())
+
+    async def close_at_warning():
+        if provider == "api":
+            stream = runner._api_turns(ar._OpenAIAdapter(), "read this", None)
+        elif provider == "oneshot":
+            stream = runner._run_oneshot_cli_session("read this", "opencode")
+        elif provider == "simple":
+            stream = runner._run_simple("read this")
+        else:
+            stream = getattr(runner, f"_run_{provider}_session")("read this")
+        try:
+            event = await anext(stream)
+            assert event.type == "warning" and event.data["code"] == "user_file_refused"
+            assert list(tmp_path.glob(".gamachine_tmp/attachments/*/ok.txt"))
+        finally:
+            await stream.aclose()
+        assert not list((tmp_path / ".gamachine_tmp" / "attachments").iterdir())
+
+    asyncio.run(close_at_warning())
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_close_at_file_warning_cleans_staging(db, router, tmp_path, monkeypatch):
+    from routes import conversation_routes
+
+    monkeypatch.setattr(conversation_routes, "AgentRunner", AgentRunner)
+    monkeypatch.setattr(AgentRunner, "_prepare_agent_guide", mock.AsyncMock())
+    cid = db.create_conversation(1, "Interrupted file turn")
+    db.save_ai_config(1, "openai", "gpt-4o", "fake-key")
+    db.save_workspace(1, str(tmp_path))
+    files = [{"name": "ok.txt", "data": _b64_uri(b"ok")},
+             {"name": "absent.txt", "path": str(tmp_path / "absent.txt")}]
+    response = await _open(router, cid, "read this", files=files)
+    try:
+        assert "turn_meta" in await anext(response.body_iterator)
+        assert "user_file_refused" in await anext(response.body_iterator)
+        assert list(tmp_path.glob(".gamachine_tmp/attachments/*/ok.txt"))
+    finally:
+        await response.body_iterator.aclose()
+    assert not list((tmp_path / ".gamachine_tmp" / "attachments").iterdir())
