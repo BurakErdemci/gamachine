@@ -265,3 +265,38 @@ def test_bridge_tool_card_from_a_background_task_stays_unowned(env, monkeypatch,
         "params": params, "workspace_path": ""}).json()
     assert r["status"] == "ok", r
     assert owner(env, r["gate_id"]) is None
+
+
+def test_move_to_background_and_back_keeps_one_state(monkeypatch):
+    import asyncio
+    sess = _session(monkeypatch, task=False)
+
+    async def run():
+        await sess._on_message(_started("sub", "local_agent", is_backgrounded=False))
+        meta = sess._task_meta["sub"]
+        assert meta["foreground"] is True and sess._bg_subagents_running() is False
+        assert sess.trusted_background_task is False
+        # Moved to the background: Stop treats it as background work (no
+        # interrupt, not stopped alone) and it vouches.
+        await sess._on_message(_updated("sub", {"is_backgrounded": True}))
+        assert meta["foreground"] is False and sess._bg_subagents_running() is True
+        assert sess.trusted_background_task is True
+        # Moved back to the foreground: it is the turn's tool again and stops vouching.
+        await sess._on_message(_updated("sub", {"is_backgrounded": False}))
+        assert meta["foreground"] is True and sess._bg_subagents_running() is False
+        assert sess.trusted_background_task is False
+
+    asyncio.run(run())
+
+
+def test_subagent_owned_task_never_counts_as_foreground(monkeypatch):
+    import asyncio
+    sess = _session(monkeypatch, task=False)
+
+    async def run():
+        await sess._on_message(_started("inner", "local_bash", is_backgrounded=False,
+                                        owned_by_subagent=True))
+        await sess._on_message(_updated("inner", {"is_backgrounded": False}))
+        assert sess._task_meta["inner"]["foreground"] is False
+
+    asyncio.run(run())
