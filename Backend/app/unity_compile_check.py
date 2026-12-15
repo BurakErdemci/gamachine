@@ -163,7 +163,9 @@ _EDITOR_ONLY_PREDEFINED = frozenset(
 )
 
 # Files under Packages/ that feed compilation (embedded/local package sources).
-_PACKAGE_INPUT_SUFFIXES = (".cs", ".asmdef", ".asmref", ".rsp", ".dll")
+_PACKAGE_INPUT_SUFFIXES = (
+    ".cs", ".asmdef", ".asmref", ".rsp", ".dll", ".dll.meta", ".asmdef.meta", ".asmref.meta",
+)
 
 class _RefusedTree(Exception):
     """A scanned tree holds something the check must not follow (a link)."""
@@ -715,12 +717,16 @@ def _same_content(a: str, b: str) -> bool:
     return os.path.getsize(a) == os.path.getsize(b) and _file_sha256(a) == _file_sha256(b)
 
 
+def _package_input(rel: str) -> bool:
+    return rel.lower().endswith(_PACKAGE_INPUT_SUFFIXES) or rel.rsplit("/", 1)[-1] == "package.json"
+
+
 def _package_inputs(project: str) -> Dict[str, str]:
     """{posix rel: abs} of compile inputs under Packages/ (embedded package sources, asmdefs, dlls, package.json)."""
     return {
         rel: path
         for rel, path in _walk_files(project, os.path.join(project, "Packages")).items()
-        if rel.lower().endswith(_PACKAGE_INPUT_SUFFIXES) or rel.rsplit("/", 1)[-1] == "package.json"
+        if _package_input(rel)
     }
 
 
@@ -747,7 +753,7 @@ def _local_package_inputs(project: str, manifest_text: str) -> Dict[str, str]:
         key = f"local package {name}"
         if os.path.isdir(path):
             inputs = _walk_files(project, path)
-            files.update({f"{key}/{rel}": p for rel, p in inputs.items()})
+            files.update({f"{key}/{rel}": p for rel, p in inputs.items() if _package_input(rel)})
         elif os.path.isfile(path):
             files[key] = path
         else:
@@ -921,8 +927,8 @@ def _check_staleness(
             return None, None, f"asmdef uses platform lists (not modelled): {dir_rel}/{data['name']}"
 
     # 9. Precompiled .dll files under Assets/
-    src_dlls = _matching(src_assets, ".dll")
-    ref_dlls = _matching(ref_assets, ".dll")
+    src_dlls = _matching(src_assets, ".dll", ".dll.meta")
+    ref_dlls = _matching(ref_assets, ".dll", ".dll.meta")
     dll_diff = _first_content_difference(src_dlls, ref_dlls)
     if dll_diff:
         return None, None, f"precompiled dll under Assets differs from reference project: {dll_diff}"

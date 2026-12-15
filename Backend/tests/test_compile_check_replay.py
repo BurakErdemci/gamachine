@@ -6,7 +6,7 @@ import pytest
 
 import unity_compile_check as ucc
 from test_unity_compile_check import (
-    _backdate, _make_fake_project, _ok_runner, _patch_fake_hub,
+    _backdate, _make_fake_project, _make_lane_pair, _ok_runner, _patch_fake_hub,
 )
 
 
@@ -121,3 +121,32 @@ def test_cached_assembly_must_still_belong_to_project(project, change):
             definition.unlink()
     _backdate(project)
     _refuse(project)
+
+
+@pytest.mark.parametrize("rel", ["Assets/Plugins/Lib.dll.meta", "Packages/pkg/Api.asmdef.meta"])
+def test_changed_import_metadata(monkeypatch, tmp_path, rel):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, ref = _make_lane_pair(tmp_path)
+    for root in (lane, ref):
+        path = root / rel
+        path.parent.mkdir()
+        path.write_text("guid: original\n")
+    _backdate(ref)
+    (lane / rel).write_text("guid: changed\n")
+    assert rel in _refuse(lane)
+    (ref / rel).write_text("guid: changed\n")
+    assert rel in _refuse(lane)
+
+
+def test_local_package_checkout(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, ref = _make_lane_pair(tmp_path)
+    for root, eol in [(ref, b"\r\n"), (lane, b"\n")]:
+        (root / "Packages/manifest.json").write_text('{"dependencies":{"local":"file:../Local"}}')
+        (root / "Local").mkdir()
+        (root / "Local/README.md").write_bytes(b"Docs" + eol)
+        (root / "Local/Script.cs").write_bytes(b"class Script {}" + eol)
+    _backdate(ref)
+    assert ucc.compile_check(str(lane), runner=_ok_runner()).verdict == "no_errors_found"
+    (lane / "Local/Script.cs").write_text("broken")
+    _refuse(lane)
