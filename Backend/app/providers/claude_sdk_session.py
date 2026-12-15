@@ -1873,17 +1873,20 @@ class ClaudeSDKSession:
         the session unbroken and not retired, and a task the CLI explicitly
         reported as backgrounded has not reported its end. Such a task keeps
         calling tools after its turn ended, with this chat's id in its
-        environment. Fails closed: a task with no meta, or one whose start did not
-        carry is_backgrounded=true (nor a later task_updated patch), does not
-        count; a foreground task therefore never does."""
+        environment. Fails closed: a task with no meta, a task that is not a
+        subagent, or one whose start did not carry is_backgrounded=true (nor a
+        later task_updated patch), does not count; a foreground task therefore
+        never does."""
         rt = self._reader_task
         if not self._started or self._broken or self._retired or rt is None or rt.done():
             return False
         for tid in self._active_tasks:
             meta = self._task_meta.get(tid)
             # Not gated on "foreground": that flag is the start's value and
-            # stays set after a later move to the background.
-            if isinstance(meta, dict) and meta.get("backgrounded") is True:
+            # stays set after a later move to the background. Only a subagent
+            # makes tool calls; a background shell (a dev server) never vouches.
+            if (isinstance(meta, dict) and meta.get("backgrounded") is True
+                    and meta.get("kind") == "agent"):
                 return True
         return False
 

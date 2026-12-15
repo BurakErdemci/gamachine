@@ -46,7 +46,7 @@ def env(tmp_path, monkeypatch):
 
 
 def _session(monkeypatch, *, task=True, foreground=False, reader_done=False, broken=False,
-             backgrounded=True):
+             backgrounded=True, kind="agent"):
     """A real session in the module registry, no CLI: the turn is over and one task runs."""
     sess = css.ClaudeSDKSession(conversation_id=CID)
     sess._started = True
@@ -55,7 +55,7 @@ def _session(monkeypatch, *, task=True, foreground=False, reader_done=False, bro
     assert sess._turn_active is False
     if task:
         sess._active_tasks["t1"] = "Build round.autoplay hook baseline"
-        sess._task_meta["t1"] = {"kind": "agent", "started_at": 0.0,
+        sess._task_meta["t1"] = {"kind": kind, "started_at": 0.0,
                                  "foreground": foreground, "subagent_owned": False,
                                  "backgrounded": backgrounded}
     sess._broken = broken
@@ -135,6 +135,7 @@ def test_retired_session_stops_vouching(env, monkeypatch):
     # A foreground tool left over (is_backgrounded=false at start) is not background work.
     {"foreground": True, "backgrounded": False},
     {"backgrounded": False}, # the CLI never said is_backgrounded=true
+    {"kind": "bash"},        # a backgrounded shell (a dev server) makes no tool calls
 ])
 def test_unproven_task_stays_unowned(env, monkeypatch, kwargs):
     _session(monkeypatch, **kwargs)
@@ -187,7 +188,9 @@ def test_only_an_explicit_is_backgrounded_from_the_cli_vouches(monkeypatch):
     async def run():
         await sess._on_message(_started("plain", "local_agent"))
         assert sess.trusted_background_task is False
-        await sess._on_message(_started("fg", "local_bash", is_backgrounded=False))
+        await sess._on_message(_started("shell", "local_bash", is_backgrounded=True))
+        assert sess.trusted_background_task is False
+        await sess._on_message(_started("fg", "local_agent", is_backgrounded=False))
         assert sess.trusted_background_task is False
         # A later move to the background arrives as a task_updated patch.
         await sess._on_message(_updated("fg", {"is_backgrounded": True}))
@@ -240,3 +243,9 @@ def test_unity_mcp_card_from_a_background_task_is_owned(env, monkeypatch):
 def test_unity_mcp_card_without_a_task_stays_unowned(env, monkeypatch):
     _session(monkeypatch, task=False)
     assert _unity_card(env, "unity-idle") is None
+
+
+def test_backgrounded_shell_task_leaves_the_computer_card_unowned(env, monkeypatch):
+    _session(monkeypatch, kind="bash")
+    assert request(env, "shell")["status"] == "ok"
+    assert owner(env, "shell") is None
