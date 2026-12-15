@@ -271,7 +271,7 @@ def test_post_file_writes_link_markdown_and_serves_safe_attachment_headers(env):
 
 def test_bidi_controls_are_removed_from_stored_names_messages_and_downloads(env):
     chat = env.db.create_conversation(1, "A")
-    controls = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+    controls = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
     name = f"invoice{controls}gpj.exe"
     rec, _ = chat_files.add_file(env.db, chat, _write(env, name, b"bytes"), post=True, kind="file")
     assert _rows(env, "SELECT name FROM chat_files") == [("invoicegpj.exe",)]

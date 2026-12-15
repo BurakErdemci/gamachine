@@ -115,6 +115,7 @@ _EXTRA_MIME = {
     ".epub": "application/epub+zip",
 }
 _ZIP_CONTAINER_EXTS = {".docx", ".xlsx", ".pptx", ".epub", ".jar", ".apk", ".odt", ".ods", ".odp"}
+_BIDI_CONTROLS = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _lock = threading.Lock()
 
 
@@ -192,7 +193,7 @@ def sniff_file_mime(head: bytes, name: str = "") -> str:
 
 
 def _clean_name(name: str) -> str:
-    return re.sub(r"[\u202a-\u202e\u2066-\u2069]", "", name or "")[:200] or "file"
+    return _BIDI_CONTROLS.sub("", name or "")[:200] or "file"
 
 
 def clean_caption(caption: Any) -> str:

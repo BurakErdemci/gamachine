@@ -37,6 +37,7 @@ import { useLang } from "../../lib/i18n";
 const REMOTE_BASE = "remote://backend";
 const TEXT_PREVIEW_MAX_BYTES = 1024 * 1024;
 const META_CACHE_MAX = 128;
+const BIDI_CONTROLS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 export interface ChatFileMeta {
   id: string;
@@ -468,7 +469,7 @@ export const ChatFileCard = ({ id, label }: { id: string; label?: string }) => {
 
   const meta = metaState && "meta" in metaState ? metaState.meta : null;
   const notFound = metaState && "reason" in metaState && metaState.reason === "notFound";
-  const name = (meta?.name || fallback.name).replace(/[\u202a-\u202e\u2066-\u2069]/g, "") || "file";
+  const name = (meta?.name || fallback.name).replace(BIDI_CONTROLS, "") || "file";
   const caption = meta?.caption || fallback.caption;
   const mime = meta?.mime || "application/octet-stream";
   const sizeLabel = meta ? formatFileSize(meta.size) : "";

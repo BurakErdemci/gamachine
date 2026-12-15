@@ -73,6 +73,22 @@ async function openFile(name: string, mime: string, blob: Blob) {
 }
 
 describe('ChatFileCard & markdown link routing', () => {
+  it.each(['label', 'metadata'])('strips all bidi controls from the %s filename', async (source) => {
+    const marked = 'invoice\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069.txt'
+    if (source === 'metadata') {
+      mockedAxios.get.mockResolvedValueOnce({
+        data: { id: ID, name: marked, mime: 'text/plain', size: 4, kind: 'file' },
+      })
+    } else {
+      mockedAxios.get.mockRejectedValueOnce(new Error('Metadata unavailable'))
+    }
+    show(`[📎 ${source === 'label' ? marked : 'fallback.txt'}](gamachine-file:${ID})`)
+    await flush()
+
+    expect(screen.getByTitle('invoice.txt')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Aç: invoice.txt' })).toBeTruthy()
+  })
+
   it('opens matching audio in a player and releases the URL on close', async () => {
     await openFile('song.MP3', 'audio/mpeg', new Blob(['ID3\x03\0\0\0\0\0\0'], { type: 'audio/mpeg' }))
     expect(document.querySelector('[data-file-category="audio"] audio[controls]')?.getAttribute('src')).toBe('blob:file-1')
