@@ -59,6 +59,54 @@ def test_lane_dir():
     assert ul.lane_dir("/p", "x") == os.path.join("/p", ".gamachine", "lanes", "x")
 
 
+@pytest.mark.parametrize(("previous_port", "previous_auto_start"), [(18080, True), (18081, False)])
+async def test_reopened_lane_uses_current_mcp_settings(project, monkeypatch, previous_port, previous_auto_start):
+    import asyncio
+    from importlib import import_module
+    from unittest.mock import Mock
+
+    from agentic import subagents
+
+    mcp = import_module("unity_ai_mcp.unity_mcp_manager")
+    manager = mcp.UnityMCPManager()
+    manager.mcp_port = previous_port
+    monkeypatch.setattr(mcp, "unity_mcp_manager", manager)
+    monkeypatch.setattr(manager, "_get_uvx", lambda: "")
+    monkeypatch.delenv("GAMACHINE_NO_UNITY_MCP", raising=False)
+    lane = ul.create_lane(project, "one")
+    manager._write_autoconnect_settings(lane.dir, auto_start=previous_auto_start)
+    manager.mcp_port = 18081
+
+    row = {"id": 1, "parent_conv": 2, "child_conv": 3, "name": "one", "status": subagents.DONE}
+    db = Mock()
+    db.get_subagent.return_value = row
+    db.get_conversation_owner.return_value = 1
+    db.get_conversation_workspace.return_value = lane.dir
+    settings_at_start = []
+
+    def start(record, running, starting):
+        settings_at_start.append(manager._read_autoconnect(record.dir))
+
+    for name in ("_LANES", "_CHILD_LANE", "_LANE_TASKS", "_STOP_TASKS", "_OPEN_FAILS",
+                 "_LANE_STARTED", "_LANE_FAILED", "_ADMISSION_LOCKS"):
+        monkeypatch.setattr(subagents, name, {})
+    monkeypatch.setattr(subagents, "_ADMITTED_LANES", set())
+    monkeypatch.setattr(subagents, "_DB", db)
+    monkeypatch.setattr(subagents, "_start_editor_sync", start)
+    monkeypatch.setattr(subagents, "_deliver", Mock())
+    monkeypatch.setattr(ul, "wait_ready", Mock())
+    start_turn = Mock(return_value="started")
+    monkeypatch.setattr(subagents.turn_runner, "start_background_turn", start_turn)
+
+    assert subagents.message(2, 1, "Continue editing")["status"] == "started"
+    await asyncio.wait_for(subagents._LANE_TASKS[3], timeout=10)
+
+    assert len(settings_at_start) == 1
+    assert settings_at_start[0]["port"] == 18081
+    assert settings_at_start[0]["autoStart"] is True
+    start_turn.assert_called_once_with(3, "Continue editing", "user")
+
+
 def test_create_lane_and_exclude_once(project):
     a = ul.create_lane(project, "one")
     b = ul.create_lane(project, "two")
