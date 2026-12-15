@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 from typing import Callable
 
 from mcp.server.mcpserver import MCPServer
@@ -118,11 +119,20 @@ def register_compile_check_tools(mcp: MCPServer, get_workspace: Callable[[], str
         except (TypeError, ValueError):
             timeout_val = unity_compile_check.DEFAULT_TIMEOUT_S
 
-        result = await asyncio.to_thread(
+        # Cancelling an await alone does not stop a to_thread worker.
+        cancel = threading.Event()
+        worker = asyncio.create_task(asyncio.to_thread(
             unity_compile_check.compile_check,
             resolved_source,
             resolved_ref,
             timeout_s=timeout_val,
             caller_root=workspace_real,
-        )
+            cancel_event=cancel,
+        ))
+        try:
+            result = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            cancel.set()
+            await asyncio.shield(worker)
+            raise
         return result.format_text()

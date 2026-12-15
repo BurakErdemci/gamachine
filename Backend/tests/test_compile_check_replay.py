@@ -1,7 +1,11 @@
 """Regression cases for replaying a Unity build without starting the editor."""
 
+import asyncio
 import os
 import stat
+import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 
@@ -9,7 +13,7 @@ import pytest
 
 import unity_compile_check as ucc
 from test_unity_compile_check import (
-    _backdate, _make_dir_link, _make_fake_project, _make_lane_pair, _ok_runner, _patch_fake_hub,
+    create_unityai_server, _backdate, _make_dir_link, _make_fake_project, _make_lane_pair, _ok_runner, _patch_fake_hub,
 )
 
 
@@ -180,7 +184,10 @@ def test_diagnostics_resolve_linked_temp_root(tmp_path):
         )
         assert diags[0]["file"] == "Assets/Code.cs"
     finally:
-        link.rmdir() if os.name == "nt" else link.unlink()
+        if os.name == "nt":
+            link.rmdir()
+        else:
+            link.unlink()
 
 
 @pytest.mark.parametrize("language", ["en", "tr"])
@@ -201,7 +208,7 @@ def test_temp_cleanup_preserves_result_and_retries_after_unlock(project, locked)
     def runner(cmd, cwd, **kwargs):
         root = Path(cwd).parent
         roots.append(root)
-        file = Path(kwargs["env"]["DOTNET_CLI_HOME"]) / "cache"
+        file = Path(kwargs["env"]["DOTNET_CLI_HOME"]) / f"cache-{len(roots)}"
         if locked:
             handles.append(file.open("wb"))
         else:
@@ -219,3 +226,106 @@ def test_temp_cleanup_preserves_result_and_retries_after_unlock(project, locked)
     while roots[0].exists() and time.monotonic() < deadline:
         time.sleep(0.02)
     assert not roots[0].exists()
+
+
+def test_deadline_stops_snapshot_before_another_slow_copy(project, monkeypatch):
+    now = 0
+    copies = []
+    snapshot = ucc._snapshot_source
+
+    def slow_copy(*args):
+        nonlocal now
+        copies.append(args[1])
+        now += 4
+        snapshot(*args)
+
+    monkeypatch.setattr(ucc.time, "monotonic", lambda: now)
+    monkeypatch.setattr(ucc, "_snapshot_source", slow_copy)
+    result = ucc.compile_check(str(project), timeout_s=5, runner=_ok_runner())
+    assert result.verdict == "unity_needed" and "timed out" in result.reason
+    assert len(copies) == 1
+
+
+def test_deadline_stops_scan_before_snapshot(project, monkeypatch):
+    now = 0
+    copies = []
+    scan = ucc._walk_files
+
+    def slow_scan(*args):
+        nonlocal now
+        now += 6
+        return scan(*args)
+
+    monkeypatch.setattr(ucc.time, "monotonic", lambda: now)
+    monkeypatch.setattr(ucc, "_walk_files", slow_scan)
+    monkeypatch.setattr(ucc, "_snapshot_source", lambda *args: copies.append(args))
+    result = ucc.compile_check(str(project), timeout_s=5, runner=_ok_runner())
+    assert result.verdict == "unity_needed" and "timed out" in result.reason
+    assert not copies
+
+
+def test_interrupt_reaps_compiler_without_job(tmp_path, monkeypatch):
+    spawned = []
+
+    class Interrupted(subprocess.Popen):
+        def communicate(self, *args, **kwargs):
+            spawned.append(self)
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(ucc.process_tree, "new_job_object_for", lambda proc: None)
+    monkeypatch.setattr(subprocess, "Popen", Interrupted)
+    sleeper = tmp_path / "wait.py"
+    sleeper.write_text("import time\ntime.sleep(10)\n")
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            ucc._run_csc([sys.executable, str(sleeper)], cwd=str(tmp_path), env=dict(os.environ), timeout_s=5)
+        proc, = spawned
+        assert proc.poll() is not None and proc.stdout.closed
+    finally:
+        for proc in spawned:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=3)
+            proc.stdout.close()
+
+
+def test_mcp_cancel_waits_for_process_slot_and_directory(project, monkeypatch):
+    sem = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(ucc, "_COMPILE_SEMAPHORE", sem)
+    original = subprocess.Popen
+    spawned = []
+    sleeper = project / "wait.py"
+    sleeper.write_text("import time\ntime.sleep(10)\n")
+    mcp = create_unityai_server(str(project))
+
+    def launch(cmd, **kwargs):
+        assert Path(cmd[0]).stem == "dotnet"
+        assert cmd[1] == "exec" and Path(cmd[2]).name == "csc.dll"
+        assert "/utf8output" in cmd
+        proc = original([sys.executable, str(sleeper)], **kwargs)
+        spawned.append((proc, Path(kwargs["cwd"]).parent))
+        return proc
+
+    async def cancel():
+        task = asyncio.create_task(mcp.call_tool("compile_check", {}))
+        try:
+            for _ in range(250):
+                if spawned or task.done():
+                    break
+                await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            (proc, root), = spawned
+            assert proc.poll() is not None and proc.stdout.closed
+            assert not root.exists()
+            assert sem.acquire(blocking=False)
+            sem.release()
+        finally:
+            for proc, _ in spawned:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=3)
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    asyncio.run(cancel())

@@ -28,6 +28,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -167,6 +168,26 @@ _EDITOR_ONLY_PREDEFINED = frozenset(
 _PACKAGE_INPUT_SUFFIXES = (
     ".cs", ".asmdef", ".asmref", ".rsp", ".dll", ".dll.meta", ".asmdef.meta", ".asmref.meta",
 )
+
+@dataclass(frozen=True)
+class _Budget:
+    deadline: float
+    cancel: Optional[threading.Event]
+
+
+# One call spans project discovery, snapshotting, slot acquisition and csc.
+# Keep the runner signature usable by callers supplying their own runner.
+_BUDGET: ContextVar[Optional[_Budget]] = ContextVar("compile_budget", default=None)
+
+
+def _checkpoint(reserve: float = 0) -> None:
+    budget = _BUDGET.get()
+    if budget is not None:
+        if budget.cancel is not None and budget.cancel.is_set():
+            raise _RefusedTree("compile check cancelled")
+        if time.monotonic() + reserve >= budget.deadline:
+            raise _RefusedTree("compile check timed out")
+
 
 class _RefusedTree(Exception):
     """A scanned tree holds something the check must not follow (a link)."""
@@ -471,6 +492,7 @@ def dag_compile_time(dag_dir: str) -> float:
     paths += [_project_path(dag_dir, r) for r in _list_dag_rsps(dag_dir)]
     newest = 0.0
     for path in paths:
+        _checkpoint()
         try:
             newest = max(newest, os.path.getmtime(path))
         except OSError:
@@ -502,6 +524,7 @@ def discover_dags(reference_project: str) -> Tuple[Dict[str, str], Optional[str]
         return {}, f"cannot read reference Library/Bee/artifacts: {exc}"
 
     for entry in entries:
+        _checkpoint()
         if not entry.endswith(".dag"):
             continue
         dag_path = _project_path(artifacts_dir, entry)
@@ -586,10 +609,15 @@ def _walk_files(project: str, top: str) -> Dict[str, str]:
         return out
     stack = [top]
     while stack:
+        _checkpoint()
         current = stack.pop()
         with os.scandir(current) as it:
-            entries = sorted(it, key=lambda e: e.name)
-        for entry in entries:
+            entries = []
+            for entry in it:
+                _checkpoint()
+                entries.append(entry)
+        for entry in sorted(entries, key=lambda e: e.name):
+            _checkpoint()
             if entry.name.startswith("."):
                 continue
             if entry.is_symlink() or entry.is_junction():
@@ -613,6 +641,7 @@ def find_asmdefs(assets: Dict[str, str]) -> Tuple[Dict[str, Dict[str, Any]], Dic
     raw_by_file: Dict[str, str] = {}
     names = set()
     for rel, abs_path in files.items():
+        _checkpoint()
         text = _norm_text(abs_path)
         if text is None:
             return {}, {}, f"cannot read asmdef: {rel}"
@@ -706,7 +735,11 @@ def _rsp_defined_symbols(rsp_lines: Sequence[str]) -> Set[str]:
 
 def _file_sha256(path: str) -> str:
     with open(path, "rb") as fh:
-        return hashlib.file_digest(fh, "sha256").hexdigest()
+        digest = hashlib.sha256()
+        while chunk := fh.read(1024 * 1024):
+            _checkpoint()
+            digest.update(chunk)
+        return digest.hexdigest()
 
 
 def _same_content(a: str, b: str) -> bool:
@@ -735,6 +768,7 @@ def _first_content_difference(src_files: Dict[str, str], ref_files: Dict[str, st
     if set(src_files) != set(ref_files):
         return sorted(set(src_files) ^ set(ref_files))[0]
     for rel in sorted(src_files):
+        _checkpoint()
         a, b = src_files[rel], ref_files[rel]
         if os.path.normcase(a) != os.path.normcase(b) and not _same_content(a, b):
             return rel
@@ -781,6 +815,7 @@ def _package_response(lines: Sequence[str]) -> bool:
 
 def _newer_than_compile(paths: Dict[str, str], compiled_at: float) -> Optional[str]:
     for rel in sorted(paths):
+        _checkpoint()
         try:
             if os.path.getmtime(paths[rel]) > compiled_at:
                 return rel
@@ -989,14 +1024,22 @@ def _check_staleness(
         # Comparing two live trees cannot reveal an assembly removed from
         # both. Never substitute its old Bee reference for a fresh build.
         for rsp in _list_dag_rsps(dag_dir):
+            _checkpoint()
             name = rsp[:-4]
             if name not in responses[target] and not _package_response(_parse_rsp(_project_path(dag_dir, rsp))):
                 return None, None, f"unmatched assembly {name} in last Unity {target} compile"
 
     if snapshot:
+        previous_cost = 0.0
         for paths in sources.values():
             for rel in paths:
+                # On slow disks even opening one more file can exhaust the
+                # budget. Reserve the last observed copy cost before starting.
+                _checkpoint(previous_cost)
+                start = time.monotonic()
                 _snapshot_source(source_root, rel, snapshot)
+                previous_cost = time.monotonic() - start
+        _checkpoint()
     return responses, sources, None
 
 
@@ -1014,7 +1057,9 @@ def _snapshot_source(root: str, rel: str, snapshot: str) -> None:
         if not os.path.samestat(before, os.fstat(fh.fileno())) or not is_within(src, root):
             raise _RefusedTree(f"source changed during scan: {rel}")
         with open(dest, "xb") as copy:
-            shutil.copyfileobj(fh, copy)
+            while chunk := fh.read(1024 * 1024):
+                _checkpoint()
+                copy.write(chunk)
         after = os.fstat(fh.fileno())
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise _RefusedTree(f"source changed during copy: {rel}")
@@ -1407,33 +1452,36 @@ def _run_csc(
         stderr=subprocess.STDOUT,
         **kwargs,
     )
-    job = process_tree.new_job_object_for(proc)
+    job = None
     try:
-        raw_out, _ = proc.communicate(timeout=max(0.01, timeout_s))
-        wall = time.perf_counter() - t0
-        return int(proc.returncode or 0), raw_out.decode("utf-8", errors="replace"), wall, False
-    except subprocess.TimeoutExpired:
-        if job:
-            job.terminate()
-        else:
-            process_tree.end_tree_sync(proc)
-        try:
-            # A second communicate() reaps the process and closes its pipe once
-            # the tree is gone (audit L4: the pipe was left to the GC).
-            proc.communicate(timeout=5.0)
-        except (subprocess.TimeoutExpired, OSError, ValueError):
-            pass
-        finally:
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-        wall = time.perf_counter() - t0
-        return -1, "", wall, True
+        job = process_tree.new_job_object_for(proc)
+        budget = _BUDGET.get()
+        while True:
+            _checkpoint()
+            remaining = timeout_s - (time.perf_counter() - t0)
+            if remaining <= 0:
+                return -1, "", time.perf_counter() - t0, True
+            try:
+                # communicate can resume after TimeoutExpired without losing output.
+                interval = min(remaining, 0.1) if budget and budget.cancel else remaining
+                raw_out, _ = proc.communicate(timeout=interval)
+                return int(proc.returncode or 0), raw_out.decode("utf-8", errors="replace"), time.perf_counter() - t0, False
+            except subprocess.TimeoutExpired:
+                if interval == remaining:
+                    return -1, "", time.perf_counter() - t0, True
     finally:
-        if job:
-            job.close()
+        try:
+            if proc.poll() is None:
+                if job:
+                    job.terminate()
+                else:
+                    process_tree.end_tree_sync(proc)
+                proc.wait(timeout=5)
+        finally:
+            if job:
+                job.close()
+            if proc.stdout is not None:
+                proc.stdout.close()
 
 
 # ---------------------------------------------------------------- main entry point
@@ -1474,12 +1522,13 @@ def compile_check(
     runner: Optional[Callable[..., Tuple[int, str, float, bool]]] = None,
     semaphore: Optional[threading.BoundedSemaphore] = None,
     caller_root: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> CompileCheckResult:
     """Run an editorless C# compile check for ``source_root`` against ``reference_project``.
 
     Checks both ``editor`` and ``player`` targets (stopping at the first failing
     assembly/target). Never writes to any Unity project's Library, Assets, or
-    ProjectSettings, and always removes its single temporary output directory.
+    ProjectSettings. Locked temporary outputs are retried after return.
     Never raises to callers: unexpected issues return ``verdict="unity_needed"``.
 
     ``timeout_s`` caps the whole call, including the wait for a free slot.
@@ -1487,7 +1536,10 @@ def compile_check(
     a reference inside it is treated as untrusted for analyzers.
     """
     t_start = time.perf_counter()
+    token = None
     try:
+        timeout_s = max(MIN_TIMEOUT_S, min(MAX_TIMEOUT_S, float(timeout_s)))
+        token = _BUDGET.set(_Budget(time.monotonic() + timeout_s, cancel_event))
         return _compile_check_impl(
             source_root,
             reference_project,
@@ -1498,6 +1550,9 @@ def compile_check(
             semaphore=semaphore,
             caller_root=caller_root,
         )
+    except _RefusedTree as exc:
+        return _unity_needed(str(exc), source_root=source_root, reference_project=reference_project or "",
+                             wall_s=time.perf_counter() - t_start)
     except Exception as exc:
         logger.warning("[compile_check] unexpected failure: %s", exc)
         return _unity_needed(
@@ -1506,6 +1561,9 @@ def compile_check(
             reference_project=reference_project or "",
             wall_s=time.perf_counter() - t_start,
         )
+    finally:
+        if token is not None:
+            _BUDGET.reset(token)
 
 
 def _compile_check_impl(
@@ -1519,8 +1577,9 @@ def _compile_check_impl(
     semaphore: Optional[threading.BoundedSemaphore],
     caller_root: Optional[str],
 ) -> CompileCheckResult:
-    clamped_timeout = max(MIN_TIMEOUT_S, min(MAX_TIMEOUT_S, float(timeout_s)))
-    deadline = time.monotonic() + clamped_timeout
+    budget = _BUDGET.get()
+    assert budget is not None
+    deadline = budget.deadline
     src = os.path.abspath(source_root) if source_root else ""
     ref: str = ""
     assemblies_report: List[Dict[str, Any]] = []
@@ -1570,9 +1629,14 @@ def _compile_check_impl(
             return need(stale_reason or "project state differs from reference Library")
 
         sem = _COMPILE_SEMAPHORE if semaphore is None else semaphore
-        wait_s = max(0.0, min(float(acquire_timeout_s), deadline - time.monotonic()))
-        if not sem.acquire(timeout=wait_s):
-            return need(f"compile check busy (max {MAX_CONCURRENT_CHECKS} concurrent checks per server); retry shortly or check in Unity")
+        wait_until = min(deadline, time.monotonic() + float(acquire_timeout_s))
+        while True:
+            _checkpoint()
+            wait_s = max(0.0, wait_until - time.monotonic())
+            if sem.acquire(timeout=min(wait_s, 0.1) if budget.cancel else wait_s):
+                break
+            if time.monotonic() >= wait_until:
+                return need(f"compile check busy (max {MAX_CONCURRENT_CHECKS} concurrent checks per server); retry shortly or check in Unity")
         cleanup.callback(sem.release)
         run_fn = _run_csc if runner is None else runner
         env = build_spawn_env(
@@ -1594,9 +1658,7 @@ def _compile_check_impl(
             # line-based parser misses aliased references after another flag.
             deps: Dict[str, Set[str]] = {name: set() for name in rsps}
             for asm_name in rsps:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return need(f"compile check timed out after {clamped_timeout:.0f}s")
+                _checkpoint()
 
                 rewritten, missing_err = rewrite_rsp_lines(
                     rsps[asm_name],
@@ -1640,22 +1702,21 @@ def _compile_check_impl(
                     "/utf8output",
                     f"@{tmp_rsp}",
                 ]
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return need(f"compile check timed out after {clamped_timeout:.0f}s")
+                _checkpoint()
                 try:
                     rc, out, wall, timed_out = run_fn(
                         cmd,
                         cwd=snapshot,
                         env=env,
-                        timeout_s=remaining,
+                        timeout_s=deadline - time.monotonic(),
                     )
                 except OSError as exc:
                     return need(f"failed to launch compiler: {exc}")
 
                 if timed_out:
-                    return need(f"compile check timed out after {clamped_timeout:.0f}s during {target}/{asm_name}")
+                    return need(f"compile check timed out after {timeout_s:.0f}s during {target}/{asm_name}")
 
+                _checkpoint()
                 diags = parse_diagnostics(
                     out,
                     source_root=snapshot,
