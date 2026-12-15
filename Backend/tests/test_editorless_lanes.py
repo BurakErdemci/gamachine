@@ -549,3 +549,36 @@ def test_replace_file_with_directory(project, verdict):
         assert main.read_text() == "x" and (target / "item.txt").read_text() == "helper"
     assert not _git(project, "status", "--porcelain").stdout
     assert not Path(ul._apply_marker(project)).exists()
+
+
+@pytest.mark.parametrize("action", ["commit", "stage"])
+def test_independent_user_git_change_during_refresh(project, action):
+    rec = ul.create_lane(project, "concurrent", editorless=True)
+    (Path(rec.dir) / "Assets/a.txt").write_text("helper")
+    _git(rec.dir, "commit", "-am", "Change asset")
+    note = Path(project) / "User.txt"
+    user_head = []
+    def refresh():
+        if not user_head:
+            note.write_text("mine")
+            _git(project, "add", "User.txt")
+            if action == "commit":
+                _git(project, "commit", "--only", "-m", "Save my notes", "--", "User.txt")
+            user_head.append(ul._git_out(project, "rev-parse", "HEAD"))
+        return {"verdict": "clean"}
+    result = ul.merge_lane(project, rec, operation_id="concurrent", refresh=refresh)
+    assert not Path(ul._apply_marker(project)).exists()
+    if action == "commit":
+        assert result.get("kind") == "interrupted"
+        assert not _git(project, "status", "--porcelain").stdout
+        assert (Path(project) / "Assets/a.txt").read_text() == "x"
+        result = ul.merge_lane(project, rec, operation_id="concurrent", refresh=refresh)
+        assert _git(project, "show", "HEAD:User.txt").stdout == "mine"
+        assert not _git(project, "status", "--porcelain").stdout
+    else:
+        assert _git(project, "status", "--porcelain").stdout.splitlines() == ["A  User.txt"]
+        assert "User.txt" not in _git(project, "ls-tree", "--name-only", "HEAD").stdout
+    assert result["result"] == "merged"
+    assert ul._git_out(project, "rev-parse", "HEAD^1") == user_head[0]
+    assert _git(project, "show", "HEAD:Assets/a.txt").stdout == "helper"
+    assert note.read_text() == "mine"

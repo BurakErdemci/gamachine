@@ -1395,8 +1395,11 @@ def _recreated_files(project: str, base: str, tree: str, paths: List[str]) -> se
 
 
 def _restore_apply(project: str, base: str, tree: str) -> None:
-    if _git_out(project, "rev-parse", "HEAD") != base:
-        raise LaneError("Main moved during apply. Inspect the project before retrying.")
+    current = _git_out(project, "rev-parse", "HEAD")
+    if not current:
+        raise LaneError("Cannot determine the current main revision.")
+    committed = [] if current == base else _git_names(
+        project, "diff", "--name-only", "--no-renames", base, current)
     paths = _git_names(project, "diff", "--no-renames", "--name-only", base, tree)
     if paths is None:
         raise LaneError("Cannot determine the files to restore.")
@@ -1404,7 +1407,7 @@ def _restore_apply(project: str, base: str, tree: str) -> None:
         _plain_path(project, os.path.join(project, path))
     staged = _git_names(project, "diff", "--cached", "--name-only", "--no-renames", tree)
     edited = _git_names(project, "diff", "--name-only", "--no-renames")
-    if staged is None or edited is None:
+    if staged is None or edited is None or committed is None:
         raise LaneError("Cannot distinguish provisional files from user edits.")
     # Git restores a file/directory replacement recursively by its root.
     # Naming its children too can fail because they do not exist in the source.
@@ -1417,9 +1420,10 @@ def _restore_apply(project: str, base: str, tree: str) -> None:
             parent = parent.rpartition("/")[0]
         return path
 
-    # A staged user change owns both the index entry and the file on disk.
+    # A new commit or a staged edit owns both the index entry and the file
+    # on disk. Only restore the lane paths still owned by this checkout.
     keep = {restore_root(p) for p in edited} | _recreated_files(project, base, tree, paths)
-    owned = {restore_root(p) for p in paths} - {restore_root(p) for p in staged}
+    owned = {restore_root(p) for p in paths} - {restore_root(p) for p in staged + committed}
     for root in owned - keep:
         if os.path.isdir(os.path.join(project, root)):
             others = _git_names(project, "ls-files", "--others", "--", f":(literal){root}")
@@ -1494,12 +1498,17 @@ def _refresh_verdict(ctx):
 
 def _verify_apply(project, record, ctx, base, head, tree, files, timeout_s):
     """Publish exactly the provisional tree Unity saw, only if main has not moved."""
+    incoming = set(files)
     def unchanged():
-        if (not tree or files is None or _git_out(project, "rev-parse", "HEAD") != base
-                or _git_out(project, "write-tree") != tree):
+        if _git_out(project, "rev-parse", "HEAD") != base:
+            return False
+        # commit-tree uses the prepared tree, so unrelated staged edits stay
+        # in the user's index and never enter the lane commit.
+        staged = _git_names(project, "diff", "--cached", "--name-only", "--no-renames", tree)
+        if staged is None or incoming.intersection(staged):
             return False
         modified = _git_names(project, "diff", "--name-only", "--no-renames")
-        return (modified is not None and not set(files).intersection(modified)
+        return (modified is not None and not incoming.intersection(modified)
                 and not _recreated_files(project, base, tree, files))
 
     def interrupted():
