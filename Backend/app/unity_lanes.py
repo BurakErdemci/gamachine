@@ -368,6 +368,8 @@ def create_lane(project: str, name: str) -> LaneRecord:
 # stay off the interactive editor's key: a path match cannot identify its writer.
 _HUB_KEY = r"Software\Unity Technologies\Unity Editor 5.x Automated Testing"
 _HUB_PREFIXES = ("LastUsedProjectPath_", "kWorkspacePath_", "kProjectBasePath_")
+# The flag is undocumented. Use the 6000.6.8 release where it was observed.
+_MIN_TEST_PREFS_VERSION = (6000, 6, 8)
 
 
 class _WinRegistry:
@@ -506,21 +508,25 @@ def lane_log_path(directory: str) -> str:
     return os.path.join(directory, "Logs", "gamachine-lane.log")
 
 
-def _supports_test_prefs(exe: str) -> bool:
-    """Reject unknown Windows builds before they can silently ignore the switch."""
-    import mmap
+def _windows_editor_version(exe: str) -> Optional[tuple[int, int, int]]:
+    """Read the resolved executable's fixed version resource without starting it."""
+    try:
+        import pywintypes
+        import win32api
+    except ImportError:
+        return None
 
-    # Unity 6000.6 ships the option and registry path in Unity.dll. Older
-    # installations may have a monolithic editor. Never launch a trial process
-    # to discover support: it could already have overwritten interactive prefs.
-    for image in (os.path.join(os.path.dirname(exe), "Unity.dll"), exe):
-        try:
-            with open(image, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                if data.find(b"-useTestPrefs\0") >= 0 and data.find(_HUB_KEY.encode("ascii") + b"\0") >= 0:
-                    return True
-        except (OSError, ValueError):
-            continue
-    return False
+    try:
+        info = win32api.GetFileVersionInfo(exe, "\\")
+    except (OSError, pywintypes.error):
+        return None
+
+    high = info["ProductVersionMS"]
+    low = info["ProductVersionLS"]
+    major = high >> 16
+    if not major:
+        return None
+    return major, high & 0xFFFF, (low >> 16) & 0xFFFF
 
 
 def start_editor(record: LaneRecord, *, free_bytes: Optional[int] = None, running: int = 0,
@@ -538,8 +544,13 @@ def start_editor(record: LaneRecord, *, free_bytes: Optional[int] = None, runnin
         raise LaneError("A lane ID is required to isolate MCP preferences.")
     argv = [exe, "-batchmode", "-projectPath", record.dir, "-logFile", log]
     if sys.platform == "win32":
-        if not _supports_test_prefs(exe):
-            raise LaneError("Cannot verify EditorPrefs isolation in this Unity installation.")
+        version = _windows_editor_version(exe)
+        if version is None:
+            raise LaneError(f"Cannot read the version of '{exe}' to verify EditorPrefs isolation.")
+        if version < _MIN_TEST_PREFS_VERSION:
+            installed = ".".join(map(str, version))
+            required = ".".join(map(str, _MIN_TEST_PREFS_VERSION))
+            raise LaneError(f"Windows lane EditorPrefs isolation requires Unity {required} or later (found {installed}).")
         argv.append("-useTestPrefs")
     os.makedirs(os.path.dirname(log), exist_ok=True)
     env = build_spawn_env(overrides={ENV_ALLOW_BATCH: "1", ENV_LANE_ID: record.name})

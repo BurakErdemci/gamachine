@@ -261,7 +261,7 @@ class FakeProc:
 @pytest.fixture
 def lane(project, monkeypatch):
     monkeypatch.setattr(ul, "resolve_unity_exe", lambda d: "UNITY")
-    monkeypatch.setattr(ul, "_supports_test_prefs", lambda exe: True)
+    monkeypatch.setattr(ul, "_windows_editor_version", lambda exe: (6000, 6, 8))
     return ul.create_lane(project, "one")
 
 
@@ -659,7 +659,13 @@ def test_windows_lane_leaves_live_editor_prefs_alone(project, tmp_path, monkeypa
     exe.write_bytes(b"launcher")
     normal = r"Software\Unity Technologies\Unity Editor 5.x"
     testing = normal + " Automated Testing"
-    exe.with_suffix(".dll").write_bytes(b"-useTestPrefs\0" + testing.encode() + b"\0")
+
+    def read_version(path, resource):
+        assert path == str(exe) and resource == "\\"
+        return {"ProductVersionMS": (6000 << 16) | 6, "ProductVersionLS": (8 << 16) | 1234}
+
+    monkeypatch.setitem(sys.modules, "pywintypes", types.SimpleNamespace(error=OSError))
+    monkeypatch.setitem(sys.modules, "win32api", types.SimpleNamespace(GetFileVersionInfo=read_version))
     monkeypatch.setattr(ul, "resolve_unity_exe", lambda d: str(exe))
     monkeypatch.setattr(ul.process_tree, "new_job_object_for", lambda proc: None)
     monkeypatch.setattr(ul, "_registry", ul._WinRegistry())
@@ -711,13 +717,26 @@ def test_windows_lane_leaves_live_editor_prefs_alone(project, tmp_path, monkeypa
     assert set(opened) == {testing}
 
 
-def test_windows_lane_refuses_unknown_prefs_support(project, tmp_path, monkeypatch):
+@pytest.mark.parametrize("sibling_markers", [False, True], ids=["no-sibling", "damaged-sibling"])
+def test_windows_lane_refuses_unknown_prefs_support(project, tmp_path, monkeypatch, sibling_markers):
     lane = ul.create_lane(project, "one")
     exe = tmp_path / "Unity.exe"
     exe.write_bytes(b"-useTestPrefs\0")
+    if sibling_markers:
+        exe.with_suffix(".dll").write_bytes(b"-useTestPrefs\0" + ul._HUB_KEY.encode() + b"\0")
     monkeypatch.setattr(ul, "resolve_unity_exe", lambda d: str(exe))
+    monkeypatch.setattr(ul, "_registry", _FakeRegistry({}))
     monkeypatch.setattr(sys, "platform", "win32")
-    with pytest.raises(ul.LaneError, match="EditorPrefs"):
+    with pytest.raises(ul.LaneError, match="Cannot read the version.*EditorPrefs"):
+        ul.start_editor(lane, free_bytes=10 * GB, popen=lambda *a, **kw: pytest.fail("spawned"))
+    assert lane.proc is None and lane.state == "created"
+
+
+def test_windows_lane_refuses_editor_below_prefs_version_floor(lane, monkeypatch):
+    monkeypatch.setattr(ul, "_windows_editor_version", lambda exe: (6000, 6, 7))
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    with pytest.raises(ul.LaneError, match=r"EditorPrefs isolation requires Unity 6000\.6\.8 .*found 6000\.6\.7"):
         ul.start_editor(lane, free_bytes=10 * GB, popen=lambda *a, **kw: pytest.fail("spawned"))
     assert lane.proc is None and lane.state == "created"
 
