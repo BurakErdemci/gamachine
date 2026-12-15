@@ -139,6 +139,15 @@ async def test_capture_error_lists_only_target_dialogs(native_capture):
 
 
 @pytest.mark.asyncio
+async def test_preview_default_and_larger_override(native_capture):
+    capture = native_capture[-1]
+    await tool.unity_window_capture(None)
+    capture.assert_called_once_with(123, 768)
+    await tool.unity_window_capture(None, max_size=1280)
+    capture.assert_called_with(123, 1280)
+
+
+@pytest.mark.asyncio
 async def test_success_returns_image_and_metadata_without_base64_text(native_capture):
     _, _, _, capture = native_capture
     result = await tool.unity_window_capture(None, 256)

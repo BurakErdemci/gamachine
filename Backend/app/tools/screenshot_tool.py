@@ -139,7 +139,7 @@ def _capture_windows() -> bytes:
     return buf.getvalue()
 
 
-def capture_unity_screenshot() -> dict:
+def capture_unity_screenshot(full: bool = False) -> dict:
     """
     Unity Editor penceresinin screenshot'ını alır.
     Dönen dict'te image_base64 key'i agent_runner tarafından vision input olarak inject edilir.
@@ -167,7 +167,8 @@ def capture_unity_screenshot() -> dict:
         img = Image.open(io.BytesIO(raw))
         if img.mode != "RGB":
             img = img.convert("RGB")
-        img.thumbnail((1280, 1280), Image.LANCZOS)
+        side = 1280 if full is True else 768
+        img.thumbnail((side, side), Image.LANCZOS)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=82)
         b64 = base64.b64encode(buf.getvalue()).decode()

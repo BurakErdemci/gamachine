@@ -217,11 +217,11 @@ TOOL_DEFINITIONS = [
         "description": (
             "Unity Editor'ün ekran görüntüsünü alır ve görsel olarak analiz eder. "
             "Blend tree, animasyon, sahne veya materyal gibi görsel doğrulama gerektiren "
-            "durumlarda çağır. Her adımda değil, yalnızca görsel kontrol gerektiğinde kullan."
+            "durumlarda çağır. Gerektiğinde 768 px önizleme, ayrıntı için full=true ile 1280 px al."
         ),
         "parameters": {
             "type": "object",
-            "properties": {},
+            "properties": {"full": {"type": "boolean", "default": False}},
             "required": []
         }
     },

@@ -29,7 +29,7 @@ from transport.unity_window_capture import CaptureError, capture_window, find_un
 )
 async def unity_window_capture(
     ctx: Context,
-    max_size: Annotated[int, Field(ge=256, le=1920, description="Longest side of the returned image, in pixels")] = 1280,
+    max_size: Annotated[int, Field(ge=256, le=1920, description="Longest side of the returned image, in pixels")] = 768,
 ) -> Any:
     # In remote-hosted mode, the server machine is not the caller's machine.
     if config.http_remote_hosted:
