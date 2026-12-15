@@ -1001,9 +1001,8 @@ def _check_staleness(
             return None, None, f"reference project's {newer} changed after its last Unity {target} compile"
 
         # Deleting Assets/csc.rsp updates its parent, not any surviving file.
-        # Only when that history is uncertain do we need to distinguish the
-        # minimal built-in symbols from potentially orphaned custom options.
         possible_deletion = not csc and os.path.getmtime(os.path.join(reference_project, "Assets")) > compiled_at
+        injected = _unity_package_defines(dag_dir) if possible_deletion else None
         responses[target] = {}
         for name in _target_sources(sources, target, editor_only):
             rsp_path = _project_path(dag_dir, f"{name}.rsp")
@@ -1017,7 +1016,8 @@ def _check_staleness(
                 return None, None, f"additional compiler response is not supported: {name}.rsp2"
             responses[target][name] = lines
             mismatch = _response_mismatch(
-                lines, expected, unsafe if name == "Assembly-CSharp" else None, csc_lines, possible_deletion
+                lines, expected, unsafe if name == "Assembly-CSharp" else None, csc_lines,
+                injected.get(name in editor_only, set()) if injected is not None else None,
             )
             if mismatch:
                 return None, None, f"{mismatch} in last Unity {target} response for {name}"
@@ -1066,6 +1066,33 @@ def _snapshot_source(root: str, rel: str, snapshot: str) -> None:
             raise _RefusedTree(f"source changed during copy: {rel}")
 
 
+def _unity_package_defines(dag_dir: str) -> Dict[bool, Set[str]]:
+    """Find symbols Unity supplied across packages before response-file options.
+
+    Editor-only assemblies can target a different framework from runtime code
+    in the very same DAG. Intersect within each profile so a package's own
+    versionDefines cannot enlarge the common set.
+    """
+    bee = os.path.dirname(os.path.dirname(dag_dir))
+    name = os.path.basename(dag_dir).removesuffix(".dag")
+    path = _project_path(bee, name + "-inputdata.json")
+    if not os.path.isfile(path):
+        return {}
+    with open(path, "rb") as stream:
+        data = json.load(stream).get("ScriptCompilationBuildProgram.Data.ScriptCompilationData", {})
+    groups: Dict[bool, List[Set[str]]] = {}
+    for assembly in data.get("Assemblies", []):
+        _checkpoint()
+        files = assembly.get("SourceFiles")
+        if not files or not all(_to_posix(f).startswith(("Packages/", "Library/PackageCache/")) for f in files):
+            continue
+        symbols = set(assembly["Defines"])
+        symbols.difference_update(_rsp_defined_symbols(assembly.get("CustomCompilerOptions") or []))
+        editor_only = "UNITY_EDITOR_ONLY_COMPILATION" in symbols
+        groups.setdefault(editor_only, []).append(symbols)
+    return {profile: set.intersection(*sets) for profile, sets in groups.items() if len(sets) > 1}
+
+
 _BUILTIN_DEFINE = re.compile(
     r"UNITY_(?:\d+(?:_\d+)*(?:_OR_NEWER)?|EDITOR(?:_WIN|_OSX|_LINUX)?|STANDALONE(?:_WIN|_OSX|_LINUX)?"
     r"|ANDROID|IOS|WEBGL|WSA|ASSERTIONS|INCLUDE_TESTS|64|32|PRO_LICENSE)"
@@ -1073,15 +1100,16 @@ _BUILTIN_DEFINE = re.compile(
 )
 
 
-def _response_mismatch(lines, expected, unsafe, csc_lines, possible_deletion) -> Optional[str]:
+def _response_mismatch(lines, expected, unsafe, csc_lines, injected: Optional[Set[str]]) -> Optional[str]:
     # A deleted csc.rsp leaves no timestamp. Never replay an unexplained
     # custom define from the cache, even if every surviving file is old.
     symbols = _rsp_defined_symbols(lines)
     if expected - symbols:
         return f"missing defines: {', '.join(sorted(expected - symbols))}"
-    unknown = {s for s in symbols - expected if not _BUILTIN_DEFINE.fullmatch(s)}
-    if possible_deletion and unknown:
-        return f"unverified defines: {', '.join(sorted(unknown))}"
+    if injected is not None:
+        unknown = {s for s in symbols - expected - injected if not _BUILTIN_DEFINE.fullmatch(s)}
+        if unknown:
+            return f"unverified defines: {', '.join(sorted(unknown))}"
     if unsafe:
         enabled = False
         for line in lines:

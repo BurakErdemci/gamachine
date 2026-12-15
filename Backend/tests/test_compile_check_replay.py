@@ -1,6 +1,7 @@
 """Regression cases for replaying a Unity build without starting the editor."""
 
 import asyncio
+import json
 import os
 import stat
 import subprocess
@@ -12,7 +13,7 @@ from pathlib import Path
 import pytest
 
 import unity_compile_check as ucc
-from test_unity_compile_check import (
+from .test_unity_compile_check import (
     create_unityai_server, _backdate, _make_dir_link, _make_fake_project, _make_lane_pair, _ok_runner, _patch_fake_hub,
 )
 
@@ -338,3 +339,40 @@ def test_newer_response_cannot_mask_stale_sibling(project):
     for rsp in _responses(project):
         os.utime(rsp, None)
     assert "editor" in _refuse(project)
+
+
+def _record_unity_inputs(project, dag, runtime_symbols, editor_symbols=()):
+    bee = project / "Library/Bee"
+    assemblies = []
+    for rsp in (bee / "artifacts" / dag).glob("*.rsp"):
+        symbols = editor_symbols if rsp.stem.endswith("-Editor") else runtime_symbols
+        with rsp.open("a") as stream:
+            stream.writelines(f"-define:{symbol}\n" for symbol in symbols)
+        for name in ("Physics", "UI"):
+            assemblies.append({
+                "Name": name + rsp.stem,
+                "SourceFiles": [f"Packages/{name}/Code.cs"],
+                "Defines": [*symbols, f"HAS_{name}"],
+            })
+    data = {"ScriptCompilationBuildProgram.Data.ScriptCompilationData": {"Assemblies": assemblies}}
+    (bee / (dag.removesuffix(".dag") + "-inputdata.json")).write_text(json.dumps(data))
+
+
+def test_unity_injected_symbols_follow_target_and_assembly_profile(project):
+    runtime = ["CSHARP_7_3_OR_NEWER", "ENABLE_AUDIO", "PLATFORM_STANDALONE_WIN", "NETSTANDARD2_1"]
+    editor = ["UNITY_EDITOR_64", "UNITY_EDITOR_ONLY_COMPILATION", "NET_UNITY_4_8", "ENABLE_AUDIO"]
+    _record_unity_inputs(project, "abcd1111.dag", runtime + ["UNITY_EDITOR_64"], editor)
+    _record_unity_inputs(project, "efgh2222.dag", runtime + ["ENABLE_ENGINE_FEATURE"])
+    _backdate(project)
+    result = ucc.compile_check(str(project), runner=_ok_runner())
+    assert result.verdict == "no_errors_found", result.reason
+    assert result.targets_checked == ["editor", "player"]
+
+    # A package version define, a user flag with an engine-like name and
+    # symbols from the wrong compilation profile must not become defaults.
+    player = _responses(project)[1]
+    original = player.read_text()
+    for symbol in ("HAS_Physics", "ENABLE_MY_FEATURE", "UNITY_EDITOR_64", "NET_UNITY_4_8"):
+        player.write_text(original + f"-define:{symbol}\n")
+        _backdate(project)
+        assert symbol in _refuse(project)
