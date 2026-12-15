@@ -90,12 +90,28 @@ describe('ChatFileCard & markdown link routing', () => {
   })
 
   it('opens matching audio in a player and releases the URL on close', async () => {
-    await openFile('song.MP3', 'audio/mpeg', new Blob(['ID3\x03\0\0\0\0\0\0'], { type: 'audio/mpeg' }))
+    const frame = new Uint8Array(417)
+    frame.set([0xff, 0xfb, 0x90, 0x64])
+    await openFile('song.MP3', 'audio/mpeg', new Blob([frame], { type: 'audio/mpeg' }))
     expect(document.querySelector('[data-file-category="audio"] audio[controls]')?.getAttribute('src')).toBe('blob:file-1')
     expect(clickedDownloads).toEqual([])
     fireEvent.click(screen.getByRole('button', { name: 'Aç: song.MP3' }))
     expect(document.querySelector('audio')).toBeNull()
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:file-1')
+  })
+
+  it.each(['desktop', 'phone'])('downloads an untyped response without playing it on %s', async (transport) => {
+    const blob = new Blob(['plain text'])
+    if (transport === 'phone') {
+      backend = 'remote://backend'
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, blob: async () => blob }))
+    }
+
+    await openFile('song.mp3', 'audio/mpeg', blob)
+
+    expect(document.querySelector('audio')).toBeNull()
+    expect(clickedDownloads).toEqual([{ href: 'blob:file-1', download: 'song.mp3' }])
+    expect(URL.createObjectURL).toHaveBeenCalledWith(blob)
   })
 
   it.each([

@@ -89,15 +89,20 @@ def create_chat_files_router(db):
         if record is None:
             raise HTTPException(status_code=404, detail="Dosya bulunamadı")
         require_conversation_owner(db, x_session_token, record["conversation_id"])
-        stored = chat_files.file_path(db.db_path, record)
-        if not os.path.isfile(stored):
+        mime = record["mime"]
+        try:
+            if record["kind"] == chat_files.KIND_FILE:
+                _, _, mime = await asyncio.to_thread(chat_files.stored_file_details, db.db_path, record)
+            elif not os.path.isfile(chat_files.file_path(db.db_path, record)):
+                raise FileNotFoundError
+        except OSError:
             raise HTTPException(status_code=404, detail="Dosya bulunamadı")
         return JSONResponse(
             content={
                 "id": record["id"],
                 "name": record["name"] or "file",
                 "caption": record["caption"] or "",
-                "mime": record["mime"],
+                "mime": mime,
                 "size": record["size"],
                 "kind": record["kind"],
             },
@@ -111,12 +116,11 @@ def create_chat_files_router(db):
             raise HTTPException(status_code=404, detail="Görüntü bulunamadı")
         require_conversation_owner(db, x_session_token, record["conversation_id"])
         if record["kind"] == chat_files.KIND_FILE:
-            stored = chat_files.file_path(db.db_path, record)
             try:
-                size = os.path.getsize(stored)
+                stored, size, mime = await asyncio.to_thread(chat_files.stored_file_details, db.db_path, record)
             except OSError:
                 raise HTTPException(status_code=404, detail="Dosya bulunamadı")
-            mime = re.sub(r"[\r\n]+", "", record["mime"] or "application/octet-stream")
+            mime = re.sub(r"[\r\n]+", "", mime)
             headers = {
                 "Cache-Control": "private, max-age=3600",
                 "X-Content-Type-Options": "nosniff",

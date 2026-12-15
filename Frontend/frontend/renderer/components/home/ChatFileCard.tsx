@@ -120,7 +120,7 @@ function releaseMeta(id: string, slot: MetaSlot) {
   if (metaSlots.get(id) === slot) metaSlots.delete(id);
 }
 
-async function fetchFileBlob(id: string, fallbackMime: string): Promise<Blob> {
+async function fetchFileBlob(id: string): Promise<Blob> {
   const base = await backendBase();
   if (base.startsWith(REMOTE_BASE)) {
     const res = await fetch(`${base}/chat-files/${id}/stream`);
@@ -129,12 +129,10 @@ async function fetchFileBlob(id: string, fallbackMime: string): Promise<Blob> {
       err.status = res.status;
       throw err;
     }
-    const blob = await res.blob();
-    return blob.type ? blob : new Blob([blob], { type: fallbackMime || "application/octet-stream" });
+    return res.blob();
   }
   const res = await axios.get(`${base}/chat-files/${id}`, { responseType: "blob" });
-  const blob = res.data as Blob;
-  return blob.type ? blob : new Blob([blob], { type: fallbackMime || "application/octet-stream" });
+  return res.data as Blob;
 }
 
 export function formatFileSize(bytes: number): string {
@@ -481,7 +479,7 @@ export const ChatFileCard = ({ id, label }: { id: string; label?: string }) => {
     setBusy("save");
     setActionError(null);
     try {
-      const blob = await fetchFileBlob(id, mime);
+      const blob = await fetchFileBlob(id);
       triggerBlobDownload(blob, name);
     } catch (err: any) {
       const status = err?.status ?? err?.response?.status;
@@ -501,7 +499,7 @@ export const ChatFileCard = ({ id, label }: { id: string; label?: string }) => {
     setBusy("open");
     setActionError(null);
     try {
-      const blob = await fetchFileBlob(id, mime);
+      const blob = await fetchFileBlob(id);
       if (isSafeAudio(mime, name) && isSafeAudio(blob.type, name)) {
         setAudioUrl(URL.createObjectURL(blob));
       } else if (isSafeTextPreview(mime, name, meta?.size ?? blob.size)) {

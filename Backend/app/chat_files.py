@@ -23,10 +23,12 @@ import threading
 import time
 import uuid
 from contextlib import closing
+from mmap import ACCESS_READ, mmap
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import action_risk
+from chat_file_audio import AudioBytes, has_audio_header
 
 logger = logging.getLogger(__name__)
 
@@ -137,15 +139,17 @@ def sniff_mime(head: bytes) -> Optional[str]:
     return None
 
 
-def sniff_file_mime(head: bytes, name: str = "") -> str:
+def sniff_file_mime(data: AudioBytes, name: str = "") -> str:
     """Best-effort MIME type for an arbitrary file from magic bytes, extension, or UTF-8 check.
     Never refuses a file by type."""
     ext = os.path.splitext(name or "")[1].lower()
     guessed = _EXTRA_MIME.get(ext) or mimetypes.guess_type(name or "", strict=False)[0]
-    # Short signatures such as ID3 or OggS also occur at the start of notes.
     if guessed and (guessed.startswith("text/") or guessed in {
             "application/json", "application/xml", "application/toml", "application/xhtml+xml", "image/svg+xml"}):
         return guessed
+    if guessed and has_audio_header(data, guessed):
+        return guessed
+    head = data[:512]
     img = sniff_mime(head)
     if img is not None:
         return img
@@ -161,20 +165,10 @@ def sniff_file_mime(head: bytes, name: str = "") -> str:
         return "application/x-7z-compressed"
     if head.startswith(b"Rar!\x1a\x07"):
         return "application/vnd.rar"
-    if head.startswith(b"OggS"):
-        return "audio/ogg"
-    if head.startswith(b"fLaC"):
-        return "audio/flac"
-    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
-        return "audio/wav"
-    # MP3 can start with an ID3v2 tag or an untagged MPEG Layer III frame.
-    if (head.startswith(b"ID3") and len(head) >= 10 and head[3] in (2, 3, 4)) or (
-            len(head) >= 4 and head[0] == 0xff and head[1] in (0xfa, 0xfb, 0xf2, 0xf3, 0xe2, 0xe3)):
-        return "audio/mpeg"
-    if len(head) >= 12 and head[4:8] == b"ftyp":
-        return "audio/mp4" if ext == ".m4a" else "video/mp4"
-    if head.startswith(b"\x1a\x45\xdf\xa3"):
-        return "audio/webm" if ext == ".weba" else "video/webm"
+    if ext != ".m4a" and len(head) >= 12 and head[4:8] == b"ftyp":
+        return "video/mp4"
+    if ext != ".weba" and head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
     if head.startswith(b"\x00asm"):
         return "application/wasm"
     # An audio extension alone is insufficient for the card's inline player.
@@ -347,7 +341,7 @@ def add_file(db: Any, conversation_id: int, src_path: Any, caption: Any = "",
         if reason:
             return None, reason
     else:
-        mime = sniff_file_mime(data[:512], name)
+        mime = sniff_file_mime(data, name)
     record = {
         "id": str(uuid.uuid4()), "conversation_id": int(conversation_id),
         "name": name,
@@ -461,19 +455,24 @@ def _plain_directory(path: str) -> bool:
     return stat.S_ISDIR(info.st_mode) and not _is_reparse_point(info)
 
 
+def _plain_blob(root: str, path: str) -> Optional[os.stat_result]:
+    folder = os.path.dirname(path)
+    if os.path.dirname(folder) != root or not (_plain_directory(root) and _plain_directory(folder)):
+        return None
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or _is_reparse_point(info):
+        return None
+    if not Path(os.path.realpath(path, strict=True)).is_relative_to(os.path.realpath(root, strict=True)):
+        return None
+    return info
+
+
 def discard_files(db_path: str, paths: Iterable[str]) -> None:
     root = _root(db_path)
     for path in paths:
         try:
-            folder = os.path.dirname(path)
-            if os.path.dirname(folder) != root or not (_plain_directory(root) and _plain_directory(folder)):
-                continue
-            info = os.lstat(path)
-            if not stat.S_ISREG(info.st_mode) or _is_reparse_point(info):
-                continue
-            if not Path(os.path.realpath(path, strict=True)).is_relative_to(os.path.realpath(root, strict=True)):
-                continue
-            os.unlink(path)
+            if _plain_blob(root, path) is not None:
+                os.unlink(path)
         except FileNotFoundError:
             pass
         except OSError as e:
@@ -549,6 +548,22 @@ def get_file(db: Any, file_id: Any) -> Optional[Dict[str, Any]]:
     rec["name"] = _clean_name(rec["name"])
     rec["kind"] = rec.get("kind") or KIND_IMAGE
     return rec
+
+
+def stored_file_details(db_path: str, record: Dict[str, Any]) -> Tuple[str, int, str]:
+    """Recheck MIME for stored audio candidates before exposing metadata or bytes."""
+    path = file_path(db_path, record)
+    info = _plain_blob(_root(db_path), path)
+    if info is None:
+        raise FileNotFoundError(path)
+    mime = record["mime"] or "application/octet-stream"
+    if mime.split(";", 1)[0].strip().lower().startswith("audio/"):
+        mime = "application/octet-stream"
+        if 0 < info.st_size <= MAX_FILE_BYTES:
+            # Read the needed headers even when a container stores them after the audio data.
+            with open(path, "rb") as stored, mmap(stored.fileno(), 0, access=ACCESS_READ) as data:
+                mime = sniff_file_mime(data, record["name"])
+    return path, info.st_size, mime
 
 
 def _to_8bit(img: Any) -> Any:

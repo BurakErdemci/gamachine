@@ -17,6 +17,7 @@ import os
 import sqlite3
 import stat
 import types
+import wave
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import unquote
@@ -47,6 +48,17 @@ def _png():
     out = io.BytesIO()
     Image.new("RGB", (8, 8), (40, 120, 220)).save(out, "PNG")
     return out.getvalue()
+
+
+def _wav():
+    out = io.BytesIO()
+    with wave.open(out, "wb") as audio:
+        audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        audio.writeframes(b"\x00\x00" * 80)
+    return out.getvalue()
+
+
+_MP3_FRAME = b"\xff\xfb\x90\x64" + bytes(413)
 
 
 @pytest.fixture
@@ -94,8 +106,8 @@ def _rows(env, sql, args=()):
 
 @pytest.mark.parametrize("filename,payload,expected_mime", [
     ("index.html", b"<!doctype html><script>alert(1)</script>", "text/html"),
-    ("clip.mp3", b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"\x00" * 32, "audio/mpeg"),
-    ("sound.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ", "audio/wav"),
+    ("clip.mp3", b"ID3\x03\x00\x00\x00\x00\x08\x00" + bytes(1024) + _MP3_FRAME, "audio/mpeg"),
+    ("sound.wav", _wav(), "audio/wav"),
     ("bundle.zip", b"PK\x03\x04" + b"\x00" * 20, "application/zip"),
     ("report.docx", b"PK\x03\x04", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
     ("sheet.xlsx", b"PK\x03\x04", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
@@ -110,7 +122,7 @@ def _rows(env, sql, args=()):
     ("track.csv", b"fLaC,1,2\n", "text/csv"),
     ("example.json", b"ID3\x03\x00\x00\x00\x00\x00\x00", "application/json"),
     ("renamed.mp3", b"ordinary words", "text/plain"),
-    ("untagged.mp3", b"\xff\xfb\x90\x64\x00", "audio/mpeg"),
+    ("untagged.mp3", _MP3_FRAME, "audio/mpeg"),
     ("blob.weirdext", b"\x00\x01\x02\xff\xfe", "application/octet-stream"),
     ("empty.bin", b"", "application/octet-stream"),
 ])
@@ -283,6 +295,44 @@ def test_bidi_controls_are_removed_from_stored_names_messages_and_downloads(env)
     url = f"/chat-files/{rec['id']}"
     assert env.client.get(url + "/meta", headers=H).json()["name"] == "invoicegpj.exe"
     assert env.client.get(url, headers=H).headers["content-disposition"].endswith("''invoicegpj.exe")
+
+
+@pytest.mark.parametrize("filename,payload", [
+    ("notes.mp3", b"ID3\x03\x00\x00\x00\x00\x00\x00"),
+    ("truncated.mp3", _MP3_FRAME[:5]),
+    ("notes.ogg", b"OggS is a container"),
+    ("notes.flac", b"fLaC is a codec name"),
+    ("notes.wav", b"RIFFxxxxWAVE this is plain text"),
+    ("notes.m4a", b"abcdftyp this is plain text"),
+    ("notes.weba", b"\x1a\x45\xdf\xa3"),
+])
+def test_short_signatures_do_not_qualify_as_audio(env, filename, payload):
+    chat = env.db.create_conversation(1, "A")
+    record, reason = chat_files.add_file(env.db, chat, _write(env, filename, payload), kind="file")
+    assert reason is None
+    assert not record["mime"].startswith("audio/")
+    base = f"/chat-files/{record['id']}"
+    assert not env.client.get(base + "/meta", headers=H).json()["mime"].startswith("audio/")
+    assert not env.client.get(base, headers=H).headers["content-type"].startswith("audio/")
+
+
+@pytest.mark.parametrize("name,payload,old_mime,served_mime", [
+    ("notes.mp3", b"ordinary words", "audio/mpeg", "text/plain"),
+    ("notes.ogg", b"OggS is a container", "audio/ogg", "text/plain"),
+    ("song.wav", _wav(), "audio/wav", "audio/wav"),
+])
+def test_legacy_audio_mime_is_checked_against_stored_bytes(env, name, payload, old_mime, served_mime):
+    chat = env.db.create_conversation(1, "A")
+    record, _ = chat_files.add_file(env.db, chat, _write(env, name, payload), kind="file")
+    with closing(sqlite3.connect(env.db.db_path)) as conn, conn:
+        conn.execute("UPDATE chat_files SET mime = ? WHERE id = ?", (old_mime, record["id"]))
+    base = f"/chat-files/{record['id']}"
+    assert env.client.get(base + "/meta", headers=H).json()["mime"] == served_mime
+    for url in (base, base + "/stream"):
+        response = env.client.get(url, headers=H)
+        assert response.status_code == 200
+        assert response.headers["content-type"].split(";")[0] == served_mime
+        assert response.content == payload
 
 
 def test_invalid_kind_and_foreign_owner_and_side_chat_are_refused(env):
