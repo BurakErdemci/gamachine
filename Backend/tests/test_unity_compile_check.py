@@ -495,7 +495,7 @@ def test_concurrency_cap_returns_unity_needed_when_busy(monkeypatch, tmp_path):
 
 def test_mcp_tool_registered_and_invocable(monkeypatch, tmp_path):
     _patch_fake_hub(monkeypatch, tmp_path)
-    lane, _ = _make_lane_pair(tmp_path)
+    lane, ref = _make_lane_pair(tmp_path)
 
     monkeypatch.setattr(ucc, "_run_csc", lambda cmd, *, cwd, env, timeout_s: (0, "", 0.01, False))
     mcp = create_unityai_server(str(lane))
@@ -507,6 +507,168 @@ def test_mcp_tool_registered_and_invocable(monkeypatch, tmp_path):
     text = reply.content[0].text if hasattr(reply, "content") else str(reply)
     assert "verdict: compiles" in text
     assert 'NOT Unity\'s "clean"' in text
+
+    # Explicit matching reference_project is also allowed
+    reply2 = asyncio.run(mcp.call_tool("compile_check", {"reference_project": str(ref)}))
+    text2 = reply2.content[0].text if hasattr(reply2, "content") else str(reply2)
+    assert "verdict: compiles" in text2
+
+
+def _call_mcp_text(mcp, args):
+    reply = asyncio.run(mcp.call_tool("compile_check", args))
+    return reply.content[0].text if hasattr(reply, "content") else str(reply)
+
+
+def test_mcp_tool_refuses_workspace_escape(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, _ = _make_lane_pair(tmp_path)
+    outside = _make_fake_project(tmp_path / "OutsideProject", with_library=False)
+
+    called = []
+    monkeypatch.setattr(ucc, "compile_check", lambda *a, **k: called.append((a, k)))
+    mcp = create_unityai_server(str(lane))
+
+    for bad_source in (str(outside), "..", str(lane.parent)):
+        text = _call_mcp_text(mcp, {"source_root": bad_source})
+        assert "verdict: unity_needed" in text, (bad_source, text)
+        assert "outside the current workspace" in text.lower(), (bad_source, text)
+    assert called == [], "compile_check must never run on workspace escape"
+
+
+def test_mcp_tool_refuses_wrong_reference_project(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, _ = _make_lane_pair(tmp_path)
+    other_ref = _make_fake_project(tmp_path / "OtherMainProject", with_library=True)
+
+    called = []
+    monkeypatch.setattr(ucc, "compile_check", lambda *a, **k: called.append((a, k)))
+    mcp = create_unityai_server(str(lane))
+
+    for bad_ref in (str(other_ref), str(lane), str(tmp_path)):
+        text = _call_mcp_text(mcp, {"reference_project": bad_ref})
+        assert "verdict: unity_needed" in text, (bad_ref, text)
+        assert "reference_project" in text.lower(), (bad_ref, text)
+    assert called == [], "compile_check must never run with an unauthorized reference_project"
+
+
+def test_mcp_tool_refuses_gamachine_secret_target(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, _ = _make_lane_pair(tmp_path)
+
+    # Point DB_PATH inside the workspace so secret check is triggered even inside workspace
+    secret_db = lane / "secret.db"
+    secret_db.write_bytes(b"sqlite")
+    monkeypatch.setenv("DB_PATH", str(secret_db))
+
+    called = []
+    monkeypatch.setattr(ucc, "compile_check", lambda *a, **k: called.append((a, k)))
+    mcp = create_unityai_server(str(lane))
+
+    text_src = _call_mcp_text(mcp, {"source_root": str(secret_db)})
+    assert "verdict: unity_needed" in text_src
+    assert "secret" in text_src.lower()
+
+    text_ref = _call_mcp_text(mcp, {"reference_project": str(secret_db)})
+    assert "verdict: unity_needed" in text_ref
+    assert "secret" in text_ref.lower()
+    assert called == []
+
+
+def test_mcp_tool_honours_read_only_refusal(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, _ = _make_lane_pair(tmp_path)
+    monkeypatch.setenv("GAMACHINE_READ_ONLY", "1")
+
+    called = []
+    monkeypatch.setattr(ucc, "compile_check", lambda *a, **k: called.append((a, k)))
+    mcp = create_unityai_server(str(lane))
+
+    text = _call_mcp_text(mcp, {})
+    assert "read-only" in text.lower()
+    assert called == []
+
+
+@pytest.mark.parametrize("bad_line,expected_flag", [
+    ('-analyzer:"C:/evil/EvilAnalyzer.dll"', "-analyzer:"),
+    ('/a:"C:/evil/EvilAnalyzer.dll"', "/a:"),
+    ('-r:"C:/evil/Untrusted.dll"', "-r:"),
+    ('-reference:"../outside/Untrusted.dll"', "-reference:"),
+    ('-additionalfile:"C:/evil/extra.txt"', "-additionalfile:"),
+    ('-ruleset:"C:/evil/bad.ruleset"', "-ruleset:"),
+    ('-keyfile:"C:/evil/key.snk"', "-keyfile:"),
+    ('-customflag:"C:/evil/plugin.dll"', "-customflag:"),
+    ('-customflag:../outside/data.txt', "-customflag:"),
+    ('@evil.rsp', "@include"),
+    ('@"Library/Bee/artifacts/abcd1111.dag/other.rsp"', "@include"),
+])
+def test_rsp_rewrite_rejects_paths_outside_allowed_roots_and_at_includes(
+    monkeypatch, tmp_path, bad_line, expected_flag
+):
+    exe, _, _ = _patch_fake_hub(monkeypatch, tmp_path)
+    data_dir = exe.parent / "Data"
+    lane, ref = _make_lane_pair(tmp_path)
+
+    # Inject the bad flag into the reference project's editor rsp
+    rsp_file = ref / "Library" / "Bee" / "artifacts" / "abcd1111.dag" / "Assembly-CSharp.rsp"
+    rsp_file.write_text(rsp_file.read_text(encoding="utf-8") + bad_line + "\n", encoding="utf-8")
+
+    # Direct unit test on rewrite_rsp_lines
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    rewritten, err = ucc.rewrite_rsp_lines(
+        rsp_file.read_text(encoding="utf-8").splitlines(),
+        assembly_name="Assembly-CSharp",
+        source_files=["Assets/Scripts/Player.cs"],
+        project_assemblies={"Assembly-CSharp"},
+        source_root=str(lane),
+        reference_project=str(ref),
+        tmp_dir=str(out_dir),
+        unity_data_dir=str(data_dir),
+    )
+    assert rewritten == []
+    assert err is not None and expected_flag.lower() in err.lower(), err
+
+    # Full compile_check call must return unity_needed and never spawn csc
+    called = []
+    res = ucc.compile_check(str(lane), runner=lambda *a, **k: (called.append(a), (0, "", 0.01, False))[1])
+    assert res.verdict == ucc.VERDICT_UNITY_NEEDED
+    assert expected_flag.lower() in res.reason.lower(), res.reason
+    assert called == [], "compiler must not spawn when rsp contains disallowed flag/path"
+
+
+def test_rsp_rewrite_allows_library_packages_and_unity_data_roots(tmp_path):
+    lane, ref = _make_lane_pair(tmp_path)
+    unity_data = tmp_path / "Unity" / "Editor" / "Data"
+    analyzer_dll = unity_data / "Tools" / "Unity.Analyzers.dll"
+    analyzer_dll.parent.mkdir(parents=True, exist_ok=True)
+    analyzer_dll.write_bytes(b"analyzer")
+
+    local_pkg_dll = ref / "Packages" / "com.local.pkg" / "Local.dll"
+    local_pkg_dll.parent.mkdir(parents=True, exist_ok=True)
+    local_pkg_dll.write_bytes(b"local-pkg")
+
+    tmp_out = tmp_path / "out"
+    tmp_out.mkdir()
+    lines = [
+        "-target:library",
+        f'-analyzer:"{analyzer_dll.as_posix()}"',
+        '-r:"Library/PackageCache/pkg@1.0/Pkg.dll"',
+        '-r:"Packages/com.local.pkg/Local.dll"',
+    ]
+    rewritten, err = ucc.rewrite_rsp_lines(
+        lines,
+        assembly_name="Assembly-CSharp",
+        source_files=["Assets/Scripts/Player.cs"],
+        project_assemblies={"Assembly-CSharp"},
+        source_root=str(lane),
+        reference_project=str(ref),
+        tmp_dir=str(tmp_out),
+        unity_data_dir=str(unity_data),
+    )
+    assert err is None, err
+    joined = "\n".join(rewritten)
+    assert f'-analyzer:"{Path(os.path.realpath(analyzer_dll)).as_posix()}"' in joined
+    assert f'-r:"{Path(os.path.realpath(local_pkg_dll)).as_posix()}"' in joined
 
 
 # ---------------------------------------------------------------- opt-in live test
