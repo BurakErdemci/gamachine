@@ -117,13 +117,24 @@ FIFO per project, including the main editor refresh and any rollback. A successf
 non-empty apply carries `unity.verdict = "clean"`. Owned files or changes on main
 since the fork are refused before apply. A failed Unity check returns `apply_failed`,
 the original `unity` report and `rollback_unity` after rollback. Check generated files.
-If the provisional merge changed during verification, `interrupted` leaves it for
-manual inspection. The helper worktree stays on failure.
+If the user edits a lane path during verification, `interrupted` preserves that
+edit and rolls back the other provisional paths. Reconcile these edits before
+retrying. A forced process exit can leave the provisional checkout visible until
+the next apply, which reads the recovery record in the project's Git directory.
+The helper worktree stays on failure.
+
+Editorless apply uses Git's `merge-tree --write-tree` and a conditional ref update.
+It publishes the exact verified tree with `commit-tree`, so normal `git commit`
+hooks do not run for that merge. Pending helper commits still run their hooks.
+Linked folders on the apply, evidence or cleanup paths block the operation.
+New reservations wait for the caller to retry after the project's apply finishes.
+Deleting a chat keeps its open reservations and does not transfer its lane to a
+different chat.
 
 Body `{"conversation_id": N, "lane": "...", "commit_pending": false}` (`commit_pending` is optional: when
 `true`, the helper's remaining uncommitted files, not the Unity noise, are first committed on the lane
 branch with the message "Commit pending helper work in lane <lane>"; the commit is given back when the
-merge does not happen). Merges a finished Unity lane's committed branch into the
+merge does not happen). Editor mode merges a finished Unity lane's committed branch into the
 user's current branch (using UnityYAMLMerge for Unity YAML extensions when found next to the project's
 editor, otherwise plain git), discards the lane's Unity settings noise (`ProjectSettings/*`, `Packages/packages-lock.json`, Temp/, Logs/ ...)
 only after git merged the branch, and removes the lane and its branch on `"merged"` or `"empty"` (its
