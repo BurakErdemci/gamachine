@@ -408,6 +408,12 @@ def _check_claims(key: tuple, claims: list, child: Optional[int] = None) -> None
         for p in claims
     ):
         raise SubagentError(400, "claimed_files must be project-relative file paths.", "bad_claim")
+    # start/message and merge admission run synchronously on the backend loop.
+    # Keep the ownership snapshot stable until the worker has finished applying.
+    with _LOCK:
+        if claims and any(k[1] == key[1] for k in _MERGING_LANES):
+            raise SubagentError(409, "A lane is applying in this project. Retry the reservation "
+                                "after it finishes.", "lane_busy")
     for op in _DB.lane_operations(key[1]):
         if op["child_conv"] == child:
             continue

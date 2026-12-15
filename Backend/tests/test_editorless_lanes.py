@@ -217,6 +217,7 @@ async def test_fifo_spans_refresh_and_rejects_unannounced_write_to_reserved_file
     result = await apply(env, parent, "second", b["operation_id"])
     assert result["kind"] == "file_owned" and "first" in result["text"]
     intruder.unlink()
+    first.with_name("Extra.txt").write_text("unreserved")
     second.write_text("second")
     inside, release = threading.Event(), threading.Event()
     seen = []
@@ -230,6 +231,9 @@ async def test_fifo_spans_refresh_and_rejects_unannounced_write_to_reserved_file
     monkeypatch.setattr(subagents, "_refresh_main", refresh)
     one = asyncio.create_task(apply(env, parent, "first", a["operation_id"]))
     assert await asyncio.to_thread(inside.wait, 15)
+    with pytest.raises(HTTPException) as busy:
+        await start(env, parent, "late", claimed_files=["Assets/Extra.txt.meta"])
+    assert busy.value.status_code == 409 and "applying" in str(busy.value.detail)
     two = asyncio.create_task(apply(env, parent, "second", b["operation_id"]))
     await asyncio.sleep(.1)
     assert not two.done()
