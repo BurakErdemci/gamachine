@@ -278,17 +278,6 @@ export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onO
       title={t('helper.close')} aria-label={t('helper.close')}
       onClick={() => toggleOpen(false)}><CloseIc /></button>
   );
-  const summary = (full: boolean) => (
-    <span className="crew-sum num" data-testid="helper-summary">
-      <span>{t('helper.count', { n: visible.length })}</span>
-      {count('running') > 0 && <><span className="sep">·</span><span className="st" data-s="running"><span className="st-l" />{t('helper.sum.working', { n: count('running') })}</span></>}
-      {count('done') > 0 && <><span className="sep">·</span><span className="st" data-s="done"><span className="st-l" />{t('helper.sum.done', { n: count('done') })}</span></>}
-      {full && count('error') > 0 && <><span className="sep">·</span><span className="st" data-s="error"><span className="st-l" />{t('helper.sum.error', { n: count('error') })}</span></>}
-      {full && count('asks') > 0 && <><span className="sep">·</span><span className="st" data-s="asks"><span className="st-l" />{t('helper.sum.asks', { n: count('asks') })}</span></>}
-      {full && rest > 0 && <><span className="sep">·</span><span>{t('helper.sum.rest', { n: rest })}</span></>}
-      {(fuse?.held ?? 0) > 0 && <><span className="sep">·</span><span className="st" data-s="asks"><span className="st-l" />{t('helper.sum.paused')}</span></>}
-    </span>
-  );
   const chipOf = (h: Helper) => (
     <Chip key={h.agent_id} h={h} t={t} drift={drift} asking={asking} open={openAgentId === h.agent_id}
       onOpen={() => onOpen(h)} onStop={() => onStop(h.agent_id)} />
@@ -310,7 +299,15 @@ export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onO
       {!many && closeBtn}
       {many && (
         <div className="crew-sum-row">
-          {summary(true)}
+          <span className="crew-sum num" data-testid="helper-summary">
+            <span>{t('helper.count', { n: visible.length })}</span>
+            {count('running') > 0 && <><span className="sep">·</span><span className="st" data-s="running"><span className="st-l" />{t('helper.sum.working', { n: count('running') })}</span></>}
+            {count('done') > 0 && <><span className="sep">·</span><span className="st" data-s="done"><span className="st-l" />{t('helper.sum.done', { n: count('done') })}</span></>}
+            {count('error') > 0 && <><span className="sep">·</span><span className="st" data-s="error"><span className="st-l" />{t('helper.sum.error', { n: count('error') })}</span></>}
+            {count('asks') > 0 && <><span className="sep">·</span><span className="st" data-s="asks"><span className="st-l" />{t('helper.sum.asks', { n: count('asks') })}</span></>}
+            {rest > 0 && <><span className="sep">·</span><span>{t('helper.sum.rest', { n: rest })}</span></>}
+            {(fuse?.held ?? 0) > 0 && <><span className="sep">·</span><span className="st" data-s="asks"><span className="st-l" />{t('helper.sum.paused')}</span></>}
+          </span>
           <button type="button" className="crew-more" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
             {expanded ? t('helper.hide') : t('helper.showAll')}<ChevIc up={expanded} />
           </button>

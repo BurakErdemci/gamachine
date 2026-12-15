@@ -3,6 +3,8 @@
  * localStorage key, read on mount, and the closed pill never pushes the thread down.
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import React from 'react'
 import { render, screen, cleanup, fireEvent } from '@testing-library/react'
 
@@ -118,5 +120,10 @@ describe('helper strip collapse', () => {
     expect(screen.getByTestId('helper-chip-level-designer')).toBeTruthy()
     closeStrip()
     expect(screen.getByTestId('helper-strip').className).toContain('crew-pill')
+  })
+
+  it('renders the expanded summary without a boolean mode selector', () => {
+    const source = readFileSync(join(__dirname, '../renderer/components/home/HelperStrip.tsx'), 'utf8')
+    expect(/\bsummary\s*\(\s*(?:true|false)\s*\)/.test(source)).toBe(false)
   })
 })
