@@ -318,6 +318,62 @@ def _notification(task_id, status):
                                    uuid="u", session_id="s")
 
 
+@pytest.mark.parametrize("kind", ["local_agent", "local_bash"])
+@pytest.mark.parametrize("notification_first", [False, True])
+def test_terminal_patch_and_notification_show_one_result(monkeypatch, kind, notification_first):
+    import asyncio
+    sess = _session(monkeypatch, task=False)
+    out = _results(sess)
+
+    async def run():
+        await sess._on_message(_started("work", kind, is_backgrounded=True))
+        # Claude Code 2.1.347 sent both events, in this order, for both kinds.
+        ends = [_updated("work", {"status": "completed", "end_time": 1797334611112}),
+                _notification("work", "completed")]
+        if notification_first:
+            ends.reverse()
+        await sess._on_message(ends[0])
+        assert not sess.trusted_background_task
+        await sess._on_message(ends[1])
+
+    asyncio.run(run())
+    results = [e for e in out if e["type"] == "tool_result"]
+    assert len(results) == 1 and results[0]["success"]
+    assert "work" in results[0]["summary"]
+    assert sess._done_tasks == ["work"]
+
+
+def test_notification_without_a_start_is_shown_once_without_waking(monkeypatch):
+    import asyncio
+    sess = _session(monkeypatch, task=False)
+    out = _results(sess)
+
+    async def run():
+        await sess._on_message(_notification("unseen", "failed"))
+        await sess._on_message(_notification("unseen", "failed"))
+
+    asyncio.run(run())
+    results = [e for e in out if e["type"] == "tool_result"]
+    assert len(results) == 1 and not results[0]["success"]
+    assert not sess._done_tasks
+
+
+def test_new_start_with_the_same_id_gets_its_own_result(monkeypatch):
+    import asyncio
+    sess = _session(monkeypatch, task=False)
+    out = _results(sess)
+
+    async def run():
+        await sess._on_message(_started("work", "local_agent", is_backgrounded=True))
+        await sess._on_message(_updated("work", {"status": "killed"}))
+        await sess._on_message(_started("work", "local_agent", is_backgrounded=True))
+        await sess._on_message(_notification("work", "completed"))
+
+    asyncio.run(run())
+    assert [e["success"] for e in out if e["type"] == "tool_result"] == [False, True]
+    assert not sess.trusted_background_task
+
+
 @pytest.mark.parametrize("patch,status,ok", [
     ({"end_time": 1765800000000}, "completed", True),
     ({"end_time": 0}, "completed", True),

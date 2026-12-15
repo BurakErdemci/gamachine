@@ -1869,7 +1869,7 @@ class ClaudeSDKSession:
         second one for the same id, or one for a task never seen, only names it.
         """
         if task_id not in self._active_tasks:
-            return self._ended_tasks.get(task_id, "Görev"), False
+            return self._ended_tasks.setdefault(task_id, "Görev"), False
         desc = self._active_tasks.pop(task_id)
         self._ended_tasks[task_id] = desc
         meta = self._task_meta.pop(task_id, None) or {}
@@ -2194,6 +2194,7 @@ class ClaudeSDKSession:
         # Task yaşam döngüsü — SystemMessage ALT SINIFLARI, önce bunlar kontrol edilir.
         if isinstance(msg, TaskStartedMessage):
             desc = msg.description or "arka plan görevi"
+            self._ended_tasks.pop(msg.task_id, None)
             self._active_tasks[msg.task_id] = desc
             # Raw CLI fields (measured 7 Nov 2026; SDK 0.2.163 keeps them only
             # in `data`): a Bash task says is_backgrounded, a subagent's own
@@ -2218,6 +2219,10 @@ class ClaudeSDKSession:
                               "tokens": u.get("total_tokens") or self._turn_tokens})
             return
         if isinstance(msg, TaskNotificationMessage):
+            # A terminal patch may already have shown this result. A notification
+            # without a start still deserves one result, but must not wake the chat.
+            if msg.task_id in self._ended_tasks:
+                return
             desc, counted = self._task_ended(msg.task_id, msg.status)
             ok = msg.status == "completed"
             icon = "✅" if ok else ("🛑" if msg.status == "stopped" else "❌")
