@@ -6,6 +6,19 @@ covers: run_script
 run_script runs a short JavaScript program in a sandbox; the program calls your Gamachine tools as async functions (`await tools.<name>({...})`) and only its return value, console output and the list of calls it made come back to you.
 
 - Use it for several dependent, repeated or parallel tool calls (Promise.all runs them at once) and to filter, count or pick fields out of big results, so they never fill your context. Use direct calls for one or two calls, for steps where you must judge each result first, and to look at a result whose shape you do not know yet. C# in the Unity Editor is execute_code, not run_script.
+- For 3+ Unity calls, keep intermediate results in the script. Prefer play_step with watch and until for a simple stop condition. For a custom check in an active session, first confirm the hook names and response shape, then use a bounded loop:
+  ```js
+  const scores = [];
+  for (let i = 0; i < 6; i++) {
+    const step = await tools.play_step({frames: 30});
+    if (!step.success) return {scores, error: step.error};
+    const state = await tools.game_hooks({action: "get", names: ["score"]});
+    if (!state.success) return {scores, error: state.error};
+    scores.push(state.data.values.score);
+  }
+  return scores;
+  ```
+  For six captures, advance between play_capture calls and keep just the paths. Scripts receive text only. Inspect an image directly when a decision depends on it.
 - Callable groups, only those this chat's agent has: CLI agents with the unityai server (Codex, agy, OpenCode, Cursor, Kimi, Copilot) get its file, shell and chat-mail tools; every agent gets the Unity MCP tools (Claude without the C# script writers: write .cs with Write/Edit), the browser panel's read-only tools when the browser is on (navigate, search, snapshot, tabs; click, typing, forms and downloads stay direct calls), the connector tools (e.g. blender_*) when a connector is on, and Claude also list_chats / send_chat_message. Computer-use tools are never callable from a script: each step there needs your eyes on the screen.
 - Every inner call passes the same rules as a direct call: approval mode, the balanced-mode risk check, the Unity file rule, the Unity MCP server's gate, the browser and connector gates in the backend, the mail limits; in Claude chats each call first passes the same permission check as a direct call. A refusal that carries the user's comment throws an Error the script may catch; a plain refusal (a declined Blender card included) or Stop ends the script.
 - The sandbox (QuickJS compiled to WebAssembly, run by the app's own Electron) has no files, network, processes, timers or require; it acts only through the tools.

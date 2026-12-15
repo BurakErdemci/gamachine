@@ -102,21 +102,32 @@ def test_compose_sections_markers_order_and_length(language, project_open, unity
 def test_fixed_bodies_match_architect_input_verbatim():
     # Measured from the architect's ten section bodies, with only outer whitespace stripped.
     expected = {
-        "ALWAYS_en": "ca2f1c21ee47f2134f393f22824f623431909ba3ae0c5f491cbca2afea5bb3da",
+        "ALWAYS_en": "15b308191b7d6b7476759d331c60d81a60bc69190585e443e1f7ff64903dac7e",
         "PROJECT_en": "9818b40f3248b1cb8f966b44a83c085c448b5742d10e769701b83deeea213adb",
-        # These sections describe cached C# diagnostics and the Unity clean requirement.
-        "UNITY_CONNECTED_en": "ad972158a11c32e7406a05b47e815ff6f9984495fc597377bca68dc5211f1f00",
+        # UNITY_CONNECTED: shortened helper text (15 Dec 2026) keeping the lane no_errors_found note.
+        "UNITY_CONNECTED_en": "f7f70cfd53c9e53de23707ff2ab2ce7da36306155bd8fee6dc734572436a68da",
         "UNITY_OFF_en": "e59e1b6b9c00dfca414bc6cbd68c59c9267728dbaa474e9decd09158bcaf4abe",
         "UNITY_NOT_RESPONDING_en": "b6c80d0b19eb651e5fc022d26b70ec8da8ddfccbc76f7a57110e5492aa79e13a",
-        "ALWAYS_tr": "fc398c7d39bddc189fec534b336ee3746f90f685fb53e1d8f2ea6329a73f6277",
+        "ALWAYS_tr": "44fee7950c6a0726f27e2b36a10053021b77441cfb55ba44732d035bb0e8ab64",
         "PROJECT_tr": "dd6f2fed353d17428b2cb54a1943cc63071f2c48a4304f0aeff40e8a0a5f0158",
-        "UNITY_CONNECTED_tr": "8702e95a8fe190880db60de15935c69e8d230a4a588a3365aa3a6fc0dbc5b202",
+        "UNITY_CONNECTED_tr": "7950a1159176c9a9f4eb3be4556cc486278703909d4436cb880081801e276838",
         "UNITY_OFF_tr": "622f1ebed589922c0b216b199da3a3de3aab9f73628c93ad25867e5647526562",
         "UNITY_NOT_RESPONDING_tr": "dc045db7b77fc21115ad39e9566e8f554dbb013db583a87e78ef3df21f647df8",
     }
     actual = {item["id"] + "_" + language: hashlib.sha256(item["text"].encode("utf-8")).hexdigest()
               for language in ("en", "tr") for item in guide.sections(language)}
     assert actual == expected
+
+
+@pytest.mark.parametrize("language", ["en", "tr"])
+def test_bulk_examples_and_notes_are_discoverable_without_inlining_notes(language):
+    text = guide.compose(language, project_open=True, unity_state="connected")
+    assert "run_script" not in text
+    text = guide.with_script_tool(text)
+    for term in ("harness_search", "harness_read", "harness_status", "batch_execute", "$[0].data.instanceID",
+                 "3+", "game_hooks", "play_step", "capture='end'", "script-tool"):
+        assert term in text
+    assert "const scores" not in text
 
 
 @pytest.mark.parametrize("language,heading", [

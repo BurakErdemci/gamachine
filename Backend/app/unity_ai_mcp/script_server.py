@@ -108,20 +108,12 @@ def groups_for(session) -> list:
 
 def description() -> str:
     from providers.unity_script_tools import UNITY_SCRIPT_WRITE_TOOLS
-    line = (script_tool.UNITY_TOOLS_LINE + " (mcp__unityMCP__<name>), except the C# script writers ("
-            + ", ".join(UNITY_SCRIPT_WRITE_TOOLS) + "): write .cs files with Write/Edit")
-    return script_tool.tool_description(
-        [], [line, *_mail_lines(), *script_tool.browser_lines(), script_tool.CONNECTORS_TOOLS_LINE])
-
-
-def _mail_lines() -> list:
-    """The gamachineMail server's mail tools, from their own registration."""
-    from mcp.server.mcpserver import MCPServer
-    from unity_ai_mcp.tools.mailbox_tools import register_mailbox_tools
-    probe = MCPServer(name="mail-probe")
-    register_mailbox_tools(probe)
-    return [script_tool.signature(script_tool.ToolSpec(t.name, t.description or "", t.parameters or {}))
-            for t in probe._tool_manager.list_tools()]
+    return (
+        "Loop Gamachine tools (e.g. six play_capture paths) with await tools.<name>(args). "
+        "Return small values. Same approvals, no images. Unity except "
+        + ", ".join(UNITY_SCRIPT_WRITE_TOOLS) + " (use Write/Edit), browser reads, mail and connectors. "
+        f"{script_tool.MAX_CALLS} calls. See harness_read('script-tool')."
+    )
 
 
 async def run_for_session(session, args: Any) -> tuple:
@@ -145,4 +137,4 @@ def session_entry(session) -> Optional[dict]:
         text, is_error = await run_for_session(session, args)
         return {"content": [{"type": "text", "text": text}], "is_error": is_error}
 
-    return create_sdk_mcp_server(SERVER_NAME, tools=[run_script])
+    return {**create_sdk_mcp_server(SERVER_NAME, tools=[run_script]), "alwaysLoad": True}

@@ -57,7 +57,7 @@ def test_unset_or_unreadable_means_on(monkeypatch):
 
 
 # ── the Claude path ──────────────────────────────────────────────────────────
-def _claude_start(monkeypatch, tmp_path):
+def _claude_start(monkeypatch, tmp_path, *, unity=False):
     import claude_agent_sdk
     from providers import claude_sdk_session as sdk
     options = []
@@ -86,6 +86,8 @@ def _claude_start(monkeypatch, tmp_path):
     monkeypatch.setattr(sdk.ClaudeSDKSession, "_reader_loop", idle)
     guide = agent_guide.compose("en", project_open=True, unity_state="connected")
     servers = {"gamachineHarness": {"type": "stdio", "command": "x", "args": []}}
+    if unity:
+        servers["unityMCP"] = {"type": "http", "url": "http://example.invalid/mcp"}
 
     async def scenario():
         session = sdk.ClaudeSDKSession(9, cwd=str(tmp_path), agent_guide=guide, mcp_servers=servers)
@@ -107,6 +109,29 @@ def test_claude_session_mounts_run_script_and_its_line_only_when_on(store, monke
     assert (script_server.SERVER_NAME in opts["mcp_servers"]) is enabled
     assert "gamachineHarness" in opts["mcp_servers"]
     assert (agent_guide.SCRIPT_TOOL_LINE_EN in opts["system_prompt"]["append"]) is enabled
+    hook = opts["hooks"]["SubagentStart"][0].hooks[0]
+    text = asyncio.run(hook({}, None, {}))["hookSpecificOutput"]["additionalContext"]
+    assert ("run_script" in text) is enabled
+    assert "batch_execute" not in text
+
+
+@pytest.mark.parametrize("child", [True, False])
+def test_claude_helper_guidance_and_tool_loading(store, monkeypatch, tmp_path, child):
+    from agentic import subagents
+    from unity_ai_mcp import script_server
+    monkeypatch.setattr(subagents, "is_child", lambda cid: child)
+    agent_guide.set_script_tool_enabled(True)
+    opts = _claude_start(monkeypatch, tmp_path, unity=True)
+    assert (opts.get("env", {}).get("ENABLE_TOOL_SEARCH") == "true") is child
+    assert opts["mcp_servers"][script_server.SERVER_NAME]["alwaysLoad"] is True
+    hook = opts["hooks"]["SubagentStart"][0].hooks[0]
+    output = asyncio.run(hook({}, None, {}))["hookSpecificOutput"]
+    assert output["hookEventName"] == "SubagentStart"
+    for text in (output["additionalContext"], opts["system_prompt"]["append"]):
+        for term in ("harness_search", "harness_read", "run_script", "batch_execute", "play_step", "game_hooks"):
+            assert term in text
+        assert "const scores" not in text
+    assert len(output["additionalContext"]) < 700
 
 
 # ── the unityai server and the CLI env ───────────────────────────────────────

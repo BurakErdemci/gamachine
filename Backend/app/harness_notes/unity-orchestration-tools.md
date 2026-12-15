@@ -5,7 +5,7 @@ covers: batch_execute, execute_code, execute_menu_item, execute_custom_tool, uni
 ---
 These Unity MCP tools run several steps, arbitrary code or menu items, or answer editor dialogs.
 
-- batch_execute: up to 25 commands in one call, one undo step; later commands can reference earlier results ("$[0].data.instanceID").
+- batch_execute groups independent edits, such as setting 10 properties. Send one commands array of {tool, params} entries (default limit 25). To configure a newly created object, set the next command's target to "$[0].data.instanceID". Check each result before retrying a partial batch.
 - execute_code (scripting_ext group): runs a C# snippet in the Editor with implicit usings (write UnityEngine.Object in full). When the approval mode is not auto every call opens an approval card; in auto mode none. Prefer manage_* tools and batch_execute first.
 - execute_menu_item: runs an Editor menu item. Not for builds: a menu item that builds the player blocks the editor, times out after ~30 s and drops the Unity connection; build with manage_build (action=build, then status/wait).
 - Neither execute_code nor execute_menu_item can be checked against the fixed Unity file rule, because what they touch is not visible in their arguments.

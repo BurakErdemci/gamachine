@@ -396,16 +396,8 @@ _PLAN_TOOLS = {"TodoWrite", "TaskCreate", "TaskUpdate"}
 # skill/slash komutları BOZULMAZ). "Bekleme moduna geçme" sapmasını ve gereksiz
 # subagent token yakımını hedefler.
 _APP_SYSTEM_APPEND = (
-    "[ORTAM] Gamachine masaüstü uygulamasının sohbet arayüzü içinden "
-    "kullanılıyorsun (Unity odaklı). Arka plan görevleri (background subagent/Bash) "
-    "desteklenir: bir arka plan görevi bittiğinde sistem seni OTOMATİK uyandırır ve "
-    "kaldığın yerden devam edersin. Bu yüzden kendini 'bekleme moduna' alma, bekleme "
-    "döngüsü kurma ya da görev bitti mi diye tekrar tekrar yoklama. Kullanıcının "
-    "abonelik kotasını korumak için: küçük/orta işleri subagent açmadan doğrudan kendin "
-    "yap; subagent'ları yalnızca gerçekten paralellik gerektiren büyük işlerde kullan. "
-    "Kullanıcıya bir görüntü göstermek için show_image aracını, başka bir dosya "
-    "(HTML, ses, zip, PDF, metin vb.) göndermek için send_file aracını kullan "
-    "(dosya yolunu metne yazma, başka bir yere yükleme)."
+    "Background agents and Bash wake you automatically. Never poll. Delegate only large parallel jobs. "
+    "Use show_image for images and send_file for other files instead of writing paths or uploading elsewhere."
 )
 
 # Metin/thinking delta'ları bu boyuta ulaşınca SSE'ye basılır (event spam azaltma).
@@ -1240,6 +1232,22 @@ class ClaudeSDKSession:
                 if self.agent_guide:
                     opts_kwargs["system_prompt"]["append"] = (
                         _APP_SYSTEM_APPEND + "\n\n" + _guides.with_script_tool(self.agent_guide))
+            from agentic import subagents
+            from claude_agent_sdk import HookMatcher
+            import harness_notes
+
+            if subagents.is_child(self.conversation_id):
+                # Keep the CLI's built-in ToolSearch available even below its automatic threshold.
+                opts_kwargs["env"] = {"ENABLE_TOOL_SEARCH": "true"}
+
+            notes = _guides.native_helper_notes(
+                unity="unityMCP" in self.mcp_servers, script=script_entry is not None,
+                harness=harness_notes.CLAUDE_SERVER_NAME in self.mcp_servers)
+            if notes:
+                async def on_helper_start(_input, _tool_use_id, _context):
+                    return {"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": notes}}
+
+                opts_kwargs["hooks"] = {"SubagentStart": [HookMatcher(hooks=[on_helper_start])]}
         if self.disallowed_tools:
             opts_kwargs["disallowed_tools"] = self.disallowed_tools
 

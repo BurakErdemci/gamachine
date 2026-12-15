@@ -30,6 +30,13 @@ def test_sample_seconds_range_documented():
     assert "0.5..60" in _param_doc(play_run_mod.play_run, "sample_seconds")
 
 
+def test_bulk_edit_tool_is_visible_before_search():
+    import services.tools.batch_execute  # noqa: F401
+    entry = next(t for t in get_registered_tools() if t["name"] == "batch_execute")
+    assert entry["kwargs"]["meta"]["anthropic/alwaysLoad"] is True
+    assert "$[0].data.instanceID" in entry["description"]
+
+
 def test_seed_semantics_documented():
     assert "UnityEngine.Random" in _description("play_session")
     assert "System.Random" in _description("play_session")
