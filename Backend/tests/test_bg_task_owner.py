@@ -300,3 +300,30 @@ def test_subagent_owned_task_never_counts_as_foreground(monkeypatch):
         assert sess._task_meta["inner"]["foreground"] is False
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("patch", [{"end_time": 1765800000000}, {"error": "boom"}])
+def test_end_without_status_stops_vouching(monkeypatch, patch):
+    import asyncio
+    sess = _session(monkeypatch, task=False)
+
+    async def run():
+        await sess._on_message(_started("sub", "local_agent", is_backgrounded=True))
+        assert sess.trusted_background_task is True
+        await sess._on_message(_updated("sub", patch))
+        assert "sub" not in sess._active_tasks
+        assert sess.trusted_background_task is False
+
+    asyncio.run(run())
+
+
+def test_patch_without_an_end_keeps_the_task(monkeypatch):
+    import asyncio
+    sess = _session(monkeypatch, task=False)
+
+    async def run():
+        await sess._on_message(_started("sub", "local_agent", is_backgrounded=True))
+        await sess._on_message(_updated("sub", {"description": "renamed"}))
+        assert sess.trusted_background_task is True
+
+    asyncio.run(run())

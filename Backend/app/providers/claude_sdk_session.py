@@ -2182,11 +2182,18 @@ class ClaudeSDKSession:
                 # patch (CLI's own field description): Stop, the wake rule and
                 # the vouch all follow it.
                 _set_backgrounded(meta, patch["is_backgrounded"])
-            if msg.status in TERMINAL_TASK_STATUSES and msg.task_id in self._active_tasks:
-                desc, _ = self._task_ended(msg.task_id, msg.status)
-                ok = msg.status == "completed"
+            status = msg.status
+            if (status is None and isinstance(patch, dict)
+                    and (patch.get("end_time") is not None or patch.get("error"))):
+                # An end with no status (end_time or error alone) still ends the
+                # task: a running entry would keep vouching for the chat.
+                status = "failed" if patch.get("error") else "ended"
+            if ((status in TERMINAL_TASK_STATUSES or status == "ended")
+                    and msg.task_id in self._active_tasks):
+                desc, _ = self._task_ended(msg.task_id, status)
+                ok = status == "completed"
                 await self._emit({"type": "tool_result", "tool": "Subagent", "success": ok,
-                                  "summary": f"{'✅' if ok else '❌'} {desc}: {msg.status}"})
+                                  "summary": f"{'✅' if ok else '❌'} {desc}: {status}"})
                 self._maybe_tasks_drained()
             return
 
