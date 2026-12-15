@@ -6,7 +6,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import React from 'react'
-import { render, screen, cleanup, act, fireEvent } from '@testing-library/react'
+import { render, screen, cleanup, act, fireEvent, waitFor } from '@testing-library/react'
 
 vi.mock('axios', () => {
   const get = vi.fn()
@@ -18,6 +18,8 @@ import { resetChatFilesForTests, formatFileSize } from '../renderer/components/h
 import { resetChatImagesForTests } from '../renderer/components/home/ChatFileImage'
 import { MarkdownRenderer } from '../renderer/components/home/MarkdownRenderer'
 import { aktifDilAyarla } from '../renderer/lib/i18n'
+import { createRemoteFetch } from '../renderer/lib/remote/httpShim'
+import { RemoteTransport, toBase64 } from '../renderer/lib/remote/transport'
 
 const mockedAxios = axios as unknown as { get: ReturnType<typeof vi.fn> }
 
@@ -60,7 +62,38 @@ afterEach(() => {
 const show = (content: string, onOpenFile?: (p: string) => void) =>
   render(<MarkdownRenderer content={content} onOpenFile={onOpenFile} />)
 
+async function openFile(name: string, mime: string, blob: Blob) {
+  mockedAxios.get
+    .mockResolvedValueOnce({ data: { id: ID, name, mime, size: blob.size, kind: 'file' } })
+    .mockResolvedValueOnce({ data: blob })
+  show(`[📎 ${name}](gamachine-file:${ID})`)
+  await flush()
+  fireEvent.click(screen.getByRole('button', { name: `Aç: ${name}` }))
+  await flush()
+}
+
 describe('ChatFileCard & markdown link routing', () => {
+  it('opens matching audio in a player and releases the URL on close', async () => {
+    await openFile('song.MP3', 'audio/mpeg', new Blob(['ID3\x03\0\0\0\0\0\0'], { type: 'audio/mpeg' }))
+    expect(document.querySelector('[data-file-category="audio"] audio[controls]')?.getAttribute('src')).toBe('blob:file-1')
+    expect(clickedDownloads).toEqual([])
+    fireEvent.click(screen.getByRole('button', { name: 'Aç: song.MP3' }))
+    expect(document.querySelector('audio')).toBeNull()
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:file-1')
+  })
+
+  it.each([
+    ['notes.txt', 'audio/mpeg'],
+    ['song.mp3', 'text/plain'],
+    ['song.wav', 'audio/mpeg'],
+  ])('does not present %s as audio when its type is %s', async (name, mime) => {
+    const blob = Object.assign(new Blob(['ID3 notes'], { type: mime }), { text: async () => 'ID3 notes' })
+    await openFile(name, mime, blob)
+    expect(document.querySelector('[data-file-category="audio"], audio')).toBeNull()
+    if (name === 'song.wav') expect(clickedDownloads[0]?.download).toBe(name)
+    else expect(screen.getByRole('dialog').textContent).toContain('ID3 notes')
+  })
+
   it('renders a file card for a gamachine-file link outside <p> and displays meta info', async () => {
     mockedAxios.get.mockResolvedValueOnce({
       data: {
@@ -88,6 +121,14 @@ describe('ChatFileCard & markdown link routing', () => {
     expect(screen.getByRole('button', { name: 'Kaydet: rapor.pdf' })).toBeTruthy()
     expect(mockedAxios.get).toHaveBeenCalledTimes(1)
     expect(mockedAxios.get).toHaveBeenCalledWith(`${API}/chat-files/${ID}/meta`)
+  })
+
+  it('keeps an emphasized file card outside the paragraph element', async () => {
+    mockedAxios.get.mockResolvedValueOnce({ data: { name: 'report.pdf' } })
+    show(`See **[report](gamachine-file:${ID})** here.`)
+    await flush()
+    expect(document.querySelector('strong [data-chat-file-card]')).toBeTruthy()
+    expect(document.querySelector('p [data-chat-file-card]')).toBeNull()
   })
 
   it('uses English button labels when UI language is English', async () => {
@@ -128,11 +169,12 @@ describe('ChatFileCard & markdown link routing', () => {
     mockedAxios.get.mockResolvedValueOnce({
       data: { id: ID, name: 'big-audio.mp3', caption: '', mime: 'audio/mpeg', size: 12_000_000, kind: 'file' },
     })
-    const fetchMock = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      blob: async () => new Blob(['ID3-audio-bytes'], { type: 'audio/mpeg' }),
+    const request = vi.fn(async () => ({
+      ok: true, result: { stream_id: 'file', status: 200, content_type: 'audio/mpeg' },
     }))
+    const transport = new RemoteTransport({ request })
+    transport.handleStatus('ready')
+    const fetchMock = vi.fn(createRemoteFetch(transport, vi.fn()))
     vi.stubGlobal('fetch', fetchMock)
 
     show(`[📎 big-audio.mp3](gamachine-file:${ID})`)
@@ -143,7 +185,33 @@ describe('ChatFileCard & markdown link routing', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(fetchMock).toHaveBeenCalledWith(`remote://backend/chat-files/${ID}/stream`)
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(request).toHaveBeenCalledWith('ui_stream_open', { method: 'GET', path: `/chat-files/${ID}/stream` })
+    expect(clickedDownloads).toEqual([])
+    const chunk = toBase64(new Uint8Array(64 * 1024).fill(42))
+    await act(async () => {
+      for (let seq = 0; seq < 17; seq++) {
+        transport.handlePush({ type: 'ui_stream_chunk', stream_id: 'file', seq, data_b64: chunk })
+      }
+      transport.handlePush({ type: 'ui_stream_end', stream_id: 'file' })
+    })
+    await waitFor(() => expect(clickedDownloads).toHaveLength(1))
+    expect(URL.createObjectURL).toHaveBeenCalledWith(expect.objectContaining({ size: 17 * 64 * 1024 }))
     expect(clickedDownloads).toEqual([{ href: 'blob:file-1', download: 'big-audio.mp3' }])
+  })
+
+  it.each([
+    ['small.txt', 1_048_576, true],
+    ['large.txt', 1_048_577, false],
+    ['wrong.HTML', 42, false],
+    ['wrong.htm', 42, false],
+  ] as const)('enforces the preview limit and active extensions for %s', async (name, size, preview) => {
+    const text = vi.fn(async () => 'preview')
+    const blob = Object.assign(new Blob([new Uint8Array(size)], { type: 'text/plain' }), { text })
+    await openFile(name, 'text/plain', blob)
+    expect(Boolean(screen.queryByRole('dialog'))).toBe(preview)
+    expect(text).toHaveBeenCalledTimes(preview ? 1 : 0)
+    expect(clickedDownloads.map(x => x.download)).toEqual(preview ? [] : [name])
   })
 
   it('never executes or previews HTML inline — Aç triggers safe download instead', async () => {
@@ -196,7 +264,7 @@ describe('ChatFileCard & markdown link routing', () => {
   it('shows a quiet missing state on 404 without broken action buttons', async () => {
     mockedAxios.get.mockRejectedValueOnce({ response: { status: 404 } })
 
-    show(`[📎 gone.pdf](gamachine-file:${ID})`)
+    show(`[📎 go\u202ene\u2069.pdf](gamachine-file:${ID})`)
     await flush()
 
     expect(screen.getByText('gone.pdf')).toBeTruthy()

@@ -137,6 +137,13 @@ const reactText = (node: React.ReactNode): string => {
 // React refuses inside a <p>.
 const MarkdownImage = ({ src, alt }: any) => <ChatFileImage src={typeof src === "string" ? src : undefined} alt={alt} />;
 
+// Emphasis can wrap a file link or image several levels below the paragraph.
+const containsBlock = (children: React.ReactNode): boolean =>
+  Children.toArray(children).some((child) =>
+    isValidElement<{ href?: string; children?: React.ReactNode }>(child) &&
+    (child.type === MarkdownImage || chatFileId(child.props.href) !== null || containsBlock(child.props.children)),
+  );
+
 const MarkdownRendererInner = ({
   content,
   workspacePath,
@@ -232,10 +239,7 @@ const MarkdownRendererInner = ({
         img: MarkdownImage,
         p({ children, node: _node, ...props }: any) {
           const body = live.current.mentionTitles ? withMentionChips(children, live.current.mentionTitles, live.current.t("mention.unknown")) : children;
-          const hasBlockChild = Children.toArray(children).some(
-            (c) => isValidElement(c) && (c.type === MarkdownImage || chatFileId((c.props as any)?.href) !== null),
-          );
-          return hasBlockChild ? <div {...props}>{body}</div> : <p {...props}>{body}</p>;
+          return containsBlock(children) ? <div {...props}>{body}</div> : <p {...props}>{body}</p>;
         },
         ...(live.current.mentionTitles ? {
           li({ children, node: _node, ...props }: any) {

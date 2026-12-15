@@ -185,10 +185,14 @@ function isSafeTextPreview(mime: string, name: string, size: number): boolean {
   return ["txt", "md", "markdown", "log", "json", "csv", "tsv", "yaml", "yml", "xml", "cs", "py", "ts", "tsx", "js", "css", "shader"].includes(ext);
 }
 
+const audioTypes = new Map([
+  ["mp3", "audio/mpeg"], ["wav", "audio/wav"], ["ogg", "audio/ogg"],
+  ["flac", "audio/flac"], ["m4a", "audio/mp4"], ["weba", "audio/webm"],
+]);
+
 function isSafeAudio(mime: string, name: string): boolean {
   const m = mime.toLowerCase().split(";")[0].trim();
-  const ext = fileExtension(name);
-  return m.startsWith("audio/") || ["mp3", "wav", "ogg", "flac", "m4a", "weba"].includes(ext);
+  return audioTypes.get(fileExtension(name)) === m;
 }
 
 type FileCategory = "code" | "audio" | "video" | "archive" | "text" | "image" | "generic";
@@ -196,7 +200,7 @@ type FileCategory = "code" | "audio" | "video" | "archive" | "text" | "image" | 
 export function fileCategory(mime: string, name: string): FileCategory {
   const m = mime.toLowerCase().split(";")[0].trim();
   const ext = fileExtension(name);
-  if (m.startsWith("audio/") || ["mp3", "wav", "ogg", "flac", "m4a", "weba"].includes(ext)) return "audio";
+  if (isSafeAudio(m, name)) return "audio";
   if (m.startsWith("video/") || ["mp4", "webm", "mov", "mkv"].includes(ext)) return "video";
   if (m.startsWith("image/") || ["png", "jpg", "jpeg", "gif", "webp", "svg"].includes(ext)) return "image";
   if (
@@ -464,7 +468,7 @@ export const ChatFileCard = ({ id, label }: { id: string; label?: string }) => {
 
   const meta = metaState && "meta" in metaState ? metaState.meta : null;
   const notFound = metaState && "reason" in metaState && metaState.reason === "notFound";
-  const name = meta?.name || fallback.name;
+  const name = (meta?.name || fallback.name).replace(/[\u202a-\u202e\u2066-\u2069]/g, "") || "file";
   const caption = meta?.caption || fallback.caption;
   const mime = meta?.mime || "application/octet-stream";
   const sizeLabel = meta ? formatFileSize(meta.size) : "";
@@ -497,7 +501,7 @@ export const ChatFileCard = ({ id, label }: { id: string; label?: string }) => {
     setActionError(null);
     try {
       const blob = await fetchFileBlob(id, mime);
-      if (isSafeAudio(mime, name)) {
+      if (isSafeAudio(mime, name) && isSafeAudio(blob.type, name)) {
         setAudioUrl(URL.createObjectURL(blob));
       } else if (isSafeTextPreview(mime, name, meta?.size ?? blob.size)) {
         setPreviewText(await blob.text());
