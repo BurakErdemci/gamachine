@@ -59,8 +59,12 @@ def test_lane_dir():
     assert ul.lane_dir("/p", "x") == os.path.join("/p", ".gamachine", "lanes", "x")
 
 
-@pytest.mark.parametrize(("previous_port", "previous_auto_start"), [(18080, True), (18081, False)])
-async def test_reopened_lane_uses_current_mcp_settings(project, monkeypatch, previous_port, previous_auto_start):
+@pytest.mark.parametrize(
+    ("previous_port", "previous_auto_start", "enabled"),
+    [(18080, True, True), (18081, False, True), (18080, True, False)],
+    ids=["port-changed", "mcp-reenabled", "mcp-disabled"],
+)
+async def test_reopened_lane_uses_current_mcp_settings(project, monkeypatch, previous_port, previous_auto_start, enabled):
     import asyncio
     from importlib import import_module
     from unittest.mock import Mock
@@ -70,11 +74,21 @@ async def test_reopened_lane_uses_current_mcp_settings(project, monkeypatch, pre
     mcp = import_module("unity_ai_mcp.unity_mcp_manager")
     manager = mcp.UnityMCPManager()
     manager.mcp_port = previous_port
+    manager.enabled = True
     monkeypatch.setattr(mcp, "unity_mcp_manager", manager)
     monkeypatch.setattr(manager, "_get_uvx", lambda: "")
     monkeypatch.delenv("GAMACHINE_NO_UNITY_MCP", raising=False)
     lane = ul.create_lane(project, "one")
     manager._write_autoconnect_settings(lane.dir, auto_start=previous_auto_start)
+    if not enabled:
+        from routes import mcp_routes
+        from tools import unity_mcp_tools
+
+        monkeypatch.setattr(mcp_routes, "unity_mcp_manager", manager)
+        monkeypatch.setattr(manager, "is_running", lambda: False)
+        monkeypatch.setattr(unity_mcp_tools, "unload_unity_tools", Mock())
+        mcp_routes.stop_mcp()
+        assert manager._read_autoconnect(lane.dir)["autoStart"] is False
     manager.mcp_port = 18081
 
     row = {"id": 1, "parent_conv": 2, "child_conv": 3, "name": "one", "status": subagents.DONE}
@@ -103,7 +117,8 @@ async def test_reopened_lane_uses_current_mcp_settings(project, monkeypatch, pre
 
     assert len(settings_at_start) == 1
     assert settings_at_start[0]["port"] == 18081
-    assert settings_at_start[0]["autoStart"] is True
+    assert manager.enabled is enabled
+    assert settings_at_start[0]["autoStart"] is enabled
     start_turn.assert_called_once_with(3, "Continue editing", "user")
 
 

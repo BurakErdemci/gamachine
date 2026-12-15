@@ -585,11 +585,12 @@ async def _run_lane_and_turn(row: dict, lane_key: tuple, main_project: Optional[
             if not created_here:
                 from unity_ai_mcp.unity_mcp_manager import unity_mcp_disabled, unity_mcp_manager
 
-                await asyncio.to_thread(
-                    unity_mcp_manager._write_autoconnect_settings,
-                    record.dir,
-                    auto_start=not unity_mcp_disabled(),
-                )
+                async with unity_mcp_manager.mcp_lock:
+                    await asyncio.to_thread(
+                        unity_mcp_manager._write_autoconnect_settings,
+                        record.dir,
+                        auto_start=unity_mcp_manager.enabled and not unity_mcp_disabled(),
+                    )
             await asyncio.to_thread(_start_editor_sync, record, running_count, starting_count)
             started_editor = True
             with _LOCK:
