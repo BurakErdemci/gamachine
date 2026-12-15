@@ -156,6 +156,39 @@ def test_the_notice_defaults_to_a_plain_close():
     assert "(oturum kapatıldı)" in cs.take_reset_notice(CONV)
 
 
+@pytest.mark.parametrize("exit_code", [0, 1])
+async def test_windows_close_uses_only_pinned_handles_if_taskkill_fails(monkeypatch, exit_code):
+    from types import SimpleNamespace
+
+    closed, ended = [], []
+    table = {41: 40, 42: 41, 43: 41, 44: 40}
+
+    def open_process(access, inherit, pid):
+        assert access == 1 and not inherit
+        if pid == 43:
+            raise PermissionError
+        return f"initial-{pid}"
+
+    async def wait():
+        table[45] = 41
+        return exit_code
+
+    async def spawn(*args, **kwargs):
+        assert args == ("taskkill", "/T", "/F", "/PID", "41")
+        return SimpleNamespace(wait=wait)
+
+    api = SimpleNamespace(OpenProcess=open_process, CloseHandle=closed.append,
+                          TerminateProcess=lambda handle, code: ended.append(handle))
+    monkeypatch.setitem(sys.modules, "_winapi", api)
+    monkeypatch.setattr(process_tree.sys, "platform", "win32")
+    monkeypatch.setattr(process_tree, "_parent_map_windows", lambda: table)
+    monkeypatch.setattr(process_tree, "note_kill", lambda *_: None)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    await process_tree.kill_pids([41])
+    assert sorted(closed) == ["initial-41", "initial-42"]
+    assert sorted(ended) == (sorted(closed) if exit_code else [])
+
+
 def test_a_real_orphaned_grandchild_is_found_and_ended():
     import subprocess
     import time

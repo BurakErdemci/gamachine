@@ -8,6 +8,7 @@ parent still lives and killed afterwards.
 """
 import asyncio
 import collections
+from contextlib import ExitStack
 import logging
 import os
 import signal
@@ -270,6 +271,24 @@ def collect_descendants(pid: Optional[int]) -> List[int]:
     return found
 
 
+def _windows_tree_handles(api, pids, stack):
+    """Pin the requested processes before waiting for taskkill. A later PID
+    lookup could select an unrelated process after a partial tree shutdown."""
+    parents = _parent_map_windows()
+    roots = [pid for pid in pids if type(pid) is int and pid > 0 and pid in parents]
+    handles = []
+    for pid in _closure(parents, roots):
+        if pid == os.getpid():
+            continue
+        try:
+            handle = api.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
+        except OSError:
+            continue
+        stack.callback(api.CloseHandle, handle)
+        handles.append(handle)
+    return handles
+
+
 async def kill_pids(pids: List[int]) -> None:
     """End these processes (and anything they started since). Never raises."""
     if not pids:
@@ -281,14 +300,28 @@ async def kill_pids(pids: List[int]) -> None:
         args = ["taskkill", "/T", "/F"]
         for pid in pids:
             args += ["/PID", str(pid)]
-        try:
-            killer = await asyncio.create_subprocess_exec(
-                *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL, env=build_spawn_env(),
-                creationflags=_CREATE_NO_WINDOW)
-            await asyncio.wait_for(killer.wait(), timeout=KILL_WAIT_S)
-        except Exception as exc:
-            logger.debug("[process-tree] taskkill pids=%s failed: %s", pids, exc)
+        with ExitStack() as stack:
+            try:
+                import _winapi
+                handles = _windows_tree_handles(_winapi, pids, stack)
+            except Exception as exc:
+                logger.debug("[process-tree] could not pin CLI processes: %s", exc)
+                handles = []
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL, env=build_spawn_env(),
+                    creationflags=_CREATE_NO_WINDOW)
+                if await asyncio.wait_for(killer.wait(), timeout=KILL_WAIT_S) == 0:
+                    return
+            except Exception as exc:
+                logger.debug("[process-tree] taskkill pids=%s failed: %s", pids, exc)
+            # Windows can deny taskkill even for our own CLI children.
+            for handle in handles:
+                try:
+                    _winapi.TerminateProcess(handle, 1)
+                except OSError:
+                    pass  # already exited or stopped by taskkill
         return
     for pid in pids:
         try:
