@@ -20,7 +20,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 var error = FixtureRunner.Start(@params);
                 return error == null ? Status() : new ErrorResponse(error);
             }
-            if (@params["fixtures"] != null) return new ErrorResponse("Use the fixtures action for prefab tests.");
+            if (@params["fixtures"] is JToken fixtures && fixtures.Type != JTokenType.Null) return new ErrorResponse("Use the fixtures action for prefab tests.");
             if (action != "start") return new ErrorResponse($"Unknown action '{action}'. Use start (default) or status.");
 
             string path = @params["path"]?.Type == JTokenType.Null ? null : @params["path"]?.ToString();

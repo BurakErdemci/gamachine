@@ -55,6 +55,16 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
         }
 
         [Test]
+        public void ExplicitNullFixturesReachesScenarioStartGuard()
+        {
+            var response = RunPlaytestTool.HandleCommand(new JObject
+            {
+                ["action"] = "start", ["fixtures"] = JValue.CreateNull(), ["path"] = "Assets/Test.playtest.json"
+            });
+            StringAssert.Contains("fixture batch", (response as ErrorResponse)?.Error);
+        }
+
+        [Test]
         public void ExpiredSharedEntryInEditModePersistsTwoSoloRetries()
         {
             Tick();
