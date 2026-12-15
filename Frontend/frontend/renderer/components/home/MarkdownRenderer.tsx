@@ -4,11 +4,12 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 
-import { linkTuru, chatUrlTransform, yerelYolaCevir } from "../../lib/chatLink";
+import { linkTuru, chatUrlTransform, yerelYolaCevir, chatFileId } from "../../lib/chatLink";
 import { useLang } from "../../lib/i18n";
 import { findMentions, mentionLabel } from "../../lib/chatMentions";
 import { holdBackPartialMarkdown } from "../../lib/streamingMarkdown";
 import { ChatFileImage } from "./ChatFileImage";
+import { ChatFileCard } from "./ChatFileCard";
 
 /**
  * `@<id>` in plain text as a chip. A known chat shows its title, the number
@@ -124,6 +125,14 @@ const CodeBlock = ({ match, codeString, workspacePath, onExportToUnity, onOpenFi
 const hastText = (n: any): string =>
   !n ? "" : n.type === "text" ? String(n.value ?? "") : (n.children ?? []).map(hastText).join("");
 
+// The plain text of a React children tree (used to pass fallback labels to ChatFileCard).
+const reactText = (node: React.ReactNode): string => {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(reactText).join("");
+  if (isValidElement(node)) return reactText((node.props as any)?.children);
+  return "";
+};
+
 // Module-level so a paragraph can tell it holds one: the image is a <figure>, which
 // React refuses inside a <p>.
 const MarkdownImage = ({ src, alt }: any) => <ChatFileImage src={typeof src === "string" ? src : undefined} alt={alt} />;
@@ -178,6 +187,10 @@ const MarkdownRendererInner = ({
         // geçiriyor ve DOM elemanına yayılırsa React "unrecognized prop"
         // uyarısı basıyor. Uyarı gürültüsü, gerçek uyarıları görünmez yapar.
         a({ href, children, node: _node, ...props }: any) {
+          const fileId = chatFileId(href);
+          if (fileId) {
+            return <ChatFileCard id={fileId} label={reactText(children)} />;
+          }
           const tur = linkTuru(href);
           // Dış link ve sayfa-içi çapa: dokunulmuyor, ikisi de meşru.
           if (tur === 'dis' || tur === 'capa') {
@@ -219,9 +232,10 @@ const MarkdownRendererInner = ({
         img: MarkdownImage,
         p({ children, node: _node, ...props }: any) {
           const body = live.current.mentionTitles ? withMentionChips(children, live.current.mentionTitles, live.current.t("mention.unknown")) : children;
-          return Children.toArray(children).some((c) => isValidElement(c) && c.type === MarkdownImage)
-            ? <div {...props}>{body}</div>
-            : <p {...props}>{body}</p>;
+          const hasBlockChild = Children.toArray(children).some(
+            (c) => isValidElement(c) && (c.type === MarkdownImage || chatFileId((c.props as any)?.href) !== null),
+          );
+          return hasBlockChild ? <div {...props}>{body}</div> : <p {...props}>{body}</p>;
         },
         ...(live.current.mentionTitles ? {
           li({ children, node: _node, ...props }: any) {

@@ -928,6 +928,16 @@ export const tr = {
   'chat.image.loading': 'görüntü yükleniyor',
   'chat.image.failed': 'açılamadı',
   'chat.image.close': 'Kapat',
+  // A file in a message (the agent's send_file tool)
+  'chat.file.open': 'Aç',
+  'chat.file.save': 'Kaydet',
+  'chat.file.downloading': 'İndiriliyor…',
+  'chat.file.notFound': 'Dosya bulunamadı',
+  'chat.file.failed': 'Dosya indirilemedi',
+  'chat.file.loading': 'Dosya bilgisi yükleniyor',
+  'chat.file.close': 'Kapat',
+  'chat.file.copy': 'Kopyala',
+  'chat.file.copied': 'Kopyalandı',
   // Side question (read-only side chat over the chat on screen)
   'side.open': 'Yan soru',
   'side.openTitle': 'Yan soru sor — ana sohbeti görür ama hiçbir şeyi değiştiremez; cevabı ana sohbetin geçmişine girmez',
@@ -3189,6 +3199,16 @@ export const en: Record<keyof typeof tr, string> = {
   'chat.image.loading': 'loading image',
   'chat.image.failed': 'could not be opened',
   'chat.image.close': 'Close',
+  // A file in a message (the agent's send_file tool)
+  'chat.file.open': 'Open',
+  'chat.file.save': 'Save',
+  'chat.file.downloading': 'Downloading…',
+  'chat.file.notFound': 'File not found',
+  'chat.file.failed': 'Could not download file',
+  'chat.file.loading': 'Loading file info',
+  'chat.file.close': 'Close',
+  'chat.file.copy': 'Copy',
+  'chat.file.copied': 'Copied',
   // Side question (read-only side chat over the chat on screen)
   'side.open': 'Side question',
   'side.openTitle': 'Ask a side question — it sees the main chat but cannot change anything; its answers stay out of the main chat history',
