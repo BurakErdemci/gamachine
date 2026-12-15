@@ -173,6 +173,15 @@ def create_subagent_router(db: Any,
         return {"agents": rows, "fuse": subagents.fuse_state(conversation_id),
                 "text": subagents.list_text(conversation_id)}
 
+    @router.post("/subagents/dismiss")
+    async def subagent_dismiss(body: dict,
+                               x_session_token: str = Header(alias="X-Session-Token", default="")):
+        """Hide finished helpers from the strip for this chat."""
+        _check_token(x_session_token)
+        parent = _as_id(body.get("conversation_id")) if isinstance(body, dict) else None
+        _caller(x_session_token, parent)
+        return {"dismissed": db.dismiss_finished_subagents(parent)}
+
     @router.get("/subagents/fuse")
     async def subagent_fuse(conversation_id: Optional[int] = None,
                             x_session_token: str = Header(alias="X-Session-Token", default="")):

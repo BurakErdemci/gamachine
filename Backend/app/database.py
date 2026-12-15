@@ -415,9 +415,14 @@ class DatabaseManager:
                 status TEXT NOT NULL,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
-                last_result TEXT)''')
+                last_result TEXT,
+                dismissed INTEGER NOT NULL DEFAULT 0)''')
             cursor.execute(
                 'CREATE INDEX IF NOT EXISTS idx_subagents_parent ON subagents (parent_conv)')
+            try:
+                cursor.execute("ALTER TABLE subagents ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0")
+            except sqlite3.OperationalError:
+                pass
             # Results the runaway fuse kept from waking their parent: stored
             # rows of the parent chat, queued for its next user turn.
             cursor.execute('''CREATE TABLE IF NOT EXISTS subagent_held (
@@ -984,13 +989,14 @@ class DatabaseManager:
 
     # ===================== SUB-AGENTS =====================
     _SUBAGENT_COLS = ('id, parent_conv, child_conv, name, provider_type, model_name, effort, '
-                      'status, created_at, updated_at, last_result')
+                      'status, created_at, updated_at, last_result, dismissed')
 
     @staticmethod
     def _subagent_row(r) -> Dict[str, Any]:
         return {"id": r[0], "parent_conv": r[1], "child_conv": r[2], "name": r[3],
                 "provider_type": r[4], "model_name": r[5], "effort": r[6], "status": r[7],
-                "created_at": r[8], "updated_at": r[9], "last_result": r[10]}
+                "created_at": r[8], "updated_at": r[9], "last_result": r[10],
+                "dismissed": bool(r[11])}
 
     def create_subagent(self, parent_conv: int, user_id: int, name: str, provider_type: str,
                         model_name: str, effort: str, status: str,
@@ -1057,6 +1063,9 @@ class DatabaseManager:
         only a row whose status is one of those changes."""
         sql = 'UPDATE subagents SET status = ?, updated_at = ?'
         args: List[Any] = [status, time.time()]
+        if status == 'running':
+            # A helper that runs again returns to the UI strip even if previously dismissed.
+            sql += ', dismissed = 0'
         if last_result is not None:
             sql += ', last_result = ?'
             args.append(last_result)
@@ -1069,6 +1078,15 @@ class DatabaseManager:
             cur = conn.execute(sql, args)
             conn.commit()
             return cur.rowcount > 0
+
+    def dismiss_finished_subagents(self, parent_conv: int) -> int:
+        """Hide non-running helpers of `parent_conv` from the UI strip without deleting rows."""
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            cur = conn.execute(
+                "UPDATE subagents SET dismissed = 1 WHERE parent_conv = ? AND status != 'running' AND dismissed = 0",
+                (parent_conv,))
+            conn.commit()
+            return cur.rowcount
 
     def interrupt_running_subagents(self) -> int:
         """Startup: a sub-agent `running` in a previous run is `interrupted`."""
