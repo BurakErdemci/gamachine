@@ -43,6 +43,7 @@ from unity_ai_mcp.tools.mailbox_tools import register_mailbox_tools
 from unity_ai_mcp.tools.agent_tools import register_agent_tools
 from unity_ai_mcp.tools.show_tools import register_show_tools
 from unity_ai_mcp.tools.script_tools import register_script_tool
+from unity_ai_mcp.tools.compile_check_tools import register_compile_check_tools
 
 _workspace_path: str = ""
 
@@ -115,6 +116,7 @@ def create_server(workspace: str = "") -> MCPServer:
     # Sub-agent tools stay out of scripts: a loop must not start helpers.
     register_agent_tools(mcp)
     register_show_tools(mcp)
+    register_compile_check_tools(mcp, get_workspace)
     register_harness_tools(mcp)
     # Settings > Agent > Script tool: the spawning CLI's env says when it is off.
     if script_tool_allowed():
