@@ -108,6 +108,30 @@ describe('composer user file attachments', () => {
     expect(onSendMessage.mock.calls[0][3]).toEqual([{ name: 'pasted.json', path: 'C:\\clip\\pasted.json' }])
   })
 
+  it('preserves native paste of text and attaches only the image file from a mixed clipboard', async () => {
+    const onSendMessage = vi.fn()
+    const { container } = render(<Host onSendMessage={onSendMessage} />)
+    const box = screen.getByRole('textbox')
+    const image = new File(['image'], 'table.png', { type: 'image/png' })
+    const asString = vi.fn()
+    const defaultAllowed = fireEvent.paste(box, { clipboardData: {
+      getData: (kind: string) => kind === 'text/plain' ? 'A\tB' : '',
+      items: [
+        { kind: 'string', type: 'text/plain', getAsFile: asString },
+        { kind: 'string', type: 'image/png', getAsFile: asString },
+        { kind: 'file', type: 'image/png', getAsFile: () => image },
+      ],
+      files: [image],
+    } })
+    expect(defaultAllowed).toBe(true)
+    expect(asString).not.toHaveBeenCalled()
+    // jsdom does not perform the browser's default text insertion.
+    fireEvent.change(box, { target: { value: 'A\tB' } })
+    await waitFor(() => expect(container.querySelector('.composer-att img')?.getAttribute('src')).toMatch(/^data:image\/png/))
+    fireEvent.keyDown(box, { key: 'Enter' })
+    expect(onSendMessage).toHaveBeenCalledWith('A\tB', ['data:image/png;base64,aW1hZ2U='], [], undefined)
+  })
+
   it('caps files at 10 per message and shows error in TR and EN', () => {
     const many = Array.from({ length: 12 }, (_, i) => new File(['x'], `f${i}.txt`, { type: 'text/plain' }))
     for (const lang of ['tr', 'en'] as Lang[]) {

@@ -587,12 +587,14 @@ export function AnimatedChatInput({
     const handlePaste = (e: React.ClipboardEvent) => {
         const items = Array.from(e.clipboardData?.items || []);
         const itemFiles = items
-            .filter(item => item.kind === 'file' || item.type.startsWith('image/'))
+            .filter(item => item.kind === 'file')
             .map(item => item.getAsFile())
             .filter((f): f is File => Boolean(f));
         const files = itemFiles.length > 0 ? itemFiles : Array.from(e.clipboardData?.files || []);
         if (files.length > 0) {
-            e.preventDefault();
+            const hasText = e.clipboardData.getData?.('text/plain')
+                || items.some(item => item.kind === 'string' && item.type === 'text/plain');
+            if (!hasText) e.preventDefault();
             setFileError(null);
             files.forEach(processFile);
         }
