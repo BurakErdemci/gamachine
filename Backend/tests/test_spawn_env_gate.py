@@ -308,6 +308,10 @@ def _scan_app() -> Tuple[List[_Site], List[_Site]]:
 # ⚠️ Buraya bir satır eklemek "bu sızıntı kabul edildi" demektir. Gerekçesi
 # ölçüme ya da somut bir arıza yönüne dayanmayan satır eklenmeyecek.
 _EXEMPT: Dict[Tuple[str, str], Tuple[int, str]] = {
+    ("app/unity_compile_check.py", "_run_csc"): (
+        1, "compile_check's csc runner: its env parameter is built by build_spawn_env(...) in "
+           "the caller (compile_check) and only gains TEMP/TMP/TMPDIR/DOTNET_CLI_HOME pointing "
+           "at a per-run temp dir; **kwargs only carries creationflags."),
     ("app/script_tool.py", "_node_version"): (
         1, "run_script's sandbox runtime probe: _child_env passes only ELECTRON_RUN_AS_NODE and "
            "the Windows system-root names, no parent secrets."),
