@@ -237,7 +237,15 @@ def test_cli_suffix_contains_heading_name_size_and_path(tmp_path):
         cleanup_dir(att_dir)
 
 
-def test_claude_codex_agy_and_oneshot_cli_receive_files_and_cleanup(tmp_path):
+def test_claude_codex_agy_and_oneshot_cli_receive_files_and_cleanup(tmp_path, monkeypatch):
+    from providers.codex_provider import CodexProvider
+    from unity_ai_mcp.unity_mcp_manager import unity_mcp_manager
+
+    spawn = mock.Mock(side_effect=OSError("this test must not start subprocesses"))
+    monkeypatch.setattr("subprocess.Popen", spawn)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(unity_mcp_manager, "mcp_url", lambda: None)
+    monkeypatch.setattr(CodexProvider, "_write_mcp_config", lambda *_: None)
     ws = tmp_path / "ws"
     ws.mkdir()
     files = [{"name": "spec.txt", "data": _b64_uri(b"hello spec")}]
@@ -259,7 +267,8 @@ def test_claude_codex_agy_and_oneshot_cli_receive_files_and_cleanup(tmp_path):
 
     with mock.patch("providers.claude_sdk_session.get_session", return_value=FakeClaudeSession()), \
          mock.patch("providers.claude_sdk_session.peek_session", return_value=None), \
-         mock.patch("providers.claude_sdk_session.take_reset_notice", return_value=""):
+         mock.patch("providers.claude_sdk_session.take_reset_notice", return_value=""), \
+         mock.patch("subprocess.run"):
         r = AgentRunner("subscription", "", "claude-sonnet-4-6", str(ws), conversation_id=101, files=files)
         evs = asyncio.run(_collect_gen(r._run_claude_session("check this")))
     assert "[EKLİ DOSYALAR]" in captured_claude[0]
@@ -335,6 +344,7 @@ def test_claude_codex_agy_and_oneshot_cli_receive_files_and_cleanup(tmp_path):
     assert "[EKLİ DOSYALAR]" in captured_cli[0]
     assert "spec.txt" in captured_cli[0]
     assert os.listdir(os.path.join(str(ws), ".gamachine_tmp", "attachments")) == []
+    assert not spawn.called
 
 
 # ── 4. API providers: UTF-8 <= 200 KB inline vs binary/oversize note ─────────
