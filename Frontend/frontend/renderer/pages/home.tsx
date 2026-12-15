@@ -1137,6 +1137,7 @@ export default function Home() {
       onOpen={h => showHelper({ agentId: h.agent_id })}
       onStop={id => { void helpers.stop(id); }}
       onStopAll={() => { void helpers.stopAll(); }}
+      onClear={() => { void helpers.dismissFinished(); }}
     />
   );
   const threadWrap = (panel: React.ReactNode, showNav = true) => (

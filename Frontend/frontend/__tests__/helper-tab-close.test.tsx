@@ -119,6 +119,8 @@ const helperRow = { agent_id: 'hammer-v2', chat_id: 176, name: 'HAMMER-V2', mode
 
 async function mountHome() {
   homeRig.helpers = [helperRow]
+  // The strip opens closed by default; this test clicks a chip of the open strip.
+  localStorage.setItem('gm.helperStrip.open', '1')
   vi.stubGlobal('ipc', {
     invoke: async (c: string) => (c === 'get-backend-base-url' ? 'http://x' : c === 'app-token-get' ? 'tok' : c === 'remote-control' ? { ok: false, code: 'no_desktop' } : undefined),
     on: () => () => {},

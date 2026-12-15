@@ -7,7 +7,7 @@ import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import React from 'react'
 import { render, screen, cleanup, fireEvent, renderHook, act } from '@testing-library/react'
 
-import { HelperStrip, doingLine } from '../renderer/components/home/HelperStrip'
+import { HelperStrip, STRIP_OPEN_KEY, doingLine } from '../renderer/components/home/HelperStrip'
 import { parseHelperList, useHelpers, type Helper } from '../renderer/hooks/home/useHelpers'
 import { aktifDilAyarla, cevir } from '../renderer/lib/i18n'
 
@@ -27,13 +27,13 @@ const strip = (helpers: Helper[], extra: Partial<React.ComponentProps<typeof Hel
   const calls = { open: [] as string[], stop: [] as string[], stopAll: 0 }
   const view = render(
     <HelperStrip helpers={helpers} fetchedAt={NOW} onOpen={h => calls.open.push(h.agent_id)}
-      onStop={id => calls.stop.push(id)} onStopAll={() => { calls.stopAll++ }} {...extra} />,
+      onStop={id => calls.stop.push(id)} onStopAll={() => { calls.stopAll++ }} onClear={() => {}} {...extra} />,
   )
   return { ...view, calls }
 }
 
-beforeEach(() => { aktifDilAyarla('en'); vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(NOW) })
-afterEach(() => { cleanup(); vi.useRealTimers(); aktifDilAyarla('tr') })
+beforeEach(() => { localStorage.setItem(STRIP_OPEN_KEY, '1'); aktifDilAyarla('en'); vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(NOW) })
+afterEach(() => { cleanup(); vi.useRealTimers(); localStorage.clear(); aktifDilAyarla('tr') })
 
 describe('helper strip', () => {
   it('is absent for a chat without helpers', () => {

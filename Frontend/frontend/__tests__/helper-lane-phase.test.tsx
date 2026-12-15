@@ -6,7 +6,7 @@ import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import React from 'react'
 import { render, screen, cleanup } from '@testing-library/react'
 
-import { HelperStrip, doingLine } from '../renderer/components/home/HelperStrip'
+import { HelperStrip, STRIP_OPEN_KEY, doingLine } from '../renderer/components/home/HelperStrip'
 import type { Helper } from '../renderer/hooks/home/useHelpers'
 import { aktifDilAyarla, cevir } from '../renderer/lib/i18n'
 
@@ -17,7 +17,7 @@ const base: Helper = {
 const withProgress = (progress: any): Helper => ({ ...base, progress })
 const line = (h: Helper) => doingLine(h, cevir as any)
 
-afterEach(() => { cleanup(); aktifDilAyarla('tr') })
+afterEach(() => { cleanup(); localStorage.clear(); aktifDilAyarla('tr') })
 beforeEach(() => aktifDilAyarla('tr'))
 
 describe('doingLine and the lane phases', () => {
@@ -62,8 +62,11 @@ describe('doingLine and the lane phases', () => {
 })
 
 describe('the strip draws the lane phases', () => {
-  const draw = (h: Helper) => render(<HelperStrip helpers={[h]} fetchedAt={Date.now()}
-    onOpen={vi.fn()} onStop={vi.fn()} onStopAll={vi.fn()} />)
+  const draw = (h: Helper) => {
+    localStorage.setItem(STRIP_OPEN_KEY, '1')
+    return render(<HelperStrip helpers={[h]} fetchedAt={Date.now()}
+      onOpen={vi.fn()} onStop={vi.fn()} onStopAll={vi.fn()} onClear={vi.fn()} />)
+  }
 
   it('a starting lane shows on the chip', () => {
     aktifDilAyarla('en')

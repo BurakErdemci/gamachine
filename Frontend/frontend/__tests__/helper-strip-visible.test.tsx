@@ -12,10 +12,10 @@ import { readFileSync } from 'fs'
 import { join } from 'path'
 
 import { ChatPanel, isChatEmpty } from '../renderer/components/home/ChatPanel'
-import { HelperStrip } from '../renderer/components/home/HelperStrip'
+import { HelperStrip, STRIP_OPEN_KEY } from '../renderer/components/home/HelperStrip'
 import type { Helper } from '../renderer/hooks/home/useHelpers'
 
-afterEach(cleanup)
+afterEach(() => { cleanup(); localStorage.clear() })
 
 const helper: Helper = {
   agent_id: 'hammer-v2', chat_id: 176, name: 'HAMMER-V2', model_name: 'gpt-6.2-sol', provider_type: 'subscription',
@@ -44,8 +44,9 @@ describe('helper strip placement', () => {
   })
 
   it('the strip shows for one helper and stays while its list is opened', () => {
+    localStorage.setItem(STRIP_OPEN_KEY, '1')
     render(<HelperStrip helpers={[helper]} fetchedAt={Date.now()} openAgentId="hammer-v2"
-      onOpen={vi.fn()} onStop={vi.fn()} onStopAll={vi.fn()} />)
+      onOpen={vi.fn()} onStop={vi.fn()} onStopAll={vi.fn()} onClear={vi.fn()} />)
     expect(screen.getByTestId('helper-strip')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: /all|Tümü/i }))
     expect(screen.getByTestId('helper-strip')).toBeTruthy()
@@ -59,7 +60,7 @@ vi.mock('../renderer/hooks/home/useHelpers', async () => {
   const actual: any = await vi.importActual('../renderer/hooks/home/useHelpers')
   return { ...actual, useHelpers: () => ({
     helpers: homeRig.helpers, fuse: null, fetchedAt: 0,
-    refresh: async () => {}, stop: async () => {}, stopAll: async () => {}, continueTurns: async () => 'ok',
+    refresh: async () => {}, stop: async () => {}, stopAll: async () => {}, dismissFinished: async () => {}, continueTurns: async () => 'ok',
   }) }
 })
 vi.mock('../renderer/hooks/home/useFileSystem', async () => {
@@ -72,6 +73,7 @@ vi.mock('axios', () => {
 })
 
 async function mountHome() {
+  localStorage.setItem(STRIP_OPEN_KEY, '1')
   homeRig.helpers = [helper]
   vi.stubGlobal('ipc', {
     invoke: async (c: string) => (c === 'get-backend-base-url' ? 'http://x' : c === 'app-token-get' ? 'tok' : c === 'remote-control' ? { ok: false, code: 'no_desktop' } : undefined),

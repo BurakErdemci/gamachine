@@ -41,6 +41,7 @@ export interface Helper {
   status: HelperStatus;
   last_result?: string | null;
   progress?: HelperProgress | null;
+  dismissed?: boolean;
 }
 
 /**
@@ -57,6 +58,7 @@ export interface HelpersApi {
   refresh: () => Promise<void>;
   stop: (agentId: string) => Promise<void>;
   stopAll: () => Promise<void>;
+  dismissFinished: () => Promise<void>;
   /** The held-results notice's Continue: releases them (and, after the fuse, allows ten more turns). */
   continueTurns: () => Promise<ContinueResult>;
 }
@@ -88,6 +90,7 @@ export function parseHelperList(data: any): { helpers: Helper[]; fuse: FuseState
       agent_id: String(r.agent_id ?? r.id),
       chat_id: Number(r.chat_id ?? r.child_conv),
       status: STATUSES.includes(r.status) ? r.status : 'idle',
+      dismissed: Boolean(r.dismissed),
     }));
   const f = data && !Array.isArray(data) ? data.fuse : null;
   const held = f && typeof f === 'object' ? Number(f.held) : 0;
@@ -191,6 +194,18 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [API, http, token, helpers, refresh]);
 
+  const dismissFinished = useCallback(async () => {
+    const id = convRef.current;
+    if (!API || id == null) return;
+    fence();
+    try {
+      await http.post(`${API}/subagents/dismiss`, { conversation_id: id }, headers);
+    } catch { /* the next read shows the truth */ }
+    fence();
+    await refresh();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [API, http, token, refresh]);
+
   const continueTurns = useCallback(async (): Promise<ContinueResult> => {
     const id = convRef.current;
     if (!API || id == null) return 'failed';
@@ -210,5 +225,5 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [API, http, token, refresh]);
 
-  return { helpers, fuse, fetchedAt, refresh, stop, stopAll, continueTurns };
+  return { helpers, fuse, fetchedAt, refresh, stop, stopAll, dismissFinished, continueTurns };
 }
