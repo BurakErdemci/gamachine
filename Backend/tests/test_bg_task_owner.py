@@ -302,17 +302,57 @@ def test_subagent_owned_task_never_counts_as_foreground(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("patch", [{"end_time": 1765800000000}, {"error": "boom"}])
-def test_end_without_status_stops_vouching(monkeypatch, patch):
+def _results(sess):
+    out = []
+
+    async def emit(ev):
+        out.append(ev)
+    sess._emit = emit
+    return out
+
+
+def _notification(task_id, status):
+    from claude_agent_sdk import TaskNotificationMessage
+    return TaskNotificationMessage(subtype="task_notification", data={}, task_id=task_id,
+                                   status=status, output_file="", summary="done",
+                                   uuid="u", session_id="s")
+
+
+@pytest.mark.parametrize("patch,status,ok", [
+    ({"end_time": 1765800000000}, "completed", True),
+    ({"end_time": 0}, "completed", True),
+    ({"error": "boom"}, "failed", False),
+])
+def test_end_without_status_stops_vouching_and_reports_once(monkeypatch, patch, status, ok):
     import asyncio
     sess = _session(monkeypatch, task=False)
+    out = _results(sess)
 
     async def run():
         await sess._on_message(_started("sub", "local_agent", is_backgrounded=True))
         assert sess.trusted_background_task is True
         await sess._on_message(_updated("sub", patch))
-        assert "sub" not in sess._active_tasks
+        # Ownership ends at once; no result is guessed from a status-less end.
         assert sess.trusted_background_task is False
+        assert [e for e in out if e.get("type") == "tool_result"] == []
+        await sess._on_message(_notification("sub", status))
+
+    asyncio.run(run())
+    results = [e for e in out if e.get("type") == "tool_result"]
+    assert len(results) == 1 and results[0]["success"] is ok
+    assert "sub" not in sess._active_tasks
+
+
+@pytest.mark.parametrize("patch", [{"end_time": None, "error": None}, {"error": ""}])
+def test_empty_end_fields_keep_vouching(monkeypatch, patch):
+    import asyncio
+    sess = _session(monkeypatch, task=False)
+    _results(sess)
+
+    async def run():
+        await sess._on_message(_started("sub", "local_agent", is_backgrounded=True))
+        await sess._on_message(_updated("sub", patch))
+        assert sess.trusted_background_task is True
 
     asyncio.run(run())
 
