@@ -1187,6 +1187,7 @@ def test_build_order_follows_rewritten_arguments(monkeypatch, tmp_path):
         rsp = ref / "Library/Bee/artifacts" / dag / "Assembly-CSharp.rsp"
         with rsp.open("a") as stream:
             stream.write(f'-nowarn:1701 -r:Api="Library/Bee/artifacts/{dag}/ZCore.ref.dll"\n')
+    _backdate(ref)
     calls = []
     result = ucc.compile_check(str(lane), runner=_ok_runner(calls))
     assert result.verdict == "no_errors_found", result.reason

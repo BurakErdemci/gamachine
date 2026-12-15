@@ -44,6 +44,7 @@ def test_settings_changed_since_only_player_build(project, setting):
     settings = project / "ProjectSettings/ProjectSettings.asset"
     settings.write_text("PlayerSettings:\n  " + setting + "\n")
     os.utime(_responses(project)[0], None)
+    os.utime(_responses(project, "Assembly-CSharp-Editor")[0], None)
     assert "player" in _refuse(project)
 
 
@@ -329,3 +330,11 @@ def test_mcp_cancel_waits_for_process_slot_and_directory(project, monkeypatch):
 
     monkeypatch.setattr(subprocess, "Popen", launch)
     asyncio.run(cancel())
+
+
+def test_newer_response_cannot_mask_stale_sibling(project):
+    settings = project / "ProjectSettings/ProjectSettings.asset"
+    settings.write_text("PlayerSettings:\n  activeInputHandler: 2\n")
+    for rsp in _responses(project):
+        os.utime(rsp, None)
+    assert "editor" in _refuse(project)

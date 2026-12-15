@@ -485,19 +485,22 @@ def _platform_symbols(lines: Sequence[str]) -> Set[str]:
 
 
 def dag_compile_time(dag_dir: str) -> float:
-    """Latest time Unity's Bee ran this DAG: its rsp files and the run markers beside artifacts/."""
+    """Use a Bee run marker, or the time covered by *all* response files.
+
+    A single recently rewritten response cannot vouch for older assemblies.
+    Bee can also leave unchanged responses in place across a full run.
+    """
     bee_dir = os.path.dirname(os.path.dirname(dag_dir))
     name = os.path.basename(dag_dir)
-    paths = [_project_path(bee_dir, name), _project_path(bee_dir, name + "_fsmtime")]
-    paths += [_project_path(dag_dir, r) for r in _list_dag_rsps(dag_dir)]
-    newest = 0.0
-    for path in paths:
+    markers = [_project_path(bee_dir, name + suffix) for suffix in ("", "_fsmtime")]
+    run = max((os.path.getmtime(path) for path in markers if os.path.isfile(path)), default=0.0)
+    if run:
+        return run
+    times = []
+    for rsp in _list_dag_rsps(dag_dir):
         _checkpoint()
-        try:
-            newest = max(newest, os.path.getmtime(path))
-        except OSError:
-            continue
-    return newest
+        times.append(os.path.getmtime(_project_path(dag_dir, rsp)))
+    return min(times, default=0.0)
 
 
 def discover_dags(reference_project: str) -> Tuple[Dict[str, str], Optional[str]]:
@@ -612,11 +615,8 @@ def _walk_files(project: str, top: str) -> Dict[str, str]:
         _checkpoint()
         current = stack.pop()
         with os.scandir(current) as it:
-            entries = []
-            for entry in it:
-                _checkpoint()
-                entries.append(entry)
-        for entry in sorted(entries, key=lambda e: e.name):
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
             _checkpoint()
             if entry.name.startswith("."):
                 continue
@@ -670,6 +670,7 @@ def assign_sources(assets: Dict[str, str], asmdefs_by_dir: Dict[str, Dict[str, A
     out: Dict[str, List[str]] = {}
     dirs_sorted = sorted(asmdefs_by_dir, key=len, reverse=True)
     for rel in sorted(assets):
+        _checkpoint()
         if rel.lower().endswith(".cs"):
             owner = next((d for d in dirs_sorted if rel.startswith(d + "/")), None)
             if owner is not None:
@@ -860,7 +861,7 @@ def _check_staleness(
                           ("Packages", "manifest.json"), ("Packages", "packages-lock.json")):
             _project_path(project, top, name)
 
-    # 1. ProjectVersion.txt
+    # ProjectVersion.txt
     src_ver_txt = _norm_text(os.path.join(source_root, "ProjectSettings", "ProjectVersion.txt"))
     ref_ver_txt = _norm_text(os.path.join(reference_project, "ProjectSettings", "ProjectVersion.txt"))
     if src_ver_txt is None or ref_ver_txt is None:
@@ -868,7 +869,7 @@ def _check_staleness(
     if src_ver_txt.strip() != ref_ver_txt.strip():
         return None, None, "ProjectSettings/ProjectVersion.txt differs from reference project"
 
-    # 2 & 3. Packages/manifest.json and Packages/packages-lock.json
+    # Packages/manifest.json and Packages/packages-lock.json
     for pkg_file in ("manifest.json", "packages-lock.json"):
         src_p = os.path.join(source_root, "Packages", pkg_file)
         ref_p = os.path.join(reference_project, "Packages", pkg_file)
@@ -878,7 +879,7 @@ def _check_staleness(
             return None, None, f"Packages/{pkg_file} missing"
         if src_exists != ref_exists:
             return None, None, f"Packages/{pkg_file} differs from reference project"
-        if src_exists and _norm_text(src_p) != _norm_text(ref_p):
+        if src_exists and not _same_content(src_p, ref_p):
             return None, None, f"Packages/{pkg_file} differs from reference project"
 
     # Embedded packages are compiled by Unity from their sources; the check only
@@ -905,7 +906,7 @@ def _check_staleness(
         diff = sorted(set(src_rsps) ^ set(ref_rsps))
         return None, None, f"Assets rsp file differs from reference project: {diff[0]}"
     for rel, src_path in src_rsps.items():
-        if _norm_text(src_path) != _norm_text(ref_rsps[rel]):
+        if not _same_content(src_path, ref_rsps[rel]):
             return None, None, f"{rel} differs from reference project"
 
     # Compare the entire file, including settings added by newer Unity versions.
@@ -929,14 +930,14 @@ def _check_staleness(
     csc_lines = _parse_rsp(csc) if csc else []
     expected = expected | _rsp_defined_symbols(csc_lines)
 
-    # 6. Any .asmref files (not modelled)
+    # Any .asmref files (not modelled)
     src_asmrefs = _matching(src_assets, ".asmref")
     ref_asmrefs = _matching(ref_assets, ".asmref")
     all_asmrefs = sorted(set(src_asmrefs) | set(ref_asmrefs))
     if all_asmrefs:
         return None, None, f"asmref files are not modelled: {all_asmrefs[0]}"
 
-    # 7 & 8. Any .asmdef differs OR uses unmodelled features
+    # Any .asmdef differs OR uses unmodelled features
     src_asmdefs, src_asmdef_raw, err = find_asmdefs(src_assets)
     if err:
         return None, None, err
@@ -962,7 +963,7 @@ def _check_staleness(
         if (data.get("includePlatforms") or data.get("excludePlatforms")) and not _is_editor_only_asmdef(data):
             return None, None, f"asmdef uses platform lists (not modelled): {dir_rel}/{data['name']}"
 
-    # 9. Precompiled .dll files under Assets/
+    # Precompiled .dll files under Assets/
     src_dlls = _matching(src_assets, ".dll", ".dll.meta")
     ref_dlls = _matching(ref_assets, ".dll", ".dll.meta")
     dll_diff = _first_content_difference(src_dlls, ref_dlls)
