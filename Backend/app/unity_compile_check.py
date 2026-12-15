@@ -65,7 +65,7 @@ _FALLBACK_DAGS = {
 # The file group is lazy and unrestricted: Windows copies get folders like
 # "Copy (1)", and a "[^(]" file group dropped those diagnostics (audit C4).
 _FILE_DIAG_RE = re.compile(
-    r"^(?P<file>.+?)\((?P<line>\d+),(?P<col>\d+)\):\s*"
+    r"^(?P<file>.+?)\((?P<line>\d+),(?P<col>\d+)(?:,\d+,\d+)?\):\s*"
     r"(?P<sev>error|warning)\s+(?P<code>[A-Za-z]+\d+):\s*(?P<msg>.*)$"
 )
 _GLOBAL_DIAG_RE = re.compile(
@@ -1337,7 +1337,7 @@ def parse_diagnostics(
 ) -> List[Dict[str, Any]]:
     """Parse Roslyn csc output into Unity-format diagnostics relative to source_root."""
     diags: List[Dict[str, Any]] = []
-    abs_root = os.path.abspath(source_root)
+    abs_root = os.path.realpath(source_root)
     for raw_line in output.splitlines():
         line = raw_line.strip()
         if not line:
@@ -1347,7 +1347,7 @@ def parse_diagnostics(
             raw_file = m.group("file").strip()
             if os.path.isabs(raw_file):
                 try:
-                    rel_file = _to_posix(os.path.relpath(raw_file, abs_root))
+                    rel_file = _to_posix(os.path.relpath(os.path.realpath(raw_file), abs_root))
                 except ValueError:
                     rel_file = _to_posix(raw_file)
             else:

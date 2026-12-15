@@ -6,7 +6,7 @@ import pytest
 
 import unity_compile_check as ucc
 from test_unity_compile_check import (
-    _backdate, _make_fake_project, _make_lane_pair, _ok_runner, _patch_fake_hub,
+    _backdate, _make_dir_link, _make_fake_project, _make_lane_pair, _ok_runner, _patch_fake_hub,
 )
 
 
@@ -150,3 +150,31 @@ def test_local_package_checkout(monkeypatch, tmp_path):
     assert ucc.compile_check(str(lane), runner=_ok_runner()).verdict == "no_errors_found"
     (lane / "Local/Script.cs").write_text("broken")
     _refuse(lane)
+
+
+@pytest.mark.parametrize("rc", [0, 1])
+def test_error_range_keeps_start_even_on_success_exit(project, rc):
+    def runner(cmd, **kwargs):
+        assert "/utf8output" in cmd
+        return rc, "Assets/Scripts/Player.cs(2,3,2,8): error CS1525: invalid term", 0, False
+
+    result = ucc.compile_check(str(project), runner=runner)
+    assert result.verdict == "errors"
+    diag = result.diagnostics[0]
+    assert (diag["file"], diag["line"], diag["col"]) == ("Assets/Scripts/Player.cs", 2, 3)
+
+
+def test_diagnostics_resolve_linked_temp_root(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    if not _make_dir_link(link, real):
+        pytest.skip("directory links unavailable")
+    try:
+        diags = ucc.parse_diagnostics(
+            f"{real / 'Assets/Code.cs'}(5,3): error CS1002: ; expected",
+            source_root=str(link), assembly="Game", target="editor",
+        )
+        assert diags[0]["file"] == "Assets/Code.cs"
+    finally:
+        link.rmdir() if os.name == "nt" else link.unlink()
