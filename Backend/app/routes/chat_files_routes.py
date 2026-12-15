@@ -30,12 +30,17 @@ def _content_disposition(name: str) -> str:
 
 
 def _file_chunks(path: str):
-    with open(path, "rb") as f:
-        while True:
+    # Starlette may abandon a suspended iterator on disconnect. Never hold a
+    # Windows file handle across a yield, including while waiting for the phone.
+    offset = 0
+    while True:
+        with open(path, "rb") as f:
+            f.seek(offset)
             chunk = f.read(_STREAM_CHUNK)
-            if not chunk:
-                break
-            yield chunk
+        if not chunk:
+            return
+        offset += len(chunk)
+        yield chunk
 
 
 def create_chat_files_router(db):

@@ -5,9 +5,8 @@ The tool names a file on disk; this module checks it and keeps a COPY under
 agent's temp cleanup and a reload, and goes away with the chat. The data dir is
 the folder of the database (`db.db_path`), the same base the Fernet key uses.
 
-There is no folder restriction: the tool call is the agent's explicit act. What
-is refused for every kind is anything that is not a plain local file: a relative,
-UNC or device path, a Gamachine secret file, a linked or special file, or a file
+Both tools refuse Gamachine data directories, relative paths,
+UNC or device paths, Gamachine secrets, linked or special files, and files
 above the kind's size cap (20 MiB for images, 30 MiB for general files). Images
 additionally require PNG/JPEG/GIF/WEBP magic bytes and a bounded pixel count.
 """
@@ -24,6 +23,7 @@ import threading
 import time
 import uuid
 from contextlib import closing
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import action_risk
@@ -140,6 +140,11 @@ def sniff_file_mime(head: bytes, name: str = "") -> str:
     """Best-effort MIME type for an arbitrary file from magic bytes, extension, or UTF-8 check.
     Never refuses a file by type."""
     ext = os.path.splitext(name or "")[1].lower()
+    guessed = _EXTRA_MIME.get(ext) or mimetypes.guess_type(name or "", strict=False)[0]
+    # Short signatures such as ID3 or OggS also occur at the start of notes.
+    if guessed and (guessed.startswith("text/") or guessed in {
+            "application/json", "application/xml", "application/toml", "application/xhtml+xml", "image/svg+xml"}):
+        return guessed
     img = sniff_mime(head)
     if img is not None:
         return img
@@ -161,7 +166,9 @@ def sniff_file_mime(head: bytes, name: str = "") -> str:
         return "audio/flac"
     if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
         return "audio/wav"
-    if head.startswith(b"ID3"):
+    # MP3 can start with an ID3v2 tag or an untagged MPEG Layer III frame.
+    if (head.startswith(b"ID3") and len(head) >= 10 and head[3] in (2, 3, 4)) or (
+            len(head) >= 4 and head[0] == 0xff and head[1] in (0xfa, 0xfb, 0xf2, 0xf3, 0xe2, 0xe3)):
         return "audio/mpeg"
     if len(head) >= 12 and head[4:8] == b"ftyp":
         return "audio/mp4" if ext == ".m4a" else "video/mp4"
@@ -169,10 +176,8 @@ def sniff_file_mime(head: bytes, name: str = "") -> str:
         return "audio/webm" if ext == ".weba" else "video/webm"
     if head.startswith(b"\x00asm"):
         return "application/wasm"
-    if ext in _EXTRA_MIME:
-        return _EXTRA_MIME[ext]
-    guessed, _ = mimetypes.guess_type(name or "", strict=False)
-    if guessed:
+    # An audio extension alone is insufficient for the card's inline player.
+    if guessed and not guessed.startswith("audio/"):
         return guessed
     if head and b"\x00" not in head:
         # Trim up to 3 trailing bytes in case the sample cut a multibyte UTF-8 sequence.
@@ -184,6 +189,10 @@ def sniff_file_mime(head: bytes, name: str = "") -> str:
             except UnicodeDecodeError:
                 continue
     return "application/octet-stream"
+
+
+def _clean_name(name: str) -> str:
+    return re.sub(r"[\u202a-\u202e\u2066-\u2069]", "", name or "")[:200] or "file"
 
 
 def clean_caption(caption: Any) -> str:
@@ -232,7 +241,16 @@ def _is_local_path(path: str) -> bool:
         return False
 
 
-def _read_source(path: Any, max_bytes: int = MAX_BYTES) -> Tuple[Optional[bytes], Optional[str]]:
+def _in_data_tree(path: str, real: str, db_path: str) -> bool:
+    source = Path(os.path.abspath(path))
+    target = Path(real)
+    for root in (Path.home() / ".unity_architect_ai", Path(os.path.abspath(db_path)).parent):
+        if source.is_relative_to(root) or target.is_relative_to(root.resolve()):
+            return True
+    return False
+
+
+def _read_source(path: Any, db_path: str, max_bytes: int = MAX_BYTES) -> Tuple[Optional[bytes], Optional[str]]:
     """The source's bytes, or a refusal code. The file is opened once and every
     check runs on that descriptor, so the path cannot be swapped in between."""
     if not isinstance(path, str) or not path.strip() or "\x00" in path:
@@ -242,13 +260,12 @@ def _read_source(path: Any, max_bytes: int = MAX_BYTES) -> Tuple[Optional[bytes]
     if not _is_local_path(path):
         return None, "bad_path"
     try:
-        if action_risk.gamachine_secret_target(path):
-            return None, "secret"
         real = os.path.realpath(path)
         # A junction or symlink can still lead to a share: judge where it resolved to.
         if not _is_local_path(real):
             return None, "bad_path"
-        if action_risk.gamachine_secret_target(real):
+        if (_in_data_tree(path, real, db_path) or action_risk.gamachine_secret_target(path)
+                or action_risk.gamachine_secret_target(real)):
             return None, "secret"
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(real, flags)
@@ -317,10 +334,10 @@ def add_file(db: Any, conversation_id: int, src_path: Any, caption: Any = "",
     if kind not in KINDS:
         return None, "bad_kind"
     cap = MAX_FILE_BYTES if kind == KIND_FILE else MAX_BYTES
-    data, reason = _read_source(src_path, max_bytes=cap)
+    data, reason = _read_source(src_path, db.db_path, max_bytes=cap)
     if reason:
         return None, reason
-    name = os.path.basename(src_path.strip().replace("\\", "/"))[:200]
+    name = _clean_name(os.path.basename(src_path.strip().replace("\\", "/")))
     if kind == KIND_IMAGE:
         mime = sniff_mime(data[:16])
         if mime is None:
@@ -414,6 +431,7 @@ def _clone(conn: sqlite3.Connection, db_path: str, source_id: int, new_id: int,
     if row is None:
         return None
     record = dict(zip(_COLUMNS, row))
+    record["name"] = _clean_name(record["name"])
     src = file_path(db_path, record)
     record["id"], record["conversation_id"] = str(uuid.uuid4()), int(new_id)
     dst = file_path(db_path, record)
@@ -437,8 +455,47 @@ def discard_files(paths: Iterable[str]) -> None:
     for path in paths:
         try:
             os.unlink(path)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as e:
+            logger.warning("[chat_files] deferred removal of %s: %s", path, e)
+
+
+def sweep_orphans(db_path: str) -> None:
+    """Retry failed prunes and chat deletions at startup, including after a crash."""
+    root = _root(db_path)
+    if not os.path.isdir(root):
+        return
+
+    def plain_directory(path):
+        info = os.lstat(path)
+        return stat.S_ISDIR(info.st_mode) and not (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+    try:
+        if not plain_directory(root):
+            return
+        with _lock, closing(sqlite3.connect(db_path)) as conn:
+            # A store or branch transaction can create the file before its row.
+            conn.execute("BEGIN IMMEDIATE")
+            for folder in os.scandir(root):
+                if not re.fullmatch(r"[0-9]+", folder.name) or not plain_directory(folder.path):
+                    continue
+                live = {row[0] for row in conn.execute(
+                    "SELECT id FROM chat_files WHERE conversation_id = ?", (folder.name,))}
+                for entry in os.scandir(folder.path):
+                    stem, ext = os.path.splitext(entry.name)
+                    if (stem not in live and (ext == ".bin" or ext in _EXT.values())
+                            and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", stem)
+                            and entry.is_file(follow_symlinks=False)):
+                        discard_files([entry.path])
+                if not live:
+                    try:
+                        os.rmdir(folder.path)
+                    except OSError:
+                        pass  # Still locked or contains unrelated files.
+    except (OSError, sqlite3.Error) as e:
+        logger.warning("[chat_files] orphan cleanup failed: %s", e)
 
 
 def prune_unreferenced(db_path: str, conversation_id: int) -> None:
@@ -461,7 +518,8 @@ def prune_unreferenced(db_path: str, conversation_id: int) -> None:
                         gone.append(file_path(db_path, dict(zip(_COLUMNS, row))))
     except (OSError, sqlite3.Error) as e:
         logger.warning("[chat_files] prune failed: %s", e)
-    discard_files(gone)
+    else:
+        discard_files(gone)
 
 
 def get_file(db: Any, file_id: Any) -> Optional[Dict[str, Any]]:
@@ -474,6 +532,7 @@ def get_file(db: Any, file_id: Any) -> Optional[Dict[str, Any]]:
     if row is None:
         return None
     rec = dict(zip(_COLUMNS, row))
+    rec["name"] = _clean_name(rec["name"])
     rec["kind"] = rec.get("kind") or KIND_IMAGE
     return rec
 

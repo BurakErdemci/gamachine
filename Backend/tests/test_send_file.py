@@ -17,6 +17,7 @@ import os
 import sqlite3
 import types
 from contextlib import closing
+from urllib.parse import unquote
 
 import httpx
 import pytest
@@ -30,7 +31,7 @@ from agentic import agent_runner, mailbox, wake_queue
 from database import DatabaseManager
 from providers import agy_provider, claude_sdk_session, unityai_tool_text
 from remote import rpc, ui_dispatch
-from routes.chat_files_routes import create_chat_files_router
+from routes.chat_files_routes import _content_disposition, _file_chunks, create_chat_files_router
 from tools import tool_registry
 from unity_ai_mcp.mail_server import create_server as create_mail_server
 from unity_ai_mcp.server import create_server as create_unityai_server
@@ -94,8 +95,20 @@ def _rows(env, sql, args=()):
     ("clip.mp3", b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"\x00" * 32, "audio/mpeg"),
     ("sound.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ", "audio/wav"),
     ("bundle.zip", b"PK\x03\x04" + b"\x00" * 20, "application/zip"),
+    ("report.docx", b"PK\x03\x04", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ("sheet.xlsx", b"PK\x03\x04", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ("slides.pptx", b"PK\x03\x04", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    ("book.epub", b"PK\x03\x04", "application/epub+zip"),
+    ("picture.png", _png(), "image/png"),
+    ("cut.unknownext", b"a" * 509 + "📎".encode(), "text/plain"),
     ("report.pdf", b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n", "application/pdf"),
     ("notes.txt", "Merhaba dünya\n".encode("utf-8"), "text/plain"),
+    ("notes.TXT", b"ID3 tag notes", "text/plain"),
+    ("info.md", b"OggS is a container", "text/markdown"),
+    ("track.csv", b"fLaC,1,2\n", "text/csv"),
+    ("example.json", b"ID3\x03\x00\x00\x00\x00\x00\x00", "application/json"),
+    ("renamed.mp3", b"ordinary words", "text/plain"),
+    ("untagged.mp3", b"\xff\xfb\x90\x64\x00", "audio/mpeg"),
     ("blob.weirdext", b"\x00\x01\x02\xff\xfe", "application/octet-stream"),
     ("empty.bin", b"", "application/octet-stream"),
 ])
@@ -115,21 +128,17 @@ def test_file_kind_accepts_any_regular_file_and_detects_mime(env, filename, payl
     assert fetched["kind"] == "file" and fetched["name"] == filename and fetched["mime"] == expected_mime
 
 
-def test_file_kind_allows_over_20_mib_and_refuses_over_30_mib(env):
+def test_file_kind_allows_exactly_30_mib_and_refuses_one_byte_more(env):
     chat = env.db.create_conversation(1, "A")
-    # 21 MiB succeeds for kind="file" (would fail the 20 MiB image limit)
-    mid_size = chat_files.MAX_BYTES + 1024 * 1024
-    mid_path = env.src / "mid.bin"
-    with open(mid_path, "wb") as f:
-        f.truncate(mid_size)
-    rec, reason = chat_files.add_file(env.db, chat, str(mid_path), "", kind="file")
-    assert reason is None and rec["size"] == mid_size
-
-    # 30 MiB + 1 byte is refused with "too_large"
-    over_path = env.src / "over.bin"
-    with open(over_path, "wb") as f:
-        f.truncate(chat_files.MAX_FILE_BYTES + 1)
-    assert chat_files.add_file(env.db, chat, str(over_path), "", kind="file") == (None, "too_large")
+    limit = 30 * 1024 * 1024
+    path = env.src / "boundary.bin"
+    with path.open("wb") as f:
+        f.truncate(limit)
+    rec, reason = chat_files.add_file(env.db, chat, str(path), kind="file")
+    assert reason is None and rec["size"] == limit
+    with path.open("ab") as f:
+        f.write(b"x")
+    assert chat_files.add_file(env.db, chat, str(path), kind="file") == (None, "too_large")
     assert "30 MB" in chat_files.reason_message("too_large", "file")
     assert "20 MB" in chat_files.reason_message("too_large", "image")
 
@@ -160,6 +169,25 @@ def test_safe_source_refusals_hold_for_file_kind(env, monkeypatch):
     assert chat_files.add_file(env.db, chat, _write(env, "five.txt", b"12345"), "", kind="file") == (None, "quota")
 
 
+def test_app_and_database_trees_are_private_but_sibling_folders_are_not(env, tmp_path, monkeypatch):
+    home = tmp_path / "fake-home"
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(home))
+    monkeypatch.delenv("DB_PATH", raising=False)
+    chat = env.db.create_conversation(1, "A")
+    for path in (home / ".unity_architect_ai" / "nested" / "settings.json",
+                 tmp_path / "data" / "sf.db.bak", tmp_path / "data" / "nested" / "image.png"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(_png())
+        for kind in ("file", "image"):
+            assert chat_files.add_file(env.db, chat, str(path), kind=kind) == (None, "secret")
+    for sibling in (home / ".unity_architect_ai-old", tmp_path / "data-project"):
+        sibling.mkdir()
+        path = sibling / "report.txt"
+        path.write_bytes(b"hello")
+        assert chat_files.add_file(env.db, chat, str(path), kind="file")[1] is None
+
+
 def test_legacy_db_without_kind_column_migrates_cleanly(tmp_path, monkeypatch):
     monkeypatch.setenv("API_KEY_ENCRYPTION_KEY", Fernet.generate_key().decode())
     db_path = str(tmp_path / "legacy.db")
@@ -177,12 +205,25 @@ def test_legacy_db_without_kind_column_migrates_cleanly(tmp_path, monkeypatch):
             ("11111111-1111-1111-1111-111111111111", 1, "old.png", "cap", "image/png", 10, 1.0),
         )
         conn.commit()
-    db = DatabaseManager(db_path)
-    rec = chat_files.get_file(db, "11111111-1111-1111-1111-111111111111")
-    assert rec is not None and rec["kind"] == "image"
+    for _ in range(2):
+        db = DatabaseManager(db_path)
+        rec = chat_files.get_file(db, "11111111-1111-1111-1111-111111111111")
+        assert rec["kind"] == "image" and rec["name"] == "old.png"
+        with closing(sqlite3.connect(db_path)) as conn:
+            assert conn.execute("SELECT kind FROM chat_files").fetchall() == [("image",)]
+            assert conn.execute("PRAGMA index_info(idx_chat_files_conv)").fetchone()[2] == "conversation_id"
 
 
 # ── markdown, routes & security headers ──────────────────────────────────────
+
+def test_download_name_sanitizes_both_header_parameters():
+    header = _content_disposition('a"\r\nX: ö/dir\\file;%.txt')
+    fallback, encoded = header.split("; filename*=UTF-8''")
+    assert header.isascii() and "\r" not in header and "\n" not in header
+    assert fallback == 'attachment; filename="a__X_ __dir_file__.txt"'
+    assert unquote(encoded) == "a'_X: ö_dir_file;%.txt"
+    assert "%25" in encoded and "%C3%B6" in encoded
+
 
 def test_post_file_writes_link_markdown_and_serves_safe_attachment_headers(env):
     chat = env.db.create_conversation(1, "A")
@@ -216,6 +257,7 @@ def test_post_file_writes_link_markdown_and_serves_safe_attachment_headers(env):
         res = env.client.get(url, headers=H)
         assert res.status_code == 200
         assert res.content == html
+        assert res.headers["content-length"] == str(len(html))
         assert res.headers["content-type"].startswith("text/html")
         cd = res.headers["content-disposition"]
         assert cd.startswith("attachment;")
@@ -224,6 +266,21 @@ def test_post_file_writes_link_markdown_and_serves_safe_attachment_headers(env):
         assert res.headers["x-content-type-options"] == "nosniff"
         assert "sandbox" in res.headers["content-security-policy"]
         assert "private" in res.headers["cache-control"]
+
+
+def test_bidi_controls_are_removed_from_stored_names_messages_and_downloads(env):
+    chat = env.db.create_conversation(1, "A")
+    controls = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+    name = f"invoice{controls}gpj.exe"
+    rec, _ = chat_files.add_file(env.db, chat, _write(env, name, b"bytes"), post=True, kind="file")
+    assert _rows(env, "SELECT name FROM chat_files") == [("invoicegpj.exe",)]
+    assert "invoicegpj.exe" in env.db.get_conversation_messages(chat)[0]["content"]
+    # A row written by an older version also needs a safe display and download name.
+    with closing(sqlite3.connect(env.db.db_path)) as conn, conn:
+        conn.execute("UPDATE chat_files SET name = ?", (name,))
+    url = f"/chat-files/{rec['id']}"
+    assert env.client.get(url + "/meta", headers=H).json()["name"] == "invoicegpj.exe"
+    assert env.client.get(url, headers=H).headers["content-disposition"].endswith("''invoicegpj.exe")
 
 
 def test_invalid_kind_and_foreign_owner_and_side_chat_are_refused(env):
@@ -348,6 +405,47 @@ def test_mcp_and_api_send_file_tools_work_and_respect_read_only(env, send_tool, 
 
 # ── phone web remote streaming dispatch ──────────────────────────────────────
 
+@pytest.mark.parametrize("delete", [False, True])
+def test_paused_download_does_not_block_cleanup(env, delete):
+    chat = env.db.create_conversation(1, "A")
+    rec, _ = chat_files.add_file(env.db, chat, _write(env, "a.bin", b"x" * 200_000), post=True, kind="file")
+    stored = chat_files.file_path(env.db.db_path, rec)
+    with closing(_file_chunks(stored)) as chunks:
+        assert len(next(chunks)) == 64 * 1024
+        if delete:
+            env.db.delete_conversation(chat)
+            assert not os.path.exists(os.path.dirname(stored))
+        else:
+            through = env.db.add_message(chat, "user", "after")
+            env.db.compact_conversation(chat, "summary", through_id=through)
+        assert not os.path.exists(stored)
+        assert chat_files.get_file(env.db, rec["id"]) is None
+
+
+def test_restart_removes_locked_orphans_and_preserves_live_files(env, monkeypatch):
+    def locked(path):
+        raise PermissionError(path)
+
+    chat = env.db.create_conversation(1, "A")
+    src = _write(env, "a.bin", b"bytes")
+    stale, _ = chat_files.add_file(env.db, chat, src, kind="file")
+    live, _ = chat_files.add_file(env.db, chat, src, post=True, kind="file")
+    path = chat_files.file_path(env.db.db_path, stale)
+    with monkeypatch.context() as patch:
+        patch.setattr(chat_files.os, "unlink", locked)
+        chat_files.prune_unreferenced(env.db.db_path, chat)
+    assert os.path.isfile(path) and chat_files.get_file(env.db, stale["id"]) is None
+    DatabaseManager(env.db.db_path)
+    assert not os.path.exists(path)
+    assert os.path.isfile(chat_files.file_path(env.db.db_path, live))
+    with monkeypatch.context() as patch:
+        patch.setattr(chat_files.shutil, "rmtree", locked)
+        env.db.delete_conversation(chat)
+    assert os.path.isdir(os.path.dirname(path))
+    DatabaseManager(env.db.db_path)
+    assert not os.path.exists(os.path.dirname(path))
+
+
 class _FakeSession:
     def __init__(self, device_label="phone:test"):
         self.device_label = device_label
@@ -379,12 +477,30 @@ def test_remote_dispatch_streams_large_file_over_1mb_in_chunks(env, monkeypatch)
     bridge = types.SimpleNamespace(current_desktop_ui=lambda: {"lang": "tr"})
     disp = ui_dispatch.UiDispatcher(bridge=bridge, app=env.app)
 
+    def assert_released():
+        stored = chat_files.file_path(env.db.db_path, rec)
+        os.rename(stored, stored + ".check")
+        os.rename(stored + ".check", stored)
+
+    class DroppingSession(_FakeSession):
+        async def send(self, msg):
+            await super().send(msg)
+            return msg.get("seq") != 3
+
     async def run():
         # Inline ui_http refuses > REPLY_ROOM with too_large
         s_http = _FakeSession()
         with pytest.raises(rpc.RpcError) as exc:
             await disp.http(s_http, {"method": "GET", "path": f"/chat-files/{rec['id']}"}, rid=1)
         assert exc.value.error == "too_large"
+        await asyncio.sleep(0.1)
+        assert_released()
+
+        dropped = DroppingSession()
+        await disp.stream_open(dropped, {"method": "GET", "path": f"/chat-files/{rec['id']}/stream"}, rid=4)
+        assert dropped.sent[-1]["seq"] == 3
+        await asyncio.sleep(0.1)
+        assert_released()
 
         # /meta fits in a single ui_http frame
         meta_out = await disp.http(s_http, {"method": "GET", "path": f"/chat-files/{rec['id']}/meta"}, rid=2)
@@ -405,5 +521,6 @@ def test_remote_dispatch_streams_large_file_over_1mb_in_chunks(env, monkeypatch)
             assert reassembled == expected
             end = sess.sent[-1]
             assert end["type"] == "ui_stream_end" and "error" not in end
+            assert_released()
 
     asyncio.run(run())

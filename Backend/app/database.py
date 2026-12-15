@@ -125,6 +125,7 @@ class DatabaseManager:
             conn.execute("DROP TABLE IF EXISTS oauth_states")
             conn.execute("DROP TABLE IF EXISTS oauth_completions")
         self._seed_local_user()
+        chat_files.sweep_orphans(self.db_path)
 
     def _build_fernet(self) -> Fernet:
         # 1. Explicit env var — CI veya ileri kullanıcı override'ı
