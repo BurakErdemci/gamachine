@@ -180,7 +180,13 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 }
                 if (job.phase == "play")
                 {
-                    if (!EditorApplication.isPlaying) return; // EnteredEditMode handles an external stop.
+                    // A domain reload can race the EnteredEditMode subscription.
+                    if (!EditorApplication.isPlaying)
+                    {
+                        if (!EditorApplication.isPlayingOrWillChangePlaymode || Now > job.deadline)
+                            Finish("Play interrupted.");
+                        return;
+                    }
                     if (playError != null || Cases.Count != job.current.Length || Cases.Any(c => !c) ||
                         job.current.Length > 1 && (Time.timeScale != 1 || SceneManager.sceneCount != Cases.Count + 1))
                         Exit(playError ?? "Fixture isolation lost or driver destroyed.");

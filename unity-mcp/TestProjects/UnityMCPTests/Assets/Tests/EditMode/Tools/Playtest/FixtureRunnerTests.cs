@@ -55,6 +55,18 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
         }
 
         [Test]
+        public void MissedEditModeEventCannotLeavePlayRunning()
+        {
+            job.phase = "play";
+            Tick();
+            Assert.IsFalse(FixtureRunner.Running);
+            var status = FixtureRunner.Status();
+            StringAssert.Contains("interrupted", status.Value<string>("error"));
+            Assert.AreEqual("aborted", status["results"][0].Value<string>("mode"));
+            Assert.AreEqual("Assets/B.prefab", status["results"][1].Value<string>("scenario"));
+        }
+
+        [Test]
         public void MissedExitEventStillCompletesTheTransition()
         {
             job.phase = "exit";
