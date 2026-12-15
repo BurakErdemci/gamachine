@@ -111,7 +111,8 @@ LANE_NOTE = (
 
 _DB: Any = None
 _STOP_CHILD: Optional[Callable[[int], Awaitable[None]]] = None
-_RELEASE_CHILD: Optional[Callable[[int, float], Awaitable[bool]]] = None
+ReleaseAttempt = bool | asyncio.Task[bool]
+_RELEASE_CHILD: Optional[Callable[[int, float], Awaitable[ReleaseAttempt]]] = None
 _RESUME_CHILD: Optional[Callable[[int], None]] = None
 _LOCK = threading.Lock()
 # Automatic parent turns started by results since the parent's last user message.
@@ -171,6 +172,7 @@ _PROGRESS: Dict[int, dict] = {}
 _SWEEP_TASK: Optional[asyncio.Task] = None
 # Child conversation ids whose CLI session was released and not started again.
 _RELEASED: Set[int] = set()
+_RELEASING: Dict[int, asyncio.Task[bool]] = {}
 
 
 class SubagentError(Exception):
@@ -201,6 +203,7 @@ def _clear_state_locked() -> None:
     _LANE_FAILED.clear()
     _ADMISSION_LOCKS.clear()
     _RELEASED.clear()
+    _RELEASING.clear()
     sweep_task = _SWEEP_TASK
     _SWEEP_TASK = None
     if sweep_task is not None and not sweep_task.done():
@@ -220,7 +223,7 @@ def _merging_error(lane_name: str) -> SubagentError:
 
 def configure(db: Any, *, stop_child: Optional[Callable[[int], Awaitable[None]]] = None,
               resume_child: Optional[Callable[[int], None]] = None,
-              release_child: Optional[Callable[[int, float], Awaitable[bool]]] = None) -> None:
+              release_child: Optional[Callable[[int, float], Awaitable[ReleaseAttempt]]] = None) -> None:
     """Bind the database and the router's hooks (at router creation, once per
     process in the app). Sub-agents left `running` by a previous run are
     marked `interrupted`: nothing reruns them by itself."""
@@ -860,11 +863,11 @@ def message(parent: int, agent_id: Any, text: Any) -> dict:
 
 
 async def release(child: int, idle_s: float = 0.0) -> bool:
-    released, _ = await _release_with_reason(child, idle_s)
-    return released
+    attempt, _ = await _release_with_reason(child, idle_s)
+    return bool(attempt)
 
 
-async def _release_with_reason(child: int, idle_s: float = 0.0) -> tuple[bool, str]:
+async def _release_with_reason(child: int, idle_s: float = 0.0) -> tuple[ReleaseAttempt, str]:
     """Release an idle Claude helper's live CLI session to free memory.
     Never changes the subagent row's status."""
     hook = _RELEASE_CHILD
@@ -876,12 +879,28 @@ async def _release_with_reason(child: int, idle_s: float = 0.0) -> tuple[bool, s
         row = _DB.get_subagent_by_child(child)
         if row is not None and row["status"] == RUNNING:
             return False, "is now running; wait for it to finish or use agent_stop."
+    with _LOCK:
+        if child in _RELEASING:
+            return False, "CLI session is already closing; try again shortly."
     try:
-        released = bool(await hook(child, idle_s))
+        attempt = await hook(child, idle_s)
     except Exception:
         logger.exception("[subagents] child %s session not released", child)
         return False, "CLI session could not be released."
-    if released:
+    if isinstance(attempt, asyncio.Task):
+        def record_exit(task: asyncio.Task[bool]) -> None:
+            with _LOCK:
+                if _RELEASING.get(child) is not task:
+                    return
+                _RELEASING.pop(child)
+                if not task.cancelled() and task.exception() is None and task.result():
+                    _RELEASED.add(child)
+
+        with _LOCK:
+            _RELEASING[child] = attempt
+        attempt.add_done_callback(record_exit)
+        return attempt, ""
+    if attempt:
         with _LOCK:
             _RELEASED.add(child)
         return True, ""
@@ -971,9 +990,13 @@ async def _stop_row(row: dict) -> None:
 async def stop(parent: int, agent_id: Any) -> dict:
     row = _own_row(parent, agent_id)
     if row["status"] != RUNNING:
-        released = await release(row["child_conv"])
+        attempt, _ = await _release_with_reason(row["child_conv"])
         _ensure_sweep()
-        if released:
+        if isinstance(attempt, asyncio.Task):
+            text = (f"Sub-agent #{row['id']} is not running ({row['status']}); "
+                    "its CLI session is closing. "
+                    "agent_message continues it on its stored session.")
+        elif attempt:
             text = (f"Sub-agent #{row['id']} is not running ({row['status']}); "
                     "its CLI session was released to free memory. "
                     "agent_message continues it on its stored session.")
@@ -1014,8 +1037,11 @@ async def close(parent: int, agent_id: Any) -> dict:
             "text": (f"Sub-agent #{row['id']} \"{row['name']}\" CLI session is already released; "
                      "agent_message continues it on its stored session."),
         }
-    released, reason = await _release_with_reason(child)
+    attempt, reason = await _release_with_reason(child)
     _ensure_sweep()
+    released = await asyncio.shield(attempt) if isinstance(attempt, asyncio.Task) else attempt
+    if attempt and not released:
+        reason = "CLI session could not be released."
     if released:
         text = (f"Sub-agent #{row['id']} \"{row['name']}\" CLI session was released to free memory; "
                 "agent_message continues it on its stored session.")
@@ -1439,6 +1465,7 @@ def forget_released(conv: int) -> None:
     agent_list stops calling it released."""
     with _LOCK:
         _RELEASED.discard(conv)
+        _RELEASING.pop(conv, None)
 
 
 def note_turn_start(conv: int) -> None:

@@ -3312,7 +3312,7 @@ Max 300 kelime. Türkçe yaz.
         # as a user message lifts it in an ordinary chat.
         _computer_halted.discard(child_id)
 
-    async def _release_subagent_chat(child_id: int, idle_s: float = 0.0) -> bool:
+    async def _release_subagent_chat(child_id: int, idle_s: float = 0.0) -> subagents.ReleaseAttempt:
         """Release an idle Claude sub-agent's live CLI session without touching
         shell jobs, wake_queue, or stored CLI session ids."""
         from providers import claude_sdk_session

@@ -18,10 +18,12 @@ CLI_PID = 4242
 
 class _Proc:
     pid = CLI_PID
+    returncode = None
 
 
 class _Transport:
-    _process = _Proc()
+    def __init__(self):
+        self._process = _Proc()
 
 
 class _Client:
@@ -31,6 +33,8 @@ class _Client:
 
     async def __aexit__(self, *exc):
         self._log.append("aexit")
+        if self._transport is not None:
+            self._transport._process.returncode = 0
 
 
 @pytest.fixture(autouse=True)

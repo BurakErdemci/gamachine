@@ -130,6 +130,77 @@ async def test_agent_close_releases_interrupted_helper(env, reg):
     assert sess.closed
 
 
+@pytest.mark.parametrize("shutdown_raises", [True, False], ids=["raises", "returns"])
+async def test_agent_close_requires_observed_cli_exit(env, reg, shutdown_raises):
+    parent = _main(env)
+    kid = await _start(env, parent, model=CLAUDE)
+    child = kid["chat_id"]
+    await _idle(parent, child)
+
+    proc = types.SimpleNamespace(returncode=None)
+
+    class Client:
+        _transport = types.SimpleNamespace(_process=proc)
+
+        async def __aexit__(self, *args):
+            self._transport._process = None
+            if shutdown_raises:
+                raise OSError("Shutdown failed")
+
+    sess = reg[child] = cs.ClaudeSDKSession(child)
+    sess._client = Client()
+    sess._started = True
+    sess.session_id = "sess-shutdown"
+    sess._resumable = True
+
+    out = await _post(env, "/subagents/close", conversation_id=parent, agent_id=kid["agent_id"])
+    assert proc.returncode is None
+    assert out["released"] is False
+    assert "CLI session could not be released" in out["text"]
+    assert child not in subagents._RELEASED
+    repeat = await _post(env, "/subagents/close", conversation_id=parent, agent_id=kid["agent_id"])
+    assert "CLI session could not be released" in repeat["text"]
+    assert child not in subagents._RELEASED
+
+    proc.returncode = 0
+    after_exit = await _post(env, "/subagents/close", conversation_id=parent, agent_id=kid["agent_id"])
+    assert after_exit["released"] is True
+    assert child in subagents._RELEASED
+
+
+async def test_agent_close_waits_for_exit_without_marking_a_resumed_helper(env, reg):
+    parent = _main(env)
+    kid = await _start(env, parent, model=CLAUDE)
+    child = kid["chat_id"]
+    await _idle(parent, child)
+    closing = asyncio.Event()
+    allow_exit = asyncio.Event()
+
+    class SlowSession(_Sess):
+        async def close(self):
+            closing.set()
+            await allow_exit.wait()
+            return await super().close()
+
+    sess = reg[child] = SlowSession(child)
+    reply = asyncio.create_task(
+        _post(env, "/subagents/close", conversation_id=parent, agent_id=kid["agent_id"])
+    )
+    try:
+        await asyncio.wait_for(closing.wait(), 2)
+        assert not reply.done()
+        assert child not in subagents._RELEASED
+        subagents.note_turn_start(child)
+        replacement = reg[child] = _Sess(child)
+    finally:
+        allow_exit.set()
+        out = await asyncio.wait_for(reply, 2)
+
+    assert out["released"] is True and sess.closed
+    assert reg[child] is replacement
+    assert child not in subagents._RELEASED
+
+
 async def test_agent_close_on_other_chat_or_child_refuses_and_needs_no_running_turn(env, reg):
     parent_a = _main(env, title="A")
     parent_b = _main(env, title="B")

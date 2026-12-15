@@ -31,6 +31,7 @@ class _Sess:
         self._active_tasks = {}
         self._last_cli_msg_at = time.time() - idle_for
         self._broken = False
+        self._retired = False
         self.close_s = close_s
         self.closed = False
 
@@ -39,12 +40,13 @@ class _Sess:
         return not self.closed and not self._broken
 
     def _retire(self):
-        pass
+        self._retired = True
 
     async def close(self):
         if self.close_s > 0:
             await asyncio.sleep(self.close_s)
         self.closed = True
+        return True
 
 
 class _FakeClient:
@@ -84,7 +86,7 @@ def reg(monkeypatch):
 
 async def test_R1_idle_claude_session_is_released(reg):
     s = reg[901] = _Sess(901)
-    assert await cs.release_idle_session(901, idle_s=60) is True
+    assert await cs.release_idle_session(901, idle_s=60)
     assert 901 not in reg
     await asyncio.sleep(0.05)
     assert s.closed
@@ -113,7 +115,7 @@ async def test_R4_no_session_id_blocks_release(reg):
 async def test_R5_recent_activity_blocks_idle_release(reg):
     s = reg[906] = _Sess(906, idle_for=5.0)
     assert await cs.release_idle_session(906, idle_s=60) is False and not s.closed
-    assert await cs.release_idle_session(906, idle_s=0) is True
+    assert await cs.release_idle_session(906, idle_s=0)
     await asyncio.sleep(0.05)
     assert s.closed
 
@@ -157,7 +159,7 @@ async def test_resumable_guard_blocks_until_completed_turn(reg):
     events = [ev async for ev in real.stream("go")]
     assert any(ev.get("type") == "done" and ev.get("session_id") == "init-sid" for ev in events)
     assert real._resumable is True
-    assert await cs.release_idle_session(911) is True
+    assert await cs.release_idle_session(911)
     assert 911 not in reg
     await asyncio.sleep(0.05)
     assert real._client is None
@@ -207,7 +209,7 @@ async def test_lock_waiters_block_release_and_protect_queued_stream(reg):
     assert any(e.get("content") == "ans:queued" for e in events)
     assert client.queried == [("queued", True)]
     assert old._lock_waiters == 0
-    assert await cs.release_idle_session(914) is True
+    assert await cs.release_idle_session(914)
     await asyncio.sleep(0.05)
     assert old._client is None
 
@@ -234,7 +236,7 @@ async def test_evict_happens_before_any_await(reg):
     fresh = cs.get_session(915)
     assert fresh is not s and reg[915] is fresh
     allow_close.set()
-    assert await asyncio.wait_for(rel_task, 2.0) is True
+    assert await asyncio.wait_for(rel_task, 2.0)
     await asyncio.gather(*list(cs._CLOSE_TASKS), return_exceptions=True)
     assert reg[915] is fresh and not fresh._retired
     assert s._client is None
@@ -287,7 +289,7 @@ async def test_stop_text_has_no_busy_or_sweep_for_codex_agy_and_already_released
     await _idle(parent, cid)
     reg[cid] = _Sess(cid)
     first = await _post(env, "/subagents/stop", conversation_id=parent, agent_id=claude_kid["agent_id"])
-    assert "released" in first["text"]
+    assert "CLI session is closing" in first["text"]
     second = await _post(env, "/subagents/stop", conversation_id=parent, agent_id=claude_kid["agent_id"])
     assert second["text"] == f"Sub-agent #{claude_kid['agent_id']} is not running (done)."
     await asyncio.sleep(0.05)
@@ -303,7 +305,8 @@ async def test_close_is_not_awaited_by_agent_stop_and_survives_sweep_cancel(env,
     out = await _post(env, "/subagents/stop", conversation_id=parent, agent_id=started["agent_id"])
     dt = time.monotonic() - t0
     assert dt < 0.5 and child not in reg
-    assert "released" in out["text"]
+    assert "CLI session is closing" in out["text"]
+    assert child not in subagents._RELEASED
     assert isinstance(cs._CLOSE_TASKS, set) and cs._CLOSE_TASKS
     # Cancelling the sweep via subagents.reset() must not cancel the in-flight close.
     subagents.reset()
@@ -411,7 +414,7 @@ async def test_released_helper_continues_on_stored_session(env, reg):
     await _idle(parent, child)
     s = reg[child] = _Sess(child, sid="sess-1")
     out = await _post(env, "/subagents/stop", conversation_id=parent, agent_id=started["agent_id"])
-    assert "released" in out["text"]
+    assert "CLI session is closing" in out["text"]
     assert child not in reg
     await asyncio.sleep(0.05)
     assert s.closed
@@ -483,7 +486,7 @@ async def test_close_all_sessions_waits_for_in_flight_release_close(reg):
     client = _FakeClient(hold=hold)
     s._client = client
     reg[920] = s
-    assert await cs.release_idle_session(920) is True
+    assert await cs.release_idle_session(920)
     await asyncio.sleep(0.05)
     asyncio.get_running_loop().call_later(0.2, hold.set)
     await asyncio.wait_for(cs.close_all_sessions(), timeout=5.0)

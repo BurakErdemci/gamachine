@@ -37,7 +37,7 @@ import time
 import unicodedata
 import uuid
 from pathlib import Path
-from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, AsyncGenerator, Callable, Dict, List, Literal, Optional, Set, Tuple
 
 from agentic.command_gates import (
     APPROVAL_GATES, APPROVAL_RESULTS,
@@ -1065,6 +1065,7 @@ class ClaudeSDKSession:
         # Out of the cache: its row was cleared once at retirement, and a later
         # publish would overwrite a replacement session's row.
         self._retired = False
+        self._unclosed_process = None
         # Why this session is being closed (set by the closer, shown in the
         # reset notice), and whether background tasks were running when it was
         # retired: _retire clears them before close() runs.
@@ -1201,7 +1202,7 @@ class ClaudeSDKSession:
         self._reader_task = asyncio.create_task(self._reader_loop())
         logger.info(f"[ClaudeSDKSession:{self.conversation_id}] başlatıldı (model={self.model}, effort={self.effort or '-'})")
 
-    async def close(self, reason: Optional[str] = None):
+    async def close(self, reason: Optional[str] = None) -> bool:
         # Önce reader'ı durdur (transport kapanırken yarım okuma gürültüsü olmasın),
         # sonra client'ı kapat. Reader'ın KENDİ içinden çağrılırsa kendini iptal etmez.
         if reason:
@@ -1229,31 +1230,44 @@ class ClaudeSDKSession:
             except BaseException:
                 pass
         orphans: List[int] = []
+        # SDK shutdown can clear the transport's process reference even if the
+        # subprocess has not exited. Keep the handle until its exit is observed.
+        process = self._unclosed_process
+        close_failed = False
         if self._client is not None:
-            if self._active_tasks or self._tasks_at_close:
+            if process is None:
+                transport = getattr(self._client, "_transport", None)
+                process = getattr(transport, "_process", None)
+            if process is not None and (self._active_tasks or self._tasks_at_close):
                 # The SDK close ends claude.exe only; its background children
                 # would be orphaned and keep running. Collect them while their
                 # parent still lives (measured 7 Nov 2026).
                 try:
-                    cli_pid = self._client._transport._process.pid
-                    orphans = await asyncio.to_thread(process_tree.collect_descendants, cli_pid)
+                    orphans = await asyncio.to_thread(process_tree.collect_descendants, process.pid)
                 except Exception as e:
                     logger.debug(f"[ClaudeSDKSession:{self.conversation_id}] süreç ağacı okunamadı: {e}")
             try:
                 await asyncio.wait_for(self._client.__aexit__(None, None, None), timeout=10)
             except Exception as e:
+                close_failed = True
                 logger.warning(f"[ClaudeSDKSession:{self.conversation_id}] kapatma hatası: {e}")
         if orphans:
             try:
                 await process_tree.kill_pids(orphans)
             except Exception as e:
                 logger.warning(f"[ClaudeSDKSession:{self.conversation_id}] arka plan süreçleri sonlandırılamadı: {e}")
-        self._client = None
+        exited = process.returncode is not None if process is not None else not close_failed
+        if exited:
+            self._client = None
+            self._unclosed_process = None
+        else:
+            self._unclosed_process = process
         self._started = False
         self._turn_active = False
         self._owed_results = 0
         self._end_agent_tap("error")
         self._drop_tasks_for_close()
+        return exited
 
     def _drop_tasks_for_close(self) -> None:
         """The CLI takes its background tasks with it: keep their names for the
@@ -2605,7 +2619,7 @@ def _discard(conversation_id: int, sess: "ClaudeSDKSession") -> None:
 def get_session(conversation_id: int, **kwargs) -> ClaudeSDKSession:
     """conversation_id için canlı session'ı getir; yoksa (veya kopmuşsa) oluştur."""
     sess = _SESSIONS.get(conversation_id)
-    if sess is not None and sess._broken:
+    if sess is not None and (sess._broken or sess._retired):
         sess.close_reason = "oturum koptu"
         _discard(conversation_id, sess)
         sess = None
@@ -2664,16 +2678,17 @@ def live_session_ids() -> list:
     return list(_SESSIONS.keys())
 
 
-async def release_idle_session(conversation_id: int, idle_s: float = 0.0) -> bool:
+async def release_idle_session(
+    conversation_id: int, idle_s: float = 0.0,
+) -> asyncio.Task[bool] | Literal[False]:
     """Close and evict a live Claude session when it is idle and has no active work.
 
     All checks and `_evict` run synchronously before any `await` so a new turn
     cannot slip in between the check and eviction. The transport close itself
-    runs on a tracked background task so callers and sweep cancellations never
-    wait on or abort it.
+    runs on a tracked background task. Its result confirms whether the CLI exited.
     """
-    sess = peek_session(conversation_id)
-    if sess is None:
+    sess = _SESSIONS.get(conversation_id)
+    if sess is None or not (sess.is_live or sess._retired):
         return False
     if sess._turn_lock.locked():
         return False
@@ -2693,16 +2708,20 @@ async def release_idle_session(conversation_id: int, idle_s: float = 0.0) -> boo
         return False
     _evict(sess)
 
-    async def _close() -> None:
+    async def _close() -> bool:
         try:
-            await sess.close()
+            if await sess.close():
+                return True
         except Exception as e:
             logger.warning(f"[ClaudeSDKSession:{conversation_id}] idle release close failed: {e}")
+        # A later close can retry cleanup. Never replace a newly resumed session.
+        _SESSIONS.setdefault(conversation_id, sess)
+        return False
 
     task = asyncio.create_task(_close())
     _CLOSE_TASKS.add(task)
     task.add_done_callback(_CLOSE_TASKS.discard)
-    return True
+    return task
 
 
 async def close_all_sessions():
