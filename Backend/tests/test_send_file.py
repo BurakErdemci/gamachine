@@ -466,6 +466,31 @@ def test_sweep_cleans_crashed_store_temps_and_empty_chat_folder(env):
     assert (other_chat / "notes.tmp").read_bytes() == b"unrelated file"
 
 
+def test_remove_folders_removes_numeric_directory_link_itself(env):
+    root = Path(env.root)
+    root.mkdir()
+    linked_folder = root / "1"
+    target = env.src / "archive"
+    target.mkdir()
+    note = target / "note.txt"
+    note.write_bytes(b"retained")
+    if os.name == "nt":
+        from _winapi import CreateJunction
+
+        CreateJunction(str(target), str(linked_folder))
+        remove_link = linked_folder.rmdir
+    else:
+        linked_folder.symlink_to(target, target_is_directory=True)
+        remove_link = linked_folder.unlink
+    try:
+        chat_files.remove_folders(env.db.db_path, [1])
+        assert not os.path.lexists(linked_folder)
+        assert note.read_bytes() == b"retained"
+    finally:
+        if os.path.lexists(linked_folder):
+            remove_link()
+
+
 @pytest.mark.parametrize("blocked_by", ["folder_reparse", "blob_reparse", "resolved_path"])
 def test_prune_only_unlinks_plain_blobs_inside_chat_files(env, monkeypatch, blocked_by):
     chat = env.db.create_conversation(1, "A")

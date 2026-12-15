@@ -618,9 +618,17 @@ def remove_folders(db_path: str, conversation_ids: Iterable[int]) -> None:
     root = _root(db_path)
     for cid in conversation_ids:
         folder = _folder(db_path, cid)
-        if os.path.dirname(folder) != root or not os.path.isdir(folder):
-            continue
         try:
-            shutil.rmtree(folder)
+            if not _plain_directory(root):
+                return
+            info = os.lstat(folder)
+            if getattr(info, "st_reparse_tag", None) == stat.IO_REPARSE_TAG_MOUNT_POINT:
+                os.rmdir(folder)  # Windows removes a junction entry with rmdir.
+            elif stat.S_ISLNK(info.st_mode):
+                os.unlink(folder)
+            elif stat.S_ISDIR(info.st_mode) and not _is_reparse_point(info):
+                shutil.rmtree(folder)
+        except FileNotFoundError:
+            pass
         except OSError as e:
             logger.warning("[chat_files] could not remove %s: %s", folder, e)
