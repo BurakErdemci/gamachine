@@ -1,6 +1,9 @@
 """Regression cases for replaying a Unity build without starting the editor."""
 
 import os
+import stat
+import time
+from pathlib import Path
 
 import pytest
 
@@ -188,3 +191,31 @@ def test_shared_guide_does_not_require_a_tool_missing_from_claude(language, stat
     guide = agent_guide.compose(language, project_open=True, unity_state=state)
     assert "compile_check" not in guide
     assert "compile_status" in guide and "no_errors_found" in guide
+
+
+@pytest.mark.parametrize("locked", [True, False])
+def test_temp_cleanup_preserves_result_and_retries_after_unlock(project, locked):
+    roots = []
+    handles = []
+
+    def runner(cmd, cwd, **kwargs):
+        root = Path(cwd).parent
+        roots.append(root)
+        file = Path(kwargs["env"]["DOTNET_CLI_HOME"]) / "cache"
+        if locked:
+            handles.append(file.open("wb"))
+        else:
+            file.write_bytes(b"cache")
+            file.chmod(stat.S_IREAD)
+        return 0, "", 0, False
+
+    try:
+        result = ucc.compile_check(str(project), runner=runner)
+    finally:
+        for handle in handles:
+            handle.close()
+    assert result.verdict == "no_errors_found"
+    deadline = time.monotonic() + 3
+    while roots[0].exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not roots[0].exists()

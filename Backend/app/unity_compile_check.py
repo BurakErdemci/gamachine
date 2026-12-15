@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -1437,6 +1438,33 @@ def _run_csc(
 
 # ---------------------------------------------------------------- main entry point
 
+# A compiler or virus scanner can hold a Windows handle past process exit.
+# Serialize delayed retries instead of creating a thread for every locked file.
+_CLEANUP = ThreadPoolExecutor(max_workers=1, thread_name_prefix="compile-cleanup")
+
+
+def _retry_cleanup(directory: tempfile.TemporaryDirectory) -> None:
+    for delay in (0.05, 0.2, 0.5, 1.0, 2.0):
+        time.sleep(delay)
+        try:
+            directory.cleanup()
+            return
+        except OSError as exc:
+            last_error = exc
+    logger.warning("Cannot remove compile directory %s: %s", directory.name, last_error)
+
+
+def _cleanup(directory: tempfile.TemporaryDirectory) -> None:
+    try:
+        # TemporaryDirectory also clears read-only attributes on Windows.
+        directory.cleanup()
+    except OSError:
+        try:
+            _CLEANUP.submit(_retry_cleanup, directory)
+        except RuntimeError:  # Interpreter shutdown
+            _retry_cleanup(directory)
+
+
 def compile_check(
     source_root: str,
     reference_project: Optional[str] = None,
@@ -1533,8 +1561,9 @@ def _compile_check_impl(
 
     reference_writable = is_within(os.path.realpath(ref), os.path.realpath(caller_root or src))
     with ExitStack() as cleanup:
-        tmp_root = tempfile.mkdtemp(prefix="gm-cchk-")
-        cleanup.callback(shutil.rmtree, tmp_root)
+        directory = tempfile.TemporaryDirectory(prefix="gm-cchk-")
+        cleanup.callback(_cleanup, directory)
+        tmp_root = directory.name
         snapshot = os.path.join(tmp_root, "sources")
         responses, sources, stale_reason = check_staleness(src, ref, dags, targets, snapshot)
         if stale_reason or sources is None or responses is None:
@@ -1548,8 +1577,6 @@ def _compile_check_impl(
         run_fn = _run_csc if runner is None else runner
         env = build_spawn_env(
             overrides={
-                "TEMP": tmp_root, "TMP": tmp_root, "TMPDIR": tmp_root,
-                "DOTNET_CLI_HOME": tmp_root,
                 "DOTNET_HOST_PATH": toolchain.dotnet,
                 "DOTNET_MULTILEVEL_LOOKUP": "0",
                 "DOTNET_SYSTEM_GLOBALIZATION_USENLS": "1",
@@ -1597,6 +1624,10 @@ def _compile_check_impl(
 
             for asm_name in order:
                 tmp_rsp = os.path.join(target_tmp, f"{asm_name}.rsp")
+
+                # A prior dotnet invocation may leave read-only cache files.
+                home = tempfile.mkdtemp(dir=target_tmp)
+                env.update(TEMP=home, TMP=home, TMPDIR=home, DOTNET_CLI_HOME=home)
 
                 # /utf8output: without it csc writes diagnostics in the console
                 # code page (Turkish text came back garbled in the audit runs).
