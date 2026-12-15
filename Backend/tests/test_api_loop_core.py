@@ -17,6 +17,7 @@ from google.genai import types as gtypes
 import agentic.agent_runner as ar
 from agentic import api_compaction
 from providers import model_catalog
+from tools import unity_mcp_tools
 
 
 READ_FILE = {"name": "read_file", "description": "Read a file",
@@ -522,3 +523,50 @@ def test_a_gpt_6_model_runs_on_the_responses_api_with_tools(run):
                                    "output": json.dumps({"success": True, "summary": "ok"})}
     assert [e.data["content"] for e in events if e.type == "text"] == ["Checking.", "All good."]
     assert [e.data["content"] for e in events if e.type == "response"] == ["All good."]
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "google", "openai", "responses"])
+def test_full_play_run_delivers_both_images_as_provider_attachments(run, provider):
+    args = {"action": "status", "full": True}
+    blocks = [NS(type="text", text='{"data":{"status":"done"}}'),
+              NS(type="image", mime_type="image/jpeg", data="c2hlZXQ="),
+              NS(type="image", mime_type="image/png", data="ZnJhbWU=")]
+    with mock.patch.object(unity_mcp_tools, "_client") as client:
+        client.call_tool.return_value = NS(content=blocks, is_error=False)
+        result = unity_mcp_tools.call_unity_tool_with_arguments("play_run", args)
+    data_urls = [f"data:{block.mime_type};base64,{block.data}" for block in blocks[1:]]
+
+    if provider == "responses":
+        _, client, _, _ = run("openai", [responses_stream(call=("play_run", args)),
+                                        responses_stream(["Done"])],
+                              model="gpt-6-sol", results={"play_run": result})
+        request = client.requests[1]["input"]
+        assert [part["image_url"] for part in request[-1]["content"][1:]] == data_urls
+        sent_text = request[-2]["output"]
+    elif provider == "openai":
+        calls = [NS(id="play", function=NS(name="play_run", arguments=json.dumps(args))),
+                 NS(id="file", function=NS(name="read_file", arguments="{}"))]
+        turn = NS(choices=[NS(message=NS(content=None, tool_calls=calls), finish_reason="tool_calls")])
+        _, client, executed, _ = run(provider, [turn, openai_reply()], results={"play_run": result})
+        assert executed == [("play_run", args), ("read_file", {})]
+        messages = client.requests[1]["messages"]
+        assert [message["role"] for message in messages[-3:]] == ["tool", "tool", "user"]
+        assert [part["image_url"]["url"] for part in messages[-1]["content"][1:]] == data_urls
+        sent_text = messages[-3]["content"]
+    else:
+        stream = STREAMS[provider]
+        _, client, _, _ = run(provider, [stream(tool=("play_run", args)), stream(["Done"])],
+                              results={"play_run": result})
+        if provider == "anthropic":
+            content = client.requests[1]["messages"][-1]["content"][0]["content"]
+            assert [(part["source"]["media_type"], part["source"]["data"]) for part in content[1:]] == [
+                ("image/jpeg", "c2hlZXQ="), ("image/png", "ZnJhbWU="),
+            ]
+            sent_text = content[0]["text"]
+        else:
+            contents = client.requests[1]["contents"]
+            blobs = [part.inline_data for part in contents[-1].parts if part.inline_data]
+            assert [(blob.mime_type, blob.data) for blob in blobs] == [("image/jpeg", b"sheet"), ("image/png", b"frame")]
+            sent_text = contents[-2].parts[0].function_response.response["result"]
+
+    assert json.loads(sent_text) == {"success": True, "result": blocks[0].text}

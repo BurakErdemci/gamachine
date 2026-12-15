@@ -629,17 +629,16 @@ def is_full_play_run(tool_name: str, arguments: Dict[str, Any]) -> bool:
     return tool_name == "play_run" and arguments.get("full") is True
 
 
-def _result_to_dict(result) -> Dict[str, Any]:
+def _result_to_dict(result, *, keep_all_images: bool = False) -> Dict[str, Any]:
     """MCP CallToolResult → the dict shape the provider loops consume.
 
-    Image content becomes `image_base64` (a data URL with its real mime type),
-    the key the three function-calling loops already forward to the model; it
-    is popped before the 8000-char text cut, so the cut never eats it.
+    The first image keeps the `image_base64` data URL. A full play run can
+    also supply additional image URLs for the provider to attach separately.
     """
     if not hasattr(result, "content"):
         return {"success": True, "result": str(result)}
     text_parts: List[str] = []
-    images: List[tuple] = []
+    images: List[tuple[str, str]] = []
     for block in result.content or []:
         kind = getattr(block, "type", None)
         if kind == "image" and getattr(block, "data", None):
@@ -651,8 +650,10 @@ def _result_to_dict(result) -> Dict[str, Any]:
         mime, data = images[0]
         out["image_base64"] = f"data:{mime};base64,{data}"
         if len(images) > 1:
-            # The loops forward one image per tool result.
-            out["images_omitted"] = len(images) - 1
+            if keep_all_images:
+                out["additional_images_base64"] = [f"data:{mime};base64,{data}" for mime, data in images[1:]]
+            else:
+                out["images_omitted"] = len(images) - 1
     return out
 
 
@@ -691,13 +692,16 @@ def call_unity_tool(tool_name: str, params: Dict[str, Any],
         if not _legacy_fixture_schema():
             fixture_id = secrets.token_hex(16)
     try:
+        keep_images = is_full_play_run(tool_name, params)
         request = {**params, "job_id": fixture_id} if fixture_id else params
-        reply = _result_to_dict(_client.call_tool(tool_name, request, timeout=timeout, meta=meta))
+        reply = _result_to_dict(_client.call_tool(tool_name, request, timeout=timeout, meta=meta),
+                                keep_all_images=keep_images)
         if fixture_id and _rejected_fixture_id(reply, fixture_id):
             # Older servers generate their own ID. Never advertise the rejected
             # one for recovery if the legacy call times out.
             fixture_id = None
-            return _result_to_dict(_client.call_tool(tool_name, params, timeout=timeout, meta=meta))
+            return _result_to_dict(_client.call_tool(tool_name, params, timeout=timeout, meta=meta),
+                                   keep_all_images=keep_images)
         return reply
     except BaseException as exc:  # noqa: BLE001 - ExceptionGroup is a BaseException subclass too
         # A cancelled caller must stay cancelled; reporting it as a tool failure

@@ -190,10 +190,10 @@ class _Adapter:
     def append_assistant(self, turn):
         pass
 
-    def append_result(self, call, result_str, screenshot):
+    def append_result(self, call, result_str, images):
         self.results[call[1]] = result_str
-        if screenshot:
-            self.screenshots[call[1]] = screenshot
+        if images:
+            self.screenshots[call[1]] = images
 
     def finish_results(self):
         pass
@@ -210,7 +210,8 @@ async def test_api_loop_routes_calls_and_closes_on_normal_end(servers):
     assert events[-1].type == "done"
     assert "gm_computer__whoami" in adapter.offered[0]
     assert f"chat={CHAT}" in adapter.results["gm_computer__whoami"]
-    assert adapter.screenshots["gm_computer__screenshot"].startswith("data:image/png;base64,")
+    image, = adapter.screenshots["gm_computer__screenshot"]
+    assert image.startswith("data:image/png;base64,")
     assert "image_base64" not in adapter.results["gm_computer__screenshot"]
     assert len(_pids(pidbase)) == 3 and _all_dead(_pids(pidbase))
 

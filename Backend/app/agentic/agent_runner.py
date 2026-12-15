@@ -1336,23 +1336,24 @@ class _GeminiAdapter(_APIHistory):
         if turn.raw is not None:
             self.contents.append(turn.raw)
         self.results = []
-        self.screenshots = []
+        self.image_parts = []
 
-    def append_result(self, call, result_str, screenshot):
+    def append_result(self, call, result_str, images):
+        import base64
+
         _, name, _, raw = call
         self.results.append(_gemini_fn_response(raw, name, {"result": result_str}))
-        if screenshot:
-            import base64
-            mime, data = _split_data_url(screenshot)
-            self.screenshots.append(gtypes.Part(inline_data=gtypes.Blob(
+        if images:
+            self.image_parts.append(gtypes.Part(text=f"[Images from {name}]"))
+        for image in images:
+            mime, data = _split_data_url(image)
+            self.image_parts.append(gtypes.Part(inline_data=gtypes.Blob(
                 mime_type=mime, data=base64.b64decode(data))))
 
     def finish_results(self):
         self.contents.append(gtypes.Content(role="user", parts=self.results))
-        if self.screenshots:
-            self.contents.append(gtypes.Content(role="user", parts=[gtypes.Part(
-                text="(capture_unity_screenshot output — screenshot:)")
-            ] + self.screenshots))
+        if self.image_parts:
+            self.contents.append(gtypes.Content(role="user", parts=self.image_parts))
 
 
 def _anthropic_web_search_tool(model_name: str) -> dict:
@@ -1541,13 +1542,14 @@ class _AnthropicAdapter(_APIHistory):
         self.messages.append({"role": "assistant", "content": turn.raw})
         self.results = []
 
-    def append_result(self, call, result_str, screenshot):
+    def append_result(self, call, result_str, images):
         content = result_str
-        if screenshot:
-            mime, data = _split_data_url(screenshot)
-            content = [{"type": "text", "text": result_str},
-                       {"type": "image", "source": {"type": "base64",
-                                                     "media_type": mime, "data": data}}]
+        if images:
+            content = [{"type": "text", "text": result_str}]
+            for image in images:
+                mime, data = _split_data_url(image)
+                content.append({"type": "image", "source": {"type": "base64",
+                                                             "media_type": mime, "data": data}})
         self.results.append({"type": "tool_result", "tool_use_id": call[0], "content": content})
 
     def finish_results(self):
@@ -1716,18 +1718,19 @@ class _OpenAIAdapter(_APIHistory):
                     "name": call.function.name, "arguments": call.function.arguments}}
                 for _, _, _, call in turn.calls]
         self.messages.append(message)
+        self.image_messages = []
 
-    def append_result(self, call, result_str, screenshot):
+    def append_result(self, call, result_str, images):
         self.messages.append({"role": "tool", "tool_call_id": call[0], "name": call[1],
                               "content": result_str})
-        if screenshot:
-            self.messages.append({"role": "user", "content": [
-                {"type": "text", "text": "[Screenshot — image for the tool result above]"},
-                {"type": "image_url", "image_url": {"url": screenshot}},
-            ]})
+        if images:
+            content = [{"type": "text", "text": f"[Images from {call[1]} ({call[0]})]"}]
+            content.extend({"type": "image_url", "image_url": {"url": image}} for image in images)
+            self.image_messages.append({"role": "user", "content": content})
 
     def finish_results(self):
-        pass
+        # A user message between tool replies breaks a multi-tool Chat Completions turn.
+        self.messages.extend(self.image_messages)
 
 
 class _OpenAIResponsesAdapter(_APIHistory):
@@ -1842,13 +1845,13 @@ class _OpenAIResponsesAdapter(_APIHistory):
     def append_assistant(self, turn):
         self.input.extend(_dump(item) for item in turn.raw)
 
-    def append_result(self, call, result_str, screenshot):
+    def append_result(self, call, result_str, images):
         self.input.append({"type": "function_call_output", "call_id": call[0],
                            "output": result_str})
-        if screenshot:
-            self.input.append({"role": "user", "content": [
-                {"type": "input_text", "text": "[Screenshot — image for the tool result above]"},
-                {"type": "input_image", "image_url": screenshot, "detail": "auto"}]})
+        if images:
+            content = [{"type": "input_text", "text": "[Images for the tool result above]"}]
+            content.extend({"type": "input_image", "image_url": image, "detail": "auto"} for image in images)
+            self.input.append({"role": "user", "content": content})
 
     def finish_results(self):
         pass
@@ -2856,16 +2859,19 @@ class AgentRunner:
                         yield gate_event
                         decision = await self._await_approval(gate_id)
                 denied = decision is not None and not decision.approved
+                images = []
                 if denied:
                     result = {"success": False, "summary": decision.summary}
-                    screenshot = None
                     summary = decision.summary
                 else:
                     if toolset is not None and toolset.owns(name):
                         result = await toolset.call(name, args)
                     else:
                         result, _ = await self._execute_tool_with_approval(name, args)
-                    screenshot = result.pop("image_base64", None)
+                    image = result.pop("image_base64", None)
+                    if image:
+                        images.append(image)
+                    images.extend(result.pop("additional_images_base64", []))
                     summary = self._summarize_result(name, result)
                 result_str = json.dumps(result, ensure_ascii=False)
                 if not denied and not is_full_play_run(name, args):
@@ -2873,7 +2879,7 @@ class AgentRunner:
                 yield AgentEvent("tool_result", {
                     "tool": name, "success": result.get("success", False), "summary": summary,
                 })
-                adapter.append_result(call, result_str, screenshot)
+                adapter.append_result(call, result_str, images)
                 _progress.record(name, args, result)
                 if _progress.stalled:
                     break
