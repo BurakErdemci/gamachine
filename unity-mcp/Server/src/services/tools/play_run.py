@@ -35,12 +35,12 @@ def _result(response, full):
         for key in ("results", "completed_results"):
             rows = data.get(key)
             if isinstance(rows, list):
-                compact[key] = [_summary(row) for row in rows]
+                compact[key] = [_summary(row, keep_final_capture=key == "completed_results") for row in rows]
         response = {**response, "data": compact}
     return shape_image_result(response, extra_image_keys=("last_frame",))
 
 
-def _summary(row):
+def _summary(row, *, keep_final_capture):
     if not isinstance(row, dict):
         return row
     result = {k: v for k, v in row.items()
@@ -51,6 +51,11 @@ def _summary(row):
         failures = [item for item in captures if isinstance(item, dict) and item.get("error")]
         if failures:
             result["capture_errors"] = failures
+        if keep_final_capture:
+            final = next((item for item in reversed(captures) if isinstance(item, dict)
+                          and item.get("why") == "end" and item.get("path") and not item.get("error")), None)
+            if final is not None:
+                result["captures"] = [final]
     return result
 
 
@@ -68,7 +73,7 @@ def _summary(row):
         "Input is applied only in each run's first segment (at most 600 frames, "
         "possibly shorter at the first sample or capture). "
         "capture_every_seconds applies to a single run; a batch captures each run's final frame. "
-        "During a batch, completed_results lists finished runs without timelines."
+        "During a batch, completed_results lists finished runs with final capture paths when available."
     ),
     annotations=ToolAnnotations(title="Play Run", destructiveHint=True),
 )

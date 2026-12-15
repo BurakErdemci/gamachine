@@ -175,6 +175,21 @@ def test_in_progress_and_failed_runs_keep_diagnostics(sender):
     assert result["capture_errors"] == row["captures"]
 
 
+def test_running_batch_summary_keeps_the_completed_seed_final_capture(sender):
+    final = {"why": "end", "path": "Library/GamachineCaptures/run0_end.png", "frame": 120}
+    interval = {"why": "interval", "path": "Library/GamachineCaptures/run0_interval.png"}
+    failed = {"why": "interval", "error": "camera lost"}
+    row = {"index": 0, "seed": 3, "captures": [interval, failed, final]}
+    sender.return_value = {"success": True, "data": {"status": "running", "completed_results": [row]}}
+
+    brief = asyncio.run(tool.play_run(CTX, action="status"))["data"]["completed_results"][0]
+    assert brief["captures"] == [final]
+    assert brief["capture_count"] == 3
+    assert brief["capture_errors"] == [failed]
+    full = asyncio.run(tool.play_run(CTX, action="status", full=True))
+    assert full["data"]["completed_results"] == [row]
+
+
 def test_description_mentions_completed_results():
     from services.registry import get_registered_tools
     description = next(t["description"] for t in get_registered_tools() if t["name"] == "play_run")
