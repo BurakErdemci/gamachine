@@ -1,0 +1,7 @@
+# Side-by-side Play Mode benchmark
+
+Use a disposable Unity project copy with standard gravity, a 0.02 s fixed timestep, scene and domain reload, and the MCPForUnity package from this checkout. Copy the two probe scripts and the Editor directory into a fresh Assets/FixtureProbes folder in that copy. Keep the project's existing assets and scripts. Omit UserSettings from the source copy. Disable MCP auto-connect for the copy and set GAMACHINE_LANE_ID for the child editor. Use an isolated account or snapshot and restore editor preferences. Never run against the original.
+
+Start one licensed editor with `-batchmode -nographics -projectPath <copy> -executeMethod FixtureBenchmark.Run -logFile <temporary-log>` and a bounded external timeout. Omit `-quit` so the editor can reload between Play sessions. Remove the copy and log after inspection.
+
+The benchmark creates its own host scene and prefabs. Five overlapping drops exercise 2D and 3D physics. One verdict intentionally fails. The mixed batch repeats a safe prefab, a static counter that needs a domain reset, and a missing path. Inspect fixture-0.json (warm-up), fixture-1.json (sequential), fixture-2.json (group), and fixture-3.json (mixed) in the project copy. Compare the seconds fields, which include Play transitions and exclude import. Require the final Fixtures log line with 5/5 matches and successful fallback, plus exit code zero.
