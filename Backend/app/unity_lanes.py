@@ -285,6 +285,7 @@ def _ensure_excluded(project: str) -> None:
         raise LaneError("Git dizini bulunamadı.")
     common = common if os.path.isabs(common) else os.path.join(project, common)
     path = os.path.join(common, "info", "exclude")
+    _plain_path(project, path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     existing = ""
     if os.path.isfile(path):
@@ -354,6 +355,7 @@ def create_lane(project: str, name: str, *, editorless: bool = False) -> LaneRec
     if _git_out(project, "rev-parse", "--verify", "HEAD") is None:
         raise LaneError("Git deposunda henüz hiç commit yok; şerit için en az bir commit gerekir.")
     directory = lane_dir(project, name)
+    _plain_path(project, directory)
     if os.path.lexists(directory):
         raise LaneError(f"'{name}' şeridi zaten var.")
     branch = f"gamachine/{name}"
@@ -1306,6 +1308,11 @@ def _apply_conflict(project: str, record: LaneRecord, dirty: List[str], owners: 
     if incoming is None:
         return _refused([], "Cannot determine the lane's changed files.")
     paths = set(incoming).union(dirty)
+    try:
+        for name in paths:
+            _plain_path(project, os.path.join(project, name))
+    except LaneError as exc:
+        return _refused([name], str(exc), "linked_path")
     for owner, claims in owners.items():
         conflicts = claim_overlap(paths, claims)
         if conflicts:
@@ -1497,10 +1504,9 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
     base = _git_out(project, "rev-parse", "--verify", "HEAD")
     if not head_sha or not base:
         return _refused([], "Cannot determine the lane and main revisions.")
-    if record.editorless or undo.get("owners"):
-        denied = _apply_conflict(project, record, dirty, undo.get("owners", {}), base, head_sha)
-        if denied:
-            return denied
+    denied = _apply_conflict(project, record, dirty, undo.get("owners", {}), base, head_sha)
+    if denied:
+        return denied
     overlap = _main_overlap(project, record, dirty)
     if overlap:
         return _refused(overlap, (
@@ -1546,13 +1552,12 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
                             "commit_failed")
         head_sha = _git_out(record.dir, "rev-parse", "--verify", "HEAD")
         undo["head"], undo["commit"] = pre_head, head_sha
-        if record.editorless or undo.get("owners"):
-            if not head_sha:
-                return _refused([], "Cannot read the pending work commit.")
-            # A commit hook may have staged additional paths.
-            denied = _apply_conflict(project, record, [], undo.get("owners", {}), base, head_sha)
-            if denied:
-                return denied
+        if not head_sha:
+            return _refused([], "Cannot read the pending work commit.")
+        # A commit hook may have staged additional paths.
+        denied = _apply_conflict(project, record, [], undo.get("owners", {}), base, head_sha)
+        if denied:
+            return denied
         ahead += 1
 
     noise = (tracked_noise, untracked_noise)

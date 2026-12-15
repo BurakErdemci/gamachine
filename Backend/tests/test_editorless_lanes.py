@@ -374,3 +374,26 @@ def test_linked_noise_survives_cleanup_and_removal(project, tmp_path):
     with pytest.raises(ul.LaneError, match="linked"):
         ul.remove_lane(project, rec)
     assert (outside / "important.txt").read_bytes() == b"precious"
+
+
+@pytest.mark.parametrize("delete", [False, True])
+def test_apply_refuses_linked_destination(project, tmp_path, delete):
+    sub = Path(project) / "Assets/Sub"
+    sub.mkdir()
+    (sub / "keep").write_text("original")
+    _git(project, "add", "Assets")
+    _git(project, "commit", "-m", "Track subfolder")
+    rec = ul.create_lane(project, "links", editorless=True)
+    lane_sub = Path(rec.dir) / "Assets/Sub"
+    if delete:
+        (lane_sub / "keep").unlink()
+    else:
+        (lane_sub / "new").write_text("helper")
+    outside = tmp_path / "outside"
+    sub.rename(outside)
+    link_folder(sub, outside)
+    result = ul.merge_lane(project, rec, commit_pending=True, operation_id="link",
+                           refresh=lambda: {"verdict": "clean"})
+    assert result["result"] == "refused" and "linked" in result["message"]
+    assert (outside / "keep").read_text() == "original"
+    assert not (outside / "new").exists()
