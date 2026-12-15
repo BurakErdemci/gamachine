@@ -271,9 +271,9 @@ TOOL_DEFINITIONS = [
     {
         "name": "show_image",
         "description": (
-            "Bir görüntü dosyasını kullanıcıya bu sohbetin içinde gösterir (oyun ekran görüntüsü, "
-            "ürettiğin efekt vb.). png, jpg, gif ya da webp, en fazla 20 MB. Kullanıcıya görüntü "
-            "göstermek için dosya yolunu metne yazmak ya da başka bir yere yüklemek yerine bunu kullan."
+            "Bir görüntü dosyasını kullanıcıya bu sohbetin içinde satır içi gösterir (oyun ekran görüntüsü, "
+            "ürettiğin efekt vb.). png, jpg, gif ya da webp, en fazla 20 MB. Görüntü dışındaki dosyalar için "
+            "(HTML, ses, zip, PDF, metin vb.) send_file kullan."
         ),
         "parameters": {
             "type": "object",
@@ -285,6 +285,29 @@ TOOL_DEFINITIONS = [
                 "caption": {
                     "type": "string",
                     "description": "Görüntünün altında görünecek kısa açıklama (isteğe bağlı)"
+                }
+            },
+            "required": ["path"]
+        }
+    },
+    {
+        "name": "send_file",
+        "description": (
+            "Herhangi bir dosyayı kullanıcıya bu sohbetin içinde indirilebilir kart olarak gönderir "
+            "(HTML, ses, zip, PDF, metin, rapor vb., en fazla 30 MB). Görüntüleri satır içi göstermek "
+            "için show_image kullan; görüntü dışındaki dosyalar ya da kullanıcının indirip açacağı "
+            "dosyalar için dosya yolunu metne yazmak yerine send_file kullan."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Dosyanın tam (mutlak) yolu"
+                },
+                "caption": {
+                    "type": "string",
+                    "description": "Dosya kartında görünecek kısa açıklama (isteğe bağlı)"
                 }
             },
             "required": ["path"]
@@ -404,7 +427,7 @@ _TOOL_FUNCTIONS: Dict[str, Callable] = {
 }
 
 # Hangi tool'lar conversation_id parametresi alıyor
-_TOOLS_NEEDING_CONV_ID = {"list_chats", "send_chat_message", "show_image", "run_command", "job_status",
+_TOOLS_NEEDING_CONV_ID = {"list_chats", "send_chat_message", "show_image", "send_file", "run_command", "job_status",
                           "job_output", "job_stop", "todo_write"}
 
 
@@ -440,6 +463,17 @@ async def _show_image(path=None, caption="", conversation_id=None) -> Dict[str, 
     return {"success": False, "error": text}
 
 
+async def _send_file(path=None, caption="", conversation_id=None) -> Dict[str, Any]:
+    from unity_ai_mcp.tools import show_tools
+    # The injected id is the runner's own chat, never a model argument.
+    if type(conversation_id) is not int:
+        return {"success": False, "error": show_tools._NO_CHAT}
+    text = await show_tools.post_send_file(conversation_id, str(path or ""), str(caption or ""))
+    if text == show_tools.SENT:
+        return {"success": True, "content": text}
+    return {"success": False, "error": text}
+
+
 def _read_only_status_lists(name: str) -> bool:
     """A read-only run lists a tool only when it can run at least one call of it: a built-in the runner
     allows, or a Unity tool the ledger reads at tool level or gives a read action (execute_code's
@@ -465,6 +499,7 @@ _ASYNC_TOOL_FUNCTIONS: Dict[str, Callable] = {
     "list_chats": _list_chats,
     "send_chat_message": _send_chat_message,
     "show_image": _show_image,
+    "send_file": _send_file,
     "harness_status": _harness_status,
 }
 

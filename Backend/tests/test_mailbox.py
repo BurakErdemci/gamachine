@@ -1218,7 +1218,7 @@ def test_the_mail_server_exposes_only_the_mail_tools_and_show_image_and_unityai_
     async def names(server):
         return sorted(t.name for t in await server.list_tools())
 
-    assert asyncio.run(names(mail_server())) == ["list_chats", "send_chat_message", "show_image"]
+    assert asyncio.run(names(mail_server())) == ["list_chats", "send_chat_message", "send_file", "show_image"]
     assert {"list_chats", "send_chat_message", "show_image"} <= set(asyncio.run(names(unityai_server("."))))
 
 

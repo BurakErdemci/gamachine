@@ -87,9 +87,10 @@ def _gate_entries(command: str, mode: Optional[str]) -> list:
 # unknown tool (27 Sep 2026). Say which server holds the mail tools, and what
 # to tell the user when it is missing instead of blaming a policy.
 AGY_UNITYAI_MCP_HINT = (
-    "- unityai: Gamachine's own MCP server. Chat mail lives ONLY here:\n"
-    "  list_chats, send_chat_message, and show_image (show an image file to the user\n"
-    "  in this chat). It also carries the file/terminal tools;\n"
+    "- unityai: Gamachine's own MCP server. Chat mail and chat files live ONLY here:\n"
+    "  list_chats, send_chat_message, show_image (show an image file inline in this\n"
+    "  chat), and send_file (hand the user any other file up to 30 MB as a\n"
+    "  downloadable card). It also carries the file/terminal tools;\n"
     "  for those keep using the unityai CLI below). Call them with call_mcp_tool,\n"
     "  server \"unityai\" — NEVER server \"unityMCP\" (that is the Unity editor, it\n"
     "  has no mail tools). If the unityai server is not available, tell the user\n"

@@ -11,6 +11,7 @@ from typing import Callable
 
 MAIL_TOOLS = ("list_chats", "send_chat_message")
 SHOW_TOOL = "show_image"
+SEND_FILE_TOOL = "send_file"
 
 TOOLS_MISSING_HINT = (
     "If the unityai tools are not in your tool list, tell the user the Gamachine\n"
@@ -34,4 +35,6 @@ def mail_and_fallback(name: Callable[[str], str]) -> str:
             + ", ".join(name(t) for t in MAIL_TOOLS) + "\n"
             + "- Show the user an image file in this chat (not a path in your text): "
             + name(SHOW_TOOL) + "\n"
+            + "- Hand the user any other file (HTML, audio, zip, PDF, txt, up to 30 MB) as a downloadable card in this chat: "
+            + name(SEND_FILE_TOOL) + "\n"
             + TOOLS_MISSING_HINT)
