@@ -1867,6 +1867,20 @@ class ClaudeSDKSession:
         return (self._turn_active and self._out_q is None and self._turn_unprompted
                 and not self._broken and rt is not None and not rt.done())
 
+    @property
+    def trusted_background_task(self) -> bool:
+        """A background task of this session provably runs: the reader is alive,
+        the session unbroken and not retired, and a task the CLI started in the
+        background has not reported its end. Such a task keeps calling tools
+        after its turn ended, with this chat's id in its environment. A
+        foreground task does not count: it is the tool a turn waits on, and that
+        turn vouches for itself while it runs."""
+        rt = self._reader_task
+        if not self._started or self._broken or self._retired or rt is None or rt.done():
+            return False
+        return any(not (self._task_meta.get(tid) or {}).get("foreground")
+                   for tid in self._active_tasks)
+
     def _begin_turn(self, unprompted: bool = False):
         self._turn_unprompted = unprompted
         if self._drain_state == "grace":

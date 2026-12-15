@@ -1,0 +1,154 @@
+"""A Claude chat's live background task owns its computer cards after the turn ended."""
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import providers.claude_sdk_session as css
+from agentic import approval_mode, approval_policy, cards
+from agentic.command_gates import GATE_OWNERS
+from computer_use import settings
+from routes import subagent_routes
+from routes.conversation_routes import create_conversation_router
+
+SECRET = "bg-task-owner-secret"
+PARAMS = {"pid": 4242, "bundle_id": "com.apple.TextEdit", "app_name": "TextEdit",
+          "risky": False, "risk_reason": "", "summary": "Click OK", "foreground": False}
+CID = 7
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    # No AgentRunner turn anywhere: only the session can vouch.
+    monkeypatch.setattr(approval_policy, "conversation_turn_in_flight", lambda cid: False)
+    rows = {}
+    db = MagicMock()
+    db.db_path = str(tmp_path / "db.sqlite")
+    db.get_setting.side_effect = rows.get
+    db.set_setting.side_effect = rows.__setitem__
+    db.get_conversation_owner.return_value = 1
+    db.get_conversation_parent.return_value = None
+    db.get_side_of.return_value = None
+    approval_mode.set_ui_secret(SECRET)
+    approval_mode.set_mode("auto", source="test")
+    settings.set_enabled(db, True)
+    cards.reset()
+    app = FastAPI()
+    app.include_router(create_conversation_router(db, {}))
+    with TestClient(app, raise_server_exceptions=False) as client:
+        yield SimpleNamespace(db=db, rows=rows, client=client)
+    for card in cards.list_pending():
+        GATE_OWNERS.pop(card["card_id"], None)
+    cards.reset()
+    approval_mode.set_ui_secret("")
+
+
+def _session(monkeypatch, *, task=True, foreground=False, reader_done=False, broken=False):
+    """A real session in the module registry, no CLI: the turn is over and one task runs."""
+    sess = css.ClaudeSDKSession(conversation_id=CID)
+    sess._started = True
+    sess._client = MagicMock()
+    sess._reader_task = SimpleNamespace(done=lambda: reader_done)
+    assert sess._turn_active is False
+    if task:
+        sess._active_tasks["t1"] = "Build round.autoplay hook baseline"
+        sess._task_meta["t1"] = {"kind": "agent", "started_at": 0.0,
+                                 "foreground": foreground, "subagent_owned": False}
+    sess._broken = broken
+    monkeypatch.setitem(css._SESSIONS, CID, sess)
+    return sess
+
+
+def request(env, gate_id, **params):
+    return env.client.post("/mcp-approval-request", json={
+        "gate_id": gate_id, "tool": "computer_click", "conversation_id": CID,
+        "params": {**PARAMS, **params}}).json()
+
+
+def answer(env, gate_id, approved=True, **extra):
+    return env.client.post("/mcp-approval-respond/" + gate_id,
+                           headers={"X-Gamachine-UI-Secret": SECRET},
+                           json={"approved": approved, **extra}).json()
+
+
+def owner(env, gate_id):
+    return env.client.get("/mcp-pending").json()["pending"][gate_id]["conversation_id"]
+
+
+def test_live_background_task_owns_card_and_session_grant_sticks(env, monkeypatch):
+    _session(monkeypatch)
+    assert request(env, "bg-1")["status"] == "ok"
+    assert owner(env, "bg-1") == CID
+    answer(env, "bg-1", remember=False)
+    assert settings.grants(env.db) == []
+    # The second call of the same task needs no card: the session grant holds.
+    second = request(env, "bg-2")
+    assert second["status"] == "resolved" and second["approved"] is True
+    assert "bg-2" not in env.client.get("/mcp-pending").json()["pending"]
+
+
+def test_cards_off_applies_to_a_background_task(env, monkeypatch):
+    _session(monkeypatch)
+    assert env.client.post("/computer-use/settings/cards", json={"cards_off": True},
+                           headers={"X-Gamachine-UI-Secret": SECRET}).status_code == 200
+    r = request(env, "bg-off")
+    assert r["status"] == "resolved" and r["approved"] is True
+
+
+def test_no_task_and_no_turn_stays_unowned(env, monkeypatch):
+    _session(monkeypatch, task=False)
+    assert request(env, "idle-1")["status"] == "ok"
+    assert owner(env, "idle-1") is None
+    answer(env, "idle-1", remember=False)
+    # Unowned: the approval covered that call only.
+    assert request(env, "idle-2")["status"] == "ok"
+
+
+def test_unowned_again_after_the_last_task_ends(env, monkeypatch):
+    sess = _session(monkeypatch)
+    assert request(env, "end-1")["status"] == "ok"
+    assert owner(env, "end-1") == CID
+    desc, counted = sess._task_ended("t1", "completed")
+    assert counted
+    assert request(env, "end-2")["status"] == "ok"
+    assert owner(env, "end-2") is None
+
+
+def test_retired_session_stops_vouching(env, monkeypatch):
+    # Retiring clears the tasks too; the flag alone must already refuse, as a
+    # retired session still in a stale reference may keep its list.
+    sess = _session(monkeypatch)
+    sess._retired = True
+    assert sess._active_tasks
+    assert sess.trusted_background_task is False
+    assert request(env, "retired")["status"] == "ok"
+    assert owner(env, "retired") is None
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"reader_done": True},   # the reader hit EOF: the task list is stale
+    {"broken": True},
+    {"foreground": True},    # a foreground tool left over is not background work
+])
+def test_unproven_task_stays_unowned(env, monkeypatch, kwargs):
+    _session(monkeypatch, **kwargs)
+    assert request(env, "unproven")["status"] == "ok"
+    assert owner(env, "unproven") is None
+
+
+def test_task_of_another_chat_does_not_vouch(env, monkeypatch):
+    sess = _session(monkeypatch)
+    monkeypatch.delitem(css._SESSIONS, CID)
+    sess.conversation_id = 8
+    monkeypatch.setitem(css._SESSIONS, 8, sess)
+    assert request(env, "other")["status"] == "ok"
+    assert owner(env, "other") is None
+
+
+def test_subagent_start_rule_is_unchanged_by_a_background_task(monkeypatch):
+    # Sub-agents stay managed from a running turn only (see the lane report).
+    monkeypatch.setattr(approval_policy, "conversation_turn_in_flight", lambda cid: False)
+    _session(monkeypatch)
+    assert subagent_routes._turn_in_flight(CID) is False

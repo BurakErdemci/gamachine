@@ -3389,8 +3389,9 @@ Max 300 kelime. Türkçe yaz.
         The claim arrives from another process, and a card shown in the wrong
         chat is worse than an unowned one (Stop in that chat would deny it, in
         this chat it would never show). So the chat must exist, be the local
-        user's, and have a turn in flight now: a card only comes out of a
-        running turn, and a claim naming an idle chat is stale or wrong.
+        user's, and have a turn (or a background task of its Claude session) in
+        flight now: a card only comes out of running work, and a claim naming
+        an idle chat is stale or wrong.
         A caller that must tell a failed lookup from a missing chat passes a list
         and finds it non-empty after the call. A caller that needs the turn's
         mail depth passes allow_unprompted=False: the CLI's own continuation
@@ -3414,15 +3415,19 @@ Max 300 kelime. Türkçe yaz.
             return claimed, ""
         if allow_unprompted:
             # The CLI's own continuation turn never enters AgentRunner.run, so the
-            # registry above does not know it; the session does.
+            # registry above does not know it; the session does. Neither does it
+            # know a background task the chat's CLI keeps running after the turn
+            # ended (measured 15 Dec 2026: every computer call of such a task
+            # opened a new unknown-source card and no approval stuck).
             try:
                 from providers.claude_sdk_session import peek_session
                 sess = peek_session(claimed)
-                if sess is not None and sess.trusted_unprompted_turn is True:
+                if sess is not None and (sess.trusted_unprompted_turn is True
+                                         or sess.trusted_background_task is True):
                     return claimed, ""
             except Exception:
                 pass
-        return _UNKNOWN_OWNER, f"conversation {claimed} has no turn in flight"
+        return _UNKNOWN_OWNER, f"conversation {claimed} has no turn or background task in flight"
 
     def _names_missing_chat(claimed: Any, fail_closed: bool = False) -> bool:
         if type(claimed) is not int or claimed <= 0:
