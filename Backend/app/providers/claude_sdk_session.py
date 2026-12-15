@@ -1175,7 +1175,8 @@ class ClaudeSDKSession:
         if transport is None:
             return True
         process = getattr(transport, "_process", None)
-        return process is not None and process.returncode is None
+        # Only an integer exit code proves the CLI is gone; anything else counts as alive.
+        return process is not None and not isinstance(getattr(process, "returncode", None), int)
 
     async def start(self):
         if self._started:
