@@ -1401,7 +1401,7 @@ def _recreated_files(project: str, deleted: set) -> set:
     return {p for p in deleted if os.path.lexists(os.path.join(project, p))}
 
 
-def _restore_apply(project: str, base: str, tree: str) -> None:
+def _restore_apply(project: str, base: str, tree: str) -> List[str]:
     current = _git_out(project, "rev-parse", "HEAD")
     if not current:
         raise LaneError("Cannot determine the current main revision.")
@@ -1425,16 +1425,7 @@ def _restore_apply(project: str, base: str, tree: str) -> None:
             parent = parent.rpartition("/")[0]
         return path
 
-    # A new commit or a staged edit owns both the index entry and the file
-    # on disk. Only restore the lane paths still owned by this checkout.
-    keep = {restore_root(p) for p in edited} | _recreated_files(project, deleted)
-    owned = {restore_root(p) for p in paths} - {restore_root(p) for p in staged + committed}
-    for root in owned - keep:
-        if os.path.isdir(os.path.join(project, root)):
-            others = _git_names(project, "ls-files", "--others", "--", f":(literal){root}")
-            if others is None or others:
-                keep.add(root)
-    for group, flags in ((owned & keep, []), (owned - keep, ["--worktree"])):
+    def restore(group, *flags):
         names = sorted(group)
         for i in range(0, len(names), _PENDING_ADD_CHUNK):
             restored = _git(project, "--literal-pathspecs", "restore", f"--source={base}",
@@ -1442,20 +1433,54 @@ def _restore_apply(project: str, base: str, tree: str) -> None:
             if restored.returncode:
                 raise LaneError(f"Cannot restore provisional files: {restored.stderr.strip()}")
 
+    # A staged edit owns its exact path, not every sibling in a replacement
+    # directory. Remove untouched helper leaves before restoring a parent.
+    keep = {restore_root(p) for p in edited} | _recreated_files(project, deleted)
+    protected = set(staged + committed)
+    owned = {restore_root(p) for p in paths} - {restore_root(p) for p in protected}
+    retained = []
+    replacements = {}
+    for path in changed - deleted:
+        root = restore_root(path)
+        if root != path:
+            replacements.setdefault(root, set()).add(path)
+    for root, leaves in replacements.items():
+        if not os.path.isdir(os.path.join(project, root)):
+            continue
+        others = _git_names(project, "ls-files", "--others", "--", f":(literal){root}")
+        if others is None:
+            raise LaneError(f"Cannot check local files under {root}.")
+        if root in owned and root not in keep and not others:
+            continue
+        prefix = root + "/"
+        restore((leaves & set(edited)) - protected)
+        restore(leaves - protected - set(edited), "--worktree")
+        # The old file cannot coexist with descendants. Put it back in the
+        # index only when doing so cannot discard a separately staged version.
+        owned.discard(root)
+        if not any(p == root or p.startswith(prefix) for p in committed + staged):
+            restore({root})
+        retained.append(root)
+    restore(owned & keep)
+    restore(owned - keep, "--worktree")
+    return retained
 
-def _recover_pending(project: str) -> None:
+
+def _recover_pending(project: str) -> List[str]:
     marker = _apply_marker(project)
     if not os.path.lexists(marker):
-        return
+        return []
     with open(marker, encoding="utf-8") as fh:
         pending = json.load(fh)
     base, tree = pending["base"], pending["tree"]
     if not all(re.fullmatch(r"[0-9a-f]{40,64}", oid) for oid in (base, tree)):
         raise LaneError("Invalid pending lane revisions.")
     # The ref update may have succeeded just before the process died.
+    retained = []
     if not recover_apply(project, pending["lane"], pending["operation_id"]):
-        _restore_apply(project, base, tree)
+        retained = _restore_apply(project, base, tree)
     os.unlink(marker)
+    return retained
 
 
 def _apply_editorless(project, record, ctx, base, head, timeout_s):
@@ -1489,7 +1514,10 @@ def _apply_editorless(project, record, ctx, base, head, timeout_s):
             return None
     finally:
         if os.path.lexists(marker):
-            _recover_pending(project)
+            retained = _recover_pending(project)
+    if retained:
+        refusal["message"] += (" Local files require a directory where HEAD has a file. "
+                               "Review these paths before retrying: " + ", ".join(retained))
     ctx["rollback_unity"] = _refresh_verdict(ctx)
     return refusal
 

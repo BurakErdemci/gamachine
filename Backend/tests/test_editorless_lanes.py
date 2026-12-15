@@ -644,3 +644,37 @@ def test_refresh_rejects_a_local_unity_dependency(project, name, stage):
     assert _git(project, "diff", "--cached", "--name-only").stdout.splitlines() == (
         [f"Assets/{name}"] if stage else [])
     assert not Path(ul._apply_marker(project)).exists()
+
+
+@pytest.mark.parametrize("stage", [False, True])
+@pytest.mark.parametrize("verdict", ["clean", "errors"])
+def test_user_child_survives_failed_replacement(project, stage, verdict):
+    rec = ul.create_lane(project, "subtree", editorless=True)
+    bucket = Path(rec.dir) / "Assets/a.txt"
+    bucket.unlink()
+    bucket.mkdir()
+    (bucket / "helper.txt").write_text("helper")
+    _git(rec.dir, "add", "-A")
+    _git(rec.dir, "commit", "-m", "Replace file with a tree")
+    base = ul._git_out(project, "rev-parse", "HEAD")
+    folder = Path(project) / "Assets/a.txt"
+    user = folder / "user.txt"
+    def refresh():
+        if not user.exists():
+            user.write_text("user")
+            if stage:
+                _git(project, "add", "Assets/a.txt/user.txt")
+        return {"verdict": verdict}
+    result = ul.merge_lane(project, rec, operation_id="subtree", refresh=refresh)
+    assert result["result"] == "refused"
+    assert not (folder / "helper.txt").exists()
+    assert user.read_text() == "user" and (bucket / "helper.txt").read_text() == "helper"
+    assert ul._git_out(project, "rev-parse", "HEAD") == base
+    assert "helper.txt" not in _git(project, "status", "--porcelain", "-uall").stdout
+    assert "Assets/a.txt" in result["message"]
+    if stage:
+        # Git cannot stage a child without replacing the file at its parent.
+        assert _git(project, "show", ":Assets/a.txt/user.txt").stdout == "user"
+    else:
+        assert not _git(project, "diff", "--cached", "--name-only").stdout
+    assert not Path(ul._apply_marker(project)).exists()
