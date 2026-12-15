@@ -331,6 +331,17 @@ describe('composer user file attachments', () => {
       { name: 'notes.txt', data: 'data:text/plain;base64,eA==' },
     ])
   })
+
+  it('counts file data, image data and videos together against the phone request budget', async () => {
+    vi.stubGlobal('location', { protocol: 'https:', hostname: 'remote.example.com' })
+    const files = [{ name: 'file.bin', data: `data:application/octet-stream;base64,${'A'.repeat(20 * 1024 * 1024)}` }]
+    const images = [`data:image/png;base64,${'A'.repeat(11 * 1024 * 1024)}`]
+    const videos = [{ kind: 'url', url: `https://example.test/${'x'.repeat(1024 * 1024)}`, name: 'video' }]
+    const withinBudget = await sendWithChatHook({ files, images })
+    expect(chatBody(withinBudget).images).toHaveLength(1)
+    const exceeded = await sendWithChatHook({ files, images, videos })
+    expect(chatBody(exceeded)).toBeUndefined()
+  })
 })
 
 function chatBody(fetchMock: ReturnType<typeof vi.fn>) {

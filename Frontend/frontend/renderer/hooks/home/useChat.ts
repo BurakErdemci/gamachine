@@ -16,6 +16,7 @@ import {
   type ModeChanged, type RemoteMessage,
 } from '../../lib/remoteControl';
 import { handleRemoteIpcFrame } from '../../lib/remote/desktopRunner';
+import { isRemotePage, UPLOAD_TOTAL_MAX } from '../../lib/remote/transport';
 import { addBrowserChips, captureNoteShots, clearBrowserPins, dropChatBrowser, formatBrowserContext, MAX_MESSAGE_IMAGES, notesTab, releaseBrowser, CAPTURE_WAIT_MS, RELEASE_WAIT_MS, takeBrowserChips, withinMs, type BrowserChip } from '../../lib/browserNotes';
 
 const ipc = typeof window !== 'undefined' ? (window as any).ipc : null;
@@ -1138,11 +1139,7 @@ export const useChat = (
           filesToSend.push(file);
         }
       }
-      const response = await fetch(`${API}/chat-stream`, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: { 'Content-Type': 'application/json', 'X-Session-Token': user.sessionToken, 'X-UI-Lang': lang },
-        body: JSON.stringify({
+      const body = JSON.stringify({
           conversation_id: targetConvId, message: messageContent, language: lang, user_id: user.id,
           editor_code: code || '',
           // thinking_level: geriye-uyum alanı (use_thinking türetimi için).
@@ -1159,7 +1156,20 @@ export const useChat = (
           effort_level: thinkingLevel,
           ultracode: !!ultracode,
           origin,
-        }),
+      });
+      if (isRemotePage() && new Blob([body]).size > UPLOAD_TOTAL_MAX) {
+        settleChips(false);
+        lossy = true;
+        errored = true;
+        updateMessages(prev => prev.map(msg => msg.id === aiMsgId
+          ? { ...msg, content: cevir('composer.phoneBodyLimit') } : msg));
+        return;
+      }
+      const response = await fetch(`${API}/chat-stream`, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': user.sessionToken, 'X-UI-Lang': lang },
+        body,
       });
 
       settleChips(response.ok);

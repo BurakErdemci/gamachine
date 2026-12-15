@@ -18,7 +18,7 @@ import type { Conversation } from "../home/types";
 import { mentionQueryAt, mentionTargets, findMentions, mentionLabel } from "../../lib/chatMentions";
 import { chipLabel, dismissBrowserChip, noteNumber, useBrowserChips } from "../../lib/browserNotes";
 import { MessageQueue, type MessageQueueProps, type QueueItemView } from "./message-queue";
-import { isRemotePage } from "../../lib/remote/transport";
+import { isRemotePage, UPLOAD_TOTAL_MAX } from "../../lib/remote/transport";
 import type { UserFileAttachment } from "../../hooks/home/useChat";
 
 interface UseAutoResizeTextareaProps {
@@ -120,6 +120,7 @@ type FileErrorKey =
     | 'composer.fileLimit'
     | 'composer.fileTooLarge'
     | 'composer.filePhoneLimit'
+    | 'composer.phoneBodyLimit'
     | 'composer.fileReadError';
 
 /** Keeps at most MAX_VIDEOS video attachments (first ones win); other attachments pass through untouched. */
@@ -914,6 +915,10 @@ export function AnimatedChatInput({
                 })
                 .filter((x): x is UserFileAttachment => x !== null);
 
+            if (isRemotePage() && new Blob([JSON.stringify({ message: finalMsg, images, videos, files: filesToSend })]).size > UPLOAD_TOTAL_MAX) {
+                setFileError('composer.phoneBodyLimit');
+                return;
+            }
             onSendMessage(finalMsg, images, videos, filesToSend.length > 0 ? filesToSend : undefined);
             setInternalValue("");
             setValue("");
