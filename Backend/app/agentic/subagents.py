@@ -860,26 +860,37 @@ def message(parent: int, agent_id: Any, text: Any) -> dict:
 
 
 async def release(child: int, idle_s: float = 0.0) -> bool:
+    released, _ = await _release_with_reason(child, idle_s)
+    return released
+
+
+async def _release_with_reason(child: int, idle_s: float = 0.0) -> tuple[bool, str]:
     """Release an idle Claude helper's live CLI session to free memory.
     Never changes the subagent row's status."""
     hook = _RELEASE_CHILD
     if hook is None:
-        return False
+        return False, "cannot be closed because session release is unavailable."
     if _DB is not None:
         if _DB.count_turn_inputs(child) > 0:
-            return False
+            return False, "has queued messages; try again after they run."
         row = _DB.get_subagent_by_child(child)
         if row is not None and row["status"] == RUNNING:
-            return False
+            return False, "is now running; wait for it to finish or use agent_stop."
     try:
         released = bool(await hook(child, idle_s))
     except Exception:
         logger.exception("[subagents] child %s session not released", child)
-        return False
+        return False, "CLI session could not be released."
     if released:
         with _LOCK:
             _RELEASED.add(child)
-    return released
+        return True, ""
+
+    from providers import claude_sdk_session
+
+    if claude_sdk_session.peek_session(child) is not None:
+        return False, "has an open CLI session that cannot be released yet."
+    return False, "has no open CLI session to release."
 
 
 async def sweep_once() -> None:
@@ -1003,13 +1014,13 @@ async def close(parent: int, agent_id: Any) -> dict:
             "text": (f"Sub-agent #{row['id']} \"{row['name']}\" CLI session is already released; "
                      "agent_message continues it on its stored session."),
         }
-    released = await release(child)
+    released, reason = await _release_with_reason(child)
     _ensure_sweep()
     if released:
         text = (f"Sub-agent #{row['id']} \"{row['name']}\" CLI session was released to free memory; "
                 "agent_message continues it on its stored session.")
     else:
-        text = f"Sub-agent #{row['id']} \"{row['name']}\" has no open CLI session to release ({row['status']})."
+        text = f"Sub-agent #{row['id']} \"{row['name']}\" {reason}"
     return {"status": row["status"], "agent_id": row["id"], "released": released, "text": text}
 
 

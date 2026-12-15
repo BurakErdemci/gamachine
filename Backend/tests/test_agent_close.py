@@ -71,6 +71,47 @@ async def test_agent_close_on_running_refuses_and_names_agent_stop(env, reg):
         await _idle(parent, child)
 
 
+@pytest.mark.parametrize(("blocker", "expected"), [
+    ("queued", "has queued messages"),
+    ("running", "is now running"),
+    ("unavailable", "session release is unavailable"),
+    ("hook_error", "CLI session could not be released"),
+    ("background_task", "has an open CLI session that cannot be released yet"),
+])
+async def test_agent_close_reports_release_refusal(env, reg, monkeypatch, blocker, expected):
+    parent = _main(env)
+    kid = await _start(env, parent, model=CLAUDE)
+    child = kid["chat_id"]
+    await _idle(parent, child)
+    sess = reg[child] = cs.ClaudeSDKSession(child)
+    sess._started = True
+    sess.session_id = "sess-refusal"
+    if blocker == "queued":
+        mid = env.db.add_message(child, "user", "Pending message")
+        env.db.queue_turn_input(child, mid, "user")
+    elif blocker == "running":
+        def running_row(cid):
+            assert cid == child
+            return {"status": subagents.RUNNING}
+
+        monkeypatch.setattr(env.db, "get_subagent_by_child", running_row)
+    elif blocker == "unavailable":
+        monkeypatch.setattr(subagents, "_RELEASE_CHILD", None)
+    elif blocker == "hook_error":
+        async def fail_release(cid, idle_s):
+            raise OSError("Cannot close the session")
+
+        monkeypatch.setattr(subagents, "_RELEASE_CHILD", fail_release)
+    else:
+        sess._active_tasks["task"] = "background task"
+
+    out = await _post(env, "/subagents/close", conversation_id=parent, agent_id=kid["agent_id"])
+    assert out["released"] is False
+    assert expected in out["text"]
+    assert reg[child] is sess
+    assert child not in subagents._RELEASED
+
+
 async def test_agent_close_on_other_chat_or_child_refuses_and_needs_no_running_turn(env, reg):
     parent_a = _main(env, title="A")
     parent_b = _main(env, title="B")
