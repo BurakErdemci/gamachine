@@ -1,0 +1,230 @@
+"""Tests for agent_close, session open/released status in agent_list,
+low-RAM immediate sweep release, and updated guidance."""
+import asyncio
+import json
+import types
+
+import httpx
+import pytest
+from fastapi import HTTPException
+
+import harness_notes
+import unity_lanes
+from agentic import subagents
+from providers import claude_sdk_session as cs
+from tests.test_helper_release import _Sess, reg  # noqa: F401
+from tests.test_subagents import (  # noqa: F401
+    CLAUDE, _Runner, _ep, _idle, _main, _post, _start, env, network_guard,
+)
+from unity_ai_mcp import agent_tools_server
+from unity_ai_mcp import server as unityai
+from unity_ai_mcp.tools import agent_tools
+
+pytestmark = pytest.mark.asyncio
+
+
+async def test_agent_close_on_finished_statuses_releases_once(env, reg, monkeypatch):
+    parent = _main(env)
+    calls = []
+    real_release = cs.release_idle_session
+
+    async def _spy(cid, idle_s=0.0):
+        calls.append((cid, idle_s))
+        return await real_release(cid, idle_s)
+
+    monkeypatch.setattr(cs, "release_idle_session", _spy)
+    for status in (subagents.DONE, subagents.IDLE, subagents.ERROR, subagents.STOPPED):
+        calls.clear()
+        kid = await _start(env, parent, model=CLAUDE, name=f"kid-{status}")
+        child = kid["chat_id"]
+        await _idle(parent, child)
+        env.db.set_subagent_status(kid["agent_id"], status)
+        sess = reg[child] = _Sess(child, sid=f"sess-{status}")
+
+        out = await _post(env, "/subagents/close", conversation_id=parent, agent_id=kid["agent_id"])
+        assert calls == [(child, 0.0)]
+        assert out["status"] == status
+        assert out["released"] is True
+        assert "released" in out["text"]
+        assert child not in reg
+        await asyncio.sleep(0.05)
+        assert sess.closed
+        assert env.db.get_subagent(kid["agent_id"])["status"] == status
+
+
+async def test_agent_close_on_running_refuses_and_names_agent_stop(env, reg):
+    parent = _main(env)
+    kid = await _start(env, parent, model=CLAUDE)
+    child = kid["chat_id"]
+    _Runner.scripts[child] = ["hold", ("done", {})]
+    await asyncio.sleep(0.02)
+    sess = reg[child] = _Sess(child)
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await _post(env, "/subagents/close", conversation_id=parent, agent_id=kid["agent_id"])
+        assert exc.value.status_code == 409
+        assert "agent_stop" in str(exc.value.detail)
+        assert child in reg and not sess.closed
+        assert env.db.get_subagent(kid["agent_id"])["status"] == subagents.RUNNING
+    finally:
+        _Runner.holds.setdefault(child, asyncio.Event()).set()
+        await _idle(parent, child)
+
+
+async def test_agent_close_on_other_chat_or_child_refuses_and_needs_no_running_turn(env, reg):
+    parent_a = _main(env, title="A")
+    parent_b = _main(env, title="B")
+    kid = await _start(env, parent_a, model=CLAUDE)
+    child = kid["chat_id"]
+    await _idle(parent_a, child)
+    sess = reg[child] = _Sess(child)
+
+    with pytest.raises(HTTPException) as exc:
+        await _post(env, "/subagents/close", conversation_id=parent_b, agent_id=kid["agent_id"])
+    assert exc.value.status_code == 404
+    assert child in reg and not sess.closed
+
+    with pytest.raises(HTTPException) as child_exc:
+        await _post(env, "/subagents/close", conversation_id=child, agent_id=kid["agent_id"])
+    assert child_exc.value.status_code == 403
+
+    # Same owner/live checks as agent_stop: allowed even when no parent turn is in flight.
+    env.in_flight.discard(parent_a)
+    out = await _post(env, "/subagents/close", conversation_id=str(parent_a), agent_id=str(kid["agent_id"]))
+    assert out["released"] is True
+    await asyncio.sleep(0.05)
+    assert sess.closed
+
+
+async def test_agent_close_double_close_is_a_noop(env, reg, monkeypatch):
+    parent = _main(env)
+    kid = await _start(env, parent, model=CLAUDE)
+    child = kid["chat_id"]
+    await _idle(parent, child)
+    sess = reg[child] = _Sess(child)
+
+    calls = []
+    real_release = cs.release_idle_session
+
+    async def _spy(cid, idle_s=0.0):
+        calls.append((cid, idle_s))
+        return await real_release(cid, idle_s)
+
+    monkeypatch.setattr(cs, "release_idle_session", _spy)
+    first = await _post(env, "/subagents/close", conversation_id=parent, agent_id=kid["agent_id"])
+    second = await _post(env, "/subagents/close", conversation_id=parent, agent_id=kid["agent_id"])
+
+    assert first["released"] is True
+    assert second["released"] is False
+    assert second["already_released"] is True
+    assert "already released" in second["text"]
+    assert len(calls) == 1
+    await asyncio.sleep(0.05)
+    assert sess.closed
+
+
+async def test_agent_message_after_close_resumes_on_stored_session(env, reg):
+    parent = _main(env)
+    started = await _start(env, parent, model=CLAUDE)
+    child = started["chat_id"]
+    await _idle(parent, child)
+    s = reg[child] = _Sess(child, sid="sess-1")
+
+    out = await _post(env, "/subagents/close", conversation_id=parent, agent_id=started["agent_id"])
+    assert out["released"] is True
+    assert child not in reg
+    await asyncio.sleep(0.05)
+    assert s.closed
+
+    await _post(env, "/subagents/message", conversation_id=parent,
+                agent_id=started["agent_id"], text="Follow up after close.")
+    await _idle(parent, child)
+    assert _Runner.of(child)[-1] == "Follow up after close."
+    last = [kw for kw in _Runner.kwargs if kw.get("conversation_id") == child][-1]
+    assert last.get("resume_id") == "sess-1"
+
+
+async def test_low_ram_sweep_releases_idle_finished_helpers_at_once(env, reg, monkeypatch):
+    assert subagents.IDLE_RELEASE_S == 300
+    parent = _main(env)
+    started = await _start(env, parent, model=CLAUDE)
+    child = started["chat_id"]
+    await _idle(parent, child)
+
+    # Normal RAM: sweep uses IDLE_RELEASE_S (300 s), so a 1 s idle session stays open.
+    sess = reg[child] = _Sess(child, idle_for=1.0)
+    reg[parent] = _Sess(parent, idle_for=1.0)
+    monkeypatch.setattr(unity_lanes, "free_memory_bytes", lambda: 4 * unity_lanes.GB)
+    await subagents.sweep_once()
+    assert child in reg and not sess.closed
+
+    # Measurement failure (None): falls back to IDLE_RELEASE_S.
+    monkeypatch.setattr(unity_lanes, "free_memory_bytes", lambda: None)
+    await subagents.sweep_once()
+    assert child in reg and not sess.closed
+
+    # Low RAM (< LOW_FREE_RAM_BYTES): releases idle finished helper immediately, never parent.
+    monkeypatch.setattr(unity_lanes, "free_memory_bytes", lambda: 1 * unity_lanes.GB)
+    await subagents.sweep_once()
+    assert child not in reg
+    assert parent in reg and not reg[parent].closed
+    await asyncio.sleep(0.05)
+    assert sess.closed
+
+
+async def test_agent_list_shows_session_open_then_released_then_cleared_on_resume(env, reg):
+    parent = _main(env)
+    kid = await _start(env, parent, model=CLAUDE)
+    child = kid["chat_id"]
+    await _idle(parent, child)
+
+    reg[child] = _Sess(child, sid="sess-list-1")
+    open_list = await _ep(env.srouter, "/subagents/list")(conversation_id=parent, x_session_token="")
+    assert "session open" in open_list["text"]
+    assert "released" not in open_list["text"]
+
+    await _post(env, "/subagents/close", conversation_id=parent, agent_id=kid["agent_id"])
+    closed_list = await _ep(env.srouter, "/subagents/list")(conversation_id=parent, x_session_token="")
+    assert "done - released; agent_message continues it" in closed_list["text"]
+    assert "session open" not in closed_list["text"]
+
+    await _post(env, "/subagents/message", conversation_id=parent,
+                agent_id=kid["agent_id"], text="Resume")
+    await _idle(parent, child)
+    resumed_list = await _ep(env.srouter, "/subagents/list")(conversation_id=parent, x_session_token="")
+    assert "released" not in resumed_list["text"]
+
+
+async def test_agent_close_tool_surface_call_and_docs(monkeypatch):
+    assert "agent_close" in subagents.TOOLS
+    assert agent_tools.TOOLS == subagents.TOOLS
+    claude_tools = {t.name: t for t in await agent_tools_server.create_server().list_tools()}
+    unity_tools = {t.name: t for t in await unityai.create_server(".").list_tools()}
+    assert "agent_close" in claude_tools
+    assert "agent_close" in unity_tools
+
+    close_desc = claude_tools["agent_close"].description.lower()
+    assert "follow up" in close_desc and "keep it open" in close_desc
+    assert "agent_message" in close_desc and "resume" in close_desc
+    assert "resumes a closed helper" in claude_tools["agent_message"].description.lower()
+    assert "session is still open or released" in claude_tools["agent_list"].description.lower()
+
+    note = harness_notes.read("subagents")["content"]
+    assert "agent_close" in note
+    assert "when you will not follow up" in note
+    assert "keep it open if a follow-up is likely" in note
+    assert "agent_message can resume a closed helper" in note
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={"text": "closed"})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(agent_tools, "BACKEND_URL", "http://backend.stub")
+    monkeypatch.setattr(agent_tools.httpx, "AsyncClient",
+                        lambda *a, **kw: real_client(*a, transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setenv("GAMACHINE_CONVERSATION_ID", "42")
+    assert await agent_tools.agent_close(7) == "closed"
+    assert calls == [("POST", "/subagents/close", {"conversation_id": 42, "agent_id": 7})]

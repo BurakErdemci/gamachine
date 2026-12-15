@@ -21,10 +21,11 @@ TOOL_MODELS = "agent_models"
 TOOL_START = "agent_start"
 TOOL_MESSAGE = "agent_message"
 TOOL_STOP = "agent_stop"
+TOOL_CLOSE = "agent_close"
 TOOL_LIST = "agent_list"
 TOOL_RESULT = "agent_result"
 TOOL_LANE_MERGE = "lane_merge"
-TOOLS = (TOOL_MODELS, TOOL_START, TOOL_MESSAGE, TOOL_STOP, TOOL_LIST, TOOL_RESULT, TOOL_LANE_MERGE)
+TOOLS = (TOOL_MODELS, TOOL_START, TOOL_MESSAGE, TOOL_STOP, TOOL_CLOSE, TOOL_LIST, TOOL_RESULT, TOOL_LANE_MERGE)
 
 _NO_CHAT = "This tool works only from inside a Gamachine chat."
 _UNREACHABLE = "Gamachine could not be reached; nothing was done."
@@ -99,6 +100,10 @@ async def agent_stop(agent_id: int) -> str:
     return await _call("POST", "/subagents/stop", body={"agent_id": agent_id})
 
 
+async def agent_close(agent_id: int) -> str:
+    return await _call("POST", "/subagents/close", body={"agent_id": agent_id})
+
+
 async def agent_list() -> str:
     return await _call("GET", "/subagents/list")
 
@@ -140,21 +145,30 @@ def register_agent_tools(mcp: MCPServer) -> None:
 
     @mcp.tool(name=TOOL_MESSAGE, description=(
         "Sends `text` to sub-agent `agent_id`. A running sub-agent gets it at its next turn "
-        "boundary (it is not interrupted); a finished, stopped or interrupted one continues "
-        "with it. " + _RULES))
+        "boundary (it is not interrupted); a finished, closed, stopped or interrupted one "
+        "continues with it (agent_message resumes a closed helper on its stored session). " + _RULES))
     async def agent_message_tool(agent_id: int, text: str) -> str:
         return await agent_message(agent_id, text)
 
     @mcp.tool(name=TOOL_STOP, description=(
         "Stops sub-agent `agent_id`: its running turn and its queued messages. Its approval "
-        "cards are refused. On a finished or stopped Claude helper, it releases the helper's "
-        "CLI session to free memory; agent_message still continues it on its stored session."))
+        "cards are refused. For a finished helper, use agent_close instead to free its CLI "
+        "session when no follow-up is coming; keep it open if a follow-up is likely."))
     async def agent_stop_tool(agent_id: int) -> str:
         return await agent_stop(agent_id)
 
+    @mcp.tool(name=TOOL_CLOSE, description=(
+        "Closes a finished sub-agent's (`agent_id`) CLI session immediately to free memory "
+        "when you will not follow up; keep it open if a follow-up is likely. Allowed only when "
+        "status is done, idle, error or stopped (use agent_stop for a running helper). Closing "
+        "does not lose the helper: agent_message can resume a closed helper on its stored session."))
+    async def agent_close_tool(agent_id: int) -> str:
+        return await agent_close(agent_id)
+
     @mcp.tool(name=TOOL_LIST, description=(
         "Lists this chat's sub-agents with their model, effort, status (running, done, idle, "
-        "error, stopped, interrupted) and the start of their last result; under a running one, "
+        "error, stopped, interrupted), whether a finished helper's session is still open or "
+        "released, and the start of their last result; under a running one, "
         "what it is doing now (phase, current tool and target, steps done and failed, elapsed "
         "time, its last line, and 'no activity for N min' after 90 s without an event). Check "
         "it when you decide what to do next or the user asks. Results arrive on their own; do "

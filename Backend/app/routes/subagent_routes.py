@@ -135,6 +135,17 @@ def create_subagent_router(db: Any,
         except subagents.SubagentError as exc:
             raise _refused(exc)
 
+    @router.post("/subagents/close")
+    async def subagent_close(body: dict,
+                             x_session_token: str = Header(alias="X-Session-Token", default="")):
+        _check_token(x_session_token)
+        parent = _as_id(body.get("conversation_id"))
+        _caller(x_session_token, parent)
+        try:
+            return await subagents.close(parent, _as_id(body.get("agent_id")))
+        except subagents.SubagentError as exc:
+            raise _refused(exc)
+
     @router.post("/subagents/lane-merge")
     async def subagent_lane_merge(body: dict,
                                   x_session_token: str = Header(alias="X-Session-Token", default="")):

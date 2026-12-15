@@ -79,10 +79,11 @@ TOOL_MODELS = "agent_models"
 TOOL_START = "agent_start"
 TOOL_MESSAGE = "agent_message"
 TOOL_STOP = "agent_stop"
+TOOL_CLOSE = "agent_close"
 TOOL_LIST = "agent_list"
 TOOL_RESULT = "agent_result"
 TOOL_LANE_MERGE = "lane_merge"
-TOOLS = (TOOL_MODELS, TOOL_START, TOOL_MESSAGE, TOOL_STOP, TOOL_LIST, TOOL_RESULT, TOOL_LANE_MERGE)
+TOOLS = (TOOL_MODELS, TOOL_START, TOOL_MESSAGE, TOOL_STOP, TOOL_CLOSE, TOOL_LIST, TOOL_RESULT, TOOL_LANE_MERGE)
 # The Claude SDK entry's server name; Claude calls mcp__<server>__<tool>. The
 # unityai copy of the tool names lives in unity_ai_mcp/tools/agent_tools.py,
 # which imports nothing from agentic (a test holds the two equal).
@@ -148,6 +149,8 @@ IDLE_NOTE_S = 90
 # Idle finished helpers release their CLI session after this many seconds.
 IDLE_RELEASE_S = 300
 SWEEP_S = 60
+# Below this much free physical RAM, the sweep releases idle finished helpers immediately.
+LOW_FREE_RAM_BYTES = 2 * unity_lanes.GB
 # Open steps kept per turn: a provider that never reports some results must
 # not grow the record without bound.
 _OPEN_MAX = 16
@@ -829,6 +832,7 @@ def message(parent: int, agent_id: Any, text: Any) -> dict:
         except Exception:
             logger.exception("[subagents] child %s not resumed", child)
     _DB.set_subagent_status(row["id"], RUNNING)
+    forget_released(child)
     with _LOCK:
         _OPEN_FAILS.pop(child, None)  # the gate also starts its retries over
     if restart_lane and lane_key is not None and record is not None:
@@ -881,9 +885,11 @@ async def release(child: int, idle_s: float = 0.0) -> bool:
 async def sweep_once() -> None:
     from providers import claude_sdk_session
 
+    free = unity_lanes.free_memory_bytes()
+    idle_s = 0 if (free is not None and free < LOW_FREE_RAM_BYTES) else IDLE_RELEASE_S
     for cid in claude_sdk_session.live_session_ids():
         if is_child(cid):
-            await release(cid, IDLE_RELEASE_S)
+            await release(cid, idle_s)
 
 
 async def _sweep_loop() -> None:
@@ -967,6 +973,44 @@ async def stop(parent: int, agent_id: Any) -> dict:
     _ensure_sweep()
     return {"status": STOPPED, "agent_id": row["id"],
             "text": f"Sub-agent #{row['id']} \"{row['name']}\" stopped; its queued messages were dropped."}
+
+
+async def close(parent: int, agent_id: Any) -> dict:
+    """Release a finished helper's live CLI session immediately to free memory.
+    Refuses running helpers (use stop instead); already-released helpers are a no-op."""
+    row = _own_row(parent, agent_id)
+    if row["status"] == RUNNING:
+        raise SubagentError(
+            409,
+            f"Sub-agent #{row['id']} \"{row['name']}\" is still running; use agent_stop to stop it.",
+            "running",
+        )
+    if row["status"] not in (DONE, IDLE, ERROR, STOPPED):
+        raise SubagentError(
+            409,
+            f"Sub-agent #{row['id']} \"{row['name']}\" is {row['status']}; cannot close it.",
+            "not_finished",
+        )
+    child = row["child_conv"]
+    with _LOCK:
+        already = child in _RELEASED
+    if already:
+        return {
+            "status": row["status"],
+            "agent_id": row["id"],
+            "released": False,
+            "already_released": True,
+            "text": (f"Sub-agent #{row['id']} \"{row['name']}\" CLI session is already released; "
+                     "agent_message continues it on its stored session."),
+        }
+    released = await release(child)
+    _ensure_sweep()
+    if released:
+        text = (f"Sub-agent #{row['id']} \"{row['name']}\" CLI session was released to free memory; "
+                "agent_message continues it on its stored session.")
+    else:
+        text = f"Sub-agent #{row['id']} \"{row['name']}\" has no open CLI session to release ({row['status']})."
+    return {"status": row["status"], "agent_id": row["id"], "released": released, "text": text}
 
 
 async def stop_children(parent: int) -> int:
@@ -1248,11 +1292,17 @@ def list_text(parent: int) -> str:
         return "No sub-agents in this chat."
     with _LOCK:
         released = set(_RELEASED)
+    from providers import claude_sdk_session
+    live = set(claude_sdk_session.live_session_ids())
     lines = []
     for r in rows:
         line = f"#{r['id']} \"{r['name']}\" {r['model_name']} (effort {r['effort']}): {r['status']}"
-        if r["status"] != RUNNING and r.get("child_conv") in released:
-            line += " - released; agent_message continues it"
+        if r["status"] != RUNNING:
+            cid = r.get("child_conv")
+            if cid in released:
+                line += " - released; agent_message continues it"
+            elif cid in live:
+                line += " - session open; agent_close frees it"
         if r.get("last_result"):
             line += f" - {_preview(r['last_result'])}"
         lines.append(line)
