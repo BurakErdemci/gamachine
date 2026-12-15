@@ -2440,6 +2440,15 @@ Max 300 kelime. Türkçe yaz.
                 # turn answers it instead of it going unanswered (nothing is
                 # marked when the chat was deleted meanwhile).
                 db.queue_turn_input(conv, accepted.user_row, "user")
+                if turn.files and accepted.user_row in db.pending_turn_input_ids(conv):
+                    notice = (
+                        "Bağlantı kapandığı için sıradaki mesajın dosya ekleri modele ulaşmadı. "
+                        "Dosyaları yeniden ekleyip gönderin."
+                        if (turn.ui_language or turn.language) == "tr" else
+                        "The queued message's file attachments were not delivered because the connection closed. "
+                        "Attach the files again to send them."
+                    )
+                    db.add_message(conv, "system", notice)
         turn.on_abandon = _abandoned
         turn.queued_frame = _queued_frame(user_id, conv)
         frames = turn_runner.run_turn(turn, lambda t: _turn_stream(t, accepted))

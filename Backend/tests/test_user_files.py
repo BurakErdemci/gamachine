@@ -514,3 +514,33 @@ async def test_chat_stream_close_at_file_warning_cleans_staging(db, router, tmp_
     finally:
         await response.body_iterator.aclose()
     assert not list((tmp_path / ".gamachine_tmp" / "attachments").iterdir())
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background", [False, True], ids=["next-http", "background"])
+async def test_disconnected_queued_files_are_delivered_or_reported(db, router, background):
+    cid = db.create_conversation(1, "Queued files")
+    db.save_ai_config(1, "subscription", "gpt-6-luna", "")
+    first = await _open(router, cid, "first")
+    assert "turn_meta" in await anext(first.body_iterator)
+    files = [{"name": "queued.txt", "data": _b64_uri(b"queued attachment")}]
+    queued = await _open(router, cid, "queued with files", files=files, language="en")
+    assert "turn_queued" in await anext(queued.body_iterator)
+    await queued.body_iterator.aclose()
+
+    following = None
+    if not background:
+        following = await _open(router, cid, "following")
+        assert "turn_queued" in await anext(following.body_iterator)
+    await _frames(first)
+    if following is not None:
+        await _frames(following)
+    await _idle(cid)
+
+    assert "queued with files" in _Runner.messages[-1]
+    messages = db.get_conversation_messages(cid)
+    assert _Runner.kwargs[-1]["files"] == files or any(
+        row["role"] == "system" and "file attachment" in row["content"]
+        and "not delivered" in row["content"] for row in messages
+    )
