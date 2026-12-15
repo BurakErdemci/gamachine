@@ -302,6 +302,8 @@ def _rollback(project: str, directory: str, branch: str, *, delete_branch: bool 
     if not _lanes_root_inside(project):
         logger.warning("Şerit geri alma atlandı: şerit kök klasörü proje dışında (%s).", project)
         return
+    _plain_path(project, directory)
+    _plain_worktree(directory)
     commands = [("worktree", "remove", "--force", directory)]
     if delete_branch:
         commands.append(("branch", "-D", branch))
@@ -759,6 +761,46 @@ def _long_path(path: str) -> str:
     return "\\\\?\\" + abs_path
 
 
+def _plain_path(root: str, path: str) -> None:
+    """Check each existing component, including Windows junctions and dangling links."""
+    root, path = os.path.abspath(root), os.path.abspath(path)
+    try:
+        if os.path.normcase(os.path.commonpath([root, path])) != os.path.normcase(root):
+            raise LaneError(f"Path outside the project: {path}")
+        current = root
+        for part in [""] + os.path.relpath(path, root).split(os.sep):
+            if part and part != ".":
+                current = os.path.join(current, part)
+            try:
+                info = os.lstat(_long_path(current))
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(info.st_mode) or (
+                    getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise LaneError(f"Refusing a linked path: {current}. Use a plain folder or file.")
+    except (OSError, ValueError) as exc:
+        raise LaneError(f"Cannot check path {path}: {exc}") from exc
+
+
+def _plain_worktree(directory: str) -> None:
+    # Git clean and worktree removal can descend into untracked and ignored folders.
+    _plain_path(directory, directory)
+    if not os.path.lexists(directory):
+        return
+    pending = [_long_path(directory)]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    if entry.is_symlink() or (os.name == "nt" and
+                            entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                        raise LaneError(f"Refusing a linked path in the lane: {entry.path}. Use a plain folder or file.")
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+        except OSError as exc:
+            raise LaneError(f"Cannot check lane paths: {exc}") from exc
+
+
 def _ensure_lane_dir_safe(project: str, record: LaneRecord, *, outside_msg: str, mismatch_msg: str) -> None:
     if not _lanes_root_inside(project):
         raise LaneError(outside_msg)
@@ -766,6 +808,7 @@ def _ensure_lane_dir_safe(project: str, record: LaneRecord, *, outside_msg: str,
     target = os.path.normcase(os.path.realpath(record.dir))
     if os.path.dirname(target) != root or os.path.basename(target) != record.name:
         raise LaneError(mismatch_msg)
+    _plain_path(project, record.dir)
 
 
 def _rmtree_long(path: str) -> None:
@@ -795,6 +838,7 @@ def remove_lane(project: str, record: LaneRecord, delete_branch: bool = False) -
         stop_editor(record)
     long_dir = _long_path(record.dir)
     if os.path.lexists(long_dir):
+        _plain_worktree(record.dir)
         res = _git(project, "-c", "core.longpaths=true", "worktree", "remove", "--force", record.dir)
         if res.returncode != 0:
             git_err = (res.stderr or res.stdout).strip()
@@ -807,6 +851,7 @@ def remove_lane(project: str, record: LaneRecord, delete_branch: bool = False) -
                     mismatch_msg="Şerit klasörü beklenen konumda değil; silme reddedildi.",
                 )
                 try:
+                    _plain_worktree(record.dir)
                     _rmtree_long(record.dir)
                 except OSError as exc:
                     rmtree_err = str(exc)
@@ -1199,6 +1244,8 @@ def _clean_lane_noise(record: LaneRecord, tracked_noise: List[str], untracked_no
     """Discard the lane's Unity noise once its merge happened. Best effort: the folder is
     removed next whatever stays."""
     try:
+        for name in tracked_noise + untracked_noise:
+            _plain_path(record.dir, os.path.join(record.dir, name))
         if tracked_noise:
             # Staged noise first leaves the index; what HEAD has goes back to it, what the
             # helper added (no HEAD to go back to) is removed.
@@ -1213,13 +1260,18 @@ def _clean_lane_noise(record: LaneRecord, tracked_noise: List[str], untracked_no
                 _git(record.dir, "clean", "-fdq", "--", *added)
         if untracked_noise:
             _git(record.dir, "clean", "-fdq", "--", *untracked_noise)
-    except (OSError, subprocess.SubprocessError):
+    except (LaneError, OSError, subprocess.SubprocessError):
         logger.warning("Şeritteki Unity geçici dosyaları temizlenemedi: %s", record.name, exc_info=True)
 
 
 def _finish_merged_lane(project: str, record: LaneRecord, ctx: dict, noise: tuple, dirty: List[str]) -> Optional[str]:
     """What a merge that really happened does to its lane, in this order: keep the evidence,
     clean the noise, close the helper's session, remove the folder. The folder-removal error or None."""
+    try:
+        _plain_path(project, record.dir)
+        _plain_worktree(record.dir)
+    except LaneError as exc:
+        return str(exc)
     ctx["evidence"] = _keep_evidence(project, record, dirty)
     _clean_lane_noise(record, *noise)
     return _try_remove_after_merge(project, record, ctx.get("before_remove"))
@@ -1389,6 +1441,7 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
             outside_msg="Şerit kök klasörü proje klasörünün dışına yönlendirilmiş; birleştirme reddedildi.",
             mismatch_msg="Şerit klasörü beklenen konumda değil; birleştirme reddedildi.",
         )
+        _plain_worktree(record.dir)
     except LaneError as exc:
         return _refused([], str(exc))
     if record.proc is not None and record.proc.poll() is None:

@@ -350,3 +350,27 @@ async def test_empty_cleanup_survives_receipt_failure(lane_env, monkeypatch):
     assert result["result"] == "empty"
     assert await apply(env, parent, "empty", a["operation_id"]) == result
     assert not env.db.lane_operations(subagents._real_path(state.proj))
+
+
+def link_folder(link, target):
+    if sys.platform == "win32":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                       capture_output=True, check=True, timeout=10)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_linked_noise_survives_cleanup_and_removal(project, tmp_path):
+    rec = ul.create_lane(project, "noise", editorless=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    for name in ("important.txt", "picture.png"):
+        (outside / name).write_bytes(b"precious")
+    link_folder(Path(rec.dir) / "Logs", outside)
+    _, noise, _ = ul._classify_lane_status(ul._lane_status(rec.dir).stdout, editorless=True)
+    ul._clean_lane_noise(rec, [], noise)
+    assert (outside / "important.txt").read_bytes() == b"precious"
+    assert (outside / "picture.png").read_bytes() == b"precious"
+    with pytest.raises(ul.LaneError, match="linked"):
+        ul.remove_lane(project, rec)
+    assert (outside / "important.txt").read_bytes() == b"precious"
