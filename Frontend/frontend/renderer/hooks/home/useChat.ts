@@ -1125,6 +1125,19 @@ export const useChat = (
       else addBrowserChips(targetConvId, chips);
     };
     try {
+      const filesToSend: UserFileAttachment[] = [];
+      for (const file of files ?? []) {
+        if ('path' in file) {
+          const mapped = await backendWorkspacePath(file.path);
+          if (mapped === null) {
+            showToast(cevir('chat.fileOutsideDockerMount', { ad: file.name }), 'warning');
+            continue;
+          }
+          filesToSend.push({ ...file, path: mapped });
+        } else {
+          filesToSend.push(file);
+        }
+      }
       const response = await fetch(`${API}/chat-stream`, {
         method: 'POST',
         signal: controller.signal,
@@ -1140,7 +1153,7 @@ export const useChat = (
           generation_mode: genMode, generation_confirmed: false,
           images: images,
           videos: videosToSend,
-          ...(files && files.length > 0 ? { files } : {}),
+          ...(filesToSend.length > 0 ? { files: filesToSend } : {}),
           // effort_level: birleşik seçicinin TAM değeri (auto/off/minimal/low..max).
           // Backend her provider dalında effort_caps kayıtçısıyla gerçek parametreye çevirir.
           effort_level: thinkingLevel,

@@ -313,4 +313,44 @@ describe('composer user file attachments', () => {
     expect(body.files).toEqual(files)
     expect(body.message).toBe('see attached')
   })
+
+  it('uses the container path for a picked file and keeps byte-backed attachments', async () => {
+    const hostPath = 'C:\\Game\\Assets\\level.json'
+    const containerPath = '/workspace/Assets/level.json'
+    const invoke = vi.fn(async (channel: string, path: string) =>
+      channel === 'backend-workspace-path' && path === hostPath ? containerPath : null)
+    ;(window as any).ipc = { invoke }
+    const fetchMock = await sendWithChatHook({ files: [
+      { name: 'level.json', path: hostPath },
+      { name: 'notes.txt', data: 'data:text/plain;base64,eA==' },
+    ] })
+    const body = chatBody(fetchMock)
+    expect(invoke).toHaveBeenCalledWith('backend-workspace-path', hostPath)
+    expect(body.files).toEqual([
+      { name: 'level.json', path: containerPath },
+      { name: 'notes.txt', data: 'data:text/plain;base64,eA==' },
+    ])
+  })
 })
+
+function chatBody(fetchMock: ReturnType<typeof vi.fn>) {
+  const call = fetchMock.mock.calls.find(c => String(c[0]).endsWith('/chat-stream'))
+  return call ? JSON.parse((call[1] as RequestInit).body as string) : undefined
+}
+
+async function sendWithChatHook({ files, images, videos }: {
+  files: Parameters<ReturnType<typeof useChat>['sendMessage']>[15], images?: string[], videos?: unknown[],
+}) {
+  mockedAxios.get.mockResolvedValue({ data: { conversations: [], messages: [] } })
+  const fetchMock = vi.fn(async () => ({ ok: true, body: null }))
+  vi.stubGlobal('fetch', fetchMock)
+  const { result, unmount } = renderHook(() =>
+    useChat('http://127.0.0.1:59999', { id: 1, name: 'u', sessionToken: 'tok' } as any,
+      { provider_type: 'anthropic', model_name: 'claude-sonnet-4-6' } as any, '/ws', vi.fn(), vi.fn(), name => name))
+  await act(async () => {
+    await result.current.sendMessage('inspect', '', 'en', 'auto', 'medium', vi.fn(), vi.fn(),
+      images, false, videos, 'user', 42, undefined, undefined, undefined, files)
+  })
+  unmount()
+  return fetchMock
+}
