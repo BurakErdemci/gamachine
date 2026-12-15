@@ -171,6 +171,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     }
                     job.current = job.queue[0];
                     job.queue.RemoveAt(0);
+                    Cases.Clear();
                     job.phase = "enter";
                     job.deadline = Now + RunSeconds;
                     Save();
@@ -187,11 +188,13 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     else if (Now > job.deadline) Exit("Real-time limit exceeded.");
                     return;
                 }
-                if (Now > job.deadline)
+                if (Now <= job.deadline) return;
+                if (job.phase == "enter") Exit("Play mode entry timed out.");
+                else if (!EditorApplication.isPlayingOrWillChangePlaymode) CompleteExit();
+                else
                 {
-                    if (job.phase == "enter" && EditorApplication.isPlayingOrWillChangePlaymode)
-                        EditorApplication.ExitPlaymode();
-                    Finish("Play mode transition timed out.");
+                    EditorApplication.ExitPlaymode();
+                    Finish("Play mode exit timed out.");
                 }
             }
             catch (Exception ex)
@@ -207,15 +210,12 @@ namespace MCPForUnity.Editor.Tools.Playtest
             if (change == PlayModeStateChange.EnteredEditMode)
             {
                 if (job.phase != "exit") { Finish("Play interrupted."); return; }
-                job.phase = "ready";
-                job.current = null;
-                Save();
+                CompleteExit();
             }
             if (change != PlayModeStateChange.EnteredPlayMode || job.phase != "enter") return;
             job.phase = "play";
             job.deadline = Now + RunSeconds;
             Save();
-            Cases.Clear();
             playError = null;
             Application.logMessageReceived += OnLog;
             bool local = job.current.Length > 1;
@@ -268,7 +268,15 @@ namespace MCPForUnity.Editor.Tools.Playtest
             job.phase = "exit";
             job.deadline = Now + RunSeconds;
             Save();
-            EditorApplication.ExitPlaymode();
+            if (EditorApplication.isPlayingOrWillChangePlaymode) EditorApplication.ExitPlaymode();
+            else CompleteExit();
+        }
+
+        private static void CompleteExit()
+        {
+            job.phase = "ready";
+            job.current = null;
+            Save();
         }
 
         private static void Finish(string error)
