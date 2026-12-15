@@ -152,3 +152,21 @@ def test_subagent_start_rule_is_unchanged_by_a_background_task(monkeypatch):
     monkeypatch.setattr(approval_policy, "conversation_turn_in_flight", lambda cid: False)
     _session(monkeypatch)
     assert subagent_routes._turn_in_flight(CID) is False
+
+
+def test_browser_claim_from_a_background_task_stays_unowned(env, monkeypatch):
+    _session(monkeypatch)
+    r = env.client.post("/browser/command", json={
+        "tool": "browser_click", "args": {"snapshot_id": "s1", "ref": "9"},
+        "conversation_id": CID}).json()
+    assert r["ok"] is False and "turn is running" in r["error"]
+
+
+def test_connector_claim_from_a_background_task_stays_unowned(env, monkeypatch):
+    _session(monkeypatch)
+    response = env.client.post("/connectors/gate", json={
+        "conversation_id": CID, "connector": "blender", "tool": "look"})
+    assert response.status_code == 200
+    r = response.json()
+    assert r.get("ok") is not True
+    assert "turn is running" in str(r)

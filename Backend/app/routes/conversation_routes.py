@@ -882,7 +882,8 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         params = body.get("params")
         if not isinstance(params, dict):
             params = {}
-        owner, why_unowned = _verified_mcp_owner(body.get("conversation_id"), x_session_token)
+        owner, why_unowned = _verified_mcp_owner(body.get("conversation_id"), x_session_token,
+                                                 allow_background_task=True)
         bundle_id = params.get("bundle_id")
         session_key = ((owner, bundle_id.casefold()) if owner is not _UNKNOWN_OWNER
                        and valid_bundle_id(bundle_id) else None)
@@ -3383,19 +3384,22 @@ Max 300 kelime. Türkçe yaz.
     # /mcp-approval-respond/{gate_id} → köprü /mcp-approval-result ile öğrenir.
 
     def _verified_mcp_owner(claimed: Any, token: str, lookup_failed: Optional[list] = None,
-                            allow_unprompted: bool = True) -> tuple:
+                            allow_unprompted: bool = True,
+                            allow_background_task: bool = False) -> tuple:
         """(owner, "") when the claimed chat can be trusted, else (_UNKNOWN_OWNER, why).
 
         The claim arrives from another process, and a card shown in the wrong
         chat is worse than an unowned one (Stop in that chat would deny it, in
         this chat it would never show). So the chat must exist, be the local
-        user's, and have a turn (or a background task of its Claude session) in
-        flight now: a card only comes out of running work, and a claim naming
-        an idle chat is stale or wrong.
+        user's, and have a turn in flight now: a card only comes out of a
+        running turn, and a claim naming an idle chat is stale or wrong.
         A caller that must tell a failed lookup from a missing chat passes a list
         and finds it non-empty after the call. A caller that needs the turn's
         mail depth passes allow_unprompted=False: the CLI's own continuation
         turn has no registry entry, so its depth would read as 0.
+        Only the computer-use card passes allow_background_task=True: there a
+        live background task of the chat's Claude session also vouches. Every
+        other gate (browser, connectors, MCP cards, mail) keeps the turn rule.
         """
         if claimed is None:
             return _UNKNOWN_OWNER, "no conversation_id in the body"
@@ -3422,12 +3426,13 @@ Max 300 kelime. Türkçe yaz.
             try:
                 from providers.claude_sdk_session import peek_session
                 sess = peek_session(claimed)
-                if sess is not None and (sess.trusted_unprompted_turn is True
-                                         or sess.trusted_background_task is True):
+                if sess is not None and (
+                        sess.trusted_unprompted_turn is True
+                        or (allow_background_task and sess.trusted_background_task is True)):
                     return claimed, ""
             except Exception:
                 pass
-        return _UNKNOWN_OWNER, f"conversation {claimed} has no turn or background task in flight"
+        return _UNKNOWN_OWNER, f"conversation {claimed} has no turn in flight"
 
     def _names_missing_chat(claimed: Any, fail_closed: bool = False) -> bool:
         if type(claimed) is not int or claimed <= 0:
