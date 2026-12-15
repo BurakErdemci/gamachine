@@ -109,7 +109,8 @@ def create_subagent_router(db: Any,
             return subagents.start(parent, user_id, model=body.get("model"),
                                    effort=body.get("effort"), brief=body.get("brief"),
                                    name=body.get("name"), catalog=catalog,
-                                   lane=body.get("lane"))
+                                   lane=body.get("lane"), lane_mode=body.get("lane_mode", "editorless"),
+                                   claimed_files=body.get("claimed_files"))
         except subagents.SubagentError as exc:
             raise _refused(exc)
 
@@ -155,10 +156,9 @@ def create_subagent_router(db: Any,
         parent = _as_id(body.get("conversation_id"))
         user_id = _caller(x_session_token, parent, live=True)
         try:
-            if body.get("commit_pending") is True:
-                return await subagents.merge_lane(parent, user_id, body.get("lane"),
-                                                  commit_pending=True)
-            return await subagents.merge_lane(parent, user_id, body.get("lane"))
+            return await subagents.merge_lane(parent, user_id, body.get("lane"),
+                                              commit_pending=body.get("commit_pending") is True,
+                                              operation_id=body.get("operation_id"))
         except subagents.SubagentError as exc:
             raise _refused(exc)
 

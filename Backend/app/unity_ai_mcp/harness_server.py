@@ -1,8 +1,8 @@
-"""Harness-notes-only stdio MCP server for Claude SDK chats.
+"""Harness stdio MCP server for Claude SDK chats.
 
 Claude chats load no unityai server (`strict_mcp_config`): its shell and file
-tools would bypass the SDK's own approval. This server exposes only
-harness_search, harness_read and harness_status, registered by the same
+tools would bypass the SDK's own approval. Apart from compile_check in an
+editorless lane, this exposes only the harness notes registered by the same
 `register_harness_tools` the unityai server uses. Started per chat through
 `harness_notes.claude_server_entry`; the frozen build reaches it as
 `backend mcp-server --harness-only` (see `unity_ai_mcp.server.main`).
@@ -10,7 +10,7 @@ harness_search, harness_read and harness_status, registered by the same
 from mcp.server.mcpserver import MCPServer
 
 import harness_notes
-from unity_ai_mcp.server import register_harness_tools
+from unity_ai_mcp.server import register_compile_tools, register_harness_tools
 
 
 INSTRUCTIONS = (
@@ -20,9 +20,14 @@ INSTRUCTIONS = (
 )
 
 
+def register_tools(mcp: MCPServer) -> None:
+    register_harness_tools(mcp)
+    register_compile_tools(mcp, lane_only=True)
+
+
 def create_server() -> MCPServer:
     mcp = MCPServer(name=harness_notes.CLAUDE_SERVER_NAME, instructions=INSTRUCTIONS)
-    register_harness_tools(mcp)
+    register_tools(mcp)
     return mcp
 
 

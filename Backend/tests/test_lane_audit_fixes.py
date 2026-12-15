@@ -133,7 +133,7 @@ def lane_env(env, tmp_path, monkeypatch):
 async def _start_lane(env, parent, lane, name=None, brief="Work"):
     return await _ep(env.srouter, "/subagents/start")(
         body={"conversation_id": parent, "model": CODEX, "effort": "high", "brief": brief,
-              "name": name, "lane": lane},
+              "name": name, "lane": lane, "lane_mode": "editor"},
         x_session_token="",
     )
 

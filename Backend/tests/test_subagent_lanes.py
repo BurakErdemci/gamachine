@@ -90,7 +90,7 @@ async def _start_lane(env, parent, lane=None, model=CODEX, effort="high",
                       brief="Sahneyi güncelle.", name=None):
     return await _ep(env.srouter, "/subagents/start")(
         body={"conversation_id": parent, "model": model, "effort": effort,
-              "brief": brief, "name": name, "lane": lane},
+              "brief": brief, "name": name, "lane": lane, "lane_mode": "editor"},
         x_session_token="",
     )
 

@@ -1,0 +1,308 @@
+"""Real Git and backend routes. No running Unity, MCP server or provider required."""
+import asyncio
+import json
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+from fastapi import HTTPException
+
+import unity_lanes as ul
+from agentic import subagents
+from tests.test_lane_audit_fixes import _git, _lanes_idle, lane_env  # noqa: F401
+from tests.test_subagents import CODEX, _Runner, _main, _post, env, network_guard  # noqa: F401
+from tests.test_unity_lanes import project  # noqa: F401
+
+
+async def start(env, parent, lane, **options):
+    return await _post(env, "/subagents/start", conversation_id=parent, model=CODEX, effort="high",
+                       brief="Write the script.", lane=lane, **options)
+
+
+async def apply(env, parent, lane, op):
+    return await _post(env, "/subagents/lane-merge", conversation_id=parent, lane=lane,
+                       operation_id=op, commit_pending=True)
+
+
+async def test_editorless_compile_uses_lane_in_packed_claude_and_unityai(project, monkeypatch):
+    import unity_compile_check as compiler
+    from unity_ai_mcp import chat_tools, harness_server, server
+
+    rec = ul.create_lane(project, "code", editorless=True)
+    monkeypatch.setenv("GAMACHINE_COMPILE_LANE", rec.dir)
+    monkeypatch.setattr(server, "_workspace_path", project)
+    seen = []
+    def check(source, reference, *, caller_root, **kwargs):
+        seen.append((Path(source), Path(reference), Path(caller_root)))
+        return compiler.CompileCheckResult(verdict=compiler.VERDICT_NO_ERRORS)
+    monkeypatch.setattr(compiler, "compile_check", check)
+    packed = chat_tools.create_claude_server("gamachineHarness,gamachineMail")
+    for mcp in (packed, server.create_server(), harness_server.create_server()):
+        names = [tool.name for tool in await mcp.list_tools()]
+        assert names.count("compile_check") == 1
+        result = await mcp.call_tool("compile_check", {})
+        assert "no_errors_found" in result.content[0].text
+    assert seen == [(Path(rec.dir), Path(project), Path(rec.dir))] * 3
+    mail = chat_tools.create_claude_server("gamachineMail")
+    assert "compile_check" not in {tool.name for tool in await mail.list_tools()}
+
+
+async def test_editorless_close_dismiss_and_resume_keep_the_same_claims(lane_env, monkeypatch):
+    env, state = lane_env
+    parent = _main(env)
+    helper = await start(env, parent, "lifecycle", claimed_files=["Assets/a.txt"])
+    await _lanes_idle()
+    child = helper["chat_id"]
+    calls = []
+
+    async def release(chat, idle_s):
+        calls.append((chat, idle_s))
+        return True
+
+    monkeypatch.setattr(subagents, "_RELEASE_CHILD", release)
+    args = dict(conversation_id=parent, agent_id=helper["agent_id"])
+    assert (await _post(env, "/subagents/close", **args))["released"]
+    assert calls == [(child, 0.0)]
+    assert (await _post(env, "/subagents/dismiss", conversation_id=parent))["dismissed"] == 1
+    assert env.db.get_subagent(helper["agent_id"])["dismissed"]
+    assert env.db.lane_operation(child)["claims"] == ["Assets/a.txt"]
+    resumed = await _post(env, "/subagents/message", **args, text="Continue")
+    await _lanes_idle()
+    assert resumed["operation_id"] == helper["operation_id"]
+    assert not env.db.get_subagent(helper["agent_id"])["dismissed"]
+    assert child not in subagents._RELEASED and state.popen_calls == 0
+    assert (await apply(env, parent, "lifecycle", helper["operation_id"]))["result"] == "empty"
+
+
+async def test_missing_precheck_does_not_break_either_tool_server(monkeypatch, tmp_path):
+    from unity_ai_mcp import chat_tools, harness_server, server
+    monkeypatch.setenv("GAMACHINE_COMPILE_LANE", str(tmp_path))
+    monkeypatch.setitem(sys.modules, "unity_ai_mcp.tools.compile_check_tools", None)
+    for create in (server.create_server, harness_server.create_server,
+                   lambda: chat_tools.create_claude_server("gamachineHarness,gamachineMail")):
+        mcp = create()
+        names = [t.name for t in await mcp.list_tools()]
+        assert names.count("compile_check") == 1 and "harness_read" in names
+        reply = await mcp.call_tool("compile_check", {})
+        assert "verdict: unity_needed" in reply.content[0].text
+
+
+def test_timeout_committing_provisional_merge_rolls_back(project, monkeypatch):
+    rec = ul.create_lane(project, "timeout", editorless=True)
+    src = Path(rec.dir) / "Assets/a.txt"
+    src.write_text("helper")
+    original = ul._git
+    def stall(path, command, *args, **kwargs):
+        if path == project and command == "commit":
+            raise subprocess.TimeoutExpired(command, 1)
+        return original(path, command, *args, **kwargs)
+    monkeypatch.setattr(ul, "_git", stall)
+    res = ul.merge_lane(project, rec, commit_pending=True, operation_id="slow",
+                        refresh=lambda: {"verdict": "clean"})
+    assert res["kind"] == "apply_failed" and res["rollback_unity"]["verdict"] == "clean"
+    assert src.read_text() == "helper" and (Path(project) / "Assets/a.txt").read_text() == "x"
+    assert ul._git_out(project, "rev-parse", "-q", "--verify", "MERGE_HEAD") is None
+
+
+def test_worktree_copies_excluded_bridge_without_install_or_launch(project):
+    package = Path("Packages/com.coplaydev.unity-mcp")
+    (Path(project) / package).mkdir()
+    (Path(project) / package / "package.json").write_text("{}")
+    with (Path(project) / ".git/info/exclude").open("a") as f:
+        f.write("\nPackages/com.coplaydev.unity-mcp/\n")
+    lane = ul.create_lane(project, "code", editorless=True)
+    assert ul._calls == []
+    assert (Path(lane.dir) / package / "package.json").read_text() == "{}"
+    assert not (Path(lane.dir) / "Library").exists()
+    assert not ul.pending_helper_work(lane.dir)
+    assert ul.wait_ready(lane, lambda: pytest.fail("polled Unity")).state == "ready"
+    assert lane.pid is None
+    with pytest.raises(ul.LaneError):
+        ul.start_editor(lane)
+
+
+async def test_default_start_restart_claims_apply_and_replay(lane_env, monkeypatch):
+    env, state = lane_env
+    state.free = 0
+    main = Path(state.proj)
+    parent = _main(env)
+    a = await start(env, parent, "a", claimed_files=["Assets/A.cs"])
+    op, child = a["operation_id"], a["chat_id"]
+    assert a["lane_mode"] == "editorless" and op in a["text"]
+    await _lanes_idle()
+    assert state.popen_calls == 0 and "compile_check" in _Runner.of(child)[0]
+    lane = Path(ul.lane_dir(state.proj, "a"))
+    assert subagents.editorless_workspace(child) == str(lane)
+    subagents.configure(env.db)
+    with pytest.raises(HTTPException) as err:
+        await start(env, parent, "b", claimed_files=["assets\\a.cs.meta"])
+    assert err.value.status_code == 409 and "owns" in str(err.value.detail)
+    with pytest.raises(HTTPException):
+        await start(env, parent, "b", claimed_files=["../x"])
+    await _post(env, "/subagents/message", conversation_id=parent, agent_id=a["agent_id"], text="continue")
+    await _lanes_idle()
+    assert state.popen_calls == 0
+    (lane / "Assets/A.cs").write_text("class A {}")
+    before = ul._git_out(state.proj, "rev-parse", "HEAD")
+    seen = []
+
+    def refresh(path, chat):
+        seen.append((path, chat, (main / "Assets/A.cs").read_text(), ul._git_out(path, "rev-parse", "HEAD")))
+        return {"verdict": "clean"}
+
+    monkeypatch.setattr(subagents, "_refresh_main", refresh)
+    with pytest.raises(HTTPException) as missing:
+        await apply(env, parent, "a", None)
+    assert missing.value.status_code == 409
+    with pytest.raises(HTTPException):
+        await apply(env, parent, "a", "stale")
+    subagents.configure(env.db)
+    result = await apply(env, parent, "a", op)
+    assert result["result"] == "merged", result
+    assert result["unity"]["verdict"] == "clean" and "clean" in result["text"]
+    assert seen == [(state.proj, parent, "class A {}", before)]
+    assert not lane.exists() and not env.db.lane_operations(subagents._real_path(state.proj))
+    assert op in ul._git_out(state.proj, "log", "-1", "--format=%B")
+    b = await start(env, parent, "a", claimed_files=["Assets/A.cs"])
+    await _lanes_idle()
+    assert b["operation_id"] != op
+    assert (await apply(env, parent, "a", op))["result"] == "merged"
+    assert len(seen) == 1 and lane.exists()
+
+
+async def test_recover_after_commit_before_receipt_and_resume(lane_env, monkeypatch):
+    env, state = lane_env
+    parent = _main(env)
+    a = await start(env, parent, "recover")
+    await _lanes_idle()
+    lane = Path(ul.lane_dir(state.proj, "recover"))
+    (lane / "Assets/Test.cs").write_text("class Test {}")
+    calls = []
+    def refresh(*args):
+        calls.append(args)
+        return {"verdict": "clean"}
+    monkeypatch.setattr(subagents, "_refresh_main", refresh)
+    with monkeypatch.context() as m:
+        m.setattr(env.db, "finish_lane_operation", lambda *args: None)
+        first = await apply(env, parent, "recover", a["operation_id"])
+        assert first["result"] == "merged"
+    head = ul._git_out(state.proj, "rev-parse", "HEAD")
+    subagents.configure(env.db)
+    recovered = await apply(env, parent, "recover", a["operation_id"])
+    assert recovered["result"] == "merged" and recovered["files"] == ["Assets/Test.cs"]
+    assert len(calls) == 1 and ul._git_out(state.proj, "rev-parse", "HEAD") == head
+    resumed = await _post(env, "/subagents/message", conversation_id=parent,
+                          agent_id=a["agent_id"], text="continue")
+    await _lanes_idle()
+    assert resumed["operation_id"] != a["operation_id"]
+    assert resumed["operation_id"] in resumed["text"]
+    assert resumed["operation_id"] in subagents.result(parent, a["agent_id"])["text"]
+    assert lane.exists() and state.popen_calls == 0
+    assert (await apply(env, parent, "recover", resumed["operation_id"]))["result"] == "empty"
+
+
+async def test_fifo_spans_refresh_and_rejects_unannounced_write_to_reserved_file(lane_env, monkeypatch):
+    env, state = lane_env
+    parent = _main(env)
+    a = await start(env, parent, "first", claimed_files=["Assets/First.cs"])
+    b = await start(env, parent, "second")
+    await _lanes_idle()
+    first = Path(ul.lane_dir(state.proj, "first")) / "Assets/First.cs"
+    second = Path(ul.lane_dir(state.proj, "second")) / "Assets/Second.cs"
+    first.write_text("first")
+    intruder = second.with_name("First.cs")
+    intruder.write_text("second")
+    result = await apply(env, parent, "second", b["operation_id"])
+    assert result["kind"] == "file_owned" and "first" in result["text"]
+    intruder.unlink()
+    second.write_text("second")
+    inside, release = threading.Event(), threading.Event()
+    seen = []
+
+    def refresh(path, chat):
+        seen.append(sorted(p.name for p in (Path(path) / "Assets").glob("*.cs")))
+        inside.set()
+        assert release.wait(15)
+        return {"verdict": "clean"}
+
+    monkeypatch.setattr(subagents, "_refresh_main", refresh)
+    one = asyncio.create_task(apply(env, parent, "first", a["operation_id"]))
+    assert await asyncio.to_thread(inside.wait, 15)
+    two = asyncio.create_task(apply(env, parent, "second", b["operation_id"]))
+    await asyncio.sleep(.1)
+    assert not two.done()
+    release.set()
+    results = await asyncio.gather(one, two)
+    assert [r["result"] for r in results] == ["merged", "merged"], results
+    assert seen == [["First.cs"], ["First.cs", "Second.cs"]]
+
+
+@pytest.mark.parametrize("verdict", ["errors", "unknown", "stale", "timeout"])
+def test_failed_unity_restores_main_and_keeps_pending_work(project, verdict):
+    rec = ul.create_lane(project, "bad", editorless=True)
+    src = Path(rec.dir) / "Assets/Bad.cs"
+    src.write_text("bad")
+    dst = Path(project) / "Assets/Bad.cs"
+    head = ul._git_out(project, "rev-parse", "HEAD")
+    seen = []
+    def refresh():
+        seen.append(dst.exists())
+        return {"verdict": verdict if dst.exists() else "clean", "errors": ["CS1234"]}
+    result = ul.merge_lane(project, rec, commit_pending=True, operation_id="bad", refresh=refresh)
+    assert result["kind"] == "apply_failed" and "CS1234" in result["message"]
+    assert seen == [True, False]
+    assert result["rollback_unity"]["verdict"] == "clean"
+    assert src.read_text() == "bad" and not dst.exists()
+    assert ul._git_out(project, "rev-parse", "HEAD") == head
+    assert ul._git_out(rec.dir, "rev-parse", "HEAD") == head
+    assert ul._git_out(project, "rev-parse", "-q", "--verify", "MERGE_HEAD") is None
+
+
+def test_intervening_user_edit_is_never_reset(project):
+    rec = ul.create_lane(project, "race", editorless=True)
+    (Path(rec.dir) / "Assets/a.txt").write_text("helper")
+    dst = Path(project) / "Assets/a.txt"
+    def refresh():
+        dst.write_text("user")
+        return {"verdict": "clean"}
+    result = ul.merge_lane(project, rec, commit_pending=True, operation_id="race", refresh=refresh)
+    assert result["kind"] == "interrupted"
+    assert dst.read_text() == "user" and Path(rec.dir).is_dir()
+
+
+def test_ownership_even_when_git_would_merge_separate_lines(project):
+    dst = Path(project) / "Assets/a.txt"
+    dst.write_text("a\nb\nc\nd\n")
+    _git(project, "commit", "-am", "Prepare lines")
+    rec = ul.create_lane(project, "second", editorless=True)
+    dst.write_text("new\nb\nc\nd\n")
+    _git(project, "commit", "-am", "Change first line")
+    (Path(rec.dir) / "Assets/a.txt").write_text("a\nb\nc\nlast\n")
+    _git(rec.dir, "commit", "-am", "Change last line")
+    result = ul.merge_lane(project, rec, operation_id="second", refresh=lambda: pytest.fail("refuse first"))
+    assert result["kind"] == "ownership_conflict" and result["files"] == ["Assets/a.txt"]
+    assert dst.read_text() == "new\nb\nc\nd\n"
+
+
+def test_refresh_targets_only_main_and_requires_its_own_verdict(project, monkeypatch):
+    from tools import unity_mcp_tools
+    h = ul.expected_instance_hash(project)
+    instances = [{"hash": "other", "project": "Other"}]
+    monkeypatch.setattr(subagents, "_list_instances", lambda: instances)
+    calls = []
+    reply = {"success": True, "result": "{}"}
+    def call(name, params, conversation_id):
+        calls.append((name, params, conversation_id))
+        return reply
+    monkeypatch.setattr(unity_mcp_tools, "call_unity_tool", call)
+    assert subagents._refresh_main(project, 9)["verdict"] == "unknown" and not calls
+    instances.append({"hash": h, "project": "Main"})
+    assert subagents._refresh_main(project, 9)["verdict"] == "unknown"
+    reply["result"] = json.dumps({"success": True, "data": {"compile": {"verdict": "clean"}}})
+    assert subagents._refresh_main(project, 9)["verdict"] == "clean"
+    assert calls[-1] == ("refresh_unity", {"unity_instance": f"Main@{h}", "mode": "force",
+                         "scope": "all", "compile": "request", "wait_for_ready": True}, 9)
+    reply["success"] = False
+    assert subagents._refresh_main(project, 9)["verdict"] == "unknown"

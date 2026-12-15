@@ -1011,7 +1011,11 @@ class CodexSession:
         # backend sırları geçmez — ölçüm ve gerekçe cli_base.build_spawn_env'de.
         from providers.cli_base import build_spawn_env
         from spawn_env import conversation_env
+        from agentic import subagents
         owner_env = conversation_env(self.conversation_id)
+        lane = subagents.editorless_workspace(self.conversation_id)
+        if lane and not self.read_only:
+            owner_env["GAMACHINE_COMPILE_LANE"] = lane
         env = build_spawn_env(family="codex", overrides={"NO_COLOR": "1", **owner_env})
         self._proc = await asyncio.create_subprocess_exec(
             *spawn,
@@ -1062,6 +1066,8 @@ class CodexSession:
             # bile "user rejected MCP tool call" ile düşer.
             "config": _trusted_mcp_config(forward_env=tuple(owner_env), read_only=self.read_only),
         }
+        if lane and "unityMCP" in params["config"]["mcp_servers"]:
+            params["config"]["mcp_servers"]["unityMCP"] = {"enabled": False}
         if self.model:
             params["model"] = self.model
         self._thread_cwd = params["cwd"]

@@ -423,6 +423,13 @@ class DatabaseManager:
                 cursor.execute("ALTER TABLE subagents ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0")
             except sqlite3.OperationalError:
                 pass
+            # An editorless worktree outlives a turn and a backend restart.
+            # A reused lane name must never replay a previous helper's apply.
+            cursor.execute('''CREATE TABLE IF NOT EXISTS lane_operations (
+                operation_id TEXT PRIMARY KEY, project TEXT NOT NULL, lane TEXT NOT NULL,
+                child_conv INTEGER NOT NULL, claims TEXT NOT NULL, receipt TEXT)''')
+            cursor.execute('CREATE UNIQUE INDEX IF NOT EXISTS active_lane '
+                           'ON lane_operations(project, lane) WHERE receipt IS NULL')
             # Results the runaway fuse kept from waking their parent: stored
             # rows of the parent chat, queued for its next user turn.
             cursor.execute('''CREATE TABLE IF NOT EXISTS subagent_held (
@@ -850,6 +857,7 @@ class DatabaseManager:
         conn.execute(f'DELETE FROM subagents WHERE parent_conv IN ({marks}) '
                      f'OR child_conv IN ({marks})', every + every)
         conn.execute(f'DELETE FROM subagent_held WHERE parent_conv IN ({marks})', every)
+        conn.execute(f'DELETE FROM lane_operations WHERE child_conv IN ({marks})', every)
         return child_ids
 
     @staticmethod
@@ -988,6 +996,33 @@ class DatabaseManager:
                 "effort_level": row[3], "ultracode": bool(row[4])}
 
     # ===================== SUB-AGENTS =====================
+    def lane_operations(self, project: str) -> List[dict]:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(r, claims=json.loads(r["claims"])) for r in conn.execute(
+                'SELECT * FROM lane_operations WHERE project = ? AND receipt IS NULL', (project,))]
+
+    def lane_operation(self, child: int, operation_id: Optional[str] = None) -> Optional[dict]:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            r = conn.execute('SELECT * FROM lane_operations WHERE child_conv = ? '
+                             'AND (? IS NULL OR operation_id = ?) ORDER BY rowid DESC LIMIT 1',
+                             (child, operation_id, operation_id)).fetchone()
+            return dict(r, claims=json.loads(r["claims"])) if r else None
+
+    def begin_lane_operation(self, project: str, lane: str, child: int, claims: list) -> str:
+        import uuid
+        op = uuid.uuid4().hex
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute('INSERT INTO lane_operations (operation_id, project, lane, child_conv, claims) '
+                         'VALUES (?, ?, ?, ?, ?)', (op, project, lane, child, json.dumps(claims)))
+        return op
+
+    def finish_lane_operation(self, operation_id: str, receipt: dict) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute('UPDATE lane_operations SET receipt = ? WHERE operation_id = ? AND receipt IS NULL',
+                         (json.dumps(receipt), operation_id))
+
     _SUBAGENT_COLS = ('id, parent_conv, child_conv, name, provider_type, model_name, effort, '
                       'status, created_at, updated_at, last_result, dismissed')
 

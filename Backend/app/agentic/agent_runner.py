@@ -3429,7 +3429,12 @@ class AgentRunner:
         # Harness notes: the guide tells every chat to call harness_search, and
         # the three tools only read, so read-only sessions get them too.
         _harness_entry = harness_notes.claude_server_entry(self.conversation_id)
+        lane = _subagents.editorless_workspace(self.conversation_id)
+        if lane:
+            mcp_servers_cfg.pop("unityMCP", None)
         if _harness_entry is not None:
+            if not getattr(self, "read_only", False) and lane:
+                _harness_entry["env"]["GAMACHINE_COMPILE_LANE"] = lane
             mcp_servers_cfg[harness_notes.CLAUDE_SERVER_NAME] = _harness_entry
         if not getattr(self, "read_only", False):
             from agentic import mailbox as _mailbox

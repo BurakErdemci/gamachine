@@ -86,7 +86,13 @@ are done).
 
 ## POST /subagents/start
 
-Body `{"conversation_id": N, "model": "...", "brief": "...", "effort": "auto", "name": "...", "lane": "..."}` (`effort`, `name`, and `lane` are optional). When `lane` is non-empty, the sub-agent's hidden chat runs in a Unity lane (a git worktree plus its own batch-mode Unity editor at `<project>/.gamachine/lanes/<lane>`) and its first turn starts once that editor connects to Unity MCP. Messaging a lane helper through `/subagents/message` when its editor is not running (including after an app restart or after its lane was merged and removed) re-creates the worktree if missing and restarts the editor before running the turn.
+Body `{"conversation_id": N, "model": "...", "brief": "...", "effort": "auto", "name": "...", "lane": "...", "lane_mode": "editorless", "claimed_files": ["Assets/Foo.cs"]}`.
+Only the first three fields are required. A named lane gets a Git worktree at
+`<project>/.gamachine/lanes/<lane>`. Its default mode is `editorless`, with file editing
+and compile_check. The response includes `lane_mode` and an `operation_id`. Optional file
+reservations are relative to the project and include the corresponding .meta. A second
+claim returns 409 `file_owned`. Set `lane_mode` to `editor` for the original batch editor
+and wait for its first import. Messaging a helper resumes its mode across restarts.
 
 - 200 `{"status": "running", "agent_id": A, "chat_id": C, "name": "...", "model": "...", "effort": "...", "text": "..."}` (includes `"lane": "<name>"` when started in a lane).
 - 400 (`bad_lane`): invalid `lane` name (must be 1–32 chars of lowercase letters, digits and hyphens, starting with a letter or digit).
@@ -102,6 +108,18 @@ with "not running" when it was not running; 404 for an unknown or foreign `agent
 
 ## POST /subagents/lane-merge
 
+Editorless lanes require the `operation_id` from start or the latest restart by
+`agent_message`. The active id is also available in `agent_result`. A completed id
+replays the stored result for this chat and project. If the backend stopped between
+Git commit and receipt storage, retrying can recover the merge from its operation
+trailer on the current branch. A missing or mismatched id returns 409. Application is
+FIFO per project, including the main editor refresh and any rollback. A successful
+non-empty apply carries `unity.verdict = "clean"`. Owned files or changes on main
+since the fork are refused before apply. A failed Unity check returns `apply_failed`,
+the original `unity` report and `rollback_unity` after rollback. Check generated files.
+If the provisional merge changed during verification, `interrupted` leaves it for
+manual inspection. The helper worktree stays on failure.
+
 Body `{"conversation_id": N, "lane": "...", "commit_pending": false}` (`commit_pending` is optional: when
 `true`, the helper's remaining uncommitted files, not the Unity noise, are first committed on the lane
 branch with the message "Commit pending helper work in lane <lane>"; the commit is given back when the
@@ -116,7 +134,7 @@ it can be deleted after Gamachine restarts. If the helper is no longer running a
 waits up to 60 s for the stop to finish before merging. Requires a running turn of the chat.
 
 - 200 `{"result": "merged" | "empty" | "conflict" | "refused", "files": [...], "text": "..."}`:
-  - `"merged"`: lane commits merged with `--no-ff`, lane worktree and branch removed; `text` directs the agent to run `refresh_unity`.
+  - `"merged"`: lane commits merged with `--no-ff`, lane worktree and branch removed. For editor lanes, `text` directs the agent to run `refresh_unity`.
   - `"empty"`: lane had no commits ahead of `HEAD`; lane worktree and branch removed.
   - `"conflict"`: merge aborted with `MERGE_HEAD` cleared; nothing changed in the user's branch or the lane (nothing cleaned, copied or committed); `files` lists the unmerged paths, lane and branch stay.
   - `"refused"`: nothing changed in the project or the lane (nothing cleaned, copied or committed; lane and branch stay). `kind` says why when it is one of: `"uncommitted"` (non-noise files in the lane, `files` lists them; `commit_pending` commits them), `"unmerged"` (the lane holds an unfinished merge the helper must resolve; `files` lists the paths), `"main_dirty"` (the user's folder has a modified, staged, untracked or ignored file, or a file/folder clash, at a path the merge would write; `files` lists them), `"commit_failed"` (the `commit_pending` commit failed, git's error in `message`). Without a `kind`: editor process still running, lane HEAD detached or off `gamachine/<lane>`, lane already removed by a concurrent merge, or git refused the merge.

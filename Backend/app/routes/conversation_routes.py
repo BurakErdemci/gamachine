@@ -3535,6 +3535,8 @@ Max 300 kelime. Türkçe yaz.
                 user_id = None
         if user_id is None:
             return {"ok": False, "detail": "Bu sohbet bulunamadı; Unity'ye istek gönderilmedi."}
+        if db.get_agent_of(conversation_id) is not None and db.lane_operation(conversation_id):
+            return {"ok": False, "detail": "Editorless helper: use compile_check in the lane."}
         workspace = scope_workspace(db, conversation_id, user_id)
         detail = await asyncio.to_thread(
             unity_project_presence.project_scope_detail, workspace or "",

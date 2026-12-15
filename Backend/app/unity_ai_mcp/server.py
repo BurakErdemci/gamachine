@@ -44,7 +44,6 @@ from unity_ai_mcp.tools.mailbox_tools import register_mailbox_tools
 from unity_ai_mcp.tools.agent_tools import register_agent_tools
 from unity_ai_mcp.tools.show_tools import register_show_tools
 from unity_ai_mcp.tools.script_tools import register_script_tool
-from unity_ai_mcp.tools.compile_check_tools import register_compile_check_tools
 
 _workspace_path: str = ""
 
@@ -92,6 +91,26 @@ def register_harness_tools(mcp: MCPServer) -> None:
         return json.dumps(state, ensure_ascii=False)
 
 
+def register_compile_tools(mcp: MCPServer, *, lane_only: bool = False) -> None:
+    lane = os.environ.get("GAMACHINE_COMPILE_LANE")
+    if lane_only and not lane:
+        return
+    try:
+        from unity_ai_mcp.tools.compile_check_tools import register_compile_check_tools
+    except ModuleNotFoundError as exc:
+        if not lane or exc.name not in {"unity_ai_mcp.tools.compile_check_tools", "unity_compile_check"}:
+            raise
+        # A partial installation must still start the notes server. Never treat
+        # a missing compiler as evidence that a script passed.
+        @mcp.tool(name="compile_check")
+        async def unavailable() -> str:
+            """Report whether the editorless compiler is available."""
+            return ("verdict: unity_needed\nThe editorless compiler is not installed. "
+                    "Report this to the parent and wait for the main Unity check.")
+    else:
+        register_compile_check_tools(mcp, (lambda: lane) if lane else get_workspace)
+
+
 def create_server(workspace: str = "") -> MCPServer:
     global _workspace_path
     if workspace:
@@ -119,7 +138,7 @@ def create_server(workspace: str = "") -> MCPServer:
     # Sub-agent tools stay out of scripts: a loop must not start helpers.
     register_agent_tools(mcp)
     register_show_tools(mcp)
-    register_compile_check_tools(mcp, get_workspace)
+    register_compile_tools(mcp)
     register_harness_tools(mcp)
     # Settings > Agent > Script tool: the spawning CLI's env says when it is off.
     if script_tool_allowed():

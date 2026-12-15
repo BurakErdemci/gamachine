@@ -1,4 +1,4 @@
-"""Unity lanes: a git worktree of the user's Unity project plus its own batch-mode editor.
+"""Unity lanes: a git worktree with an optional batch-mode editor.
 
 A lane lives at <project>/.gamachine/lanes/<name> on branch gamachine/<name>. This module only
 creates, starts, stops and removes lanes; wiring them into routes or tools happens elsewhere.
@@ -58,6 +58,7 @@ class LaneRecord:
     proc: Any = field(default=None, repr=False)
     job: Any = field(default=None, repr=False)
     hub_snapshot: dict = field(default_factory=dict, repr=False)
+    editorless: bool = False
 
 
 def validate_name(name: str) -> str:
@@ -324,7 +325,22 @@ def _has_worktree_at(project: str, directory: str) -> bool:
     return False
 
 
-def create_lane(project: str, name: str) -> LaneRecord:
+def _copy_embedded_bridge(project: str, directory: str) -> None:
+    # The package is usually excluded by Git. Bee checks its sources against
+    # the main project. Installing a different version would invalidate them.
+    rel = os.path.join("Packages", "com.coplaydev.unity-mcp")
+    source, target = (os.path.join(os.path.realpath(root), rel) for root in (project, directory))
+    if not os.path.isdir(source) or os.path.lexists(target):
+        return
+    def redirected(path):
+        return os.path.normcase(os.path.realpath(path)) != os.path.normcase(os.path.abspath(path))
+    if redirected(source) or redirected(target):
+        raise LaneError("Cannot copy a redirected Unity package.")
+    shutil.copytree(source, target, ignore=lambda folder, names: [
+        n for n in names if redirected(os.path.join(folder, n))])
+
+
+def create_lane(project: str, name: str, *, editorless: bool = False) -> LaneRecord:
     validate_name(name)
     if not all(os.path.isdir(os.path.join(project, d)) for d in ("Assets", "ProjectSettings")):
         raise LaneError("Bu klasör bir Unity projesi değil (Assets ve ProjectSettings yok).")
@@ -352,6 +368,9 @@ def create_lane(project: str, name: str) -> LaneRecord:
     if res.returncode != 0:
         raise LaneError(f"Git worktree açılamadı: {(res.stderr or res.stdout).strip()}")
     try:
+        if editorless:
+            _copy_embedded_bridge(project, directory)
+            return LaneRecord(name=name, dir=directory, branch=branch, editorless=True)
         ok = _install_package(directory)
     except Exception as exc:
         _rollback(project, directory, branch, delete_branch=not branch_existed)
@@ -532,6 +551,8 @@ def _windows_editor_version(exe: str) -> Optional[tuple[int, int, int]]:
 
 def start_editor(record: LaneRecord, *, free_bytes: Optional[int] = None, running: int = 0,
                  starting: int = 0, popen: Callable = subprocess.Popen) -> LaneRecord:
+    if record.editorless:
+        raise LaneError("An editorless lane cannot start Unity.")
     if record.proc is not None and record.proc.poll() is None:
         raise LaneError("Bu şeridin editörü zaten çalışıyor.")
     reason = memory_refusal(free_bytes, running, starting_lanes=starting)
@@ -615,6 +636,9 @@ def wait_ready(record: LaneRecord, list_instances: Callable[[], list], timeout_s
                poll_s: float = 2, *, sleep: Callable[[float], None] = time.sleep,
                clock: Callable[[], float] = time.monotonic,
                probe: Optional[Callable[[dict], bool]] = None) -> LaneRecord:
+    if record.editorless:
+        record.state = "ready"
+        return record
     want = expected_instance_hash(record.dir)
     deadline = clock() + timeout_s
     matched: Optional[dict] = None
@@ -656,6 +680,9 @@ def wait_ready(record: LaneRecord, list_instances: Callable[[], list], timeout_s
 
 
 def stop_editor(record: LaneRecord, *, sleep: Callable[[float], None] = time.sleep) -> LaneRecord:
+    if record.editorless:
+        record.state = "stopped"
+        return record
     proc, job = record.proc, record.job
     if job is not None:
         try:
@@ -899,7 +926,7 @@ def _is_unmerged(xy: str) -> bool:
     return "U" in xy or xy in ("AA", "DD")
 
 
-def _classify_lane_status(stdout: str) -> tuple[List[str], List[str], List[str]]:
+def _classify_lane_status(stdout: str, *, editorless: bool = False) -> tuple[List[str], List[str], List[str]]:
     """Classify `git status --porcelain=v1 -uall` entries into (tracked_noise, untracked_noise, dirty).
 
     Tracked noise (discarded after the merge):
@@ -916,7 +943,10 @@ def _classify_lane_status(stdout: str) -> tuple[List[str], List[str], List[str]]
     untracked_noise: List[str] = []
     dirty: List[str] = []
     for xy, path in _status_entries(stdout):
-        if xy == "??":
+        if editorless and (xy != "??" or path.startswith("ProjectSettings/")):
+            # No editor or package installer ran to generate settings noise.
+            dirty.append(path)
+        elif xy == "??":
             (untracked_noise if _is_untracked_noise(path) else dirty).append(path)
         elif (path.startswith("ProjectSettings/") and not _is_unmerged(xy)
               and xy[0] in " MAD" and xy[1] in " MD"):
@@ -950,7 +980,7 @@ def _git_names(project: str, command: str, *args: str) -> Optional[List[str]]:
     return [n for n in res.stdout.split("\0") if n] if res.returncode == 0 else None
 
 
-def _lane_state(lane_dir: str) -> tuple:
+def _lane_state(lane_dir: str, *, editorless: bool = False) -> tuple:
     """(helper work paths, unmerged paths) of a lane; both empty when the status cannot
     be read. The helper work is what merge_lane would refuse (everything
     `_classify_lane_status` does not call Unity noise) except the unmerged paths, which
@@ -962,12 +992,13 @@ def _lane_state(lane_dir: str) -> tuple:
     if res.returncode != 0:
         return [], []
     unmerged = _unmerged_paths(res.stdout)
-    return [p for p in _classify_lane_status(res.stdout)[2] if p not in unmerged], unmerged
+    dirty = _classify_lane_status(res.stdout, editorless=editorless)[2]
+    return [p for p in dirty if p not in unmerged], unmerged
 
 
-def pending_helper_work(lane_dir: str) -> List[str]:
+def pending_helper_work(lane_dir: str, *, editorless: bool = False) -> List[str]:
     """Paths of uncommitted helper work in a lane (not the unmerged ones)."""
-    return _lane_state(lane_dir)[0]
+    return _lane_state(lane_dir, editorless=editorless)[0]
 
 
 def unmerged_lane_paths(lane_dir: str) -> List[str]:
@@ -1200,6 +1231,8 @@ def _give_back_commit(project: str, record: LaneRecord, ctx: dict) -> None:
     if not ctx.get("head") or not ctx.get("commit"):
         return
     try:
+        if _git_out(record.dir, "rev-parse", "HEAD") != ctx["commit"]:
+            return
         if _git(project, "merge-base", "--is-ancestor", ctx["commit"], "HEAD").returncode == 0:
             return
         _git(record.dir, "reset", "-q", "--mixed", ctx["head"])
@@ -1207,12 +1240,118 @@ def _give_back_commit(project: str, record: LaneRecord, ctx: dict) -> None:
         logger.warning("Şeritteki bekleyen commit geri alınamadı: %s", record.name, exc_info=True)
 
 
+def claim_overlap(incoming, owned) -> List[str]:
+    """A Unity asset and its .meta belong together, including on case-insensitive disks."""
+    def key(p):
+        return p.replace("\\", "/").casefold().removesuffix(".meta")
+    keys = {key(p) for p in owned}
+    return sorted(p for p in incoming if key(p) in keys)
+
+
+def _apply_conflict(project: str, record: LaneRecord, dirty: List[str], owners: dict,
+                    base: str, head: str) -> Optional[dict]:
+    incoming = _git_names(project, "diff", "--name-only", "--no-renames", f"{base}...{head}")
+    if incoming is None:
+        return _refused([], "Cannot determine the lane's changed files.")
+    paths = set(incoming).union(dirty)
+    for owner, claims in owners.items():
+        conflicts = claim_overlap(paths, claims)
+        if conflicts:
+            return _refused(conflicts, f'Lane "{owner}" owns {", ".join(conflicts)}.', "file_owned")
+    if record.editorless:
+        # Git can merge independent lines in one file. A helper may not take
+        # over a file another lane (or the user) changed since this fork.
+        changed = _git_names(project, "diff", "--name-only", "--no-renames", f"{head}...{base}")
+        if changed is None:
+            return _refused([], "Cannot determine changes on the main branch.")
+        conflicts = claim_overlap(paths, changed)
+        if conflicts:
+            return _refused(conflicts, "Changed on main since this lane forked: " + ", ".join(conflicts),
+                            "ownership_conflict")
+    return None
+
+
+def recover_apply(project: str, name: str, operation_id: str) -> Optional[dict]:
+    """Recover the commit if the backend exited before recording its SQLite receipt."""
+    trailer = f"Gamachine-Operation: {operation_id}"
+    sha = _git_out(project, "log", "--first-parent", "--merges", "-1", "--format=%H",
+                   "--fixed-strings", f"--grep={trailer}", "HEAD")
+    if not sha or _git_out(project, "show", "-s", "--format=%B", sha) != (
+            f"Merge Unity lane {name}\n\n{trailer}"):
+        return None
+    files = _git_names(project, "diff", "--name-only", f"{sha}^1", sha)
+    if files is None:
+        raise LaneError(f"Cannot read the files of recovered merge {sha}.")
+    text = f"Operation {operation_id} already merged in {sha} after Unity confirmed a clean compile."
+    if os.path.lexists(lane_dir(project, name)):
+        text += " The lane directory still exists. Inspect it before reuse."
+    return {"result": "merged", "operation_id": operation_id, "files": files,
+            "unity": {"verdict": "clean"}, "recovered_commit": sha, "text": text}
+
+
+def _verify_apply(project: str, record: LaneRecord, ctx: dict, base: str, head: str,
+                  timeout_s: int) -> Optional[dict]:
+    """Only commit the exact provisional merge Unity saw. Never reset a user's intervening edit."""
+    tree = _git_out(project, "write-tree")
+    files = _git_names(project, "diff", "--cached", "--name-only", "--no-renames")
+
+    def refresh():
+        try:
+            result = ctx["refresh"]()
+            if isinstance(result, dict) and isinstance(result.get("verdict"), str):
+                return result
+        except Exception as exc:
+            return {"verdict": "unknown", "reason": str(exc)}
+        return {"verdict": "unknown", "reason": "No Unity verdict returned."}
+
+    def unchanged():
+        if (not tree or files is None or _git_out(project, "rev-parse", "HEAD") != base
+                or _git_out(project, "rev-parse", "MERGE_HEAD") != head
+                or _git_out(project, "write-tree") != tree):
+            return False
+        modified = _git_names(project, "diff", "--name-only", "--no-renames")
+        return modified is not None and not set(files).intersection(modified)
+
+    def interrupted():
+        return _refused(files or [], "The pending merge changed during apply. Inspect the main "
+                        "working tree before continuing. No automatic reset was attempted.", "interrupted")
+
+    if not unchanged():
+        return interrupted()
+    report = ctx["unity"] = refresh()
+    if not unchanged():
+        return interrupted()
+    if report["verdict"] == "clean":
+        message = f'Merge Unity lane {record.name}\n\nGamachine-Operation: {ctx["operation_id"]}'
+        try:
+            commit = _git(project, "commit", "-m", message, timeout=timeout_s, utf8=True)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            reason = f"Could not finish the merge commit: {exc}"
+        else:
+            if commit.returncode == 0:
+                return None
+            reason = (commit.stderr or commit.stdout).strip()
+    else:
+        reason = "Unity did not confirm a clean compile. " + json.dumps(report, ensure_ascii=False)[:2500]
+    if not unchanged() or _git(project, "merge", "--abort").returncode:
+        return interrupted()
+    ctx["rollback_unity"] = refresh()
+    return _refused(files, reason + " The merge was aborted and the lane retained. "
+                    "Check for any Unity-generated files.", "apply_failed")
+
+
 def merge_lane(project: str, record: LaneRecord, *, timeout_s: int = 300,
                commit_pending: bool = False,
+               operation_id: Optional[str] = None,
+               refresh: Optional[Callable[[], dict]] = None,
+               owners: Optional[Dict[str, List[str]]] = None,
                before_remove: Optional[Callable[[], None]] = None) -> dict:
     validate_name(record.name)
+    if record.editorless and (not operation_id or refresh is None):
+        return _refused([], "Editorless apply needs an operation id and a Unity refresh callback.")
     with _merge_lock_for(project):
-        ctx: dict = {"before_remove": before_remove}
+        ctx: dict = {"before_remove": before_remove, "refresh": refresh,
+                     "operation_id": operation_id, "owners": owners or {}}
         try:
             res = _merge_lane_locked(project, record, timeout_s=timeout_s,
                                      commit_pending=commit_pending, undo=ctx)
@@ -1221,6 +1360,9 @@ def merge_lane(project: str, record: LaneRecord, *, timeout_s: int = 300,
             raise
         if res.get("result") not in ("merged", "empty"):
             _give_back_commit(project, record, ctx)
+        for key in ("operation_id", "unity", "rollback_unity"):
+            if ctx.get(key) is not None:
+                res[key] = ctx[key]
         note = lane_note(ctx.get("evidence"))
         if note:
             res["evidence"] = ctx["evidence"]
@@ -1284,7 +1426,7 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
     if status_res.returncode != 0:
         err = (status_res.stderr or status_res.stdout or "").strip()
         return _refused([], f"Şerit durumu okunamadı: {err}" if err else "Şerit durumu okunamadı.")
-    tracked_noise, untracked_noise, dirty = _classify_lane_status(status_res.stdout)
+    tracked_noise, untracked_noise, dirty = _classify_lane_status(status_res.stdout, editorless=record.editorless)
     unmerged = _unmerged_paths(status_res.stdout)
     if unmerged:
         return _refused(unmerged, (
@@ -1297,6 +1439,13 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
             "commit ettirin (veya silin) ya da lane_merge'i commit_pending=true ile "
             f"çağırın: {', '.join(dirty)}"
         ), "uncommitted")
+    base = _git_out(project, "rev-parse", "--verify", "HEAD")
+    if not head_sha or not base:
+        return _refused([], "Cannot determine the lane and main revisions.")
+    if record.editorless or undo.get("owners"):
+        denied = _apply_conflict(project, record, dirty, undo.get("owners", {}), base, head_sha)
+        if denied:
+            return denied
     overlap = _main_overlap(project, record, dirty)
     if overlap:
         return _refused(overlap, (
@@ -1304,6 +1453,9 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
             f"dosya/klasör çakışması var, birleştirme bunların üzerine yazardı: {', '.join(overlap)}; "
             "şerit ve klasör değişmedi, hiçbir şey commit edilmedi."
         ), "main_dirty")
+    if (_git_out(project, "rev-parse", "-q", "--verify", "MERGE_HEAD")
+            or (record.editorless and _git(project, "diff", "--cached", "--quiet").returncode)):
+        return _refused([], "Finish the pending merge or staged changes on main first.", "main_busy")
     rev_res = _git(project, "rev-list", "--count", f"HEAD..{record.branch}")
     if rev_res.returncode != 0:
         err = (rev_res.stderr or rev_res.stdout or "").strip()
@@ -1339,6 +1491,13 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
                             "commit_failed")
         head_sha = _git_out(record.dir, "rev-parse", "--verify", "HEAD")
         undo["head"], undo["commit"] = pre_head, head_sha
+        if record.editorless or undo.get("owners"):
+            if not head_sha:
+                return _refused([], "Cannot read the pending work commit.")
+            # A commit hook may have staged additional paths.
+            denied = _apply_conflict(project, record, [], undo.get("owners", {}), base, head_sha)
+            if denied:
+                return denied
         ahead += 1
 
     noise = (tracked_noise, untracked_noise)
@@ -1379,7 +1538,13 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
                 "-c", "merge.unityyamlmerge.recursive=binary",
                 "-c", f"core.attributesFile={attr_path}",
             ])
-        merge_args.extend(["merge", "--no-ff", "-m", f"Merge Unity lane {record.name}", record.branch])
+        merge_args.extend(["merge", "--no-ff", "--no-overwrite-ignore"])
+        if record.editorless:
+            if not head_sha or _git_out(project, "rev-parse", "HEAD") != base:
+                return _refused([], "The branch changed before apply. Retry.")
+            merge_args.extend(["--no-commit", head_sha])
+        else:
+            merge_args.extend(["-m", f"Merge Unity lane {record.name}", record.branch])
         try:
             merge_res = _git(project, *merge_args, timeout=timeout_s)
         except subprocess.TimeoutExpired:
@@ -1409,9 +1574,27 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
         err = (merge_res.stderr or merge_res.stdout or "").strip()
         return _refused([], f"Birleştirme reddedildi: {err}" if err else "Birleştirme reddedildi.")
 
+    if record.editorless:
+        refusal = _verify_apply(project, record, undo, base, head_sha, timeout_s)
+        if refusal:
+            return refusal
     files_res = _git(project, "diff", "--name-only", "HEAD^1", "HEAD")
     files = ([_unquote_git_path(ln) for ln in files_res.stdout.splitlines() if ln.strip()]
              if files_res.returncode == 0 else [])
+    # A refresh can take minutes. Work added in the meantime must survive.
+    cleanup_error = None
+    if record.editorless:
+        try:
+            current = _lane_status(record.dir)
+            if (current.returncode or _git_out(record.dir, "rev-parse", "HEAD") != head_sha
+                    or _classify_lane_status(current.stdout, editorless=True)[2]):
+                cleanup_error = f"new work in {record.dir}"
+        except (OSError, subprocess.SubprocessError):
+            cleanup_error = f"could not recheck {record.dir}"
+    if cleanup_error:
+        return {"result": "merged", "files": files, "retained_for_review": True,
+                "cleanup_error": cleanup_error,
+                "message": f"Lane merged. Inspect the retained worktree and branch: {cleanup_error}."}
     cleanup_error = _finish_merged_lane(project, record, undo, noise, dirty)
     if cleanup_error:
         return {

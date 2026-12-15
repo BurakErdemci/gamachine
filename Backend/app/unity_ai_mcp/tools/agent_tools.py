@@ -66,6 +66,8 @@ async def _call(method: str, path: str, *, params: Optional[dict] = None,
                                          json={"conversation_id": conversation_id, **(body or {})})
     except Exception as e:
         logger.warning("[agents] %s failed: %s", path, e)
+        if path == "/subagents/lane-merge":
+            return "The merge reply was lost. Check the project and retry with the same operation_id."
         return _UNREACHABLE
     if resp.status_code != 200:
         return f"Refused: {_detail(resp)}"
@@ -80,13 +82,18 @@ async def agent_models() -> str:
 
 
 async def agent_start(model: str, brief: str, effort: str = "auto", name: str = "",
-                      lane: str = "") -> str:
+                      lane: str = "", lane_mode: str = "editorless",
+                      claimed_files: Optional[list[str]] = None) -> str:
     # A helper runs as an ordinary turn, so a read-only turn must not start or steer one.
     if (refusal := read_only_refusal()) is not None:
         return refusal
     body = {"model": model, "brief": brief, "effort": effort, "name": name}
     if lane:
         body["lane"] = lane
+    if lane_mode != "editorless":
+        body["lane_mode"] = lane_mode
+    if claimed_files:
+        body["claimed_files"] = claimed_files
     return await _call("POST", "/subagents/start", body=body)
 
 
@@ -112,13 +119,15 @@ async def agent_result(agent_id: int) -> str:
     return await _call("GET", "/subagents/result", params={"agent_id": agent_id})
 
 
-async def lane_merge(lane: str, commit_pending: bool = False) -> str:
+async def lane_merge(lane: str, commit_pending: bool = False, operation_id: str = "") -> str:
     if (refusal := read_only_refusal()) is not None:
         return refusal
     body = {"lane": lane}
+    if operation_id:
+        body["operation_id"] = operation_id
     if commit_pending:
         body["commit_pending"] = True
-    return await _call("POST", "/subagents/lane-merge", body=body, timeout=310.0)
+    return await _call("POST", "/subagents/lane-merge", body=body, timeout=910.0)
 
 
 def register_agent_tools(mcp: MCPServer) -> None:
@@ -134,14 +143,14 @@ def register_agent_tools(mcp: MCPServer) -> None:
         "brief so it stands alone (goal, files, limits, what to report); the sub-agent ends "
         "with a self-contained report, which comes back here as its result (long results are "
         "cut; agent_result gives the full text). `name` is an optional short label. "
-        "`lane`: optional Unity lane name (lowercase letters, digits, hyphen). The helper then "
-        "works in its own git worktree with its own batch-mode Unity editor, so it can change "
-        "scenes/prefabs and run play tests in parallel with other helpers. Use it only when "
-        "helpers would touch the same scene or prefab or need play tests at the same time, and "
-        "ask the user first. Give each lane helper its own scenes/prefabs in the brief. " + _RULES))
+        "`lane`: optional Unity worktree name (lowercase letters, digits, hyphen). Ask first. "
+        "Named lanes default to lane_mode='editorless' for parallel code work with compile_check. "
+        "Reserve separate project-relative paths in claimed_files for each editorless helper. "
+        "Use lane_mode='editor' only for helpers needing their own batch Unity editor. " + _RULES))
     async def agent_start_tool(model: str, brief: str, effort: str = "auto", name: str = "",
-                               lane: str = "") -> str:
-        return await agent_start(model, brief, effort, name, lane)
+                               lane: str = "", lane_mode: str = "editorless",
+                               claimed_files: Optional[list[str]] = None) -> str:
+        return await agent_start(model, brief, effort, name, lane, lane_mode, claimed_files)
 
     @mcp.tool(name=TOOL_MESSAGE, description=(
         "Sends `text` to sub-agent `agent_id`. A running sub-agent gets it at its next turn "
@@ -195,6 +204,8 @@ def register_agent_tools(mcp: MCPServer) -> None:
         "`commit_pending` (default false): when true, the helper's remaining uncommitted "
         "files are first committed on the lane branch ('Commit pending helper work in lane "
         "<name>') and then merged; use it when the helper's result says its lane holds "
-        "uncommitted work you want. After a merge, run refresh_unity."))
-    async def lane_merge_tool(lane: str, commit_pending: bool = False) -> str:
-        return await lane_merge(lane, commit_pending)
+        "uncommitted work you want. For editorless lanes pass the operation_id from agent_start. "
+        "Gamachine applies one lane at a time and waits for a clean Unity verdict before committing. "
+        "Retry with the same id if disconnected. For editor lanes run refresh_unity after merging."))
+    async def lane_merge_tool(lane: str, commit_pending: bool = False, operation_id: str = "") -> str:
+        return await lane_merge(lane, commit_pending, operation_id)

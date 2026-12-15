@@ -82,7 +82,6 @@ def desktop_server(name: str, instructions: str, selected):
 def create_claude_server(families: str):
     """Explicit subset only. Never register unityai's file, shell or script tools here."""
     from unity_ai_mcp import agent_tools_server, harness_server, mail_server
-    from unity_ai_mcp.server import register_harness_tools
     from unity_ai_mcp.tools.agent_tools import register_agent_tools
     from unity_ai_mcp.tools.mailbox_tools import register_mailbox_tools
     from unity_ai_mcp.tools.show_tools import register_show_tools
@@ -91,7 +90,7 @@ def create_claude_server(families: str):
     if not selected.issubset(FAMILIES):
         raise ValueError("Invalid chat MCP tool selection")
     groups = (
-        ("gamachineHarness", harness_server.INSTRUCTIONS, (register_harness_tools,)),
+        ("gamachineHarness", harness_server.INSTRUCTIONS, (harness_server.register_tools,)),
         ("gamachineMail", mail_server.INSTRUCTIONS, (register_mailbox_tools, register_show_tools)),
         ("gamachineAgents", agent_tools_server.INSTRUCTIONS, (register_agent_tools,)),
     )

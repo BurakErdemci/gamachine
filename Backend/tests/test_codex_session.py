@@ -244,6 +244,13 @@ class TestCodexSessionNamesItsChat(unittest.IsolatedAsyncioTestCase):
                 "env_vars": ["GAMACHINE_CONVERSATION_ID"],
             })
 
+    async def test_editorless_helper_gets_its_compile_workspace_and_no_editor(self):
+        with patch("agentic.subagents.editorless_workspace", return_value="lane-worktree"):
+            env, config = await self._start(8)
+        self.assertEqual(env["GAMACHINE_COMPILE_LANE"], "lane-worktree")
+        self.assertIn("GAMACHINE_COMPILE_LANE", config["mcp_servers"]["unityai"]["env_vars"])
+        self.assertEqual(config["mcp_servers"]["unityMCP"], {"enabled": False})
+
     async def test_throwaway_ids_name_no_chat(self):
         # The backend's own env must not leak through either (999 is set).
         for conversation_id in (0, -3):

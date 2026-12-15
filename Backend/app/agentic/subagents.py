@@ -38,7 +38,6 @@ through `configure`.
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import functools
 import json
 import re
@@ -109,6 +108,13 @@ LANE_NOTE = (
     "gives you. Save every scene and prefab you change, then commit your work on this branch "
     "before your final report.")
 
+EDITORLESS_NOTE = (
+    "You work in an editorless Unity worktree on gamachine/{name}. Only edit files here. "
+    "Use compile_check() against the main project's cached Unity state and report the verdict "
+    "and diagnostics. Fix errors first. Do not open Unity, call editor tools, run play tests "
+    "or merge. Commit your work here. The main agent calls lane_merge to apply it and get "
+    "Unity's actual compile verdict before tests.")
+
 _DB: Any = None
 _STOP_CHILD: Optional[Callable[[int], Awaitable[None]]] = None
 ReleaseAttempt = bool | asyncio.Task[bool]
@@ -134,6 +140,7 @@ _MERGING_LANES: set = set()
 _LANE_STARTED: Dict[int, float] = {}
 _LANE_FAILED: Dict[int, str] = {}
 _ADMISSION_LOCKS: Dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
+_APPLY_QUEUES: Dict[tuple, asyncio.Lock] = {}
 
 # ── live progress (in memory) ────────────────────────────────────────────────
 THINKING, WRITING, RUNNING_TOOL, WAITING_APPROVAL, QUEUED = (
@@ -202,6 +209,7 @@ def _clear_state_locked() -> None:
     _LANE_STARTED.clear()
     _LANE_FAILED.clear()
     _ADMISSION_LOCKS.clear()
+    _APPLY_QUEUES.clear()
     _RELEASED.clear()
     _RELEASING.clear()
     sweep_task = _SWEEP_TASK
@@ -256,6 +264,12 @@ def parent_of(conv_id: Any) -> Optional[int]:
 
 def is_child(conv_id: Any) -> bool:
     return parent_of(conv_id) is not None
+
+
+def editorless_workspace(conv_id: Any) -> Optional[str]:
+    if is_child(conv_id) and _DB.lane_operation(conv_id):
+        return _DB.get_conversation_workspace(conv_id)
+    return None
 
 
 def may_start(conv_id: Any) -> bool:
@@ -387,6 +401,23 @@ def _is_git_worktree(directory: str) -> bool:
     return os.path.isdir(directory) and os.path.exists(os.path.join(directory, ".git"))
 
 
+def _check_claims(key: tuple, claims: list, child: Optional[int] = None) -> None:
+    if not isinstance(claims, list) or any(
+        not isinstance(p, str) or not p.strip() or ":" in p or "\x00" in p
+        or any(part in ("", ".", "..") for part in p.replace("\\", "/").split("/"))
+        for p in claims
+    ):
+        raise SubagentError(400, "claimed_files must be project-relative file paths.", "bad_claim")
+    for op in _DB.lane_operations(key[1]):
+        if op["child_conv"] == child:
+            continue
+        if op["lane"] == key[2]:
+            raise SubagentError(409, f'Lane "{key[2]}" already has a helper. Use agent_message.', "lane_busy")
+        conflicts = unity_lanes.claim_overlap(claims, op["claims"])
+        if conflicts:
+            raise SubagentError(409, f'Lane "{op["lane"]}" owns {", ".join(conflicts)}.', "file_owned")
+
+
 def _parse_lane_workspace(workspace: Any) -> Optional[tuple[str, str]]:
     if not workspace or not isinstance(workspace, str):
         return None
@@ -423,13 +454,13 @@ def _running_lane_count(exclude_key: Optional[tuple] = None) -> int:
     with _LOCK:
         return sum(
             1 for k, r in _LANES.items()
-            if k != exclude_key and r.state == "ready"
+            if k != exclude_key and not r.editorless and r.state == "ready"
         )
 
 
 def _lane_counts(exclude_key: Optional[tuple] = None) -> tuple:
     with _LOCK:
-        ready = sum(1 for k, r in _LANES.items() if k != exclude_key and r.state == "ready")
+        ready = sum(1 for k, r in _LANES.items() if k != exclude_key and not r.editorless and r.state == "ready")
         starting = sum(
             1 for k, r in _LANES.items()
             if k != exclude_key and r.state == "starting" and k in _ADMITTED_LANES
@@ -487,7 +518,7 @@ def _start_editor_sync(record: unity_lanes.LaneRecord, running: int, starting: i
 async def _stop_lane_editor(lane_key: tuple, record: unity_lanes.LaneRecord) -> None:
     try:
         with _LOCK:
-            if record.state == "stopped" and record.proc is None and record.job is None:
+            if record.editorless or (record.state == "stopped" and record.proc is None and record.job is None):
                 return
         try:
             await asyncio.to_thread(unity_lanes.stop_editor, record)
@@ -507,6 +538,10 @@ def _schedule_stop_lane(child: int) -> None:
         lane_key = _CHILD_LANE.get(child)
         record = _LANES.get(lane_key) if lane_key is not None else None
     if lane_key is None or record is None:
+        return
+    if record.editorless:
+        with _LOCK:
+            record.state = "stopped"
         return
     try:
         loop = asyncio.get_running_loop()
@@ -559,6 +594,7 @@ async def _run_lane_and_turn(row: dict, lane_key: tuple, main_project: Optional[
                 reused = unity_lanes.LaneRecord(
                     name=lane_name, dir=lane_ws,
                     branch=f"gamachine/{lane_name}", state="starting",
+                    editorless=record.editorless,
                 )
                 with _LOCK:
                     _LANES[lane_key] = reused
@@ -573,6 +609,7 @@ async def _run_lane_and_turn(row: dict, lane_key: tuple, main_project: Optional[
                 )
                 created = await asyncio.to_thread(
                     unity_lanes.create_lane, main_project, lane_name,
+                    **({"editorless": True} if record.editorless else {}),
                 )
                 created_here = True
                 delete_branch_on_fail = not branch_existed
@@ -580,28 +617,29 @@ async def _run_lane_and_turn(row: dict, lane_key: tuple, main_project: Optional[
                     created.state = "starting"
                     _LANES[lane_key] = created
                 record = created
-        async with _get_admission_lock():
-            running_count, starting_count = _lane_counts(exclude_key=lane_key)
-            if not created_here:
-                from unity_ai_mcp.unity_mcp_manager import unity_mcp_disabled, unity_mcp_manager
+        if not record.editorless:
+            async with _get_admission_lock():
+                running_count, starting_count = _lane_counts(exclude_key=lane_key)
+                if not created_here:
+                    from unity_ai_mcp.unity_mcp_manager import unity_mcp_disabled, unity_mcp_manager
 
-                async with unity_mcp_manager.mcp_lock:
-                    await asyncio.to_thread(
-                        unity_mcp_manager._write_autoconnect_settings,
-                        record.dir,
-                        auto_start=unity_mcp_manager.enabled and not unity_mcp_disabled(),
-                    )
-            await asyncio.to_thread(_start_editor_sync, record, running_count, starting_count)
-            started_editor = True
-            with _LOCK:
-                _ADMITTED_LANES.add(lane_key)
-        await asyncio.to_thread(
-            unity_lanes.wait_ready,
-            record,
-            _list_instances,
-            timeout_s=900,
-            probe=_probe_instance,
-        )
+                    async with unity_mcp_manager.mcp_lock:
+                        await asyncio.to_thread(
+                            unity_mcp_manager._write_autoconnect_settings,
+                            record.dir,
+                            auto_start=unity_mcp_manager.enabled and not unity_mcp_disabled(),
+                        )
+                await asyncio.to_thread(_start_editor_sync, record, running_count, starting_count)
+                started_editor = True
+                with _LOCK:
+                    _ADMITTED_LANES.add(lane_key)
+            await asyncio.to_thread(
+                unity_lanes.wait_ready,
+                record,
+                _list_instances,
+                timeout_s=900,
+                probe=_probe_instance,
+            )
         with _LOCK:
             if record.state in ("created", "starting"):
                 record.state = "ready"
@@ -648,6 +686,10 @@ async def _run_lane_and_turn(row: dict, lane_key: tuple, main_project: Optional[
                     _LANES.pop(lane_key, None)
         cur_row = _DB.get_subagent(row["id"]) if _DB is not None else None
         if cur_row is not None and cur_row["status"] != STOPPED:
+            if record.editorless and not os.path.lexists(lane_ws):
+                op = _DB.lane_operation(child)
+                if op:
+                    _DB.finish_lane_operation(op["operation_id"], {"result": "failed", "text": str(exc)})
             reason = str(exc).strip() or type(exc).__name__
             body = f"error: lane not started ({reason})"
             if folder_left:
@@ -663,7 +705,8 @@ async def _run_lane_and_turn(row: dict, lane_key: tuple, main_project: Optional[
 
 
 def start(parent: int, user_id: int, *, model: Any, effort: Any, brief: Any,
-          name: Any = None, catalog: Any = None, lane: Any = None) -> dict:
+          name: Any = None, catalog: Any = None, lane: Any = None,
+          lane_mode: str = "editorless", claimed_files: Optional[list] = None) -> dict:
     """Create the child chat and run its first turn in the background.
     Must be called on the backend's event loop."""
     if not isinstance(brief, str) or not brief.strip():
@@ -674,6 +717,11 @@ def start(parent: int, user_id: int, *, model: Any, effort: Any, brief: Any,
     main_project: Optional[str] = None
     lane_key: Optional[tuple] = None
     lane_ws: Optional[str] = None
+    if lane_mode not in ("editorless", "editor"):
+        raise SubagentError(400, "lane_mode must be editorless or editor.", "bad_lane_mode")
+    claims = [] if claimed_files is None else claimed_files
+    if claims and (not lane or lane_mode != "editorless"):
+        raise SubagentError(400, "claimed_files requires an editorless lane.", "bad_claim")
     if lane is not None and lane != "":
         try:
             lane_name = unity_lanes.validate_name(lane)
@@ -690,6 +738,7 @@ def start(parent: int, user_id: int, *, model: Any, effort: Any, brief: Any,
             if existing is not None and existing.state in ("starting", "ready"):
                 raise SubagentError(409, "Bu şerit başka bir yardımcıda çalışıyor.", "lane_busy")
         lane_ws = unity_lanes.lane_dir(main_project, lane_name)
+        _check_claims(lane_key, claims)
     model, family, effort = check_pick(user_id, model, effort, catalog)
     name = _clean_name(name, f"{family}-{len(_DB.list_subagents(parent)) + 1}")
     row = _DB.create_subagent(parent, user_id, name, "subscription", model, effort, RUNNING,
@@ -706,11 +755,18 @@ def start(parent: int, user_id: int, *, model: Any, effort: Any, brief: Any,
         loop = asyncio.get_running_loop()
         placeholder = unity_lanes.LaneRecord(
             name=lane_name, dir=lane_ws, branch=f"gamachine/{lane_name}", state="starting",
+            editorless=lane_mode == "editorless",
         )
+        op_id = None
+        if placeholder.editorless:
+            op_id = _DB.begin_lane_operation(lane_key[1], lane_name, child, claims)
         with _LOCK:
             _LANES[lane_key] = placeholder
             _CHILD_LANE[child] = lane_key
-        prompt = f"{brief.strip()}\n\n{LANE_NOTE.format(name=lane_name)}\n\n{RESULT_CONTRACT}"
+        note = (EDITORLESS_NOTE if placeholder.editorless else LANE_NOTE).format(name=lane_name)
+        if claims:
+            note += f" Your reserved files: {', '.join(claims)}."
+        prompt = f"{brief.strip()}\n\n{note}\n\n{RESULT_CONTRACT}"
         task = loop.create_task(
             _run_lane_and_turn(
                 row, lane_key, main_project, lane_name, lane_ws, prompt,
@@ -722,7 +778,10 @@ def start(parent: int, user_id: int, *, model: Any, effort: Any, brief: Any,
         return {
             "status": RUNNING, "agent_id": row["id"], "chat_id": child, "name": name,
             "model": model, "effort": effort, "lane": lane_name,
-            "text": (f"Sub-agent #{row['id']} \"{name}\" ({model}, effort {effort}) started "
+            "lane_mode": lane_mode, "operation_id": op_id,
+            "text": (f'Sub-agent #{row["id"]} "{name}" started in editorless lane "{lane_name}". '
+                     f'After its result call lane_merge(lane="{lane_name}", operation_id="{op_id}").'
+                     if op_id else f"Sub-agent #{row['id']} \"{name}\" ({model}, effort {effort}) started "
                      f"in lane \"{lane_name}\". The lane is starting (a new lane needs a few "
                      "minutes for its first Unity import); its result arrives in this chat by "
                      "itself when it finishes; do not poll agent_list."),
@@ -822,6 +881,13 @@ def message(parent: int, agent_id: Any, text: Any) -> dict:
                 "text": (f"Sub-agent #{row['id']} \"{row['name']}\" lane is starting; "
                          "the message is queued for its turn."),
             }
+        op = _DB.lane_operation(child)
+        _check_claims(lane_key, op["claims"] if op else [], child)
+        if record is not None and record.state != "removed" and record.editorless != bool(op):
+            raise SubagentError(409, "This lane was reused in a different mode.", "lane_busy")
+        op_id = op["operation_id"] if op else None
+        if op and op["receipt"] is not None:
+            op_id = _DB.begin_lane_operation(lane_key[1], lane_key[2], child, op["claims"])
         if record is not None and record.state == "ready" and not stop_pending:
             restart_lane = False
         else:
@@ -833,6 +899,7 @@ def message(parent: int, agent_id: Any, text: Any) -> dict:
                         dir=lane_ws or "",
                         branch=f"gamachine/{lane_name or lane_key[2]}",
                         state="starting",
+                        editorless=bool(op),
                     )
                     _LANES[lane_key] = record
                 else:
@@ -857,6 +924,10 @@ def message(parent: int, agent_id: Any, text: Any) -> dict:
         )
         with _LOCK:
             _LANE_TASKS[child] = task
+        if op_id:
+            return {"status": "started", "agent_id": row["id"], "operation_id": op_id,
+                    "text": f'Editorless lane "{record.name}" is starting. Use operation_id="{op_id}" '
+                            "with lane_merge after its result arrives."}
         return {
             "status": "started", "agent_id": row["id"],
             "text": (f"Sub-agent #{row['id']} \"{row['name']}\" lane \"{record.name}\" is "
@@ -1098,7 +1169,53 @@ def _close_child_sessions(children: List[int], loop: asyncio.AbstractEventLoop) 
             logger.exception("[subagents] session of chat %s not closed before its lane's removal", child)
 
 
-async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool = False) -> dict:
+def _refresh_main(main: str, parent: int) -> dict:
+    from tools.unity_mcp_tools import call_unity_tool
+    hashes = {unity_lanes.expected_instance_hash(p) for p in (main, os.path.realpath(main))}
+    matches = [i for i in _list_instances() if isinstance(i, dict)
+               and i.get("hash") in hashes and i.get("project")]
+    if len(matches) != 1:
+        return {"verdict": "unknown", "reason": "Cannot identify one connected main Unity editor."}
+    instance = matches[0]
+    reply = call_unity_tool("refresh_unity", {
+        "unity_instance": f'{instance["project"]}@{instance["hash"]}',
+        "mode": "force", "scope": "all", "compile": "request", "wait_for_ready": True,
+    }, conversation_id=parent)
+    try:
+        payload = json.loads(reply["result"])
+        report = payload["data"]["compile"]
+        if (reply.get("success") is True and payload.get("success") is True
+                and isinstance(report, dict) and isinstance(report.get("verdict"), str)):
+            return report
+    except (KeyError, TypeError, ValueError):
+        pass
+    return {"verdict": "unknown", "reason": str(reply.get("error") or reply.get("result"))[:1000]}
+
+
+async def _ordered_apply(main, record, key, parent, op, kwargs):
+    # asyncio.Lock admits waiters in arrival order. The shielded task owns the
+    # whole slot through refresh, possible rollback, cleanup and the receipt.
+    queue = _APPLY_QUEUES.setdefault((asyncio.get_running_loop(), key[1]), asyncio.Lock())
+    async with queue:
+        if _real_path(_DB.get_last_workspace(key[0]) or "") != key[1]:
+            raise SubagentError(409, "The active Unity project changed.", "project_changed")
+        active = _DB.lane_operations(key[1])
+        if op and not any(other["operation_id"] == op["operation_id"] for other in active):
+            raise SubagentError(409, "The queued operation is no longer active.", "wrong_operation")
+        owners = {other["lane"]: other["claims"] for other in active
+                  if other["lane"] != key[2] and other["claims"]}
+        if owners:
+            kwargs["owners"] = owners
+        if op:
+            kwargs.update(operation_id=op["operation_id"], refresh=functools.partial(_refresh_main, main, parent))
+        result = await asyncio.to_thread(unity_lanes.merge_lane, main, record, **kwargs)
+        if op and result.get("result") in ("merged", "empty"):
+            _DB.finish_lane_operation(op["operation_id"], result)
+        return result
+
+
+async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool = False,
+                     operation_id: Optional[str] = None) -> dict:
     """Merge a finished Unity lane branch into the main project branch.
     `commit_pending`: first commit the helper's remaining files on the lane branch."""
     try:
@@ -1109,6 +1226,23 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
     if not main:
         raise SubagentError(400, "No Unity project is open; cannot merge lane.", "no_project")
     lane_key = (user_id, _real_path(main), lane_name)
+    op = next((o for o in _DB.lane_operations(lane_key[1]) if o["lane"] == lane_name), None)
+    if op and operation_id is None:
+        raise SubagentError(409, "An editorless lane requires its operation_id. See agent_result.",
+                            "wrong_operation")
+    if operation_id is not None and (not op or op["operation_id"] != operation_id):
+        if isinstance(operation_id, str):
+            for row in _DB.list_subagents(parent):
+                old = _DB.lane_operation(row["child_conv"], operation_id)
+                if old and old["project"] == lane_key[1] and old["lane"] == lane_name and old["receipt"]:
+                    res = json.loads(old["receipt"])
+                    return {**res, "operation_id": operation_id,
+                            "text": f"Operation {operation_id} already finished: {old['receipt'][:3000]}"}
+        raise SubagentError(409, "Operation does not match this lane.", "wrong_operation")
+    if op:
+        helper = _DB.get_subagent_by_child(op["child_conv"])
+        if not helper or helper["parent_conv"] != parent:
+            raise SubagentError(409, "This lane belongs to another chat.", "lane_busy")
     with _LOCK:
         if lane_key in _MERGING_LANES:
             raise _merging_error(lane_name)
@@ -1119,6 +1253,8 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
             record = _LANES.get(lane_key)
             mapped_children = {cid for cid, k in _CHILD_LANE.items() if k == lane_key}
             stop_task = _STOP_TASKS.get(lane_key)
+        if op:
+            mapped_children.add(op["child_conv"])
         if mapped_children and _DB is not None:
             for r in _DB.list_subagents(parent):
                 if r.get("child_conv") in mapped_children and r.get("status") == RUNNING:
@@ -1153,8 +1289,14 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
                 f"Lane \"{lane_name}\" is busy (editor state: {record.state}).",
                 "lane_busy",
             )
-        if record is None:
+        if record is None or (op and not _is_git_worktree(record.dir)):
             lane_ws = unity_lanes.lane_dir(main, lane_name)
+            if op:
+                recovered = await asyncio.to_thread(unity_lanes.recover_apply, main, lane_name, operation_id)
+                if recovered:
+                    _DB.finish_lane_operation(operation_id, recovered)
+                    _clear_merged_lane_maps(lane_key)
+                    return recovered
             if not _is_git_worktree(lane_ws):
                 raise SubagentError(404, f"Unknown Unity lane \"{lane_name}\".", "unknown_lane")
             record = unity_lanes.LaneRecord(
@@ -1162,10 +1304,10 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
                 dir=lane_ws,
                 branch=f"gamachine/{lane_name}",
                 state="stopped",
+                editorless=bool(op),
             )
 
         loop = asyncio.get_running_loop()
-        ctx = contextvars.copy_context()
         # A kwarg rides only when it applies: the default call stays as it was.
         merge_kwargs: dict = {}
         if commit_pending:
@@ -1173,8 +1315,7 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
         if mapped_children and _STOP_CHILD is not None:
             merge_kwargs["before_remove"] = functools.partial(
                 _close_child_sessions, sorted(mapped_children), loop)
-        merge_call = functools.partial(unity_lanes.merge_lane, main, record, **merge_kwargs)
-        merge_future = loop.run_in_executor(None, functools.partial(ctx.run, merge_call))
+        merge_future = loop.create_task(_ordered_apply(main, record, lane_key, parent, op, merge_kwargs))
         res = await asyncio.shield(merge_future)
         result_kind = res.get("result")
         files = list(res.get("files") or [])
@@ -1184,18 +1325,22 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
             _clear_merged_lane_maps(lane_key)
         if result_kind == "merged":
             file_list = ", ".join(files) if files else "none"
-            if cleanup_error:
+            next_step = ("Unity confirmed a clean compile." if op else
+                         "Run refresh_unity in the user's editor so it picks up the merged files.")
+            if res.get("retained_for_review"):
+                text = f'{res["message"]} {next_step}'
+            elif cleanup_error:
                 text = (
                     f"Merged lane \"{lane_name}\" into the current branch ({len(files)} file(s): {file_list}), "
                     f"the merge is done, but the lane folder could not be removed ({cleanup_error}); "
                     f"the lane branch stays and nothing retries the removal: the folder can be deleted "
                     f"after Gamachine restarts. "
-                    f"Run refresh_unity in the user's editor so it picks up the merged files."
+                    f"{next_step}"
                 )
             else:
                 text = (
                     f"Merged lane \"{lane_name}\" into the current branch ({len(files)} file(s): {file_list}) "
-                    f"and removed the lane. Run refresh_unity in the user's editor so it picks up the merged files."
+                    f"and removed the lane. {next_step}"
                 )
         elif result_kind == "empty":
             if cleanup_error:
@@ -1229,6 +1374,11 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
                      "after Gamachine restarts.")
         if note:
             text += f" {note}"
+        if op:
+            text = f'Operation {op["operation_id"]}. {text}'
+            if "rollback_unity" in res:
+                text += f' Unity after rollback: {res["rollback_unity"]["verdict"]}.'
+            return {**res, "text": text}
         return {"result": result_kind, "files": files, "text": text}
     finally:
         if merge_future is not None and not merge_future.done():
@@ -1272,7 +1422,8 @@ def _doing(p: dict) -> str:
     if lane:
         if p["phase"] == LANE_FAILED:
             return f"lane failed: {_one_line(lane.get('reason'), 120)}"
-        return f"lane starting (Unity opening/importing), {_duration(lane['elapsed_s'])}"
+        phase = "preparing worktree" if lane.get("editorless") else "Unity opening/importing"
+        return f"lane starting ({phase}), {_duration(lane['elapsed_s'])}"
     if p.get("card"):
         text += f", {p['card']['title']} ({p['card']['waiting_s']} s)"
     elif p.get("step"):
@@ -1360,6 +1511,9 @@ def list_text(parent: int) -> str:
 def result(parent: int, agent_id: Any) -> dict:
     row = _own_row(parent, agent_id)
     head = f"Sub-agent #{row['id']} \"{row['name']}\" ({row['model_name']}), {row['status']}:\n"
+    op = _DB.lane_operation(row["child_conv"])
+    if op and op["receipt"] is None:
+        head += f'Editorless lane {op["lane"]}, operation_id={op["operation_id"]}\n'
     text = row.get("last_result")
     p = row_progress(row)
     if row["status"] == RUNNING:
@@ -1643,6 +1797,7 @@ def _lane_view(conv: int, now: float) -> Optional[dict]:
     if record is not None and state in ("created", "starting") and started is not None:
         phase, lane = LANE_STARTING, {
             "name": record.name, "state": state,
+            **({"editorless": True} if record.editorless else {}),
             "elapsed_s": max(0, int(now - started)), "reason": None}
     elif state == "failed" and failure:
         phase, lane = LANE_FAILED, {
@@ -1852,7 +2007,8 @@ def _pending_lane_note(child: int) -> str:
         return ""
     try:
         unmerged = unity_lanes.unmerged_lane_paths(record.dir)
-        paths = unity_lanes.pending_helper_work(record.dir)
+        paths = (unity_lanes.pending_helper_work(record.dir, editorless=True) if record.editorless
+                 else unity_lanes.pending_helper_work(record.dir))
     except Exception:
         logger.exception("[subagents] lane %s status not read", record.name)
         return ""

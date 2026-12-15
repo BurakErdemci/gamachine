@@ -96,6 +96,8 @@ async def test_reopened_lane_uses_current_mcp_settings(project, monkeypatch, pre
     db.get_subagent.return_value = row
     db.get_conversation_owner.return_value = 1
     db.get_conversation_workspace.return_value = lane.dir
+    db.lane_operation.return_value = None
+    db.lane_operations.return_value = []
     settings_at_start = []
 
     def start(record, running, starting):
@@ -131,6 +133,25 @@ def test_create_lane_and_exclude_once(project):
     assert ul._calls == [a.dir, b.dir]
     exclude = open(os.path.join(project, ".git", "info", "exclude")).read().splitlines()
     assert exclude.count(".gamachine/") == 1
+
+
+def test_editorless_settings_are_work_and_late_files_survive_refresh(project):
+    lane = ul.create_lane(project, "settings", editorless=True)
+    settings = os.path.join(lane.dir, "ProjectSettings", "New.asset")
+    with open(settings, "w") as f:
+        f.write("settings")
+    assert ul.pending_helper_work(lane.dir, editorless=True) == ["ProjectSettings/New.asset"]
+    late = os.path.join(lane.dir, "Assets", "Later.cs")
+
+    def refresh():
+        with open(late, "w") as f:
+            f.write("class Later {}")
+        return {"verdict": "clean"}
+
+    result = ul.merge_lane(project, lane, commit_pending=True, operation_id="settings", refresh=refresh)
+    assert result["result"] == "merged" and result["retained_for_review"]
+    assert os.path.isfile(late) and not os.path.exists(os.path.join(project, "Assets", "Later.cs"))
+    assert os.path.isfile(os.path.join(project, "ProjectSettings", "New.asset"))
 
 
 def test_create_refuses_existing_and_non_unity(project, tmp_path):
