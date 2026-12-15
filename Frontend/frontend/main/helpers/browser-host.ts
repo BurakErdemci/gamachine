@@ -88,7 +88,9 @@ const MAX_FAVICON_BYTES = 32 * 1024
 const FAVICON_TIMEOUT_MS = 5_000
 const MAX_FAVICON_REDIRECTS = 3
 const SCREENSHOT_MAX_WIDTH = 1280
+const SCREENSHOT_PREVIEW_SIDE = 768
 const MAX_TEXT_CHARS = 100_000
+const SNAPSHOT_PREVIEW_ELEMENTS = 25
 const MAX_FILL_CHARS = 10_000
 // While annotate mode is on and shown with no comment open, the overlay's boxes are read from the page this often.
 const FRAME_REFRESH_MS = 250
@@ -328,9 +330,6 @@ type LoadResult = { ok: true } | { ok: false; error: string }
 export const PAGE_LIB = String.raw`(() => {
   if (globalThis.__gmBrowser) return;
   const SELECTOR = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], [role=checkbox], [role=radio], [role=tab], [role=menuitem], [role=option], [role=combobox], [role=textbox], [role=searchbox], [contenteditable=""], [contenteditable="true"]';
-  // 300 filled the agent's context on busy pages (about 270 elements per snapshot on one real site);
-  // it asks for more through max_elements when omitted_elements says the item it needs was cut.
-  const MAX_ELEMENTS = 100;
   let current = null;
   const clean = (s, n) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, n);
   const shown = (el) => {
@@ -510,7 +509,7 @@ export const PAGE_LIB = String.raw`(() => {
       const refs = new Map();
       const elements = [];
       // The host clamps max_elements; the page takes it as given.
-      const limit = typeof a.maxElements === 'number' ? a.maxElements : MAX_ELEMENTS;
+      const limit = a.maxElements ?? ${SNAPSHOT_PREVIEW_ELEMENTS};
       const matches = document.querySelectorAll(SELECTOR);
       let omitted = 0;
       for (let i = 0; i < matches.length; i++) {
@@ -3537,10 +3536,11 @@ export class BrowserHost {
         return this.loadResult(await this.waitForLoad(tab, () => wc.reload()))
       case 'snapshot': {
         const requested = Number(args.max_chars)
-        const maxChars = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), MAX_TEXT_CHARS) : 20_000
-        // The one clamp: absent or non-numeric keeps the page default, anything below 1 is 1, anything above the cap is the cap.
+        const full = args.full === true
+        const maxChars = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), MAX_TEXT_CHARS) : full ? MAX_TEXT_CHARS : 2_000
         const asked = typeof args.max_elements === 'number' || (typeof args.max_elements === 'string' && args.max_elements.trim() !== '') ? Number(args.max_elements) : NaN
-        const maxElements = Number.isFinite(asked) ? Math.max(1, Math.min(Math.floor(asked), FRAME_MAX_ELEMENTS)) : undefined
+        const maxElements = Number.isFinite(asked) ? Math.max(1, Math.min(Math.floor(asked), FRAME_MAX_ELEMENTS))
+          : full ? FRAME_MAX_ELEMENTS : SNAPSHOT_PREVIEW_ELEMENTS
         const snapshotId = `s${++this.snapshotSeq}`
         tab.snapshotId = snapshotId
         const result = await this.page(tab, 'snapshot', { snapshotId, maxChars, maxElements })
@@ -3612,7 +3612,12 @@ export class BrowserHost {
       case 'screenshot': {
         let image: NativeImage = await wc.capturePage(undefined, { stayHidden: true })
         if (image.isEmpty()) return { error: 'empty_capture' }
-        if (image.getSize().width > SCREENSHOT_MAX_WIDTH) image = image.resize({ width: SCREENSHOT_MAX_WIDTH, quality: 'good' })
+        const { width, height } = image.getSize()
+        if (args.full === true) {
+          if (width > SCREENSHOT_MAX_WIDTH) image = image.resize({ width: SCREENSHOT_MAX_WIDTH, quality: 'good' })
+        } else if (Math.max(width, height) > SCREENSHOT_PREVIEW_SIDE) {
+          image = image.resize({ [width >= height ? 'width' : 'height']: SCREENSHOT_PREVIEW_SIDE, quality: 'good' })
+        }
         return { image: image.toPNG().toString('base64') }
       }
       default:

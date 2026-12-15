@@ -59,10 +59,10 @@ _NAVIGATION_OPS = frozenset({"navigate", "back", "forward", "reload"})
 _PAGE_CHANGE_OPS = _NAVIGATION_OPS | {"use_tab"}
 # The host command contract: what each op may forward. Anything else in args is dropped.
 _ARGS = {
-    "navigate": ("url",), "snapshot": ("max_chars", "max_elements"),
+    "navigate": ("url",), "snapshot": ("max_chars", "max_elements", "full"),
     "click": ("snapshot_id", "ref"), "fill": ("snapshot_id", "ref", "value"),
     "select": ("snapshot_id", "ref", "option"), "press": ("key",),
-    "scroll": ("direction", "amount"), "back": (), "forward": (), "reload": (), "screenshot": (),
+    "scroll": ("direction", "amount"), "back": (), "forward": (), "reload": (), "screenshot": ("full",),
     "tabs": (), "use_tab": ("tab_id",),
     "downloads": ("wait_ms",), "download_to_project": ("id", "dest", "overwrite"),
 }

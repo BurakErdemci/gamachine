@@ -57,20 +57,47 @@ const snapshot = (f: ReturnType<typeof fixture>, args: Record<string, unknown> =
   f.host.handle({ op: 'snapshot', conversation_id: 4, args })
 
 describe('browser_snapshot default element limit', () => {
-  it('lists 100 elements by default and counts the rest as omitted', async () => {
+  it('previews a catalog and keeps full text and refs available on demand', async () => {
     const f = fixture()
-    await open(f, buttons(270))
+    const cards = Array.from({ length: 135 }, (_, i) =>
+      `<article><a href="https://example.com/assets/forest-${i}">Forest Environment Pack ${i}</a>
+       Low-poly trees, terrain materials, flowers and modular rocks for Unity. Includes seasonal variants and a demo scene.
+       <button>Add pack ${i} to collection</button></article>`)
+    await open(f, cards.join('\n'))
     const snap = await snapshot(f)
-    expect((snap.elements as unknown[]).length).toBe(100)
-    expect(snap.omitted_elements).toBe(170)
+    expect(snap.text).toHaveLength(2000)
+    expect(snap.truncated).toBe(true)
+    expect(snap.elements).toHaveLength(25)
+    expect(snap.omitted_elements).toBe(245)
+    const previous = await snapshot(f, { max_chars: 20_000, max_elements: 100 })
+    const full = await snapshot(f, { full: true })
+    expect(full.elements).toHaveLength(270)
+    expect(full.truncated).toBe(false)
+    expect(full.snapshot_id).not.toBe(snap.snapshot_id)
+    expect(full.text).toContain('Add pack 134')
+    const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
+    expect(size(snap)).toBeLessThan(size(previous) / 4)
+    const custom = await snapshot(f, { full: true, max_chars: 120, max_elements: 10 })
+    expect(custom.elements).toHaveLength(10)
+    expect(custom.text).toHaveLength(120)
   })
 
-  it('lists everything with no omitted count when the page has 100 or fewer', async () => {
+  it('lists everything with no omitted count when the page fits', async () => {
     const f = fixture()
-    await open(f, buttons(100))
+    await open(f, buttons(25))
     const snap = await snapshot(f)
-    expect((snap.elements as unknown[]).length).toBe(100)
+    expect(snap.elements).toHaveLength(25)
     expect(snap.omitted_elements).toBeUndefined()
+  })
+
+  it.each([[1920, 1080, false, { width: 768 }], [900, 1600, false, { height: 768 }],
+    [1920, 1080, true, { width: 1280 }]] as const)('resizes %i by %i, full=%s', async (width, height, full, expected) => {
+    const f = fixture()
+    await open(f, buttons(2))
+    const resize = vi.fn(() => ({ toPNG: () => Buffer.from('png') }))
+    f.wc.capturePage.mockResolvedValue({ isEmpty: () => false, getSize: () => ({ width, height }), resize })
+    await f.host.handle({ op: 'screenshot', conversation_id: 4, args: full ? { full } : {} })
+    expect(resize).toHaveBeenCalledWith({ ...expected, quality: 'good' })
   })
 
   it('lists more than 100 when max_elements asks for it, still clamped at 2000', async () => {

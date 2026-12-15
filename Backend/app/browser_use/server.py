@@ -106,13 +106,15 @@ def create_server(handler: BrowserServer | None = None) -> MCPServer:
             return _text("query is too long (max 500 characters).", True)
         return await handler.call("navigate", {"url": SEARCH_URL + quote_plus(query.strip())})
 
-    @tool("browser_snapshot", read_only=True, description="Read the current page of your agent tab (the tab that was in front when the user sent "
-          "their message; switch with browser_use_tab): readable text plus numbered elements (links, buttons, "
-          "inputs). Returns a snapshot_id that the element tools need. max_chars limits the text; max_elements "
-          "(1 to 2000, default 100) limits how many elements are listed, and the result says how many were omitted "
-          "(omitted_elements); when the element you need was cut, snapshot again with a larger max_elements (up to 2000).")
-    async def browser_snapshot(max_chars: int | None = None, max_elements: int | None = None) -> CallToolResult:
+    @tool("browser_snapshot", read_only=True, description="Read the agent tab (switch with browser_use_tab). "
+          "Defaults to 2,000 characters and 25 controls. "
+          "Use the latest snapshot_id and refs. If truncated or omitted_elements, raise max_chars or max_elements "
+          "or set full=true (up to 100,000 characters and 2,000 controls). Explicit limits take priority.")
+    async def browser_snapshot(max_chars: int | None = None, max_elements: int | None = None,
+                               full: bool = False) -> CallToolResult:
         args = {k: v for k, v in (("max_chars", max_chars), ("max_elements", max_elements)) if v is not None}
+        if full:
+            args["full"] = True
         return await handler.call("snapshot", args)
 
     @tool("browser_tabs", read_only=True, description="List this chat's open browser tabs: id, title, url, which one is in front (active), which "
@@ -171,9 +173,9 @@ def create_server(handler: BrowserServer | None = None) -> MCPServer:
     async def browser_reload() -> CallToolResult:
         return await handler.call("reload", {})
 
-    @tool("browser_screenshot", "Take a screenshot of the current page.")
-    async def browser_screenshot() -> CallToolResult:
-        return await handler.call("screenshot", {})
+    @tool("browser_screenshot", "Capture the page as PNG (768 px preview, full=true for up to 1280 px wide).")
+    async def browser_screenshot(full: bool = False) -> CallToolResult:
+        return await handler.call("screenshot", {"full": True} if full else {})
 
     @tool("browser_downloads", "List the files this chat's browser downloaded: id, filename, bytes, received, site "
           "(host) and state (awaiting_approval, progressing, completed, cancelled, interrupted, blocked). Files go to "

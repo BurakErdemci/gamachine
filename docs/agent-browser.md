@@ -451,14 +451,14 @@ at a time per tab (one queue per chat's tab; a second caller for that tab waits)
 | op | args | extra reply fields |
 |---|---|---|
 | `navigate` | `{url}`; `{url, file_roots}` for a `file:` URL (the gateway adds the roots); every command also carries `denied_ports` | — |
-| `snapshot` | `{max_chars?, max_elements?}` (defaults 20 000 and 100) | `text` (readable text), `elements`: `[{ref, role, name, href?, value?, kind}]` (links, buttons, inputs, selects; 100 by default, max_elements up to 2000; `omitted_elements` counts the cut ones), `snapshot_id` |
+| `snapshot` | `{max_chars?, max_elements?, full?}` (defaults 2,000 and 25, or 100,000 and 2,000 with `full: true`. Explicit limits take priority.) | `text`, `truncated`, `elements` with `{ref, role, name, href?, value?, kind}`, optional `omitted_elements` (remaining matches, including hidden ones), fresh `snapshot_id` |
 | `click` | `{snapshot_id, ref}` | — |
 | `fill` | `{snapshot_id, ref, value}` | — |
 | `select` | `{snapshot_id, ref, option}` | — |
 | `press` | `{key}` (Enter, Tab, Escape, arrows, PageUp/Down) | — |
 | `scroll` | `{direction: 'up'\|'down', amount?}` | — |
 | `back` / `forward` / `reload` | `{}` | — |
-| `screenshot` | `{}` | `image` (PNG base64, max 1280 px wide) |
+| `screenshot` | `{full?}` | `image` (PNG base64, longest side up to 768 px by default, width up to 1280 px with `full: true`) |
 | `describe` | `{snapshot_id, ref}` | `element`: `{role, name, tag, type?, href?, download?: bool, submits_form?: bool, form_method?: 'get'\|'post'\|'dialog', form_action?, form_has_password?: bool, is_password?: bool}` |
 | `halt` | `{}` | — (stops loading, clears pending input) |
 | `tabs` | `{}` | `tabs`: `[{id, title, url, active, agent, userTouched}]` of the chat's own tabs (`url` is an origin unless `agent`); top-level `url`/`title` are the agent tab's |

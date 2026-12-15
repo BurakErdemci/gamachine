@@ -29,8 +29,19 @@ def test_max_elements_passes_through_alone_and_with_max_chars():
     assert call({"max_elements": 40}) == [("browser_snapshot", {"max_elements": 40}, 3)]
     assert call({"max_chars": 500, "max_elements": 40}) == [("browser_snapshot", {"max_chars": 500, "max_elements": 40}, 3)]
     assert call({}) == [("browser_snapshot", {}, 3)]
+    assert call({"full": True}) == [("browser_snapshot", {"full": True}, 3)]
 
 
 def test_gateway_forwards_max_elements_to_the_host():
     assert "max_elements" in gateway._ARGS["snapshot"]
     assert "max_chars" in gateway._ARGS["snapshot"]
+    for op in ("snapshot", "screenshot"):
+        assert "full" in gateway._ARGS[op]
+
+
+def test_screenshot_defaults_to_preview_and_forwards_full():
+    fake = Fake()
+    mcp = server.create_server(BrowserServer(command=fake.command, conversation_id=3))
+    for args in ({}, {"full": True}):
+        asyncio.run(mcp.call_tool("browser_screenshot", args))
+        assert fake.calls[-1] == ("browser_screenshot", args, 3)
