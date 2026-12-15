@@ -104,14 +104,14 @@ def test_fixed_bodies_match_architect_input_verbatim():
     expected = {
         "ALWAYS_en": "ca2f1c21ee47f2134f393f22824f623431909ba3ae0c5f491cbca2afea5bb3da",
         "PROJECT_en": "9818b40f3248b1cb8f966b44a83c085c448b5742d10e769701b83deeea213adb",
-        # UNITY_CONNECTED / UNITY_OFF: mention compile_check (editorless check, 15 Dec 2026).
-        "UNITY_CONNECTED_en": "d3558ca573899f7b6a979d1d328487b117e654b7e27db9489dd8ed6a27bb2081",
-        "UNITY_OFF_en": "43d837db5f99ec556e038c1d703f29833056159f87f4b3444ae11396083255b8",
+        # These sections describe cached C# diagnostics and the Unity clean requirement.
+        "UNITY_CONNECTED_en": "4d8b998d6f21942fca0d19de54edd3442bd44ec31eccb216dfd8a81f9071e85e",
+        "UNITY_OFF_en": "a2700d342e52eaa95bbd90a6d54ba2cacd6531aa095435a9f9b1fea676ae107d",
         "UNITY_NOT_RESPONDING_en": "b6c80d0b19eb651e5fc022d26b70ec8da8ddfccbc76f7a57110e5492aa79e13a",
         "ALWAYS_tr": "fc398c7d39bddc189fec534b336ee3746f90f685fb53e1d8f2ea6329a73f6277",
         "PROJECT_tr": "dd6f2fed353d17428b2cb54a1943cc63071f2c48a4304f0aeff40e8a0a5f0158",
-        "UNITY_CONNECTED_tr": "bc74c2f1c928372c708e17819f07676fcf5c9f5bf6b9bbc8a3650395c489f37c",
-        "UNITY_OFF_tr": "51ebd92407f0b62b4a43cfce3a1ba1d0eb66f1a0699f700ff2bb79e4085aee8f",
+        "UNITY_CONNECTED_tr": "a5dc29f9efffd55b263ffc29e4905352ef470fa4c70bec848f50d34c2c81dd7b",
+        "UNITY_OFF_tr": "aa20c6d9d3200a8eef7a5f08d37309373d8b924147d3e4bbe4b95ccfa5dca14c",
         "UNITY_NOT_RESPONDING_tr": "dc045db7b77fc21115ad39e9566e8f554dbb013db583a87e78ef3df21f647df8",
     }
     actual = {item["id"] + "_" + language: hashlib.sha256(item["text"].encode("utf-8")).hexdigest()

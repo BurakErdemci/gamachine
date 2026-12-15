@@ -8,8 +8,10 @@ An empty Unity console does not mean a clean compile: it reads 0 errors before a
 - compile_status: read-only, returns the live verdict and never compiles or refreshes.
 - Verdicts: clean (compiled and the domain reload finished), errors (last compile failed, with CS code, file, line), compiling, pending (import or reload still running), stale (scripts changed on disk since the last compile started; call refresh_unity), timeout (a wait gave up after 90 s), unknown (could not be read; not the same as clean).
 - Only clean means new types can be used.
-- compile_check: read-only editorless C# check (for a lane without a Library or when Unity is unavailable). Reuses the reference project's last Unity-compiled Library/Bee response files and checks both editor and player targets; returns compiles, errors (Unity-format file/line/code), or unity_needed (when packages, asmdefs, defines, csc.rsp, Unity version, or reference rsp files differ or are missing).
-- compile_check's "compiles" means C# compiled against the last Unity state and is NOT Unity's "clean" (new types, domain reload, Burst/ILPP, and run_tests still need Unity).
+- Use compile_check for quick feedback in a lane. It snapshots Assets C# and runs csc with the main project's cached Bee editor and player inputs. It reuses compiled packages. Settings, references and platform can be stale, so Unity may disagree in either direction.
+- no_errors_found means csc found no errors in the reported checks. errors gives file, line and code for the first failing assembly. Fix the diagnostic or verify it in Unity if the cached inputs look stale. Rerun after edits.
+- unity_needed means the check could not finish reliably. Read the reason. Missing Bee data or tools, changed packages, assembly definitions, compiler options or Unity version, unsupported layouts, refused paths or links, a busy slot and timeouts can all cause this.
+- Before tests or merge, load these changes in Unity, call refresh_unity and wait for compile_status = clean. Only Unity handles imports, domain reload, Burst and IL post-processing.
 - refresh_unity: refreshes the asset database and returns data.compile; call it after writing .cs files with other tools.
 - Warnings: compile_status and refresh_unity return warning_count and at most 5 warnings by default; pass include_warnings=true to return all.
 - read_console (action get) adds compile_state when the verdict is not clean; read it for messages, not as a pass.

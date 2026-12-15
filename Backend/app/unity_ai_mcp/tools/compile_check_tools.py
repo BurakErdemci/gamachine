@@ -25,24 +25,18 @@ from spawn_env import read_only_refusal
 TOOL_COMPILE_CHECK = "compile_check"
 
 _DESCRIPTION = (
-    "Fast editorless C# compile check for a Unity project or Gamachine lane "
-    "(no Unity editor or lane Library required; never modifies project files). "
-    "Checks both editor and player targets against the reference project's last "
-    "Unity-compiled Library/Bee response files and returns one of three verdicts: "
-    "'compiles' (both editor and player C# compiled against the last Unity state — NOT "
-    "Unity's 'clean' verdict; new types, domain reload, Burst/ILPP, and run_tests still "
-    "require Unity via refresh_unity + compile_status), "
-    "'errors' (Unity-format file(line,col): error CSxxxx: message diagnostics; stops at "
-    "the first failing assembly), or "
-    "'unity_needed' (with the reason when packages, asmdefs, defines, csc.rsp, Unity "
-    "version, embedded package sources, scripting settings, or reference Bee files differ/are "
-    "missing or newer than the last Unity compile, or a path or link is refused). "
-    "`source_root` defaults to the current workspace/lane (must be the workspace or inside it); "
-    "`reference_project` defaults to the lane's main Unity project (or the workspace itself "
-    "when it is a compiled project outside any lane); `timeout_s` caps total runtime including "
-    "the wait for a free slot (default 60, range 5-180)."
+    "Fast, read-only C# feedback without opening Unity. Checks a snapshot of Assets scripts "
+    "against the main project's cached Bee editor and player inputs. "
+    "'no_errors_found' means csc found no errors in the reported checks. "
+    "'errors' gives diagnostics for the first failing assembly. Both results can differ from "
+    "Unity because packages, platform and settings can be stale. "
+    "'unity_needed' means no usable result (missing, changed, unsupported or refused inputs, "
+    "busy or timed out). Before tests or merge, run refresh_unity with these changes in Unity "
+    "and wait for compile_status = clean. "
+    "source_root defaults to the workspace and must stay inside it. reference_project is "
+    "the lane's main project or the compiled workspace itself. timeout_s includes the slot "
+    "wait (default 60, range 5-180)."
 )
-
 
 def _refused(reason: str) -> str:
     return unity_compile_check.CompileCheckResult(
