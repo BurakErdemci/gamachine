@@ -1374,24 +1374,31 @@ def _apply_marker(project: str) -> str:
     return path
 
 
-def _recreated_files(project: str, base: str, tree: str, paths: List[str]) -> set:
-    # A deletion makes a subsequent user save invisible to git diff. On a
-    # case-insensitive disk the destination of a case-only rename also exists.
-    deleted = _git_names(project, "diff", "--name-only", "--no-renames", "--diff-filter=D", base, tree)
-    if deleted is None:
-        raise LaneError("Cannot check deleted paths.")
+def _apply_paths(project: str, base: str, tree: str) -> tuple:
+    # With renames disabled Git emits one NUL-separated status/path pair
+    # per change. The two trees are immutable throughout the refresh.
+    changes = _git_names(project, "diff", "--name-status", "--no-renames", base, tree)
+    if changes is None or len(changes) % 2:
+        raise LaneError("Cannot determine provisional paths.")
+    paths = changes[1::2]
+    deleted = {p for status, p in zip(changes[::2], paths) if status == "D"}
     if not deleted:
-        return set()
+        return paths, set()
     fold = str.casefold if _git_out(project, "config", "--bool", "core.ignorecase") == "true" else str
     # A file replaced by a tracked subtree still exists as a directory.
     # Treat its root and descendants as one replacement during rollback.
     present = set()
-    for path in set(paths) - set(deleted):
+    for path in set(paths) - deleted:
         name = fold(path)
         while name and name not in present:
             present.add(name)
             name = name.rpartition("/")[0]
-    return {p for p in deleted if fold(p) not in present and os.path.lexists(os.path.join(project, p))}
+    return paths, {p for p in deleted if fold(p) not in present}
+
+
+def _recreated_files(project: str, deleted: set) -> set:
+    # A save after a deletion is untracked. Recheck the live files every time.
+    return {p for p in deleted if os.path.lexists(os.path.join(project, p))}
 
 
 def _restore_apply(project: str, base: str, tree: str) -> None:
@@ -1400,9 +1407,7 @@ def _restore_apply(project: str, base: str, tree: str) -> None:
         raise LaneError("Cannot determine the current main revision.")
     committed = [] if current == base else _git_names(
         project, "diff", "--name-only", "--no-renames", base, current)
-    paths = _git_names(project, "diff", "--no-renames", "--name-only", base, tree)
-    if paths is None:
-        raise LaneError("Cannot determine the files to restore.")
+    paths, deleted = _apply_paths(project, base, tree)
     for path in paths:
         _plain_path(project, os.path.join(project, path))
     staged = _git_names(project, "diff", "--cached", "--name-only", "--no-renames", tree)
@@ -1422,7 +1427,7 @@ def _restore_apply(project: str, base: str, tree: str) -> None:
 
     # A new commit or a staged edit owns both the index entry and the file
     # on disk. Only restore the lane paths still owned by this checkout.
-    keep = {restore_root(p) for p in edited} | _recreated_files(project, base, tree, paths)
+    keep = {restore_root(p) for p in edited} | _recreated_files(project, deleted)
     owned = {restore_root(p) for p in paths} - {restore_root(p) for p in staged + committed}
     for root in owned - keep:
         if os.path.isdir(os.path.join(project, root)):
@@ -1460,8 +1465,11 @@ def _apply_editorless(project, record, ctx, base, head, timeout_s):
     if result.returncode:
         return _refused([], "Cannot prepare the lane tree: " + (result.stderr or result.stdout).strip())
     tree = result.stdout.strip()
-    files = _git_names(project, "diff", "--name-only", "--no-renames", base, tree)
-    if files is None or _git_out(project, "rev-parse", "HEAD") != base:
+    try:
+        files, deleted = _apply_paths(project, base, tree)
+    except LaneError as exc:
+        return _refused([], str(exc))
+    if _git_out(project, "rev-parse", "HEAD") != base:
         return _refused([], "Cannot confirm the main revision and incoming paths.")
     for path in files:
         _plain_path(project, os.path.join(project, path))
@@ -1475,7 +1483,7 @@ def _apply_editorless(project, record, ctx, base, head, timeout_s):
         checkout = _git(project, "read-tree", "-m", "-u", base, tree, timeout=timeout_s)
         if checkout.returncode:
             return _refused(files, "Cannot check out the lane tree: " + checkout.stderr.strip())
-        refusal = _verify_apply(project, record, ctx, base, head, tree, files, timeout_s)
+        refusal = _verify_apply(project, record, ctx, base, head, tree, files, deleted, timeout_s)
         if not refusal:
             os.unlink(marker)
             return None
@@ -1496,7 +1504,7 @@ def _refresh_verdict(ctx):
     return {"verdict": "unknown", "reason": "No Unity verdict returned."}
 
 
-def _verify_apply(project, record, ctx, base, head, tree, files, timeout_s):
+def _verify_apply(project, record, ctx, base, head, tree, files, deleted, timeout_s):
     """Publish exactly the provisional tree Unity saw, only if main has not moved."""
     incoming = set(files)
     def unchanged():
@@ -1509,7 +1517,7 @@ def _verify_apply(project, record, ctx, base, head, tree, files, timeout_s):
             return False
         modified = _git_names(project, "diff", "--name-only", "--no-renames")
         return (modified is not None and not incoming.intersection(modified)
-                and not _recreated_files(project, base, tree, files))
+                and not _recreated_files(project, deleted))
 
     def interrupted():
         return _refused(files, "Main changed during apply. Review the preserved edits before retrying.",
