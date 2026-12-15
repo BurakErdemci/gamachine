@@ -146,6 +146,27 @@ def test_the_sdk_request_timeout_reads_the_same_and_keeps_the_session(server):
     assert len(fake.sessions) == 1
 
 
+def test_playtest_timeout_identifies_the_submitted_fixture_job(server):
+    fake, _ = server
+    sent = []
+
+    async def timeout(name, params):
+        from mcp.shared.exceptions import MCPError
+        sent.append(params)
+        raise MCPError(code=types.REQUEST_TIMEOUT, message="SDK timeout")
+
+    fake.call_impl = timeout
+    args = {"fixtures": ["Assets/A.prefab"]}
+    first = umt.call_unity_tool_with_arguments("run_playtest", args)
+    second = umt.call_unity_tool_with_arguments("run_playtest", args)
+    assert "job_id" not in args and len(sent) == 2
+    assert first["job_id"] != second["job_id"]
+    for result, request in zip((first, second), sent):
+        assert not result["success"]
+        assert len(request["job_id"]) == 32
+        assert request["job_id"] == result["job_id"] and result["job_id"] in result["error"]
+
+
 def test_a_list_timeout_keeps_the_plain_message(server):
     fake, client = server
 

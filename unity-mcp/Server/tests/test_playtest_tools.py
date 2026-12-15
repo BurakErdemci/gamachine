@@ -500,6 +500,7 @@ def test_fixtures_keep_order_duplicates_and_solo_reasons(unity, monkeypatch, seq
     {"fixtures": ["Assets/a.prefab"], "path": "Assets/Tests"},
     {"fixtures": ["Assets/a.prefab"], "glob": "Assets/*"},
     {"fixtures": ["Assets/a.prefab"], "sequential": "true"}, {"sequential": True},
+    {"fixtures": ["Assets/a.prefab"], "job_id": "bad"}, {"job_id": "0" * 32},
 ])
 def test_bad_fixture_requests_do_not_touch_editor(unity, kwargs):
     assert run(run_playtest(CTX, **kwargs))["success"] is False
@@ -553,6 +554,17 @@ def test_run_playtest_polls_pending_and_returns_results(unity):
     assert result["data"]["results"] == results
     assert "transport_retries" not in result
     assert unity.calls[2] == ("run_playtest", {"action": "status"})
+
+
+def test_fixture_timeout_recovery_checks_the_submitted_id(unity):
+    job = "0123456789abcdef" * 2
+    unity.responses = [_done(job), _done(job), _done("replacement")]
+    result = run(run_playtest(CTX, fixtures=["Assets/a.prefab"], job_id=job))
+    assert result["success"] and unity.calls[0][1]["job_id"] == job
+    assert run(run_playtest(CTX, action="status", job_id=job)) == _done(job)
+    other = run(run_playtest(CTX, action="status", job_id=job))
+    assert not other["success"] and not other.get("data")
+    assert [p for _, p in unity.calls[1:]] == [{"action": "status"}] * 2
 
 
 def test_run_playtest_status_action_only_reads(unity):

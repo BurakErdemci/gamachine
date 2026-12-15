@@ -1,4 +1,5 @@
 """run_playtest: run scenario files end to end (session, steps, expectations, perf)."""
+import re
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
@@ -88,16 +89,23 @@ async def run_playtest(
     seed_override: Annotated[int | None, "use this seed for every scenario"] = None,
     fixtures: Annotated[list[str] | None, "ordered Assets/...prefab paths, no path/glob/seed_override"] = None,
     sequential: Annotated[bool, "run each fixture in a fresh Play session for comparison"] = False,
+    job_id: Annotated[str | None, "fresh 32-digit lowercase hex ID for a fixture start, or expected ID for status"] = None,
 ) -> dict[str, Any]:
     action = (action or "start").lower()
     if action not in ALL_ACTIONS:
         return error(f"Unknown action '{action}'. Valid: {', '.join(ALL_ACTIONS)}.")
     if not isinstance(sequential, bool) or sequential and fixtures is None:
         return error("sequential must be a boolean and requires fixtures when true.")
+    if job_id is not None:
+        if not isinstance(job_id, str) or not re.fullmatch("[0-9a-f]{32}", job_id):
+            return error("job_id must be 32 lowercase hexadecimal digits.")
+        if action != POLL_ACTION and fixtures is None:
+            return error("job_id requires fixtures or action=status.")
     if action == POLL_ACTION:
         if fixtures is not None:
             return error("Use action=start to submit fixtures.")
-        return await send_long(ctx, "run_playtest", {"action": POLL_ACTION}, timeout_s=RUN_TIMEOUT_S)
+        result = await send_long(ctx, "run_playtest", {"action": POLL_ACTION}, timeout_s=RUN_TIMEOUT_S)
+        return _fixture_result(result, job_id) if job_id else result
 
     if path is not None and glob is not None:
         return error("Give either path or glob, not both.")
@@ -115,7 +123,7 @@ async def run_playtest(
             paths.append(asset)
         # A distinct wire action makes older packages reject this instead of silently
         # running the default JSON suite. The public start action keeps the write lock.
-        params = {"action": "fixtures", "fixtures": paths, "sequential": sequential, "job_id": uuid4().hex}
+        params = {"action": "fixtures", "fixtures": paths, "sequential": sequential, "job_id": job_id or uuid4().hex}
     if path is not None:
         path, err = _project_path(path, "path")
         if err:

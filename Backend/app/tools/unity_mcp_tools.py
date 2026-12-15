@@ -660,6 +660,12 @@ def call_unity_tool(tool_name: str, params: Dict[str, Any],
     meta = None
     if type(conversation_id) is int and conversation_id > 0:
         meta = {CONVERSATION_META_KEY: conversation_id}
+    # The editor can accept a fixture job before the synchronous MCP call times out.
+    fixture_id = None
+    if (tool_name == "run_playtest" and params.get("fixtures") is not None
+            and (params.get("action") or "start") == "start"):
+        fixture_id = secrets.token_hex(16)
+        params = {**params, "job_id": fixture_id}
     try:
         return _result_to_dict(_client.call_tool(tool_name, params, timeout=timeout, meta=meta))
     except BaseException as exc:  # noqa: BLE001 - ExceptionGroup is a BaseException subclass too
@@ -669,6 +675,9 @@ def call_unity_tool(tool_name: str, params: Dict[str, Any],
             raise
         message = _describe_failure(exc)
         logger.warning("[UnityMCP] %s failed: %s", tool_name, message)
+        if fixture_id:
+            return {"success": False, "job_id": fixture_id,
+                    "error": f"{message} Check run_playtest action=status with job_id={fixture_id}."}
         return {"success": False, "error": message}
 
 
