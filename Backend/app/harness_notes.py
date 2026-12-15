@@ -275,16 +275,16 @@ async def status(context: Optional[dict] = None, tools: Optional[list] = None) -
     return result
 
 
-def harness_server_argv() -> list:
-    """argv of the harness-only stdio MCP server (dev and frozen builds differ).
-
-    It rides the existing `mcp-server` subcommand with `--harness-only`, so the frozen
-    binary needs no new dispatch entry in main.py.
-    """
+def mcp_server_argv() -> list:
+    """The backend's stdio dispatch, in source and packaged builds."""
     if getattr(sys, "frozen", False):
-        return [sys.executable, "mcp-server", "--harness-only"]
+        return [sys.executable, "mcp-server"]
     main_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py")
-    return [sys.executable, main_py, "mcp-server", "--harness-only"]
+    return [sys.executable, main_py, "mcp-server"]
+
+
+def harness_server_argv() -> list:
+    return [*mcp_server_argv(), "--harness-only"]
 
 
 def claude_server_entry(conversation_id) -> Optional[dict]:

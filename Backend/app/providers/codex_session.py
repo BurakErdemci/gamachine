@@ -838,6 +838,8 @@ def _trusted_mcp_config(forward_env: Sequence[str] = (), read_only: bool = False
         browser_entry = browser_registration.codex_thread_entry(forward_env)
         if browser_entry is not None:
             servers[browser_registration.SERVER_NAME] = browser_entry
+        from unity_ai_mcp.chat_tools import pack_desktop
+        pack_desktop(servers)
         connectors_entry = connectors_registration.codex_thread_entry(forward_env)
         if connectors_entry is not None:
             servers[connectors_registration.SERVER_NAME] = connectors_entry

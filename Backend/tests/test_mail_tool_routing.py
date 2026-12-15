@@ -64,8 +64,8 @@ def test_agy_instructions_put_mail_on_unityai_via_call_mcp_tool():
 # ── the mail note, per receiving provider ────────────────────────────────────
 
 @pytest.mark.parametrize("provider_type,model,expected", [
-    ("subscription", "claude-opus-5", "`mcp__gamachineMail__send_chat_message`"),
-    ("subscription", "", "`mcp__gamachineMail__send_chat_message`"),
+    ("subscription", "claude-opus-5", "`mcp__gamachine__send_chat_message`"),
+    ("subscription", "", "`mcp__gamachine__send_chat_message`"),
     ("subscription", "opencode:opencode-go/kimi-k3", "`unityai_send_chat_message`"),
     ("subscription", "gemini-3-pro", "`call_mcp_tool` ile (sunucu `unityai`, araç `send_chat_message`"),
     ("subscription", "agy-flash", "`call_mcp_tool` ile (sunucu `unityai`"),

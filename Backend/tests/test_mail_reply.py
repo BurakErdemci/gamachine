@@ -90,7 +90,7 @@ _ROWS = [{"from_conv": 113, "from_title": "Renk", "body": "Bir renk seç."}]
 
 
 @pytest.mark.parametrize("provider_type,model,tool", [
-    ("subscription", "claude-opus-5", "`mcp__gamachineMail__send_chat_message`"),
+    ("subscription", "claude-opus-5", "`mcp__gamachine__send_chat_message`"),
     ("subscription", "opencode:opencode-go/kimi-k3", "`unityai_send_chat_message`"),
     ("subscription", "gemini-3-pro", "`call_mcp_tool` (server `unityai`, tool `send_chat_message`"),
     ("subscription", "gpt-5.4", "`send_chat_message` on the `unityai` MCP server"),

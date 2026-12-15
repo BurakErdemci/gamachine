@@ -137,8 +137,8 @@ def wrong_server_refusal(tool: str) -> str:
 def send_tool_hint(provider_type: Optional[str], model_name: Optional[str]) -> tuple:
     """How the receiving chat's model sees the send tool, as (Turkish, English).
 
-    Each provider names MCP tools its own way: the Claude SDK gets the mail-only
-    `gamachineMail` server, OpenCode shows `<server>_<tool>`, agy reaches MCP
+    Each provider names MCP tools its own way: the Claude SDK gets the shared
+    `gamachine` server, OpenCode shows `<server>_<tool>`, agy reaches MCP
     tools only through `call_mcp_tool`. An agy branch told just
     `send_chat_message` called it on unityMCP (27 Sep 2026). The family comes
     from the same rule agent_runner dispatches on (chat_model.subscription_family).
@@ -151,7 +151,8 @@ def send_tool_hint(provider_type: Optional[str], model_name: Optional[str]) -> t
         from agentic.chat_model import subscription_family
         family = subscription_family(model_name)
     if family == "claude":
-        name = f"mcp__{CLAUDE_SERVER_NAME}__{TOOL_SEND}"
+        from unity_ai_mcp.chat_tools import PREFIX
+        name = PREFIX + TOOL_SEND
         return f"`{name}` aracıyla", f"`{name}`"
     if family == "opencode":
         return f"`unityai_{TOOL_SEND}` aracıyla", f"`unityai_{TOOL_SEND}`"

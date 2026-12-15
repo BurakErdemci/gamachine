@@ -34,9 +34,9 @@ def computer_flag(monkeypatch):
 
 @pytest.mark.parametrize("language,old,new", [
     ("en", "- Do not send synthetic keyboard or mouse input to the user's desktop.",
-     "- Touch the user's desktop only through the gamachineComputer tools; never send keyboard or mouse input any other way (shell, scripts, other tools)."),
+     "- Use only the computer_* tools for desktop input. Never send keyboard or mouse input through the shell, scripts or other tools."),
     ("tr", "- Kullanıcının masaüstüne yapay klavye ya da fare girdisi gönderme.",
-     "- Kullanıcının masaüstüne yalnız gamachineComputer araçlarıyla dokun; klavye ya da fare girdisini başka hiçbir yoldan (kabuk, betik, başka araç) gönderme."),
+     "- Masaüstüne yalnız computer_* araçlarıyla girdi gönder. Klavye ya da fare girdisi için kabuk, betik veya başka bir araç kullanma."),
 ])
 @pytest.mark.parametrize("project_open", [False, True])
 @pytest.mark.parametrize("unity_state", ["connected", "off", "not_responding"])

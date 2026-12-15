@@ -380,6 +380,7 @@ from agentic.subagents import CLAUDE_TOOL_NAMES as _AGENT_TOOLS  # noqa: E402
 from harness_notes import CLAUDE_TOOL_NAMES as _HARNESS_TOOLS  # noqa: E402
 # The in-process run_script server's tool (see `_can_use_tool`).
 from unity_ai_mcp.script_server import CLAUDE_TOOL_NAME as _SCRIPT_TOOL  # noqa: E402
+from unity_ai_mcp.chat_tools import claude_servers, family_tool  # noqa: E402
 # A user's "no" on an approval card; run_script ends a script on exactly this refusal.
 USER_DENIED_MESSAGE = "Kullanıcı işlemi reddetti."
 from computer_use import registration  # noqa: E402
@@ -1219,7 +1220,7 @@ class ClaudeSDKSession:
         if self.effort:
             opts_kwargs["effort"] = self.effort  # ClaudeAgentOptions.effort → --effort
         if self.mcp_servers:
-            opts_kwargs["mcp_servers"] = dict(self.mcp_servers)
+            opts_kwargs["mcp_servers"] = claude_servers(self.mcp_servers)
             # run_script is added here, not by the runner: it is bound to this session's
             # _can_use_tool, and it stays out of the mcp_servers that decide a rebuild
             # (so Settings > Agent > Script tool reaches a session at its next start).
@@ -1368,6 +1369,7 @@ class ClaudeSDKSession:
 
         out_q = self._out_q
         gate_id = uuid.uuid4().hex
+        tool_name = family_tool(tool_name)
         # Read live on every call (not the session flag): a flip bites on the
         # next tool call of a running turn.
         mode = approval_mode.current_mode()
@@ -2438,7 +2440,7 @@ class ClaudeSDKSession:
                     inp = b.input or {}
                     tool_id = getattr(b, "id", None)
                     if tool_id:
-                        self._tool_names[tool_id] = b.name
+                        self._tool_names[tool_id] = family_tool(b.name)
                     if b.name in ("Task", "Agent"):
                         desc = inp.get("description") or inp.get("prompt", "")[:80] or "subagent"
                         await self._emit({"type": "tool_call", "tool": "Subagent",
@@ -2454,7 +2456,7 @@ class ClaudeSDKSession:
                     elif b.name in _NOISE_TOOLS:
                         continue  # düşük-değerli iç araçları gizle
                     else:
-                        await self._emit({"type": "tool_call", "tool": b.name,
+                        await self._emit({"type": "tool_call", "tool": family_tool(b.name),
                                           "tool_id": tool_id,
                                           "arguments": _trim_args(inp),
                                           "summary": _describe_tool(b.name, inp)})

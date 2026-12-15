@@ -71,12 +71,18 @@ class BrowserServer:
         return _text(message, not ok)
 
 
+INSTRUCTIONS = ("A browser panel the user watches. Use it to find and show web pages and assets."
+                + _DATA_NOTE)
+
+
 def create_server(handler: BrowserServer | None = None) -> MCPServer:
+    mcp = MCPServer(name="gamachineBrowser", instructions=INSTRUCTIONS)
+    register_browser_tools(mcp, handler)
+    return mcp
+
+
+def register_browser_tools(mcp: MCPServer, handler: BrowserServer | None = None) -> None:
     handler = handler or BrowserServer()
-    mcp = MCPServer(
-        name="gamachineBrowser",
-        instructions=("A browser panel the user watches. Use it to find and show web pages and assets."
-                      + _DATA_NOTE))
 
     def tool(name, description, read_only=False):
         # read_only: the tool only opens or reads pages (no click, typing, form, upload or download),
@@ -198,8 +204,6 @@ def create_server(handler: BrowserServer | None = None) -> MCPServer:
         if overwrite:
             args["overwrite"] = True
         return await handler.call("download_to_project", args)
-
-    return mcp
 
 
 def main():

@@ -7,9 +7,9 @@ Providers fall into three groups: subscription CLI agents (Claude Code, Codex, A
 
 - API loop: the model calls built-in function tools. File: read_file, write_file, delete_file, list_directory, search_in_project, find_files; shell: run_command; plus capture_unity_screenshot, list_chats, send_chat_message and harness_*.
 - CLI providers that mount the unityai server get its tools over MCP: read_file, list_directory, save_file (instead of write_file), delete_file, and bash / run_terminal_command / execute_shell_command (instead of run_command), list_chats, send_chat_message, harness_*. Their built-in write tools are disabled.
-- Claude chats mount no unityai server: harness_* come from the gamachineHarness server (also in read-only sessions) and list_chats / send_chat_message from gamachineMail. agy side turns get no harness_* tools.
+- Claude chats use the gamachine server for harness_*, list_chats and send_chat_message. Read-only sessions keep only gamachineHarness. agy side turns get no harness_* tools.
 - Unity MCP tools: API providers see them by their own names; CLI providers see mcp__unityMCP__<name>.
-- Computer use and browser tools: the API loop sees gm_computer__<tool> and gm_browser__<tool> (via stdio servers started per run); CLI providers use the gamachineComputer and gamachineBrowser MCP servers.
+- Computer use and browser tools appear as gm_computer__<tool> and gm_browser__<tool> in the API loop. Claude uses gamachine, Codex and isolated agy chats use unityai, and other CLIs can use gamachineComputer and gamachineBrowser.
 - Writes: in balanced mode both CLI providers (diff card) and API write_file ask only for a critical write, such as a protected path (see approval-modes); auto mode asks for none.
 - Ollama cannot call tools for computer use and browser; other tool support depends on the model.
 

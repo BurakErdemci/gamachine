@@ -14,17 +14,17 @@ from unity_ai_mcp.tools.agent_tools import register_agent_tools
 SERVER_NAME = "gamachineAgents"
 
 
+INSTRUCTIONS = (
+    "Gamachine sub-agents: start other connected CLI models as background helpers "
+    "(agent_models, agent_start), message, stop, list and read them. Depth 1; start only "
+    "what the job needs; ask the user before parallel writers in one folder; results "
+    "arrive in this chat by themselves: check agent_list when deciding or when the user "
+    "asks, and never poll it in a loop."
+)
+
+
 def create_server() -> MCPServer:
-    mcp = MCPServer(
-        name=SERVER_NAME,
-        instructions=(
-            "Gamachine sub-agents: start other connected CLI models as background helpers "
-            "(agent_models, agent_start), message, stop, list and read them. Depth 1; start only "
-            "what the job needs; ask the user before parallel writers in one folder; results "
-            "arrive in this chat by themselves: check agent_list when deciding or when the user "
-            "asks, and never poll it in a loop."
-        ),
-    )
+    mcp = MCPServer(name=SERVER_NAME, instructions=INSTRUCTIONS)
     register_agent_tools(mcp)
     return mcp
 

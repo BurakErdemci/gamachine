@@ -243,5 +243,5 @@ def test_the_harness_note_answers_sub_agent_questions():
     assert harness_notes.search("alt ajan")[0]["id"] == "subagents"
     assert harness_notes.search("sub-agent")[0]["id"] == "subagents"
     note = harness_notes.read("subagents")["content"]
-    for fact in ("Depth 1", "Fuse", "10", "gamachineAgents", "interrupted", "quota exhausted"):
+    for fact in ("Depth 1", "Fuse", "10", "mcp__gamachine__agent_start", "interrupted", "quota exhausted"):
         assert fact in note, fact

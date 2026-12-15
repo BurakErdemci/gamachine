@@ -35,6 +35,7 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 
 import harness_notes
+from unity_ai_mcp import chat_tools
 from spawn_env import script_tool_allowed
 from unity_ai_mcp.approval_bridge import BACKEND_URL, _get_headers
 from unity_ai_mcp.tools.file_tools import register_file_tools
@@ -96,8 +97,9 @@ def create_server(workspace: str = "") -> MCPServer:
     if workspace:
         _workspace_path = workspace
 
-    mcp = MCPServer(
+    mcp = chat_tools.desktop_server(
         name="unityai",
+        selected=os.environ.get(chat_tools.DESKTOP_ENV, "").split(","),
         instructions=(
             "Unity projesi üzerinde çalışan bir AI asistanısın. "
             "Dosya okuma ve dizin listeleme özgürce yapılabilir. "
@@ -108,11 +110,12 @@ def create_server(workspace: str = "") -> MCPServer:
         ),
     )
 
+    desktop_names = {tool.name for tool in mcp._tool_manager.list_tools()}
     register_file_tools(mcp, get_workspace)
     register_bash_tool(mcp, get_workspace)
     # Scripts reach the file, shell and chat-mail tools (whatever their names are today).
     register_mailbox_tools(mcp)
-    script_tool_names = [tool.name for tool in mcp._tool_manager.list_tools()]
+    script_tool_names = [tool.name for tool in mcp._tool_manager.list_tools() if tool.name not in desktop_names]
     # Sub-agent tools stay out of scripts: a loop must not start helpers.
     register_agent_tools(mcp)
     register_show_tools(mcp)
@@ -196,10 +199,13 @@ def main():
     parser.add_argument("--harness-only", action="store_true")
     # Claude chats' sub-agent server (agentic.subagents.claude_server_entry), same reuse.
     parser.add_argument("--agents-only", action="store_true")
+    parser.add_argument("--chat-tools")
     args, _ = parser.parse_known_args()
     _workspace_path = args.workspace or os.getcwd()
 
-    if args.harness_only:
+    if args.chat_tools is not None:
+        mcp = chat_tools.create_claude_server(args.chat_tools)
+    elif args.harness_only:
         from unity_ai_mcp.harness_server import create_server as create_harness_server
         mcp = create_harness_server()
     elif args.agents_only:

@@ -3,7 +3,7 @@ title: How do I see and open apps with computer_list_apps, computer_list_windows
 keywords: bilgisayar kullanımı, uygulama, pencere, ekran, odak, computer use, desktop, apps, windows, window state, screenshot, zoom, launch, front, pid
 covers: computer_list_apps, computer_list_windows, computer_window_state, computer_zoom, computer_launch_app, computer_bring_to_front
 ---
-Computer use lets you work in the user's desktop apps through the gamachineComputer tools. It is off by default (Settings > Bilgisayar, computer_use_enabled); with it off, the tools are not offered and calls answer that computer use is closed. On API providers they appear as gm_computer__<tool>. Read-only runs get none.
+Computer use lets you work in the user's desktop apps through the computer_* tools. It is off by default (Settings > Bilgisayar, computer_use_enabled). When it is off, the tools are hidden and calls report that computer use is closed. On API providers they appear as gm_computer__<tool>. Read-only runs get none.
 
 - Every tool takes exactly one parameter named args that holds all arguments.
 - computer_list_apps: running apps. computer_list_windows(pid): an app's windows, including open panels and dialogs; the highest z_index is in front.

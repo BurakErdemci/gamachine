@@ -13,15 +13,15 @@ import harness_notes
 from unity_ai_mcp.server import register_harness_tools
 
 
+INSTRUCTIONS = (
+    "Gamachine'in kendi araçları, özellikleri, ayarları ve sınırları hakkında kısa notlar. "
+    "Bunlarla ilgili bir soruyu cevaplamadan önce harness_search ile ara, bulunan notu "
+    "harness_read ile oku; canlı durum için harness_status."
+)
+
+
 def create_server() -> MCPServer:
-    mcp = MCPServer(
-        name=harness_notes.CLAUDE_SERVER_NAME,
-        instructions=(
-            "Gamachine'in kendi araçları, özellikleri, ayarları ve sınırları hakkında kısa notlar. "
-            "Bunlarla ilgili bir soruyu cevaplamadan önce harness_search ile ara, bulunan notu "
-            "harness_read ile oku; canlı durum için harness_status."
-        ),
-    )
+    mcp = MCPServer(name=harness_notes.CLAUDE_SERVER_NAME, instructions=INSTRUCTIONS)
     register_harness_tools(mcp)
     return mcp
 
