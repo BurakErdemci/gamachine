@@ -165,33 +165,6 @@ _EDITOR_ONLY_PREDEFINED = frozenset(
 # Files under Packages/ that feed compilation (embedded/local package sources).
 _PACKAGE_INPUT_SUFFIXES = (".cs", ".asmdef", ".asmref", ".rsp", ".dll")
 
-# PlayerSettings keys that change the generated csc response files. A change in
-# any of them changes defines or flags Unity would pass (audit C3: allowUnsafeCode
-# and activeInputHandler flips gave wrong "errors" verdicts).
-_SCRIPTING_SETTINGS_KEYS = (
-    "scriptingDefineSymbols",
-    "additionalCompilerArguments",
-    "allowUnsafeCode",
-    "activeInputHandler",
-    "apiCompatibilityLevel",
-    "apiCompatibilityLevelPerPlatform",
-    "editorAssembliesCompatibilityLevel",
-    "scriptingBackend",
-    "scriptingRuntimeVersion",
-    "suppressCommonWarnings",
-    "useDeterministicCompilation",
-    "useReferenceAssemblies",
-    "enableRoslynAnalyzers",
-    "il2cppCodeGeneration",
-    "il2cppCompilerConfiguration",
-)
-
-# Bee rewrites only the rsp files whose content changed, so the last compile run
-# is read from <dag> and <dag>_fsmtime next to artifacts/ as well (measured on
-# BenchmarkTest4: player rsp max 1 Dec, player run marker 4 Dec).
-_MTIME_SLACK_S = 1.0
-
-
 class _RefusedTree(Exception):
     """A scanned tree holds something the check must not follow (a link)."""
 
@@ -311,7 +284,7 @@ def _is_unity_project_dir(path: str) -> bool:
 
 def _norm_text(path: str) -> Optional[str]:
     try:
-        with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+        with open(path, "r", encoding="utf-8-sig", errors="strict") as fh:
             return fh.read().replace("\r\n", "\n").replace("\r", "\n")
     except OSError:
         return None
@@ -453,7 +426,7 @@ def discover_toolchain(
 # ---------------------------------------------------------------- DAG discovery
 
 def _parse_rsp(path: str) -> List[str]:
-    with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+    with open(path, "r", encoding="utf-8-sig", errors="strict") as fh:
         return [ln.rstrip("\r\n") for ln in fh if ln.strip()]
 
 
@@ -713,16 +686,14 @@ def _parse_yaml_string_map(text: str, key: str) -> Optional[Dict[str, str]]:
 
 
 def _rsp_defined_symbols(rsp_lines: Sequence[str]) -> Set[str]:
-    syms: Set[str] = set()
+    symbols = set()
     for line in rsp_lines:
-        low = line.lower()
-        if low.startswith(("-define:", "/define:")):
-            val = line.split(":", 1)[1]
-            for item in re.split(r"[;,]", val):
-                item = item.strip()
-                if item:
-                    syms.add(item)
-    return syms
+        args, _ = _split_rsp_line(line)
+        for arg in args:
+            flag = _split_flag(arg)
+            if flag and flag[1] in ("define:", "d:"):
+                symbols.update(s for s in re.split(r"[;,\s]+", flag[2].replace('"', '')) if s)
+    return symbols
 
 
 def _file_sha256(path: str) -> str:
@@ -737,24 +708,6 @@ def _same_content(a: str, b: str) -> bool:
         with open(a, "rb") as left, open(b, "rb") as right:
             return left.read().replace(b"\r\n", b"\n") == right.read().replace(b"\r\n", b"\n")
     return os.path.getsize(a) == os.path.getsize(b) and _file_sha256(a) == _file_sha256(b)
-
-
-def _yaml_key_blocks(text: str, key: str) -> List[str]:
-    """Raw text of every 2-space-indented ``key:`` entry with its deeper-indented or ``  - `` continuation lines."""
-    lines = text.split("\n")
-    blocks: List[str] = []
-    prefix = f"  {key}:"
-    for i, line in enumerate(lines):
-        if not line.startswith(prefix):
-            continue
-        block = [line]
-        for nxt in lines[i + 1:]:
-            if nxt.startswith("   ") or nxt.startswith("  - "):
-                block.append(nxt)
-            else:
-                break
-        blocks.append("\n".join(block))
-    return blocks
 
 
 def _package_inputs(project: str) -> Dict[str, str]:
@@ -800,7 +753,7 @@ def _local_package_inputs(project: str, manifest_text: str) -> Dict[str, str]:
 def _newer_than_compile(paths: Dict[str, str], compiled_at: float) -> Optional[str]:
     for rel in sorted(paths):
         try:
-            if os.path.getmtime(paths[rel]) > compiled_at + _MTIME_SLACK_S:
+            if os.path.getmtime(paths[rel]) > compiled_at:
                 return rel
         except OSError:
             return rel
@@ -891,21 +844,26 @@ def _check_staleness(
         if _norm_text(src_path) != _norm_text(ref_rsps[rel]):
             return None, None, f"{rel} differs from reference project"
 
-    # 5. ProjectSettings.asset fields that feed the generated rsp files
-    src_ps = _norm_text(os.path.join(source_root, "ProjectSettings", "ProjectSettings.asset"))
-    ref_ps = _norm_text(os.path.join(reference_project, "ProjectSettings", "ProjectSettings.asset"))
-    if src_ps is None or ref_ps is None:
-        return None, None, "ProjectSettings/ProjectSettings.asset missing"
+    # Compare the entire file, including settings added by newer Unity versions.
+    settings = "ProjectSettings/ProjectSettings.asset"
+    src_ps = _norm_text(os.path.join(source_root, settings))
+    ref_ps = _norm_text(os.path.join(reference_project, settings))
+    if not src_ps or not ref_ps:
+        return None, None, f"{settings} missing"
     if src_ps != ref_ps:
-        for key in _SCRIPTING_SETTINGS_KEYS:
-            if _yaml_key_blocks(src_ps, key) != _yaml_key_blocks(ref_ps, key):
-                return None, None, f"{key} in ProjectSettings.asset differs from reference project"
-    src_defines = _parse_yaml_string_map(src_ps, "scriptingDefineSymbols")
+        return None, None, f"{settings} differs from reference project"
 
-    # Unity also saves this YAML on unrelated edits and after builds. Compare
-    # recognizable compiler options to the actual response for *each* target.
+    # Do not pick a build group on Unity's behalf. Inconsistent maps cannot
+    # be validated against a single pair of cached targets.
+    defines = _parse_yaml_string_map(src_ps, "scriptingDefineSymbols") or {}
+    groups = {frozenset(filter(None, value.split(";"))) for value in defines.values()}
+    if "__raw__" in defines or len(groups) > 1:
+        return None, None, "ambiguous scriptingDefineSymbols in ProjectSettings.asset"
+    expected = next(iter(groups), frozenset())
     unsafe = re.search(r"^  allowUnsafeCode: ([01])\s*$", src_ps, re.M)
-    csc_text = _norm_text(src_rsps["Assets/csc.rsp"]) if "Assets/csc.rsp" in src_rsps else ""
+    csc = next((p for rel, p in src_rsps.items() if rel.lower() == "assets/csc.rsp"), None)
+    csc_lines = _parse_rsp(csc) if csc else []
+    expected = expected | _rsp_defined_symbols(csc_lines)
 
     # 6. Any .asmref files (not modelled)
     src_asmrefs = _matching(src_assets, ".asmref")
@@ -950,7 +908,7 @@ def _check_staleness(
     # Timestamps can indicate stale structural inputs. They cannot establish
     # that two independent Bee builds describe Unity's current state.
     structural: Dict[str, str] = {}
-    for rel in ("ProjectSettings/ProjectVersion.txt", "Packages/manifest.json", "Packages/packages-lock.json"):
+    for rel in (settings, "ProjectSettings/ProjectVersion.txt", "Packages/manifest.json", "Packages/packages-lock.json"):
         path = os.path.join(reference_project, *rel.split("/"))
         if os.path.isfile(path):
             structural[rel] = path
@@ -972,10 +930,15 @@ def _check_staleness(
         dag_dir = dags.get(target)
         if not dag_dir:
             return None, None, f"no {target} Bee response files found in reference Library"
-        newer = _newer_than_compile(structural, dag_compile_time(dag_dir))
+        compiled_at = dag_compile_time(dag_dir)
+        newer = _newer_than_compile(structural, compiled_at)
         if newer:
             return None, None, f"reference project's {newer} changed after its last Unity {target} compile"
 
+        # Deleting Assets/csc.rsp updates its parent, not any surviving file.
+        # Only when that history is uncertain do we need to distinguish the
+        # minimal built-in symbols from potentially orphaned custom options.
+        possible_deletion = not csc and os.path.getmtime(os.path.join(reference_project, "Assets")) > compiled_at
         responses[target] = {}
         for name in _target_sources(sources, target, editor_only):
             rsp_path = _project_path(dag_dir, f"{name}.rsp")
@@ -988,10 +951,11 @@ def _check_staleness(
             if os.path.isfile(extra) and _parse_rsp(extra):
                 return None, None, f"additional compiler response is not supported: {name}.rsp2"
             responses[target][name] = lines
-            if name == "Assembly-CSharp":
-                mismatch = _settings_mismatch(lines, src_defines or {}, unsafe, csc_text or "")
-                if mismatch:
-                    return None, None, f"{mismatch} in last Unity {target} response"
+            mismatch = _response_mismatch(
+                lines, expected, unsafe if name == "Assembly-CSharp" else None, csc_lines, possible_deletion
+            )
+            if mismatch:
+                return None, None, f"{mismatch} in last Unity {target} response for {name}"
 
     if snapshot:
         for paths in sources.values():
@@ -1020,12 +984,22 @@ def _snapshot_source(root: str, rel: str, snapshot: str) -> None:
             raise _RefusedTree(f"source changed during copy: {rel}")
 
 
-def _settings_mismatch(lines, defines, unsafe, csc_text) -> Optional[str]:
+_BUILTIN_DEFINE = re.compile(
+    r"UNITY_(?:\d+(?:_\d+)*(?:_OR_NEWER)?|EDITOR(?:_WIN|_OSX|_LINUX)?|STANDALONE(?:_WIN|_OSX|_LINUX)?"
+    r"|ANDROID|IOS|WEBGL|WSA|ASSERTIONS|INCLUDE_TESTS|64|32|PRO_LICENSE)"
+    r"|DEBUG|TRACE|DEVELOPMENT_BUILD|NET(?:_STANDARD)?_[0-9_]+|CSHARP_\d+_OR_LATER"
+)
+
+
+def _response_mismatch(lines, expected, unsafe, csc_lines, possible_deletion) -> Optional[str]:
+    # A deleted csc.rsp leaves no timestamp. Never replay an unexplained
+    # custom define from the cache, even if every surviving file is old.
     symbols = _rsp_defined_symbols(lines)
-    for key in ("Standalone", "1"):
-        wanted = {s.strip() for s in defines.get(key, "").split(";") if s.strip()}
-        if wanted - symbols:
-            return f"scriptingDefineSymbols missing: {', '.join(sorted(wanted - symbols))}"
+    if expected - symbols:
+        return f"missing defines: {', '.join(sorted(expected - symbols))}"
+    unknown = {s for s in symbols - expected if not _BUILTIN_DEFINE.fullmatch(s)}
+    if possible_deletion and unknown:
+        return f"unverified defines: {', '.join(sorted(unknown))}"
     if unsafe:
         enabled = False
         for line in lines:
@@ -1033,7 +1007,7 @@ def _settings_mismatch(lines, defines, unsafe, csc_text) -> Optional[str]:
                 enabled = not line.endswith("-")
         if enabled != (unsafe.group(1) == "1"):
             return "allowUnsafeCode does not match -unsafe"
-    for raw in csc_text.splitlines():
+    for raw in csc_lines:
         token = raw.strip()
         if not token or token.startswith("#"):
             continue

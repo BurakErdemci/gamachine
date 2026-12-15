@@ -247,8 +247,8 @@ def test_resolve_reference_project_for_lane_worktree_and_self(tmp_path):
     ("manifest", "manifest.json"),
     ("lock", "packages-lock.json"),
     ("csc_rsp_added", "csc.rsp"),
-    ("defines", "scriptingDefineSymbols"),
-    ("additional_args", "additionalCompilerArguments"),
+    ("defines", "ProjectSettings.asset"),
+    ("additional_args", "ProjectSettings.asset"),
     ("asmref", "asmref"),
     ("asmdef_added", "asmdef"),
     ("asmdef_define_constraints", "defineConstraints"),
@@ -711,9 +711,9 @@ def _make_dir_link(link: Path, target: Path) -> bool:
 
 
 @pytest.mark.parametrize("mutation,expected_fragment", [
-    ("unsafe", "allowUnsafeCode"),
-    ("input_handler", "activeInputHandler"),
-    ("api_level", "apiCompatibilityLevel"),
+    ("unsafe", "ProjectSettings.asset"),
+    ("input_handler", "ProjectSettings.asset"),
+    ("api_level", "ProjectSettings.asset"),
     ("embedded_edit", "com.example.embedded/Runtime/Api.cs"),
     ("embedded_new_file", "com.example.embedded/Runtime/New.cs"),
 ])
@@ -756,6 +756,7 @@ def test_package_checkout_eol_only_for_text(monkeypatch, tmp_path):
         (pkg / "Runtime/Api.cs").write_bytes(b"class Api {}" + eol)
         (pkg / "package.json").write_bytes(b"{}" + eol)
         (pkg / "Plugin.dll").write_bytes(b"MZ\r\n")
+    _backdate(ref)
     result = ucc.compile_check(str(lane), runner=_ok_runner())
     assert result.verdict == "no_errors_found", result.format_text()
     (pkg / "Plugin.dll").write_bytes(b"MZ\n")
@@ -771,6 +772,9 @@ def test_player_must_reflect_scripting_options(monkeypatch, tmp_path, option):
         rsp = ref / "Library/Bee/artifacts" / dag / "Assembly-CSharp.rsp"
         with rsp.open("a") as stream:
             stream.write(option + "\n")
+        if dag == "abcd1111.dag" and option.startswith("-define"):
+            with (rsp.parent / "Assembly-CSharp-Editor.rsp").open("a") as stream:
+                stream.write(option + "\n")
         result = ucc.compile_check(str(lane), runner=_ok_runner())
         if dag == "abcd1111.dag":
             assert result.verdict == "unity_needed" and "player" in result.reason
@@ -778,14 +782,14 @@ def test_player_must_reflect_scripting_options(monkeypatch, tmp_path, option):
             assert result.verdict == "no_errors_found"
 
 
-def test_unrelated_self_settings_save_still_checks_both_targets(monkeypatch, tmp_path):
+def test_self_settings_save_invalidates_cache(monkeypatch, tmp_path):
     _patch_fake_hub(monkeypatch, tmp_path)
     proj = _make_fake_project(tmp_path / "Main")
     _backdate(proj)
     with (proj / "ProjectSettings/ProjectSettings.asset").open("a") as stream:
         stream.write("  companyName: Another\n")
     result = ucc.compile_check(str(proj), runner=_ok_runner())
-    assert result.verdict == "no_errors_found" and result.targets_checked == ["editor", "player"]
+    assert result.verdict == "unity_needed" and "ProjectSettings.asset" in result.reason
 
 
 @pytest.mark.parametrize("name", ["Assembly-CSharp-firstpass", "Core"])
@@ -807,12 +811,12 @@ def test_cached_reference_cannot_replace_deleted_assembly(monkeypatch, tmp_path,
     assert result.verdict == "unity_needed" and name in result.reason
 
 
-def test_unrelated_project_settings_change_still_compiles(monkeypatch, tmp_path):
+def test_unknown_project_settings_change_requires_unity(monkeypatch, tmp_path):
     _patch_fake_hub(monkeypatch, tmp_path)
     lane, _ = _make_lane_pair(tmp_path)
     settings = lane / "ProjectSettings" / "ProjectSettings.asset"
     settings.write_text(settings.read_text(encoding="utf-8").replace("otherField: 1", "otherField: 2"), encoding="utf-8")
-    assert ucc.compile_check(str(lane), runner=_ok_runner()).verdict == ucc.VERDICT_NO_ERRORS
+    assert ucc.compile_check(str(lane), runner=_ok_runner()).verdict == ucc.VERDICT_UNITY_NEEDED
 
 
 def test_local_file_package_with_different_content_is_unity_needed(monkeypatch, tmp_path):
@@ -825,6 +829,7 @@ def test_local_file_package_with_different_content_is_unity_needed(monkeypatch, 
         local.mkdir()
         (local / "package.json").write_text('{"name": "com.example.local"}\n', encoding="utf-8")
         (local / "Local.cs").write_text("public class Local {}\n", encoding="utf-8")
+    _backdate(ref)
     assert ucc.compile_check(str(lane), runner=_ok_runner()).verdict == ucc.VERDICT_NO_ERRORS
 
     (lane / "LocalPkg" / "Local.cs").write_text("public class Local { int changed; }\n", encoding="utf-8")
@@ -1100,6 +1105,8 @@ def test_editor_only_classification_follows_platforms_not_names(monkeypatch, tmp
             (root / "Assets" / folder).mkdir()
             (root / "Assets" / folder / f"{data['name']}.asmdef").write_text(json.dumps(data), encoding="utf-8")
             (root / "Assets" / folder / "X.cs").write_text("public class X {}\n", encoding="utf-8")
+
+    _backdate(ref)
 
     def runner(cmd, *, cwd, env, timeout_s):
         rsp = Path(next(a for a in cmd if a.startswith("@"))[1:])
@@ -1382,7 +1389,7 @@ def test_live_compile_check_against_reference_project(tmp_path):
         try:
             res_unsafe = ucc.compile_check(str(src), str(ref))
             assert res_unsafe.verdict == ucc.VERDICT_UNITY_NEEDED, res_unsafe.format_text()
-            assert "allowUnsafeCode" in res_unsafe.reason
+            assert "ProjectSettings.asset" in res_unsafe.reason
         finally:
             settings.write_text(settings_text, encoding="utf-8")
 

@@ -1,0 +1,94 @@
+"""Regression cases for replaying a Unity build without starting the editor."""
+
+import os
+
+import pytest
+
+import unity_compile_check as ucc
+from test_unity_compile_check import (
+    _backdate, _make_fake_project, _ok_runner, _patch_fake_hub,
+)
+
+
+@pytest.fixture
+def project(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    root = _make_fake_project(tmp_path / "Main")
+    _backdate(root)
+    return root
+
+
+def _responses(root, name="Assembly-CSharp"):
+    return sorted((root / "Library/Bee/artifacts").glob(f"*.dag/{name}.rsp"))
+
+
+def _refuse(root):
+    calls = []
+    result = ucc.compile_check(str(root), runner=_ok_runner(calls))
+    assert result.verdict == "unity_needed" and not calls, result.format_text()
+    return result.reason
+
+
+@pytest.mark.parametrize("setting", [
+    "activeInputHandler: 2", "apiCompatibilityLevel: 3",
+    "additionalCompilerArguments:\n    Standalone: -warnaserror+", "futureCompilerOption: 1",
+])
+def test_settings_changed_since_only_player_build(project, setting):
+    settings = project / "ProjectSettings/ProjectSettings.asset"
+    settings.write_text("PlayerSettings:\n  " + setting + "\n")
+    os.utime(_responses(project)[0], None)
+    assert "player" in _refuse(project)
+
+
+@pytest.mark.parametrize("key", ["Android", "1", "Standalone"])
+def test_cached_define_removed(project, key):
+    settings = project / "ProjectSettings/ProjectSettings.asset"
+    settings.write_text(f"PlayerSettings:\n  scriptingDefineSymbols:\n    {key}: OLD\n")
+    for rsp in _responses(project):
+        rsp.write_text(rsp.read_text() + "-define:OLD\n")
+    _backdate(project)
+    settings.write_text("PlayerSettings:\n  scriptingDefineSymbols: {}\n")
+    _refuse(project)
+
+
+@pytest.mark.parametrize("key,asm_only", [("Android", False), ("Standalone", True), ("1", True)])
+def test_missing_platform_define_even_with_matching_times(project, key, asm_only):
+    settings = project / "ProjectSettings/ProjectSettings.asset"
+    settings.write_text(f"PlayerSettings:\n  scriptingDefineSymbols:\n    {key}: WANTED\n")
+    for rsp in _responses(project):
+        if key == "Android":
+            rsp.write_text(rsp.read_text() + "-define:UNITY_ANDROID\n")
+        if asm_only:
+            rsp.rename(rsp.with_name("Game.rsp"))
+    if asm_only:
+        (project / "Assets/Game.asmdef").write_text('{"name":"Game"}')
+        _responses(project, "Assembly-CSharp-Editor")[0].unlink()
+    _backdate(project)
+    _refuse(project)
+
+
+@pytest.mark.parametrize("flag", ["-d:UNITY_EDITOR", "-nologo -define:UNITY_EDITOR", '/D:"X;UNITY_EDITOR"'])
+def test_player_define_spelling(project, flag):
+    player = _responses(project)[1]
+    player.write_text(player.read_text() + flag + "\n")
+    _refuse(project)
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_response_option_must_have_a_current_source(project, deleted):
+    csc = project / "Assets/CSC.rsp"
+    csc.write_text("-define:EXTRA\n")
+    if deleted:
+        for rsp in _responses(project):
+            rsp.write_text(rsp.read_text() + csc.read_text())
+        csc.unlink()
+    _backdate(project)
+    _refuse(project)
+
+
+def test_subsecond_manifest_change(project):
+    manifest = project / "Packages/manifest.json"
+    stamp = manifest.stat().st_mtime + 0.25
+    manifest.write_text('{"dependencies":{}}')
+    os.utime(manifest, (stamp, stamp))
+    assert "manifest" in _refuse(project)
