@@ -94,7 +94,7 @@ type ComposerAttachment = {
     url?: string;
     size?: number;
     source?: 'sidebar';
-    pendingId?: string;
+    pendingRead?: Promise<string | undefined>;
 };
 
 /** A half-written message: the text and the attachments waiting to go with it. */
@@ -470,13 +470,31 @@ export function AnimatedChatInput({
     fileCountRef.current = userFiles.length;
     const phoneFileBytesRef = useRef(0);
     phoneFileBytesRef.current = userFiles.reduce((sum, a) => sum + (a.size ?? 0), 0);
-    const fileSeqRef = useRef(0);
+    const hasPendingRead = attachments.some(a => a.pendingRead);
     const [fileError, setFileError] = useState<FileErrorKey | null>(null);
     useEffect(() => {
         if (fileError === 'composer.fileLimit' && fileCountRef.current < MAX_FILES) {
             setFileError(null);
         }
     }, [attachments, fileError]);
+    useEffect(() => {
+        let active = true;
+        for (const attachment of attachments) {
+            const read = attachment.pendingRead;
+            if (!read) continue;
+            void read.then(data => {
+                if (!active) return;
+                if (data) {
+                    setAttachments(prev => prev.map(a =>
+                        a.pendingRead === read ? { ...a, data, pendingRead: undefined } : a));
+                } else {
+                    setAttachments(prev => prev.filter(a => a.pendingRead !== read));
+                    setFileError('composer.fileReadError');
+                }
+            });
+        }
+        return () => { active = false; };
+    }, [attachments]);
     const draftKeyRef = useRef(draftKey);
     draftKeyRef.current = draftKey;
 
@@ -494,6 +512,16 @@ export function AnimatedChatInput({
         }
     };
 
+    const addBrowserFile = (file: File, type: 'image' | 'file') => {
+        const pendingRead = new Promise<string | undefined>(resolve => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : undefined);
+            reader.onerror = reader.onabort = () => resolve(undefined);
+            try { reader.readAsDataURL(file); } catch { resolve(undefined); }
+        });
+        setAttachments(prev => [...prev, { name: file.name, data: '', type, size: file.size, pendingRead }]);
+    };
+
     const processFile = (file: File) => {
         // Copy of the "Video" filter in main/background.ts (open-video-dialog); that file is main-process and cannot import this one.
         const isVideo = file.type.startsWith('video/')
@@ -502,12 +530,7 @@ export function AnimatedChatInput({
         if (videoPath) {
             addVideos([{ name: file.name, path: videoPath }]);
         } else if (file.type.startsWith('image/')) {
-            const reader = new FileReader();
-            reader.onload = (e) => {
-                const base64Data = e.target?.result as string;
-                setAttachments(prev => [...prev, { name: file.name, data: base64Data, type: 'image' }]);
-            };
-            reader.readAsDataURL(file);
+            addBrowserFile(file, 'image');
         } else {
             if (fileCountRef.current >= MAX_FILES) {
                 setFileError('composer.fileLimit');
@@ -530,21 +553,7 @@ export function AnimatedChatInput({
             if (filePath) {
                 setAttachments(prev => [...prev, { name: file.name, data: '', type: 'file', path: filePath, size }]);
             } else {
-                // Phone browser or no local path: read as data-URI (slot added synchronously for count/UI).
-                const pendingId = `f-${++fileSeqRef.current}`;
-                setAttachments(prev => [...prev, { name: file.name, data: '', type: 'file', size, pendingId }]);
-                const reader = new FileReader();
-                reader.onload = (e) => {
-                    const base64Data = (e.target?.result as string) || '';
-                    setAttachments(prev => prev.map(a =>
-                        a.pendingId === pendingId ? { ...a, data: base64Data } : a
-                    ));
-                };
-                reader.onerror = () => {
-                    setAttachments(prev => prev.filter(a => a.pendingId !== pendingId));
-                    setFileError('composer.fileReadError');
-                };
-                reader.readAsDataURL(file);
+                addBrowserFile(file, 'file');
             }
         }
     };
@@ -863,6 +872,7 @@ export function AnimatedChatInput({
     };
 
     const handleSendMessage = async () => {
+        if (hasPendingRead) return;
         // While a turn runs the page queues the message instead of sending it.
         if (internalValue.trim() || attachments.length > 0 || chips.length > 0) {
             const trimmed = internalValue.trim();
@@ -1055,7 +1065,7 @@ export function AnimatedChatInput({
                                 exit={{ opacity: 0, scale: 0.8 }}
                                 className="composer-att"
                             >
-                                {file.type === 'image' ? (
+                                {file.type === 'image' && file.data ? (
                                     <img src={file.data} alt="preview" />
                                 ) : file.type === 'video' ? (
                                     <span className="composer-att-file" title={file.name}>
@@ -1196,7 +1206,7 @@ export function AnimatedChatInput({
                         // back to `idle` but before the restore effect has run — Send
                         // used to stay enabled through both windows (audit findings,
                         // 3 Sep 2026).
-                        disabled={disabled || sendBlockedByDictation || !hasDraft}
+                        disabled={disabled || sendBlockedByDictation || hasPendingRead || !hasDraft}
                         data-send-button
                         data-guide="composer-send"
                         title={isLoading ? t('queue.addHint') : t('composer.sendTitle')}

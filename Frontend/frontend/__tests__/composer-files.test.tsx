@@ -132,6 +132,39 @@ describe('composer user file attachments', () => {
     expect(onSendMessage).toHaveBeenCalledWith('A\tB', ['data:image/png;base64,aW1hZ2U='], [], undefined)
   })
 
+  it.each(['text/plain', 'image/png'])('blocks sending until the %s browser read finishes', async type => {
+    let finish!: () => void
+    const data = `data:${type};base64,eA==`
+    vi.stubGlobal('FileReader', class {
+      onload: ((event: any) => void) | null = null
+      result: string | null = null
+      readAsDataURL() {
+        finish = () => {
+          this.result = data
+          this.onload?.({ target: this })
+        }
+      }
+    })
+    const onSendMessage = vi.fn()
+    const { container } = render(<Host onSendMessage={onSendMessage} />)
+    const box = screen.getByRole('textbox')
+    fireEvent.change(box, { target: { value: 'keep this' } })
+    fireEvent.change(container.querySelector('input[type="file"]')!, {
+      target: { files: [new File(['x'], 'pending', { type })] },
+    })
+    const send = container.querySelector<HTMLButtonElement>('button[data-guide="composer-send"]')!
+    fireEvent.keyDown(box, { key: 'Enter' })
+    expect(onSendMessage).not.toHaveBeenCalled()
+    expect(send.disabled).toBe(true)
+    expect((box as HTMLTextAreaElement).value).toBe('keep this')
+
+    await act(async () => finish())
+    expect(send.disabled).toBe(false)
+    fireEvent.click(send)
+    if (type === 'image/png') expect(onSendMessage.mock.calls[0][1]).toEqual([data])
+    else expect(onSendMessage.mock.calls[0][3]).toEqual([{ name: 'pending', data }])
+  })
+
   it('caps files at 10 per message and shows error in TR and EN', () => {
     const many = Array.from({ length: 12 }, (_, i) => new File(['x'], `f${i}.txt`, { type: 'text/plain' }))
     for (const lang of ['tr', 'en'] as Lang[]) {

@@ -1,6 +1,6 @@
 import React, { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { AnimatedChatInput, ComposerDraftContext, type ComposerDraft, type ComposerPickers } from '../renderer/components/ui/animated-ai-chat'
 import { LangContext, ceviriUygula, tr, en, type Lang } from '../renderer/lib/i18n'
 
@@ -57,13 +57,16 @@ describe('dropping files on the composer', () => {
     expect(onSendMessage.mock.calls[0][2]).toEqual([])
   })
 
-  it('falls back to the old file behaviour when no path resolves', () => {
+  it('reads a video as a regular file when no path resolves', async () => {
     const { onSendMessage, container, box } = setup(() => '')
     fireEvent.change(box, { target: { value: 'look' } })
     dropFile(box, new File(['x'], 'clip.mp4', { type: 'video/mp4' }))
     expect(container.querySelectorAll('.composer-att')).toHaveLength(1)
+    const send = container.querySelector<HTMLButtonElement>('button[data-guide="composer-send"]')!
+    await waitFor(() => expect(send.disabled).toBe(false))
     fireEvent.keyDown(box, { key: 'Enter' })
     expect(onSendMessage.mock.calls[0][2]).toEqual([])
+    expect(onSendMessage.mock.calls[0][3]).toEqual([{ name: 'clip.mp4', data: 'data:video/mp4;base64,eA==' }])
   })
 
   it('recognises videos by extension when the browser gives no MIME type', () => {
