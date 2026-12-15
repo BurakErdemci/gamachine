@@ -1,17 +1,19 @@
-"""Images an agent shows the user in a chat (the `show_image` tool).
+"""Images and files an agent shares with the user in a chat (`show_image`, `send_file`).
 
 The tool names a file on disk; this module checks it and keeps a COPY under
-<data dir>/chat_files/<conversation_id>/<id>.<ext>, so the picture survives the
+<data dir>/chat_files/<conversation_id>/<id>.<ext>, so the asset survives the
 agent's temp cleanup and a reload, and goes away with the chat. The data dir is
 the folder of the database (`db.db_path`), the same base the Fernet key uses.
 
 There is no folder restriction: the tool call is the agent's explicit act. What
-is refused is anything that is not a plain image file: a relative, UNC or device
-path, a Gamachine secret file, a linked or special file, a file over 20 MiB, and
-a file whose first bytes are not PNG/JPEG/GIF/WEBP (the extension is not trusted).
+is refused for every kind is anything that is not a plain local file: a relative,
+UNC or device path, a Gamachine secret file, a linked or special file, or a file
+above the kind's size cap (20 MiB for images, 30 MiB for general files). Images
+additionally require PNG/JPEG/GIF/WEBP magic bytes and a bounded pixel count.
 """
 import io
 import logging
+import mimetypes
 import ntpath
 import os
 import re
@@ -29,7 +31,11 @@ import action_risk
 logger = logging.getLogger(__name__)
 
 FRAME_TYPE = "chat_file"
+KIND_IMAGE = "image"
+KIND_FILE = "file"
+KINDS = (KIND_IMAGE, KIND_FILE)
 MAX_BYTES = 20 * 1024 * 1024
+MAX_FILE_BYTES = 30 * 1024 * 1024
 # Width x height above which an image is refused: a 137 KiB PNG of 12000x12000
 # needed 1.4 GB to re-encode (measured 4 Nov 2026).
 MAX_PIXELS = 40_000_000
@@ -49,10 +55,73 @@ REASONS = {
     "gone": "Sohbet artık yok.",
     "quota": "Bu sohbetin görüntü kotası (300 MB) dolu.",
     "failed": "Görüntü saklanamadı.",
+    "bad_kind": "Geçersiz dosya türü.",
+}
+
+_FILE_REASONS = {
+    "secret": "Bu dosya Gamachine'in gizli dosyalarından biri; gönderilemez.",
+    "too_large": "Dosya 30 MB'tan büyük; gönderilemez.",
+    "quota": "Bu sohbetin dosya kotası (300 MB) dolu.",
+    "failed": "Dosya saklanamadı.",
 }
 
 _EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
+_EXTRA_MIME = {
+    ".txt": "text/plain",
+    ".log": "text/plain",
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".csv": "text/csv",
+    ".tsv": "text/tab-separated-values",
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".xhtml": "application/xhtml+xml",
+    ".css": "text/css",
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".ts": "text/typescript",
+    ".tsx": "text/typescript",
+    ".json": "application/json",
+    ".xml": "application/xml",
+    ".yaml": "text/yaml",
+    ".yml": "text/yaml",
+    ".toml": "application/toml",
+    ".svg": "image/svg+xml",
+    ".pdf": "application/pdf",
+    ".zip": "application/zip",
+    ".gz": "application/gzip",
+    ".tar": "application/x-tar",
+    ".tgz": "application/gzip",
+    ".7z": "application/x-7z-compressed",
+    ".rar": "application/vnd.rar",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
+    ".weba": "audio/webm",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".wasm": "application/wasm",
+    ".cs": "text/plain",
+    ".py": "text/x-python",
+    ".shader": "text/plain",
+    ".hlsl": "text/plain",
+    ".glsl": "text/plain",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".epub": "application/epub+zip",
+}
+_ZIP_CONTAINER_EXTS = {".docx", ".xlsx", ".pptx", ".epub", ".jar", ".apk", ".odt", ".ods", ".odp"}
 _lock = threading.Lock()
+
+
+def reason_message(reason: str, kind: str = KIND_IMAGE) -> str:
+    if kind == KIND_FILE and reason in _FILE_REASONS:
+        return _FILE_REASONS[reason]
+    return REASONS.get(reason, _FILE_REASONS["failed"] if kind == KIND_FILE else REASONS["failed"])
 
 
 def sniff_mime(head: bytes) -> Optional[str]:
@@ -67,9 +136,59 @@ def sniff_mime(head: bytes) -> Optional[str]:
     return None
 
 
+def sniff_file_mime(head: bytes, name: str = "") -> str:
+    """Best-effort MIME type for an arbitrary file from magic bytes, extension, or UTF-8 check.
+    Never refuses a file by type."""
+    ext = os.path.splitext(name or "")[1].lower()
+    img = sniff_mime(head)
+    if img is not None:
+        return img
+    if head.startswith(b"%PDF-"):
+        return "application/pdf"
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        if ext in _ZIP_CONTAINER_EXTS:
+            return _EXTRA_MIME.get(ext) or mimetypes.guess_type(name, strict=False)[0] or "application/zip"
+        return "application/zip"
+    if head.startswith(b"\x1f\x8b"):
+        return "application/gzip"
+    if head.startswith(b"7z\xbc\xaf\x27\x1c"):
+        return "application/x-7z-compressed"
+    if head.startswith(b"Rar!\x1a\x07"):
+        return "application/vnd.rar"
+    if head.startswith(b"OggS"):
+        return "audio/ogg"
+    if head.startswith(b"fLaC"):
+        return "audio/flac"
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
+    if head.startswith(b"ID3"):
+        return "audio/mpeg"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        return "audio/mp4" if ext == ".m4a" else "video/mp4"
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "audio/webm" if ext == ".weba" else "video/webm"
+    if head.startswith(b"\x00asm"):
+        return "application/wasm"
+    if ext in _EXTRA_MIME:
+        return _EXTRA_MIME[ext]
+    guessed, _ = mimetypes.guess_type(name or "", strict=False)
+    if guessed:
+        return guessed
+    if head and b"\x00" not in head:
+        # Trim up to 3 trailing bytes in case the sample cut a multibyte UTF-8 sequence.
+        for trim in range(min(4, len(head))):
+            sample = head[:-trim] if trim else head
+            try:
+                sample.decode("utf-8")
+                return "text/plain"
+            except UnicodeDecodeError:
+                continue
+    return "application/octet-stream"
+
+
 def clean_caption(caption: Any) -> str:
     """One line without brackets or backslashes, so it cannot break the markdown
-    image `![caption](gamachine-file:id)` it is written into."""
+    image `![caption](gamachine-file:id)` or link `[📎 name](gamachine-file:id)`."""
     text = caption if isinstance(caption, str) else ""
     for ch in "[]\\":
         text = text.replace(ch, " ")
@@ -85,7 +204,9 @@ def _folder(db_path: str, conversation_id: int) -> str:
 
 
 def file_path(db_path: str, record: Dict[str, Any]) -> str:
-    return os.path.join(_folder(db_path, record["conversation_id"]), record["id"] + _EXT[record["mime"]])
+    kind = record.get("kind") or KIND_IMAGE
+    ext = _EXT.get(record["mime"], ".bin") if kind == KIND_IMAGE else ".bin"
+    return os.path.join(_folder(db_path, record["conversation_id"]), record["id"] + ext)
 
 
 def _is_local_path(path: str) -> bool:
@@ -111,7 +232,7 @@ def _is_local_path(path: str) -> bool:
         return False
 
 
-def _read_source(path: Any) -> Tuple[Optional[bytes], Optional[str]]:
+def _read_source(path: Any, max_bytes: int = MAX_BYTES) -> Tuple[Optional[bytes], Optional[str]]:
     """The source's bytes, or a refusal code. The file is opened once and every
     check runs on that descriptor, so the path cannot be swapped in between."""
     if not isinstance(path, str) or not path.strip() or "\x00" in path:
@@ -141,15 +262,15 @@ def _read_source(path: Any) -> Tuple[Optional[bytes], Optional[str]]:
         checked = os.stat(real)
         if (info.st_dev, info.st_ino) != (checked.st_dev, checked.st_ino):
             return None, "not_file"
-        if info.st_size > MAX_BYTES:
+        if info.st_size > max_bytes:
             return None, "too_large"
         with os.fdopen(fd, "rb", closefd=False) as src:
-            data = src.read(MAX_BYTES + 1)
+            data = src.read(max_bytes + 1)
     except OSError:
         return None, "not_found"
     finally:
         os.close(fd)
-    if len(data) > MAX_BYTES:
+    if len(data) > max_bytes:
         return None, "too_large"
     return data, None
 
@@ -174,37 +295,51 @@ def _check_decodes(data: bytes) -> Optional[str]:
 
 
 def markdown(record: Dict[str, Any]) -> str:
+    if (record.get("kind") or KIND_IMAGE) == KIND_FILE:
+        label = clean_caption(record.get("name") or "") or "dosya"
+        caption = clean_caption(record.get("caption") or "")
+        text = f"📎 {label} — {caption}" if caption else f"📎 {label}"
+        return f"[{text}](gamachine-file:{record['id']})"
     return f"![{record['caption']}](gamachine-file:{record['id']})"
 
 
 def add_file(db: Any, conversation_id: int, src_path: Any, caption: Any = "",
-             post: bool = False) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Check and copy an image into the chat's folder: (record, None), or (None, refusal code).
+             post: bool = False, kind: str = KIND_IMAGE) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Check and copy an image (`kind='image'`) or arbitrary file (`kind='file'`) into
+    the chat's folder: (record, None), or (None, refusal code).
 
-    With `post` the chat's message `![caption](gamachine-file:id)` is written in the
-    same transaction as the row, after checking that the chat still exists ("gone"
-    if not), so a deleted chat cannot get a row back and `prune_unreferenced` cannot
-    take this image before its message exists. The record then carries `message_id`
-    and `created_at`.
+    With `post` the chat's message (`![caption](gamachine-file:id)` for images,
+    `[📎 name](gamachine-file:id)` for files) is written in the same transaction as
+    the row, after checking that the chat still exists ("gone" if not), so a deleted
+    chat cannot get a row back and `prune_unreferenced` cannot take this file before
+    its message exists. The record then carries `message_id` and `created_at`.
     """
-    data, reason = _read_source(src_path)
+    if kind not in KINDS:
+        return None, "bad_kind"
+    cap = MAX_FILE_BYTES if kind == KIND_FILE else MAX_BYTES
+    data, reason = _read_source(src_path, max_bytes=cap)
     if reason:
         return None, reason
-    mime = sniff_mime(data[:16])
-    if mime is None:
-        return None, "not_image"
-    reason = _check_decodes(data)
-    if reason:
-        return None, reason
+    name = os.path.basename(src_path.strip().replace("\\", "/"))[:200]
+    if kind == KIND_IMAGE:
+        mime = sniff_mime(data[:16])
+        if mime is None:
+            return None, "not_image"
+        reason = _check_decodes(data)
+        if reason:
+            return None, reason
+    else:
+        mime = sniff_file_mime(data[:512], name)
     record = {
         "id": str(uuid.uuid4()), "conversation_id": int(conversation_id),
-        "name": os.path.basename(src_path.strip().replace("\\", "/"))[:200],
+        "name": name,
         "caption": clean_caption(caption), "mime": mime, "size": len(data), "created": time.time(),
+        "kind": kind,
     }
     folder = _folder(db.db_path, conversation_id)
     final = file_path(db.db_path, record)
     temp = os.path.join(folder, record["id"] + ".tmp")
-    # One writer at a time, so two images cannot both pass the quota check.
+    # One writer at a time, so two files cannot both pass the quota check.
     with _lock:
         try:
             with closing(sqlite3.connect(db.db_path)) as conn:
@@ -223,10 +358,10 @@ def add_file(db: Any, conversation_id: int, src_path: Any, caption: Any = "",
                 try:
                     with conn:
                         conn.execute(
-                            "INSERT INTO chat_files (id, conversation_id, name, caption, mime, size, created) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            "INSERT INTO chat_files (id, conversation_id, name, caption, mime, size, created, kind) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                             (record["id"], record["conversation_id"], record["name"], record["caption"],
-                             record["mime"], record["size"], record["created"]))
+                             record["mime"], record["size"], record["created"], record["kind"]))
                         if post:
                             record["message_id"], record["created_at"] = db.insert_message_in(
                                 conn, record["conversation_id"], "assistant", markdown(record))
@@ -245,7 +380,7 @@ def add_file(db: Any, conversation_id: int, src_path: Any, caption: Any = "",
 
 
 _REF = re.compile(r"gamachine-file:([A-Za-z0-9-]{8,64})")
-_COLUMNS = ("id", "conversation_id", "name", "caption", "mime", "size", "created")
+_COLUMNS = ("id", "conversation_id", "name", "caption", "mime", "size", "created", "kind")
 
 
 def copy_for_branch(conn: sqlite3.Connection, db_path: str, source_id: int, new_id: int,
@@ -292,7 +427,8 @@ def _clone(conn: sqlite3.Connection, db_path: str, source_id: int, new_id: int,
         logger.warning("[chat_files] branch copy of %s failed: %s", old, e)
         raise
     made.append(dst)
-    conn.execute("INSERT INTO chat_files (" + ", ".join(_COLUMNS) + ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+    placeholders = ", ".join("?" for _ in _COLUMNS)
+    conn.execute("INSERT INTO chat_files (" + ", ".join(_COLUMNS) + ") VALUES (" + placeholders + ")",
                  tuple(record[c] for c in _COLUMNS))
     return record["id"]
 
@@ -333,11 +469,13 @@ def get_file(db: Any, file_id: Any) -> Optional[Dict[str, Any]]:
         return None
     with closing(sqlite3.connect(db.db_path)) as conn:
         row = conn.execute(
-            "SELECT id, conversation_id, name, caption, mime, size, created FROM chat_files WHERE id = ?",
+            "SELECT " + ", ".join(_COLUMNS) + " FROM chat_files WHERE id = ?",
             (file_id,)).fetchone()
     if row is None:
         return None
-    return dict(zip(("id", "conversation_id", "name", "caption", "mime", "size", "created"), row))
+    rec = dict(zip(_COLUMNS, row))
+    rec["kind"] = rec.get("kind") or KIND_IMAGE
+    return rec
 
 
 def _to_8bit(img: Any) -> Any:

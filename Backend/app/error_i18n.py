@@ -8,10 +8,28 @@ from starlette.requests import Request
 
 
 EN: dict[str, str] = {
-    # show_image (routes/chat_files_routes.py)
+    # show_image / send_file (routes/chat_files_routes.py, chat_files.py)
     "conversation_id gerekli": "conversation_id is required",
+    "Geçersiz dosya türü.": "Invalid file kind.",
     "Yan sohbet salt okunur; görüntü gösterilemez.": "A side chat is read-only; it cannot show an image.",
+    "Yan sohbet salt okunur; dosya gönderilemez.": "A side chat is read-only; it cannot send a file.",
     "Görüntü istenen boyuta sığmıyor": "The image does not fit the requested size",
+    "Dosya bulunamadı": "File not found",
+    "Görüntü bulunamadı": "Image not found",
+    "Dosya yolu mutlak ve yerel bir yol olmalı.": "File path must be an absolute local path.",
+    "Bu dosya Gamachine'in gizli dosyalarından biri; gösterilemez.": "This is a Gamachine secret file and cannot be shown.",
+    "Bu dosya Gamachine'in gizli dosyalarından biri; gönderilemez.": "This is a Gamachine secret file and cannot be sent.",
+    "Dosya bulunamadı ya da okunamadı.": "File not found or could not be read.",
+    "Bu bir düz dosya değil (bağlantı ya da özel dosya).": "This is not a regular file (link or special file).",
+    "Dosya 20 MB'tan büyük; gösterilemez.": "File is larger than 20 MB; cannot be shown.",
+    "Dosya 30 MB'tan büyük; gönderilemez.": "File is larger than 30 MB; cannot be sent.",
+    "Dosya png, jpg, gif ya da webp bir görüntü değil (ya da bozuk).": "File is not a valid png, jpg, gif, or webp image.",
+    "Görüntü çok büyük (40 megapikselden fazla); gösterilemez.": "Image is too large (over 40 megapixels); cannot be shown.",
+    "Sohbet artık yok.": "The chat no longer exists.",
+    "Bu sohbetin görüntü kotası (300 MB) dolu.": "This chat's image quota (300 MB) is full.",
+    "Bu sohbetin dosya kotası (300 MB) dolu.": "This chat's file quota (300 MB) is full.",
+    "Görüntü saklanamadı.": "Could not store the image.",
+    "Dosya saklanamadı.": "Could not store the file.",
     "Bilgisayar kullanımı çalışma durumu yalnız uygulama arayüzünden bildirilebilir.":
         "Computer-use runtime can only be reported from the app interface.",
     "Bilgisayar kullanımı çalışma durumu geçersiz.": "Invalid computer-use runtime state.",

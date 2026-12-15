@@ -362,7 +362,7 @@ class DatabaseManager:
                 detail TEXT)''')
             cursor.execute(
                 'CREATE INDEX IF NOT EXISTS idx_activity_kind_at ON activity_events (kind, at)')
-            # Images an agent showed in a chat (chat_files.py); the bytes live in
+            # Images and files an agent shared in a chat (chat_files.py); the bytes live in
             # <data dir>/chat_files/<conversation_id>/. No FOREIGN KEY, like the
             # mailbox: `_delete_rows` removes the rows, the callers the folders.
             cursor.execute('''CREATE TABLE IF NOT EXISTS chat_files (
@@ -372,7 +372,13 @@ class DatabaseManager:
                 caption TEXT,
                 mime TEXT NOT NULL,
                 size INTEGER NOT NULL,
-                created REAL NOT NULL)''')
+                created REAL NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'image')''')
+            # Databases from before send_file (non-image kind).
+            try:
+                cursor.execute("ALTER TABLE chat_files ADD COLUMN kind TEXT NOT NULL DEFAULT 'image'")
+            except sqlite3.OperationalError:
+                pass
             cursor.execute(
                 'CREATE INDEX IF NOT EXISTS idx_chat_files_conv ON chat_files (conversation_id)')
             # Inputs accepted for a chat's next turn and not yet taken by one
