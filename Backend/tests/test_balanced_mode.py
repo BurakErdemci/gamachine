@@ -265,6 +265,7 @@ def _runner(ws):
     r = AgentRunner.__new__(AgentRunner)
     r.workspace_path = ws
     r.conversation_id = 5
+    r.files = []
     return r
 
 
