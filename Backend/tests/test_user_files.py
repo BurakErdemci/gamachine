@@ -5,6 +5,7 @@ import asyncio
 import base64
 import os
 import sys
+import tempfile
 import types as py_types
 import unittest
 from pathlib import Path
@@ -139,6 +140,36 @@ def test_materialize_files_writes_data_and_copies_path_into_shared_dir(tmp_path)
 
     cleanup_dir(returned_dir)
     assert not os.path.exists(returned_dir)
+
+
+@pytest.mark.parametrize("workspace", [None, "", "missing-workspace"])
+@pytest.mark.parametrize("kind", ["file", "image"])
+def test_attachments_use_os_temp_without_a_workspace(tmp_path, monkeypatch, workspace, kind):
+    os_temp = tmp_path / "os-temp"
+    os_temp.mkdir()
+    backend_cwd = tmp_path / "backend-cwd"
+    backend_cwd.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(os_temp))
+    monkeypatch.chdir(backend_cwd)
+    if workspace:
+        workspace = str(tmp_path / workspace)
+    if kind == "image":
+        paths, directory = materialize_images([_b64_uri(b"image", "image/png")], workspace, "test")
+    else:
+        entries, directory, errors = materialize_files(
+            [{"name": "note.txt", "data": _b64_uri(b"note")}], workspace, "test",
+        )
+        assert not errors
+        paths = [entry.path for entry in entries]
+    try:
+        assert directory
+        assert Path(directory).parent == os_temp
+        assert len(paths) == 1
+        assert Path(paths[0]).parent == Path(directory)
+        assert not (backend_cwd / ".gamachine_tmp").exists()
+    finally:
+        cleanup_dir(directory)
+    assert not list(os_temp.iterdir())
 
 
 def test_materialize_files_refuses_unc_relative_missing_dir_secret_and_oversize(tmp_path, monkeypatch):

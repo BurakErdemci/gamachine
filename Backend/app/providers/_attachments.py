@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import stat
+import tempfile
 from typing import Any, List, Optional, Tuple
 from urllib.parse import unquote_to_bytes
 import uuid
@@ -155,9 +156,12 @@ def kucult(ham: bytes) -> Optional[bytes]:
     return _sonucu_dogrula(ham, kucuk)
 
 
-def _attach_root(workspace: Optional[str]) -> str:
-    base = workspace if (workspace and os.path.isdir(workspace)) else "."
-    return os.path.join(base, _TMP_SUBDIR)
+def _create_turn_dir(workspace: Optional[str], tag: str) -> str:
+    if not workspace or not os.path.isdir(workspace):
+        return tempfile.mkdtemp(prefix=f"gamachine-attachments-{tag}_")
+    root = os.path.join(workspace, _TMP_SUBDIR)
+    os.makedirs(root, exist_ok=True)
+    return tempfile.mkdtemp(prefix=f"{tag}_", dir=root)
 
 
 def materialize_images(images: Optional[List[str]], workspace: Optional[str],
@@ -169,12 +173,10 @@ def materialize_images(images: Optional[List[str]], workspace: Optional[str],
     """
     if not images:
         return [], None
-    turn_id = f"{tag}_{uuid.uuid4().hex[:8]}"
-    turn_dir = os.path.join(_attach_root(workspace), turn_id)
     with ExitStack() as cleanup:
         try:
-            os.makedirs(turn_dir, exist_ok=False)
-        except Exception:
+            turn_dir = _create_turn_dir(workspace, tag)
+        except OSError:
             logger.warning("[attachments] temp klasör oluşturulamadı", exc_info=True)
             return [], None
         cleanup.callback(cleanup_dir, turn_dir)
@@ -444,9 +446,8 @@ def materialize_files(
             nonlocal active_dir
             if active_dir is not None:
                 return active_dir
-            candidate = os.path.join(_attach_root(workspace), f"{tag}_{uuid.uuid4().hex[:8]}")
             try:
-                os.makedirs(candidate, exist_ok=False)
+                candidate = _create_turn_dir(workspace, tag)
             except OSError:
                 logger.warning("[attachments] temp klasör oluşturulamadı", exc_info=True)
                 return None
