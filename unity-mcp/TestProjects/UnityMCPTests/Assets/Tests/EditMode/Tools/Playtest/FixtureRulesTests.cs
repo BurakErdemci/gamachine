@@ -57,6 +57,28 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
             }
         }
 
+        private sealed class FrameCounter : PlaytestCase
+        {
+            private int frames;
+            private void Update() => frames++;
+            protected override void Step()
+            {
+                if (Steps == 2) Finish(frames == 1);
+            }
+        }
+
+        private sealed class FrameChild : MonoBehaviour
+        {
+            public int frames;
+            private void LateUpdate() => frames++;
+        }
+
+        private sealed class GuiChild : MonoBehaviour
+        {
+            public int draws;
+            private void OnGUI() => draws++;
+        }
+
         private sealed class GlobalQuery : PlaytestCase
         {
             protected override void Step() => Finish(Physics.Raycast(transform.position, Vector3.down));
@@ -92,6 +114,9 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
         }
 
         [TestCase(typeof(GlobalQuery), "Physics.Raycast")]
+        [TestCase(typeof(FrameCounter), "Update")]
+        [TestCase(typeof(FrameChild), "LateUpdate")]
+        [TestCase(typeof(GuiChild), "OnGUI")]
         [TestCase(typeof(GlobalTime), "Time.set_timeScale")]
         [TestCase(typeof(Shared), "Static state")]
         [TestCase(typeof(Lookup), "GameObject.Find")]

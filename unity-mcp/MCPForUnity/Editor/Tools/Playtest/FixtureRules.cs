@@ -65,6 +65,11 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 {
                     if (type.BaseType == typeof(PlaytestCase) && method.Name == "FixedUpdate")
                         return "Use Step instead of hiding FixedUpdate";
+                    // Local writes are still timing-dependent when Unity delivers frame,
+                    // rendering or other unverified messages between fixed ticks.
+                    if (method.Name == "Update" || method.Name == "LateUpdate" ||
+                        method.Name.StartsWith("On", StringComparison.Ordinal))
+                        return "Unverified callback: " + type.Name + "." + method.Name;
                     var reason = CheckBody(method, scripts);
                     if (reason != null) return reason;
                 }

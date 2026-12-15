@@ -24,7 +24,7 @@ public sealed class LandingCase : PlaytestCase
 }
 ```
 
-- Use instance fields, local references and root-relative measurements. Step runs once per fixed tick, starting at Steps == 1. Call Finish(pass, message) on every outcome. Never hide FixedUpdate. Bound loops and finish well inside 60 real seconds.
+- Use instance fields, local references and root-relative measurements. Step runs once per fixed tick, starting at Steps == 1. Call Finish(pass, message) on every outcome. Never hide FixedUpdate. Update, LateUpdate and methods starting with On force a solo run, even on children. Bound loops and finish well inside 60 real seconds.
 - Each parallel test owns a scene with local 2D and 3D physics. Query gameObject.scene.GetPhysicsScene() or GetPhysicsScene2D(). The runner simulates them. Avoid static Physics/Physics2D queries. Pre-place objects under the root. Dynamic spawning needs a solo run and parenting to the fixture.
 - Apply these rules to all children and game scripts. No global searches, Camera.main, shared assets or mutable statics, singletons, global GameHooks, input, Random, global clocks, timeScale, gravity, scene changes, file writes or persistent objects. Use the existing JSON or play_session tools for full-game hooks, captures and input.
 
