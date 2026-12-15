@@ -524,3 +524,28 @@ def test_pointer_project_keeps_lane_files_local(project, tmp_path, layout):
     assert not Path(rec.dir).exists() and not Path(ul._apply_marker(str(root))).exists()
     assert not _git(root, "status", "--porcelain").stdout
     assert exclude.read_bytes() == before
+
+
+@pytest.mark.parametrize("verdict", ["clean", "errors"])
+def test_replace_file_with_directory(project, verdict):
+    rec = ul.create_lane(project, "bucket", editorless=True)
+    target = Path(rec.dir) / "Assets/a.txt"
+    target.unlink()
+    target.mkdir()
+    (target / "item.txt").write_text("helper")
+    _git(rec.dir, "add", "-A")
+    _git(rec.dir, "commit", "-m", "Replace file with directory")
+    main = Path(project) / "Assets/a.txt"
+    seen = []
+    def refresh():
+        seen.append((main / "item.txt").read_text() if main.is_dir() else main.read_text())
+        return {"verdict": verdict if main.is_dir() else "clean"}
+    result = ul.merge_lane(project, rec, operation_id="bucket", refresh=refresh)
+    if verdict == "clean":
+        assert result["result"] == "merged" and seen == ["helper"]
+        assert (main / "item.txt").read_text() == "helper"
+    else:
+        assert result["kind"] == "apply_failed" and seen == ["helper", "x"]
+        assert main.read_text() == "x" and (target / "item.txt").read_text() == "helper"
+    assert not _git(project, "status", "--porcelain").stdout
+    assert not Path(ul._apply_marker(project)).exists()

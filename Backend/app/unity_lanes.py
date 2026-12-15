@@ -1383,7 +1383,14 @@ def _recreated_files(project: str, base: str, tree: str, paths: List[str]) -> se
     if not deleted:
         return set()
     fold = str.casefold if _git_out(project, "config", "--bool", "core.ignorecase") == "true" else str
-    present = {fold(p) for p in set(paths) - set(deleted)}
+    # A file replaced by a tracked subtree still exists as a directory.
+    # Treat its root and descendants as one replacement during rollback.
+    present = set()
+    for path in set(paths) - set(deleted):
+        name = fold(path)
+        while name and name not in present:
+            present.add(name)
+            name = name.rpartition("/")[0]
     return {p for p in deleted if fold(p) not in present and os.path.lexists(os.path.join(project, p))}
 
 
@@ -1399,9 +1406,25 @@ def _restore_apply(project: str, base: str, tree: str) -> None:
     edited = _git_names(project, "diff", "--name-only", "--no-renames")
     if staged is None or edited is None:
         raise LaneError("Cannot distinguish provisional files from user edits.")
+    # Git restores a file/directory replacement recursively by its root.
+    # Naming its children too can fail because they do not exist in the source.
+    changed = set(paths)
+    def restore_root(path):
+        parent = path.rpartition("/")[0]
+        while parent:
+            if parent in changed:
+                return parent
+            parent = parent.rpartition("/")[0]
+        return path
+
     # A staged user change owns both the index entry and the file on disk.
-    keep = set(edited) | _recreated_files(project, base, tree, paths)
-    owned = set(paths) - set(staged)
+    keep = {restore_root(p) for p in edited} | _recreated_files(project, base, tree, paths)
+    owned = {restore_root(p) for p in paths} - {restore_root(p) for p in staged}
+    for root in owned - keep:
+        if os.path.isdir(os.path.join(project, root)):
+            others = _git_names(project, "ls-files", "--others", "--", f":(literal){root}")
+            if others is None or others:
+                keep.add(root)
     for group, flags in ((owned & keep, []), (owned - keep, ["--worktree"])):
         names = sorted(group)
         for i in range(0, len(names), _PENDING_ADD_CHUNK):
