@@ -426,12 +426,28 @@ async def test_codex_protocol_and_cleanup(monkeypatch, mode):
     assert killed == [proc]
 
 
-@pytest.mark.parametrize("platform", ["win32", "darwin"])
+@pytest.mark.parametrize("platform,global_mcp", [("win32", False), ("darwin", False),
+                                                ("linux", False), ("darwin", True)])
 @pytest.mark.parametrize("mode", ["ok", "exit", "invalid_json", "timeout"])
-async def test_agy_command_env_and_cleanup(monkeypatch, mode, platform):
+async def test_agy_command_env_and_cleanup(monkeypatch, tmp_path, mode, platform, global_mcp):
     from providers import agy_session, cli_base
     monkeypatch.setattr(ul, "sys", SimpleNamespace(platform=platform))
     monkeypatch.setattr(agy_session, "_updater_env", lambda: {"UPDATER_SENTINEL": "1"})
+    monkeypatch.setenv("GAMACHINE_AGY_GLOBAL_MCP", "1" if global_mcp else "0")
+    original_config = tmp_path / "custom-gemini"
+    foreign_config = original_config / "config" / "mcp_config.json"
+    foreign_config.parent.mkdir(parents=True)
+    foreign_config.write_text('{"mcpServers":{"foreign":{"command":"unused"}}}', encoding="utf-8")
+    credentials = original_config / "oauth_creds.json"
+    credentials.write_text("synthetic login", encoding="utf-8")
+
+    def link(source, dest):
+        # Windows runners may be unable to create symlinks for the simulated POSIX branch.
+        assert Path(source) == credentials
+        Path(dest).write_bytes(Path(source).read_bytes())
+
+    if sys.platform == "win32":
+        monkeypatch.setattr(os, "symlink", link)
     made = []
     real_mkdtemp = ul.tempfile.mkdtemp
 
@@ -443,8 +459,9 @@ async def test_agy_command_env_and_cleanup(monkeypatch, mode, platform):
     monkeypatch.setattr(ul.tempfile, "mkdtemp", mkdtemp)
     monkeypatch.setattr(ul, "_agy_binary", lambda: "fake-agy")
     monkeypatch.setattr(cli_base.BaseCLIProvider, "_resolve_exec", lambda args: args)
-    monkeypatch.setattr(cli_base, "build_spawn_env",
-                        lambda **kw: {"family": kw["family"], "GEMINI_CONFIG_DIR": "real", "HOME": "real"})
+    monkeypatch.setattr(cli_base, "build_spawn_env", lambda **kw: {
+        "family": kw["family"], "GEMINI_CONFIG_DIR": str(original_config), "HOME": str(tmp_path),
+    })
     if mode == "timeout":
         monkeypatch.setattr(ul, "FETCH_TIMEOUT_S", 0.01)
     homes = []
@@ -464,14 +481,16 @@ async def test_agy_command_env_and_cleanup(monkeypatch, mode, platform):
         assert args == ("fake-agy", "-p", "/usage", "--output-format", "json")
         env = kwargs["env"]
         assert env["UPDATER_SENTINEL"] == "1"  # applied on every platform
-        if platform == "win32":
-            # agy runs on an empty home, so it starts none of the user's MCP servers.
-            assert env["HOME"] == env["USERPROFILE"] != "real" and os.path.isdir(env["HOME"])
-            assert not os.listdir(env["HOME"]) and "GEMINI_CONFIG_DIR" not in env
+        if global_mcp:
+            assert env["HOME"] == str(tmp_path) and "USERPROFILE" not in env
+            assert env["GEMINI_CONFIG_DIR"] == str(original_config)
         else:
-            # Elsewhere agy keeps its login under $HOME/.gemini: the real home stays.
-            assert env["HOME"] == "real" and "USERPROFILE" not in env
-            assert env["GEMINI_CONFIG_DIR"] == "real"
+            assert env["HOME"] == env.get("USERPROFILE") != str(tmp_path)
+            assert "GEMINI_CONFIG_DIR" not in env
+            gemini = Path(env["HOME"]) / ".gemini"
+            assert not list(gemini.rglob("mcp_config.json"))
+            if platform != "win32":
+                assert (gemini / credentials.name).read_text(encoding="utf-8") == "synthetic login"
         homes.append(env["HOME"])
         return proc
 
@@ -488,10 +507,10 @@ async def test_agy_command_env_and_cleanup(monkeypatch, mode, platform):
             await ul.fetch_agy_usage()
     assert killed == [proc]
     assert len(homes) == 1
-    if platform == "win32":
-        assert made == homes and not os.path.exists(homes[0])  # the empty home is removed
+    if global_mcp:
+        assert made == []
     else:
-        assert made == []  # no temp home is created
+        assert made == homes and not os.path.exists(homes[0])
 
 
 @pytest.fixture

@@ -113,6 +113,17 @@ def _gate_dir() -> str:
     return os.path.join(os.path.expanduser("~"), ".unity_architect_ai", "agy")
 
 
+def link_agy_login_files(home: str, gemini_dir: str) -> None:
+    """Share only POSIX sign-in files with an isolated agy profile."""
+    for relative in ("oauth_creds.json", "google_accounts.json", "installation_id",
+                     "antigravity-cli/installation_id"):
+        source = os.path.abspath(os.path.join(gemini_dir, relative))
+        dest = os.path.join(home, ".gemini", relative)
+        if os.path.isfile(source) and not os.path.lexists(dest):
+            os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+            os.symlink(source, dest)
+
+
 class AgyStepGateError(RuntimeError):
     """The gate is not verifiably installed, so agy is not started (in any
     mode, see _write_step_gate). The message reaches the user as is, hence
@@ -787,15 +798,7 @@ class AgyProvider(BaseCLIProvider):
         for entry in servers.values():
             entry["env"].update(HOME=home, USERPROFILE=home)
         if os.name == "posix":
-            # On Unix agy's login is file-backed. Share only the sign-in files,
-            # never the MCP, plugin or settings directories.
-            for relative in ("oauth_creds.json", "google_accounts.json", "installation_id",
-                             "antigravity-cli/installation_id"):
-                source = os.path.join(home, ".gemini", relative)
-                dest = self._gemini_path(relative)
-                if os.path.isfile(source) and not os.path.lexists(dest):
-                    os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
-                    os.symlink(source, dest)
+            link_agy_login_files(self._chat_home, os.path.join(home, ".gemini"))
         for directory in ("antigravity-cli", "config"):
             path = self._gemini_path(os.path.join(directory, "mcp_config.json"))
             if not _write_json_config(path, {"mcpServers": servers}):

@@ -389,27 +389,26 @@ async def fetch_codex_usage():
 
 
 async def fetch_agy_usage():
+    from providers.agy_provider import link_agy_login_files
+    from providers.agy_session import _updater_env
     from providers.cli_base import BaseCLIProvider, build_spawn_env
     binary = _agy_binary()
     proc = None
-    # Windows only: an empty home. With the real one agy starts every MCP server
-    # of ~/.gemini/config/mcp_config.json through cmd.exe, and on Windows 11 one
-    # of those consoles now and then surfaced as a flashing terminal (measured
-    # 7 Nov 2026: the window 0.6 s after a usage run; with an empty home the
-    # usage came back complete and no cmd.exe started). Same trick as titles.
-    # On macOS/Linux agy keeps its login under $HOME/.gemini, so an empty home
-    # signs it out and opens a browser sign-in (measured 12 Nov 2026 on macOS).
-    home = tempfile.mkdtemp(prefix="gamachine-agy-usage-") if sys.platform == "win32" else None
-    from providers.agy_session import _updater_env
-
+    home = None
     env = build_spawn_env(family="agy")
     # agy's self-updater spawns a visible `agy --version` console at most every
     # 15 min (measured again 7 Nov 2026: windows at 23:17:58 and 23:33:03).
     env.update(_updater_env())
-    if home:
-        env.update(HOME=home, USERPROFILE=home)
-        env.pop("GEMINI_CONFIG_DIR", None)  # would point agy back at the real config
     try:
+        # Windows can use an empty home. macOS/Linux need their file-backed
+        # login (an empty home opened browser sign-in on macOS).
+        if sys.platform == "win32" or os.environ.get("GAMACHINE_AGY_GLOBAL_MCP") != "1":
+            home = tempfile.mkdtemp(prefix="gamachine-agy-usage-")
+            gemini_dir = env.pop("GEMINI_CONFIG_DIR", None)
+            if sys.platform != "win32":
+                real_home = env.get("HOME") or os.path.expanduser("~")
+                link_agy_login_files(home, gemini_dir or os.path.join(real_home, ".gemini"))
+            env.update(HOME=home, USERPROFILE=home)
         async with asyncio.timeout(FETCH_TIMEOUT_S):
             proc = await asyncio.create_subprocess_exec(
                 *BaseCLIProvider._resolve_exec([binary, "-p", "/usage", "--output-format", "json"]),
