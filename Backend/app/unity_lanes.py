@@ -368,8 +368,9 @@ def create_lane(project: str, name: str) -> LaneRecord:
 # stay off the interactive editor's key: a path match cannot identify its writer.
 _HUB_KEY = r"Software\Unity Technologies\Unity Editor 5.x Automated Testing"
 _HUB_PREFIXES = ("LastUsedProjectPath_", "kWorkspacePath_", "kProjectBasePath_")
-# The flag is undocumented. Use the 6000.6.8 release where it was observed.
-_MIN_TEST_PREFS_VERSION = (6000, 6, 8)
+# Unity 2021.3.0f1, the first release Gamachine supports, selects the Windows
+# test registry key when -useTestPrefs is present.
+_MIN_TEST_PREFS_VERSION = (2021, 3, 0)
 
 
 class _WinRegistry:

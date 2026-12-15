@@ -665,7 +665,8 @@ def _lane_reg_bytes(path, *, backslashes=False, trailing_slash=False, upper=Fals
     return (text + "\x00").encode("utf-8")
 
 
-def test_windows_lane_leaves_live_editor_prefs_alone(project, tmp_path, monkeypatch):
+@pytest.mark.parametrize("version", [(2021, 3, 0), (6000, 0, 42)], ids=["2021.3.0f1", "6000.0.42f1"])
+def test_windows_lane_leaves_live_editor_prefs_alone(project, tmp_path, monkeypatch, version):
     import contextlib
     import types
 
@@ -677,7 +678,8 @@ def test_windows_lane_leaves_live_editor_prefs_alone(project, tmp_path, monkeypa
 
     def read_version(path, resource):
         assert path == str(exe) and resource == "\\"
-        return {"ProductVersionMS": (6000 << 16) | 6, "ProductVersionLS": (8 << 16) | 1234}
+        major, minor, patch = version
+        return {"ProductVersionMS": (major << 16) | minor, "ProductVersionLS": (patch << 16) | 1234}
 
     monkeypatch.setitem(sys.modules, "pywintypes", types.SimpleNamespace(error=OSError))
     monkeypatch.setitem(sys.modules, "win32api", types.SimpleNamespace(GetFileVersionInfo=read_version))
@@ -748,10 +750,10 @@ def test_windows_lane_refuses_unknown_prefs_support(project, tmp_path, monkeypat
 
 
 def test_windows_lane_refuses_editor_below_prefs_version_floor(lane, monkeypatch):
-    monkeypatch.setattr(ul, "_windows_editor_version", lambda exe: (6000, 6, 7))
+    monkeypatch.setattr(ul, "_windows_editor_version", lambda exe: (2021, 2, 19))
     monkeypatch.setattr(sys, "platform", "win32")
 
-    with pytest.raises(ul.LaneError, match=r"EditorPrefs isolation requires Unity 6000\.6\.8 .*found 6000\.6\.7"):
+    with pytest.raises(ul.LaneError, match=r"EditorPrefs isolation requires Unity 2021\.3\.0 .*found 2021\.2\.19"):
         ul.start_editor(lane, free_bytes=10 * GB, popen=lambda *a, **kw: pytest.fail("spawned"))
     assert lane.proc is None and lane.state == "created"
 
