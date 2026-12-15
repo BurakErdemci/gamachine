@@ -437,6 +437,13 @@ class DatabaseManager:
                 cursor.execute("ALTER TABLE lane_operations ADD COLUMN owner_user INTEGER")
                 cursor.execute("UPDATE lane_operations SET owner_user = "
                                "(SELECT user_id FROM conversations WHERE id = lane_operations.child_conv)")
+            # An older installation may already have deleted the only record
+            # of ownership. Keep the editorless identity, but free its files.
+            cursor.execute("""UPDATE lane_operations SET claims = '[]'
+                              WHERE receipt IS NULL AND owner_user IS NULL AND claims <> '[]'
+                              AND NOT EXISTS (SELECT 1 FROM conversations WHERE id = lane_operations.child_conv)
+                              AND NOT EXISTS (SELECT 1 FROM subagents
+                                              WHERE child_conv = lane_operations.child_conv)""")
             # Results the runaway fuse kept from waking their parent: stored
             # rows of the parent chat, queued for its next user turn.
             cursor.execute('''CREATE TABLE IF NOT EXISTS subagent_held (

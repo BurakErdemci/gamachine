@@ -678,3 +678,55 @@ def test_user_child_survives_failed_replacement(project, stage, verdict):
     else:
         assert not _git(project, "diff", "--cached", "--name-only").stdout
     assert not Path(ul._apply_marker(project)).exists()
+
+
+async def test_deleted_legacy_helper_releases_files_without_transferring_its_lane(lane_env):
+    import sqlite3
+    from contextlib import closing
+    from database import DatabaseManager
+
+    env, state = lane_env
+    origin, recovery = _main(env), _main(env)
+    a = await start(env, origin, "legacy", claimed_files=["Assets/a.txt"])
+    await _lanes_idle()
+    env.db.delete_conversation_family_and_sides(origin)
+    with closing(sqlite3.connect(env.db.db_path)) as conn, conn:
+        conn.execute("ALTER TABLE lane_operations DROP COLUMN owner_user")
+    upgraded = DatabaseManager(env.db.db_path)
+    subagents.configure(upgraded)
+    key = subagents._real_path(state.proj)
+    subagents._check_claims((1, key, "other"), ["Assets/a.txt.meta"])
+    assert upgraded.lane_operation(a["chat_id"])["claims"] == []
+    for operation in (None, a["operation_id"]):
+        with pytest.raises(subagents.SubagentError) as refused:
+            await subagents.merge_lane(recovery, 1, "legacy", operation_id=operation)
+        assert refused.value.status == 409
+    assert Path(ul.lane_dir(state.proj, "legacy")).exists()
+
+
+async def test_delete_running_helper_then_recover_in_same_process(lane_env, monkeypatch):
+    from tests.test_subagents import _ep, _until
+
+    env, state = lane_env
+    origin, recovery = _main(env), _main(env)
+    a = await start(env, origin, "live", claimed_files=["Assets/a.txt"])
+    child = a["chat_id"]
+    _Runner.scripts[child] = ["hold"]
+    await _until(lambda: child in _Runner.holds)
+    lane = Path(ul.lane_dir(state.proj, "live"))
+    (lane / "Assets/a.txt").write_text("helper")
+    seen = []
+    def refresh(project, parent):
+        seen.append(parent)
+        return {"verdict": "clean"}
+    monkeypatch.setattr(subagents, "_refresh_main", refresh)
+    deleted = await _ep(env.router, "/conversations/{conv_id}", "DELETE")(conv_id=origin, x_session_token="")
+    await _lanes_idle()
+    assert child in deleted["deleted_ids"]
+    with pytest.raises(HTTPException) as missing:
+        await apply(env, recovery, "live", None)
+    assert missing.value.status_code == 409 and a["operation_id"] in str(missing.value.detail)
+    result = await apply(env, recovery, "live", a["operation_id"])
+    assert result["result"] == "merged" and seen == [recovery]
+    assert not env.db.lane_operations(subagents._real_path(state.proj))
+    assert not lane.exists() and state.popen_calls == 0

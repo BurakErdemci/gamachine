@@ -123,9 +123,18 @@ retrying. A forced process exit can leave the provisional checkout visible until
 the next apply. With a Git directory the recovery record is in `.git`. With
 a `.git` pointer file the record and a local ignore file live under
 `.gamachine/lanes/` in that checkout. The helper worktree stays on failure.
-Unrelated staged changes during refresh remain staged, outside the lane
-commit. An independent commit interrupts the apply. Retry with the same ID
-after the lane paths have been restored.
+Verification checks staged, unstaged and non-ignored untracked files under
+`Assets`, `Packages` and `ProjectSettings`, plus lane paths and common script,
+metadata and assembly inputs elsewhere. Local differences in these inputs
+interrupt the apply even if Unity reported a clean compile. Unrelated staged
+notes remain staged, outside the lane commit. An independent commit interrupts
+the apply. Retry with the same ID after reconciling local changes.
+
+When the lane replaces a file with a folder and a user saves a child there,
+rollback removes untouched helper files while preserving the user's files.
+The folder must remain in place. If the user staged a child, Git represents
+that change as deletion of the original file and addition of the user child.
+The response names the affected directory for review.
 
 Editorless apply uses Git's `merge-tree --write-tree` and a conditional ref update.
 It publishes the exact verified tree with `commit-tree`. This skips normal
@@ -138,7 +147,9 @@ Deleting a chat keeps its open reservations. Once the helper chat is gone, a
 new chat of the same account in the same project can recover the lane. Calling
 `lane_merge` without the ID returns 409 with the ID for that owner. Review the
 work, then use the ID to run the normal verified apply. Completion releases
-the claims. A lane whose owner cannot be established stays reserved.
+the claims. If a legacy chat was deleted before ownership was recorded,
+startup releases its file reservations. The worktree stays available for
+inspection and no other account can apply it through the lane tools.
 
 Body `{"conversation_id": N, "lane": "...", "commit_pending": false}` (`commit_pending` is optional: when
 `true`, the helper's remaining uncommitted files, not the Unity noise, are first committed on the lane

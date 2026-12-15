@@ -1303,6 +1303,9 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
     # Only the recorded owner can recover a lane after its helper chat is gone.
     # A missing owner on a legacy row cannot establish ownership.
     orphan_owner = op and helper is None and op.get("owner_user") == user_id
+    if op and helper is None and op.get("owner_user") is None:
+        raise SubagentError(409, "Cannot verify this legacy lane's owner. Its files are no longer "
+                            "reserved. The worktree is retained for review.", "unknown_owner")
     if op and operation_id is None:
         if orphan_owner:
             raise SubagentError(409, f'The original chat was deleted. Review lane "{lane_name}", then '
@@ -1335,6 +1338,13 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
             stop_task = _STOP_TASKS.get(lane_key)
         if op:
             mapped_children.add(op["child_conv"])
+        if orphan_owner and record and record.editorless and record.state == "ready":
+            # Deletion cancels the turn after removing the helper row. Its
+            # result callback can be skipped, leaving a stale ready record.
+            if not turn_runner.busy(op["child_conv"]):
+                with _LOCK:
+                    if op["child_conv"] not in _LANE_TASKS:
+                        record.state = "stopped"
         if mapped_children and _DB is not None:
             for r in _DB.list_subagents(parent):
                 if r.get("child_conv") in mapped_children and r.get("status") == RUNNING:
