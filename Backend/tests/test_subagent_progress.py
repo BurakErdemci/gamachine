@@ -9,6 +9,7 @@ import pytest
 from fastapi import HTTPException
 
 from agentic import cards, subagents
+from routes.subagent_routes import _turn_in_flight
 from tests.test_subagents import (CODEX, DONE, _Runner, _ep, _idle, _main, _post, _results,  # noqa: F401
                                   _start, _until, env, network_guard)
 
@@ -184,6 +185,48 @@ def test_agent_result_of_a_running_helper_has_the_full_progress(env, clock):
 
 
 # ── through the router: a live helper, a failing feed ────────────────────────
+async def test_after_stop_a_detached_parent_can_follow_a_helper_and_receive_one_result(env, monkeypatch):
+    from agentic import turn_events
+    from providers import claude_sdk_session as sdk
+    from routes import subagent_routes
+    from tests.test_bg_safety_fix1 import _assistant, _echo, _result, _session, _started
+
+    # Use the real session check instead of the fixture's set of running chats.
+    monkeypatch.setattr(subagent_routes, "_turn_in_flight", _turn_in_flight)
+    parent = _main(env)
+    session = _session(parent)
+    monkeypatch.setitem(sdk._SESSIONS, parent, session)
+    session._reader_task = asyncio.get_running_loop().create_future()
+    session._begin_turn()
+    session._owed_results = 1
+    await session._on_message(_started("background", "local_agent", is_backgrounded=True))
+    subagents.pause_results(parent)
+    await session.cancel_turn()
+    subagents.on_user_message(parent)
+    assert await session.hand_to_running_turn("next")
+    await session._on_message(_echo(sdk._STOP_NOTE))
+    await session._on_message(_echo("next"))
+    await session._on_message(_assistant("Checking the scene"))
+    events = turn_events.RING.since(parent)["events"]
+    assert [e["content"] for e in events if e["kind"] == "text"] == ["Checking the scene"]
+
+    child = (await _start(env, parent, name="reviewer"))["chat_id"]
+    _Runner.scripts[child] = [
+        ("text", {"content": "Looking now"}),
+        ("tool_call", {"tool": "Read", "arguments": {"file_path": "scene.cs"}}),
+        "hold", ("response", {"content": "scene checked"}), DONE]
+    await _until(lambda: child in _Runner.holds)
+    listing = await _ep(env.srouter, "/subagents/list")(conversation_id=parent, x_session_token="")
+    assert listing["agents"][0]["progress"]["step"]["target"] == "scene.cs"
+    assert not _results(env.db, parent)
+    await session._on_message(_result())
+    session._reader_task.cancel()
+    _Runner.holds[child].set()
+    await _idle(parent, child)
+    (result,) = _results(env.db, parent)
+    assert result.endswith("scene checked") and _Runner.of(parent) == [result]
+
+
 async def test_list_rows_carry_progress_while_the_helper_runs(env):
     parent = _main(env)
     started = await _start(env, parent, name="koşucu")

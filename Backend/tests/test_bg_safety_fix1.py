@@ -220,13 +220,47 @@ def test_detached_turn_can_start_helpers_after_the_send_stops_following(runner_e
                                if partial else _assistant("Starting a helper"))
         assert subagent_routes._turn_in_flight(CID)
         assert not subagent_routes._turn_in_flight(CID + 1)
+        if partial:
+            await sess._on_message(StreamEvent("d", "s", {
+                "type": "content_block_delta", "delta": {"type": "text_delta", "text": "Starting a helper"},
+            }))
+            await sess._on_message(StreamEvent("end", "s", {"type": "content_block_stop"}))
+        live = turn_events.RING.since(CID)["events"]
+        assert [e["content"] for e in live if e["kind"] == "text"] == ["Starting a helper"]
+        assert turn_events.RING.turn_open(CID)
         sess._reader_task.set_result(None)
         assert not subagent_routes._turn_in_flight(CID)
         sess._reader_task = asyncio.get_running_loop().create_future()
         await sess._on_message(_result())
+        assert not turn_events.RING.turn_open(CID)
         assert sess.trusted_background_task
         assert not subagent_routes._turn_in_flight(CID)
 
+    asyncio.run(main())
+
+
+def test_detached_output_crosses_the_follow_runners_end_once(monkeypatch):
+    from claude_agent_sdk import StreamEvent
+
+    async def main():
+        sess = _session()
+        sess._reader_task = asyncio.get_running_loop().create_future()
+        sess._begin_turn()
+        follow = turn_events.TurnTap(CID, "claude", "test")
+        follow.start()
+        await sess._on_message(_assistant("before"))
+        follow.end("done")
+        await sess._on_message(StreamEvent("m", "s", {"type": "message_start"}))
+        await sess._on_message(StreamEvent("d", "s", {
+            "type": "content_block_delta", "delta": {"type": "text_delta", "text": "after"},
+        }))
+        await sess._on_message(_result())
+        events = turn_events.RING.since(CID)["events"]
+        assert [e["kind"] for e in events] == ["turn_start", "text", "turn_end"] * 2
+        assert [e["content"] for e in events if e["kind"] == "text"] == ["before", "after"]
+        sess._reader_task.cancel()
+
+    monkeypatch.setattr(cs, "_DB_SAVE_CB", None)
     asyncio.run(main())
 
 

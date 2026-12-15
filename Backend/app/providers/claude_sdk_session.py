@@ -1124,7 +1124,7 @@ class ClaudeSDKSession:
         # issued: only their ends within the window are the Stop's doing.
         self._cancel_at = 0.0
         self._cancel_tasks: Set[str] = set()
-        # The ring record of an unprompted CLI turn (no listener).
+        # The ring record of a CLI turn without a stream listener.
         self._agent_tap: Any = None
         self._owed_results: int = 0    # CLI turns come from user queries or autonomous work.
         self._absorbed_result_at: float = 0.0
@@ -1641,10 +1641,25 @@ class ClaudeSDKSession:
         q = self._out_q
         if q is not None:
             q.put_nowait(ev)
-        elif self._agent_tap is not None:
-            # An unprompted CLI turn: the ring is how the desktop and the
-            # browser remote follow it live (turn_live frames).
-            self._agent_tap.feed(_TapEvent(ev.get("type", ""), ev))
+            return
+        if self._retired:
+            return
+        from agentic import turn_events
+        tap = self._agent_tap
+        if self.trusted_stream_turn:
+            # The follow runner can finish before the CLI. Never nest a start
+            # inside its markers: its end would close the continuation too.
+            if not turn_events.RING.turn_open(self.conversation_id):
+                self._start_agent_tap()
+                tap = self._agent_tap
+            elif tap is None:
+                tap = turn_events.TurnTap(self.conversation_id, "claude", self.model or "", "agent")
+        if tap is not None:
+            tap.feed(_TapEvent(ev.get("type", ""), ev))
+            if ev.get("type") == "text" and not self._turn_unprompted:
+                # The SDK has already batched these deltas. Publish this block
+                # now, including a complete reply with no following tool event.
+                turn_events.RING.flush(self.conversation_id)
         elif ev.get("type") == "tool_result" and "task_id" in ev:
             self._publish_idle_result(ev)
 
@@ -1883,7 +1898,7 @@ class ClaudeSDKSession:
             self._agent_tap = turn_events.TurnTap(self.conversation_id, "claude", self.model or "", "agent")
             self._agent_tap.start()
         except Exception:
-            logger.exception("[ClaudeSDKSession] unprompted turn not recorded")
+            logger.exception("[ClaudeSDKSession] CLI turn not recorded")
             self._agent_tap = None
 
     def _end_agent_tap(self, status: str) -> None:
@@ -2491,6 +2506,10 @@ class ClaudeSDKSession:
                 return
             for entry in getattr(self, "_pending_injects", None) or []:
                 entry["answered"] = True
+            if self._out_q is None and self._txt_buf:
+                # A short final delta can arrive without content_block_stop.
+                # Publish it while the main reply still owns the turn.
+                await self._flush_deltas()
             self._owed_results = max(0, self._owed_results - 1)
             if self._owed_results > 0 and self._out_q is not None and not self._cancel_requested:
                 # An earlier turn ended; this stream still awaits its own Result.
