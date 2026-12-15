@@ -1299,7 +1299,15 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
         raise SubagentError(400, "No Unity project is open; cannot merge lane.", "no_project")
     lane_key = (user_id, _real_path(main), lane_name)
     op = next((o for o in _DB.lane_operations(lane_key[1]) if o["lane"] == lane_name), None)
+    helper = _DB.get_subagent_by_child(op["child_conv"]) if op else None
+    # Only the recorded owner can recover a lane after its helper chat is gone.
+    # A missing owner on a legacy row cannot establish ownership.
+    orphan_owner = op and helper is None and op.get("owner_user") == user_id
     if op and operation_id is None:
+        if orphan_owner:
+            raise SubagentError(409, f'The original chat was deleted. Review lane "{lane_name}", then '
+                                f'retry lane_merge with operation_id="{op["operation_id"]}" to apply it '
+                                'with Unity verification and release its reservations.', "wrong_operation")
         raise SubagentError(409, "An editorless lane requires its operation_id. See agent_result.",
                             "wrong_operation")
     if operation_id is not None and (not op or op["operation_id"] != operation_id):
@@ -1309,11 +1317,12 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
                 if old and old["project"] == lane_key[1] and old["lane"] == lane_name and old["receipt"]:
                     res = json.loads(old["receipt"])
                     return res if "text" in res else _merge_response(lane_name, old, res)
+            saved = _DB.orphan_lane_receipt(lane_key[1], lane_name, operation_id, user_id)
+            if saved:
+                return saved
         raise SubagentError(409, "Operation does not match this lane.", "wrong_operation")
-    if op:
-        helper = _DB.get_subagent_by_child(op["child_conv"])
-        if not helper or helper["parent_conv"] != parent:
-            raise SubagentError(409, "This lane belongs to another chat.", "lane_busy")
+    if op and not orphan_owner and (not helper or helper["parent_conv"] != parent):
+        raise SubagentError(409, "This lane belongs to another chat.", "lane_busy")
     with _LOCK:
         if lane_key in _MERGING_LANES:
             raise _merging_error(lane_name)

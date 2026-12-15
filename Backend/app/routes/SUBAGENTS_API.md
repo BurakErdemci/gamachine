@@ -128,8 +128,11 @@ It publishes the exact verified tree with `commit-tree`, so normal `git commit`
 hooks do not run for that merge. Pending helper commits still run their hooks.
 Linked folders on the apply, evidence or cleanup paths block the operation.
 New reservations wait for the caller to retry after the project's apply finishes.
-Deleting a chat keeps its open reservations and does not transfer its lane to a
-different chat.
+Deleting a chat keeps its open reservations. Once the helper chat is gone, a
+new chat of the same account in the same project can recover the lane. Calling
+`lane_merge` without the ID returns 409 with the ID for that owner. Review the
+work, then use the ID to run the normal verified apply. Completion releases
+the claims. A lane whose owner cannot be established stays reserved.
 
 Body `{"conversation_id": N, "lane": "...", "commit_pending": false}` (`commit_pending` is optional: when
 `true`, the helper's remaining uncommitted files, not the Unity noise, are first committed on the lane

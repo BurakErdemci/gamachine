@@ -430,8 +430,13 @@ class DatabaseManager:
                 child_conv INTEGER NOT NULL, claims TEXT NOT NULL, receipt TEXT)''')
             cursor.execute('CREATE UNIQUE INDEX IF NOT EXISTS active_lane '
                            'ON lane_operations(project, lane) WHERE receipt IS NULL')
-            if "empty_cleanup" not in {r[1] for r in cursor.execute("PRAGMA table_info(lane_operations)")}:
+            lane_columns = {r[1] for r in cursor.execute("PRAGMA table_info(lane_operations)")}
+            if "empty_cleanup" not in lane_columns:
                 cursor.execute("ALTER TABLE lane_operations ADD COLUMN empty_cleanup INTEGER DEFAULT 0")
+            if "owner_user" not in lane_columns:
+                cursor.execute("ALTER TABLE lane_operations ADD COLUMN owner_user INTEGER")
+                cursor.execute("UPDATE lane_operations SET owner_user = "
+                               "(SELECT user_id FROM conversations WHERE id = lane_operations.child_conv)")
             # Results the runaway fuse kept from waking their parent: stored
             # rows of the parent chat, queued for its next user turn.
             cursor.execute('''CREATE TABLE IF NOT EXISTS subagent_held (
@@ -1019,9 +1024,19 @@ class DatabaseManager:
         import uuid
         op = uuid.uuid4().hex
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
-            conn.execute('INSERT INTO lane_operations (operation_id, project, lane, child_conv, claims) '
-                         'VALUES (?, ?, ?, ?, ?)', (op, project, lane, child, json.dumps(claims)))
+            conn.execute('INSERT INTO lane_operations (operation_id, project, lane, child_conv, claims, owner_user) '
+                         'VALUES (?, ?, ?, ?, ?, (SELECT user_id FROM conversations WHERE id = ?))',
+                         (op, project, lane, child, json.dumps(claims), child))
         return op
+
+    def orphan_lane_receipt(self, project: str, lane: str, op: str, user_id: int) -> Optional[dict]:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            row = conn.execute(
+                'SELECT receipt FROM lane_operations WHERE project = ? AND lane = ? AND operation_id = ? '
+                'AND owner_user = ? AND receipt IS NOT NULL '
+                'AND NOT EXISTS (SELECT 1 FROM subagents WHERE child_conv = lane_operations.child_conv)',
+                (project, lane, op, user_id)).fetchone()
+            return json.loads(row[0]) if row else None
 
     def mark_empty_cleanup(self, operation_id: str) -> None:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:

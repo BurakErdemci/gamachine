@@ -582,3 +582,37 @@ def test_independent_user_git_change_during_refresh(project, action):
     assert ul._git_out(project, "rev-parse", "HEAD^1") == user_head[0]
     assert _git(project, "show", "HEAD:Assets/a.txt").stdout == "helper"
     assert note.read_text() == "mine"
+
+
+async def test_deleted_chat_owner_can_finish_and_replay_reserved_lane(lane_env, monkeypatch):
+    env, state = lane_env
+    origin, other = _main(env), _main(env)
+    started = await start(env, origin, "survivor", claimed_files=["Assets/a.txt"])
+    await _lanes_idle()
+    lane = Path(ul.lane_dir(state.proj, "survivor"))
+    (lane / "Assets/a.txt").write_text("helper")
+    op = started["operation_id"]
+    seen = []
+    def refresh(project, parent):
+        seen.append(parent)
+        return {"verdict": "clean"}
+    monkeypatch.setattr(subagents, "_refresh_main", refresh)
+    with pytest.raises(HTTPException):
+        await apply(env, other, "survivor", op)
+    env.db.delete_conversation_family_and_sides(origin)
+    subagents.configure(env.db)
+    env.db.save_workspace(2, state.proj)
+    stranger = env.db.create_conversation(2, "Other account")
+    with pytest.raises(subagents.SubagentError):
+        await subagents.merge_lane(stranger, 2, "survivor", operation_id=op, commit_pending=True)
+    with pytest.raises(HTTPException):
+        await apply(env, other, "survivor", "wrong")
+    with pytest.raises(HTTPException) as missing:
+        await apply(env, other, "survivor", None)
+    assert missing.value.status_code == 409 and not seen
+    result = await apply(env, other, "survivor", op)
+    assert result["result"] == "merged" and not lane.exists()
+    assert op in str(missing.value.detail)
+    assert await apply(env, other, "survivor", op) == result
+    assert seen == [other] and not env.db.lane_operations(subagents._real_path(state.proj))
+    subagents._check_claims((1, subagents._real_path(state.proj), "another"), ["Assets/a.txt.meta"])
