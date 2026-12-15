@@ -17,6 +17,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 import chat_files
+import unity_tool_policy
 from unity_lane_paths import scope_workspace
 from ai_providers import AIProviderManager
 from auth_utils import require_conversation_owner, require_user, get_current_user, _check_token
@@ -3486,7 +3487,6 @@ Max 300 kelime. Türkçe yaz.
         ledger and any ledger error answer False."""
         if not isinstance(tool, str) or not tool:
             return False
-        import unity_tool_policy
         try:
             bare = unity_tool_policy.strip_prefix(tool) or tool
             # Asked of the ledger itself: unity_action_risk answers "critical"
