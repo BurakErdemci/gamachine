@@ -95,7 +95,7 @@ def test_timeout_committing_provisional_merge_rolls_back(project, monkeypatch):
     src.write_text("helper")
     original = ul._git
     def stall(path, command, *args, **kwargs):
-        if path == project and command == "commit":
+        if path == project and command == "commit-tree":
             raise subprocess.TimeoutExpired(command, 1)
         return original(path, command, *args, **kwargs)
     monkeypatch.setattr(ul, "_git", stall)
@@ -410,3 +410,20 @@ def test_linked_library_cannot_receive_lane_evidence(project, tmp_path):
     result = ul.merge_lane(project, rec, operation_id="capture", refresh=lambda: {"verdict": "clean"})
     assert result["result"] == "refused" and "linked" in result["message"]
     assert not list(outside.iterdir()) and shot.read_bytes() == b"capture"
+
+
+def test_formatter_cannot_change_the_verified_merge_tree(project):
+    rec = ul.create_lane(project, "format", editorless=True)
+    (Path(rec.dir) / "Assets/a.txt").write_text("helper")
+    _git(rec.dir, "commit", "-am", "Helper change")
+    hook = Path(project) / ".git/hooks/pre-commit"
+    hook.write_bytes(b"#!/bin/sh\necho formatted > Assets/a.txt\ngit add Assets/a.txt\n")
+    hook.chmod(0o755)
+    trees = []
+    def refresh():
+        trees.append(ul._git_out(project, "write-tree"))
+        return {"verdict": "clean"}
+    result = ul.merge_lane(project, rec, operation_id="format", refresh=refresh)
+    assert result["result"] == "merged"
+    assert trees == [ul._git_out(project, "rev-parse", "HEAD^{tree}")]
+    assert (Path(project) / "Assets/a.txt").read_text() == "helper"

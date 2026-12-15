@@ -1388,12 +1388,19 @@ def _verify_apply(project: str, record: LaneRecord, ctx: dict, base: str, head: 
     if report["verdict"] == "clean":
         message = f'Merge Unity lane {record.name}\n\nGamachine-Operation: {ctx["operation_id"]}'
         try:
-            commit = _git(project, "commit", "-m", message, timeout=timeout_s, utf8=True)
+            # A porcelain commit can run a formatter and re-read a different
+            # index. Construct the two-parent commit from the verified object.
+            commit = _git(project, "commit-tree", tree, "-p", base, "-p", head, "-m", message,
+                          timeout=timeout_s, utf8=True)
+            if commit.returncode == 0 and unchanged():
+                commit = _git(project, "update-ref", "-m", f"Apply Unity lane {record.name}",
+                              "HEAD", commit.stdout.strip(), base, timeout=timeout_s, utf8=True)
+                if commit.returncode == 0:
+                    _git(project, "merge", "--quit")
+                    return None
         except (OSError, subprocess.TimeoutExpired) as exc:
             reason = f"Could not finish the merge commit: {exc}"
         else:
-            if commit.returncode == 0:
-                return None
             reason = (commit.stderr or commit.stdout).strip()
     else:
         reason = "Unity did not confirm a clean compile. " + json.dumps(report, ensure_ascii=False)[:2500]
