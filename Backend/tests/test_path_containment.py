@@ -13,10 +13,7 @@ def tree(tmp_path):
     ws = base / "Game"
     (ws / "Assets").mkdir(parents=True)
     (base / "Gamebackup" / "Assets").mkdir(parents=True)
-    outside = base / "outside"
-    outside.mkdir()
-    (base / "wslink").symlink_to(ws)
-    (ws / "escape").symlink_to(outside)
+    (base / "outside").mkdir()
     return base, ws
 
 
@@ -34,14 +31,19 @@ def test_relative_path_is_taken_against_the_root_not_the_cwd(tree, monkeypatch):
     assert resolve_within("Assets/New/Deep.cs", str(ws)) == str(ws / "Assets" / "New" / "Deep.cs")
 
 
+@pytest.mark.baglar_gerekli
 def test_symlinked_root_works_on_either_side(tree):
     base, ws = tree
-    assert is_within(str(base / "wslink" / "Assets" / "A.cs"), str(ws)) is True
-    assert is_within(str(ws / "Assets" / "A.cs"), str(base / "wslink")) is True
+    link = base / "wslink"
+    link.symlink_to(ws, target_is_directory=True)
+    assert is_within(str(link / "Assets" / "A.cs"), str(ws)) is True
+    assert is_within(str(ws / "Assets" / "A.cs"), str(link)) is True
 
 
+@pytest.mark.baglar_gerekli
 def test_escaping_symlink_is_outside(tree):
-    _, ws = tree
+    base, ws = tree
+    (ws / "escape").symlink_to(base / "outside", target_is_directory=True)
     assert is_within(str(ws / "escape" / "x.cs"), str(ws)) is False
     assert resolve_within(str(ws / "escape" / "x.cs"), str(ws)) is None
 

@@ -20,11 +20,13 @@ APP_DIR = Path(__file__).resolve().parent.parent / "app"
 
 @pytest.fixture
 def ws(tmp_path):
-    (tmp_path / "Assets").mkdir()
-    (tmp_path / "ProjectSettings").mkdir()
-    (tmp_path / "Packages").mkdir()
-    (tmp_path / "tests").mkdir()
-    return str(tmp_path)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "Assets").mkdir()
+    (workspace / "ProjectSettings").mkdir()
+    (workspace / "Packages").mkdir()
+    (workspace / "tests").mkdir()
+    return str(workspace)
 
 
 def shell(command, ws, cwd=""):

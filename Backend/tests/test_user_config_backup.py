@@ -180,6 +180,7 @@ def test_empty_or_null_config_needs_no_backup(provider_config, tmp_path, origina
     assert not path.with_name(path.name + ".gamachine-backup").exists()
 
 
+@pytest.mark.baglar_gerekli
 def test_symlink_config_cannot_disclose_outside_file(provider_config, tmp_path, tmp_path_factory, monkeypatch):
     provider, path, _, rel_path, module = provider_config
     outside = tmp_path_factory.mktemp("outside") / "secret"

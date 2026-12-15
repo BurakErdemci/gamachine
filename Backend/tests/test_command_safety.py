@@ -22,9 +22,10 @@ from agentic.command_safety import auto_safe_argv, is_auto_safe, requires_approv
 
 @pytest.fixture
 def workspace(tmp_path):
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "main.py").write_text("# test\n")
-    return str(tmp_path)
+    workspace = tmp_path / "workspace"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "src" / "main.py").write_text("# test\n")
+    return str(workspace)
 
 
 # ── Platform kipi: neden testler makineye bakmak yerine kipi TAKLİT ediyor ───
