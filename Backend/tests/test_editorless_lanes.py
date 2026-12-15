@@ -168,7 +168,7 @@ async def test_default_start_restart_claims_apply_and_replay(lane_env, monkeypat
     b = await start(env, parent, "a", claimed_files=["Assets/A.cs"])
     await _lanes_idle()
     assert b["operation_id"] != op
-    assert (await apply(env, parent, "a", op))["result"] == "merged"
+    assert await apply(env, parent, "a", op) == result
     assert len(seen) == 1 and lane.exists()
 
 

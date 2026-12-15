@@ -1198,6 +1198,70 @@ def _refresh_main(main: str, parent: int) -> dict:
     return {"verdict": "unknown", "reason": str(reply.get("error") or reply.get("result"))[:1000]}
 
 
+def _merge_response(lane_name: str, op: Optional[dict], res: dict) -> dict:
+    result_kind = res.get("result")
+    files = list(res.get("files") or [])
+    cleanup_error = res.get("cleanup_error")
+    note = unity_lanes.lane_note(res.get("evidence"))
+    if result_kind == "merged":
+        file_list = ", ".join(files) if files else "none"
+        next_step = ("Unity confirmed a clean compile." if op else
+                     "Run refresh_unity in the user's editor so it picks up the merged files.")
+        if res.get("retained_for_review"):
+            text = f'{res["message"]} {next_step}'
+        elif cleanup_error:
+            text = (
+                f"Merged lane \"{lane_name}\" into the current branch ({len(files)} file(s): {file_list}), "
+                f"the merge is done, but the lane folder could not be removed ({cleanup_error}); "
+                f"the lane branch stays and nothing retries the removal: the folder can be deleted "
+                f"after Gamachine restarts. "
+                f"{next_step}"
+            )
+        else:
+            text = (
+                f"Merged lane \"{lane_name}\" into the current branch ({len(files)} file(s): {file_list}) "
+                f"and removed the lane. {next_step}"
+            )
+    elif result_kind == "empty":
+        if cleanup_error:
+            text = (
+                f"Lane \"{lane_name}\" had no new commits to merge, "
+                f"but the lane folder could not be removed ({cleanup_error})."
+            )
+        else:
+            text = f"Lane \"{lane_name}\" had no new commits to merge; the lane and its branch were removed."
+    elif result_kind == "conflict":
+        file_list = ", ".join(files)
+        text = (
+            f"Merge conflict in lane \"{lane_name}\" on: {file_list}. "
+            "The merge was aborted; the user's branch is unchanged, and nothing in the lane was cleaned or copied. "
+            "Have the helper merge the user's branch into its lane and resolve the conflicts there, "
+            "or ask the user."
+        )
+    else:
+        if files and res.get("kind") == "uncommitted":
+            text = (
+                f"Merge of lane \"{lane_name}\" was refused because uncommitted files remain in the lane: "
+                f"{', '.join(files)}. Have the helper commit or remove them first, or call lane_merge "
+                "with commit_pending=true to commit them on the lane branch and merge; nothing was merged."
+            )
+        else:
+            reason = res.get("message") or "merge refused by git."
+            text = f"Merge of lane \"{lane_name}\" was refused: {reason}"
+            note = ""  # already in the message
+    if cleanup_error and result_kind == "empty":
+        text += (" The lane branch stays and nothing retries the removal: the folder can be deleted "
+                 "after Gamachine restarts.")
+    if note:
+        text += f" {note}"
+    if op:
+        text = f'Operation {op["operation_id"]}. {text}'
+        if "rollback_unity" in res:
+            text += f' Unity after rollback: {res["rollback_unity"]["verdict"]}.'
+        return {**res, "text": text}
+    return {"result": result_kind, "files": files, "text": text}
+
+
 async def _ordered_apply(main, record, key, parent, op, kwargs):
     # asyncio.Lock admits waiters in arrival order. The shielded task owns the
     # whole slot through refresh, possible rollback, cleanup and the receipt.
@@ -1215,6 +1279,7 @@ async def _ordered_apply(main, record, key, parent, op, kwargs):
         if op:
             kwargs.update(operation_id=op["operation_id"], refresh=functools.partial(_refresh_main, main, parent))
         result = await asyncio.to_thread(unity_lanes.merge_lane, main, record, **kwargs)
+        result = _merge_response(key[2], op, result)
         if op and result.get("result") in ("merged", "empty"):
             _DB.finish_lane_operation(op["operation_id"], result)
         return result
@@ -1242,8 +1307,7 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
                 old = _DB.lane_operation(row["child_conv"], operation_id)
                 if old and old["project"] == lane_key[1] and old["lane"] == lane_name and old["receipt"]:
                     res = json.loads(old["receipt"])
-                    return {**res, "operation_id": operation_id,
-                            "text": f"Operation {operation_id} already finished: {old['receipt'][:3000]}"}
+                    return res if "text" in res else _merge_response(lane_name, old, res)
         raise SubagentError(409, "Operation does not match this lane.", "wrong_operation")
     if op:
         helper = _DB.get_subagent_by_child(op["child_conv"])
@@ -1323,69 +1387,9 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
                 _close_child_sessions, sorted(mapped_children), loop)
         merge_future = loop.create_task(_ordered_apply(main, record, lane_key, parent, op, merge_kwargs))
         res = await asyncio.shield(merge_future)
-        result_kind = res.get("result")
-        files = list(res.get("files") or [])
-        cleanup_error = res.get("cleanup_error")
-        note = unity_lanes.lane_note(res.get("evidence"))
-        if result_kind in ("merged", "empty"):
+        if res.get("result") in ("merged", "empty"):
             _clear_merged_lane_maps(lane_key)
-        if result_kind == "merged":
-            file_list = ", ".join(files) if files else "none"
-            next_step = ("Unity confirmed a clean compile." if op else
-                         "Run refresh_unity in the user's editor so it picks up the merged files.")
-            if res.get("retained_for_review"):
-                text = f'{res["message"]} {next_step}'
-            elif cleanup_error:
-                text = (
-                    f"Merged lane \"{lane_name}\" into the current branch ({len(files)} file(s): {file_list}), "
-                    f"the merge is done, but the lane folder could not be removed ({cleanup_error}); "
-                    f"the lane branch stays and nothing retries the removal: the folder can be deleted "
-                    f"after Gamachine restarts. "
-                    f"{next_step}"
-                )
-            else:
-                text = (
-                    f"Merged lane \"{lane_name}\" into the current branch ({len(files)} file(s): {file_list}) "
-                    f"and removed the lane. {next_step}"
-                )
-        elif result_kind == "empty":
-            if cleanup_error:
-                text = (
-                    f"Lane \"{lane_name}\" had no new commits to merge, "
-                    f"but the lane folder could not be removed ({cleanup_error})."
-                )
-            else:
-                text = f"Lane \"{lane_name}\" had no new commits to merge; the lane and its branch were removed."
-        elif result_kind == "conflict":
-            file_list = ", ".join(files)
-            text = (
-                f"Merge conflict in lane \"{lane_name}\" on: {file_list}. "
-                "The merge was aborted; the user's branch is unchanged, and nothing in the lane was cleaned or copied. "
-                "Have the helper merge the user's branch into its lane and resolve the conflicts there, "
-                "or ask the user."
-            )
-        else:
-            if files and res.get("kind") == "uncommitted":
-                text = (
-                    f"Merge of lane \"{lane_name}\" was refused because uncommitted files remain in the lane: "
-                    f"{', '.join(files)}. Have the helper commit or remove them first, or call lane_merge "
-                    "with commit_pending=true to commit them on the lane branch and merge; nothing was merged."
-                )
-            else:
-                reason = res.get("message") or "merge refused by git."
-                text = f"Merge of lane \"{lane_name}\" was refused: {reason}"
-                note = ""  # already in the message
-        if cleanup_error and result_kind == "empty":
-            text += (" The lane branch stays and nothing retries the removal: the folder can be deleted "
-                     "after Gamachine restarts.")
-        if note:
-            text += f" {note}"
-        if op:
-            text = f'Operation {op["operation_id"]}. {text}'
-            if "rollback_unity" in res:
-                text += f' Unity after rollback: {res["rollback_unity"]["verdict"]}.'
-            return {**res, "text": text}
-        return {"result": result_kind, "files": files, "text": text}
+        return res
     finally:
         if merge_future is not None and not merge_future.done():
             def _finish_cancelled_merge(fut: asyncio.Future) -> None:
