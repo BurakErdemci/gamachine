@@ -57,7 +57,7 @@ describe('helper strip collapse', () => {
     expect(screen.queryByRole('button', { name: 'All' })).toBeNull()
     const pill = screen.getByTestId('helper-strip')
     expect(pill.className).toContain('crew-pill')
-    expect(pill.textContent).toBe('1 working')
+    expect(pill.textContent).toBe('2 helpers')
     expect(pill.getAttribute('aria-expanded')).toBe('false')
   })
 

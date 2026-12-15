@@ -33,11 +33,16 @@ afterEach(() => { cleanup(); vi.useRealTimers(); localStorage.clear(); aktifDilA
 
 describe('helper strip pill toggle & dismiss', () => {
   it('is closed by default: renders the small pill and no chips', () => {
-    strip([helper({ name: 'a' }), helper({ name: 'b' }), helper({ name: 'c', status: 'done' })])
+    strip([
+      helper({ name: 'a' }),
+      helper({ name: 'b' }),
+      helper({ name: 'c', status: 'done' }),
+      helper({ name: 'hidden', status: 'done', dismissed: true }),
+    ])
     const pill = screen.getByTestId('helper-strip')
     expect(pill.tagName).toBe('BUTTON')
     expect(pill.className).toContain('crew-pill')
-    expect(pill.textContent).toBe('2 working')
+    expect(pill.textContent).toBe('3 helpers')
     expect(pill.getAttribute('aria-expanded')).toBe('false')
     expect(pill.getAttribute('data-attn')).toBeNull()
     expect(screen.queryByTestId('helper-chip-a')).toBeNull()

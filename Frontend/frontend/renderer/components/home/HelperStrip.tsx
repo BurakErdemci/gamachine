@@ -243,10 +243,10 @@ export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onO
     saveOpen(next);
   };
 
+  const hasFinished = visible.some(h => h.status !== 'running');
   if (!open) {
-    const runningCount = visible.filter(h => h.status === 'running').length;
-    const pillText = runningCount > 0
-      ? t('helper.pill.working', { n: runningCount })
+    const pillText = !hasFinished
+      ? t('helper.pill.working', { n: visible.length })
       : (visible.length === 1 ? t('helper.pill.countOne') : t('helper.pill.count', { n: visible.length }));
     const needsAttn = problem.length > 0;
     const pillLabel = t(needsAttn ? 'helper.pill.attn' : 'helper.pill.open', { text: pillText });
@@ -261,7 +261,6 @@ export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onO
     );
   }
 
-  const hasFinished = visible.some(h => h.status !== 'running');
   const clearBtn = (
     <button type="button" className="crew-clear" disabled={!hasFinished}
       onClick={onClear}>{t('helper.clear')}</button>
