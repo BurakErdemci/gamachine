@@ -35,3 +35,16 @@ editor no longer contact 8080. Saving a workspace no longer rewrites the project
 `UserSettings/Gamachine/autoconnect.json`. The Unity toggle no longer answers a
 bare 500; it answers 409 with "Unity MCP is disabled for this backend
 (GAMACHINE_NO_UNITY_MCP)." (`Backend/tests/test_no_unity_mcp_gaps.py`).
+
+## Chat MCP processes
+
+Claude starts one `gamachine` stdio server for its enabled chat tools. Its read-only
+sessions keep just `gamachineHarness`. Codex and agy can host computer and browser
+tools on `unityai`. The Unity editor bridge and optional connectors remain separate.
+
+By default, agy chats use a workspace-specific home under the backend's
+`agy/profiles` directory. This keeps unrelated global MCP entries and plugins out
+of chat launches. The profile persists for conversation resume. To opt into the
+original user profile, set `GAMACHINE_AGY_GLOBAL_MCP=1` before starting Gamachine.
+That mode merges the product entries into the user's agy configuration and may
+start additional processes. Switching profiles also switches agy's local history.

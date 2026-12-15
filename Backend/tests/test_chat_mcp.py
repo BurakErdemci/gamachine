@@ -1,5 +1,7 @@
 """The transport may change, the set of tools and the callers' permissions may not."""
 import asyncio
+import json
+from pathlib import Path
 import sys
 
 import pytest
@@ -8,7 +10,7 @@ import harness_notes
 from agentic import mailbox, subagents
 from browser_use import registration as browser, server as browser_server
 from computer_use import registration as computer, server as computer_server
-from providers import claude_sdk_session, codex_session
+from providers import agy_provider, claude_sdk_session, codex_session
 from spawn_env import CONVERSATION_ENV, READ_ONLY_ENV, SCRIPT_TOOL_ENV
 from unity_ai_mcp import agent_tools_server, chat_tools, harness_server, mail_server, server
 from unity_ai_mcp.unity_mcp_manager import unity_mcp_manager
@@ -125,3 +127,61 @@ def test_codex_preserves_catalog_and_script_boundary(monkeypatch, computer_on, b
             args = {"args": {}} if name.startswith("computer_") else {}
             result = asyncio.run(combined.call_tool(name, args))
             assert result.is_error and "Read-only" in result.content[0].text
+
+
+@pytest.fixture
+def agy_home(monkeypatch, tmp_path, desktop):
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(tmp_path))
+    monkeypatch.delenv("GAMACHINE_AGY_GLOBAL_MCP", raising=False)
+    paths = [tmp_path / ".gemini" / d / "mcp_config.json" for d in ("config", "antigravity-cli")]
+    for path in paths:
+        path.parent.mkdir(parents=True)
+        path.write_text('{"mcpServers":{"foreign":{"command":"other"}}}', encoding="utf-8")
+    return paths
+
+
+def test_agy_private_home_owns_only_product_entries(agy_home, tmp_path):
+    original = [path.read_bytes() for path in agy_home]
+    homes = []
+    for workspace in ("one", "two", "one"):
+        provider = agy_provider.AgyProvider()
+        cwd = str(tmp_path / workspace)
+        provider.configure_chat_home(cwd)
+        provider._register_mcp("launcher", cwd, "http://127.0.0.1:1")
+        provider._register_agy_workspace(cwd)
+        env = provider.chat_env({"GEMINI_CONFIG_DIR": "unrelated", CONVERSATION_ENV: "41"})
+        assert env[CONVERSATION_ENV] == "41" and "GEMINI_CONFIG_DIR" not in env
+        assert env["HOME"] == env["USERPROFILE"] != str(tmp_path)
+        homes.append(env["HOME"])
+        for path in agy_home:
+            private = Path(env["HOME"]) / path.relative_to(tmp_path)
+            servers = json.loads(private.read_text(encoding="utf-8"))["mcpServers"]
+            assert set(servers) == {"unityai"}
+            entry = servers["unityai"]
+            assert entry["env"]["WORKSPACE"] == cwd
+            assert entry["env"][chat_tools.DESKTOP_ENV] == "gamachineComputer,gamachineBrowser"
+            assert entry["env"]["HOME"] == str(tmp_path)
+            assert CONVERSATION_ENV not in entry["env"]
+            assert "LOCAL_APP_TOKEN" not in entry["env"]
+            assert not any(entry["env"][key] for key in agy_provider.AGY_CHILD_SECRET_BLANKS)
+    assert homes[0] == homes[2] != homes[1]
+    assert original == [path.read_bytes() for path in agy_home]
+
+
+def test_agy_global_mcp_requires_opt_in(agy_home, tmp_path, monkeypatch):
+    monkeypatch.setenv("GAMACHINE_AGY_GLOBAL_MCP", "1")
+    provider = agy_provider.AgyProvider()
+    provider.configure_chat_home(str(tmp_path))
+    provider._register_mcp("launcher", str(tmp_path), "http://127.0.0.1:1")
+    assert provider.chat_env({"HOME": str(tmp_path)}) == {"HOME": str(tmp_path)}
+    for path in agy_home:
+        assert "foreign" in json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+
+
+def test_agy_does_not_fall_back_on_write_error(agy_home, tmp_path, monkeypatch):
+    provider = agy_provider.AgyProvider()
+    provider.configure_chat_home(str(tmp_path))
+    monkeypatch.setattr(agy_provider, "_write_json_config", lambda *args: False)
+    with pytest.raises(RuntimeError, match="isolated MCP"):
+        provider._register_mcp("launcher", str(tmp_path), "http://127.0.0.1:1")

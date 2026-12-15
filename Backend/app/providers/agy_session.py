@@ -1156,7 +1156,7 @@ class AgyStreamSession(SaglayiciSahipligi):
         mode = _effective_gate_mode()
         self._auto_approve = mode == "auto"
         model_slug = AgyProvider._resolve_agy_model(model, thinking_level)
-        # The servers are registered in the global config at spawn only, so a
+        # The servers are registered in the profile at spawn only, so a
         # switch flip needs a new child to take effect.
         switches = _switch_state()
         if self._active_process is not None and (
@@ -1209,6 +1209,7 @@ class AgyStreamSession(SaglayiciSahipligi):
             # Stopped while another chat's spawn held the section.
             raise RuntimeError("agy session was stopped.")
         # These existing helpers are mocked by the fake-process tests.
+        provider.configure_chat_home(cwd)
         provider._write_mcp_config(cwd)
         provider._register_agy_workspace(cwd)
         token = object()
@@ -1236,9 +1237,9 @@ class AgyStreamSession(SaglayiciSahipligi):
                 # agy hands its whole env to stdio MCP servers (measured), so
                 # the unityMCP bridge sees the chat id without a config entry;
                 # the config files are shared by every chat.
-                env=build_spawn_env(family="agy", overrides={
+                env=provider.chat_env(build_spawn_env(family="agy", overrides={
                     "NO_COLOR": "1", **_updater_env(),
-                    **conversation_env(self.conversation_id)}),
+                    **conversation_env(self.conversation_id)})),
                 creationflags=_CREATE_NO_WINDOW,
                 limit=BaseCLIProvider._CLI_STREAM_LIMIT_BYTES,
             )

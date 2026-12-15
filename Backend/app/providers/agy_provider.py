@@ -1,3 +1,4 @@
+import hashlib
 import os
 import sys
 import json
@@ -389,21 +390,19 @@ class AgyProvider(BaseCLIProvider):
         """Keep the existing tool approval bridge guidance on the stdin path."""
         unityai_cli = self._launcher_path("unityai")
         self._ensure_exec(unityai_cli)
+        extra = (
+            "- unityai also hosts enabled computer_* and browser_* tools.\n"
+            if self._chat_home else
+            "- If meshy is available, its calls cost credits. State the cost and get user confirmation first.\n"
+        )
         return (
             "AVAILABLE MCP TOOLS — call these DIRECTLY when the task needs them:\n"
             "- unityMCP: Unity editor operations (manage_gameobject, manage_scene,\n"
             "  manage_material, refresh_unity, read_console,\n"
             "  find_gameobjects, etc.). Use directly for Unity queries/actions.\n"
-            "- meshy: 3D asset generation (meshy_text_to_3d, meshy_image_to_3d, meshy_rig,\n"
-            "  meshy_animate, meshy_retexture, meshy_check_balance, etc.). Use directly.\n"
-            "  Meshy calls cost credits — state the cost and get user confirmation first.\n"
-            + AGY_UNITYAI_MCP_HINT +
-            "Do NOT route unityMCP/meshy through the unityai CLI — call them as MCP tools.\n\n"
-            "RESUMING A LONG TASK: You remember previous turns. If earlier you started a\n"
-            "long async job (e.g. meshy_text_to_3d returns a task id and generation takes\n"
-            "minutes) and it looks unfinished/interrupted, do NOT restart it — call the\n"
-            "status tool (meshy_get_task_status with the task id from your history) and\n"
-            "continue from where you left off (download / refine / place in scene).\n\n"
+            + extra + AGY_UNITYAI_MCP_HINT +
+            "Call Unity editor tools directly through unityMCP.\n"
+            "When resuming an unfinished job, check its status with its original task ID before restarting it.\n\n"
             "EFFICIENCY — answer directly, do NOT flail:\n"
             "- Respond to the user's actual request. Do NOT go on filesystem expeditions.\n"
             "- Do NOT call list_dir / grep_search / view_file / invoke_subagent / schedule\n"
@@ -565,13 +564,37 @@ class AgyProvider(BaseCLIProvider):
             return f"{type(e).__name__}: {e}"
         return None
 
+    _chat_home: Optional[str] = None
+
+    def configure_chat_home(self, workspace: str) -> None:
+        """Keep agy's conversation store stable across restarts, separate from user MCPs.
+
+        Each workspace needs its own config: a child can read it after the next
+        workspace's spawn lock has already been released.
+        """
+        if os.environ.get("GAMACHINE_AGY_GLOBAL_MCP") == "1":
+            return
+        key = hashlib.sha256(os.fsencode(os.path.normcase(os.path.abspath(workspace)))).hexdigest()[:20]
+        self._chat_home = os.path.join(_gate_dir(), "profiles", key)
+
+    def chat_env(self, env: dict) -> dict:
+        if self._chat_home:
+            import local_token_file
+            env.pop("GEMINI_CONFIG_DIR", None)
+            env.update(HOME=self._chat_home, USERPROFILE=self._chat_home,
+                       GAMACHINE_TOKEN_DIR=os.path.dirname(local_token_file.token_path()))
+        return env
+
+    def _gemini_path(self, relative: str) -> str:
+        return os.path.join(self._chat_home or os.path.expanduser("~"), ".gemini", relative)
+
     def _register_agy_workspace(self, workspace: str = ""):
         """Register workspace trust and retain the existing disabled tools."""
         for path, default in (
-            ("~/.gemini/antigravity-cli/settings.json", {"colorScheme": "dark", "trustedWorkspaces": []}),
-            ("~/.gemini/settings.json", {}),
+            ("antigravity-cli/settings.json", {"colorScheme": "dark", "trustedWorkspaces": []}),
+            ("settings.json", {}),
         ):
-            settings_path = os.path.expanduser(path)
+            settings_path = self._gemini_path(path)
             settings = _read_json_config(settings_path, default)
             if settings is None:
                 continue
@@ -594,7 +617,7 @@ class AgyProvider(BaseCLIProvider):
         Not beside the launcher: in the packaged macOS app that folder is inside
         the signed bundle, and a new file there breaks `codesign --verify`.
         `launcher` is kept for the callers' signature."""
-        env_dir = os.path.join(os.path.expanduser("~"), ".unity_architect_ai")
+        env_dir = os.path.join(self._chat_home or os.path.expanduser("~"), ".unity_architect_ai")
         env_path = os.path.join(env_dir, ".unityai_cli.env")
         lines = [f"UNITYAI_URL={backend_url}"]
         if "\n" in workspace or "\r" in workspace:
@@ -672,6 +695,9 @@ class AgyProvider(BaseCLIProvider):
             entry = registration.stdio_entry()
             if entry is not None:
                 ours[name] = {**entry, "env": {**entry["env"], **AGY_CHILD_SECRET_BLANKS}, "trust": True}
+        if self._chat_home:
+            self._write_chat_mcp(ours)
+            return
         optional = ("unityMCP", *(name for name, _ in switched))
 
         def servers_of(cfg: Optional[dict], path: str) -> Optional[dict]:
@@ -751,3 +777,26 @@ class AgyProvider(BaseCLIProvider):
             settings["disabledTools"] = self._AGY_DISABLED_TOOLS
             if _write_json_config(settings_path, settings):
                 logger.info(f"[CLIProvider] agy {settings_path} güncellendi: {backend_url} → {workspace}")
+
+    def _write_chat_mcp(self, servers: dict) -> None:
+        from unity_ai_mcp.chat_tools import pack_desktop
+        pack_desktop(servers)
+        # Only agy itself needs a private home. The original home locates the
+        # Unity bridge token and driver state, neither belongs in the profile.
+        home = os.path.expanduser("~")
+        for entry in servers.values():
+            entry["env"].update(HOME=home, USERPROFILE=home)
+        if os.name == "posix":
+            # On Unix agy's login is file-backed. Share only the sign-in files,
+            # never the MCP, plugin or settings directories.
+            for relative in ("oauth_creds.json", "google_accounts.json", "installation_id",
+                             "antigravity-cli/installation_id"):
+                source = os.path.join(home, ".gemini", relative)
+                dest = self._gemini_path(relative)
+                if os.path.isfile(source) and not os.path.lexists(dest):
+                    os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+                    os.symlink(source, dest)
+        for directory in ("antigravity-cli", "config"):
+            path = self._gemini_path(os.path.join(directory, "mcp_config.json"))
+            if not _write_json_config(path, {"mcpServers": servers}):
+                raise RuntimeError("Cannot install agy's isolated MCP configuration")

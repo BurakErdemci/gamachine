@@ -161,6 +161,15 @@ class TestAgyStreamSession(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.spawns[0][1]["env"]["GAMACHINE_CONVERSATION_ID"], "11")
         self.assertNotIn("GAMACHINE_CONVERSATION_ID", self.spawns[1][1]["env"])
 
+    async def test_profile_is_selected_at_spawn_and_does_not_replace_the_backend_home(self):
+        with patch.dict("os.environ", {"GAMACHINE_AGY_GLOBAL_MCP": "0", "GEMINI_CONFIG_DIR": "foreign"}):
+            await self.collect(agy_session.get_session(11))
+            env = self.spawns[0][1]["env"]
+            self.assertEqual(env["USERPROFILE"], env["HOME"])
+            self.assertNotEqual(env["HOME"], os.path.expanduser("~"))
+            self.assertNotIn("GEMINI_CONFIG_DIR", env)
+            self.assertEqual(env["GAMACHINE_CONVERSATION_ID"], "11")
+
     async def test_the_child_starts_windowless_and_without_the_updater_on_windows(self):
         # agy's updater worker runs detached and its child flashes a console
         # window; only the env switch keeps it from starting.
