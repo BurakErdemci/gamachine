@@ -953,6 +953,10 @@ export const useChat = (
     files?: UserFileAttachment[],
   ) => {
     if (!user || !API) return;
+    if (files && files.length > 10) {
+      showToast(cevir('composer.fileRemoveOverLimit'), 'warning');
+      return;
+    }
     const requested = targetOverride ?? activeConvIdRef.current;
     // The composer's browser chips (page notes, pages asked about) ride along with the user's own message.
     const chips = origin === 'user' && !remote ? (queuedChips ?? takeBrowserChips(requested)) : [];

@@ -23,9 +23,9 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-function Host({ onSendMessage }: { onSendMessage: (...args: any[]) => void }) {
+function Host({ onSendMessage, queue }: Pick<React.ComponentProps<typeof AnimatedChatInput>, 'onSendMessage' | 'queue'>) {
   const [value, setValue] = useState('')
-  return <AnimatedChatInput value={value} setValue={setValue} onSendMessage={onSendMessage} isLoading={false} />
+  return <AnimatedChatInput value={value} setValue={setValue} onSendMessage={onSendMessage} isLoading={false} queue={queue} />
 }
 
 function makeSizedFile(name: string, size: number, type = 'application/octet-stream'): File {
@@ -163,6 +163,27 @@ describe('composer user file attachments', () => {
     fireEvent.click(send)
     if (type === 'image/png') expect(onSendMessage.mock.calls[0][1]).toEqual([data])
     else expect(onSendMessage.mock.calls[0][3]).toEqual([{ name: 'pending', data }])
+  })
+
+  it('keeps a restored queued file visible and blocks an eleven-file send until one is removed', () => {
+    ;(window as any).ipc = { pathForFile: (f: File) => `C:\\docs\\${f.name}` }
+    const onSendMessage = vi.fn()
+    const queued = { id: 1, draft: 'queued text', files: [{ name: 'queued.txt', path: 'C:\\docs\\queued.txt' }] }
+    const queue = { items: [queued], paused: false, onEdit: () => queued, onDelete: vi.fn(), onSendNow: vi.fn(), onResume: vi.fn() }
+    const { container } = render(<Host onSendMessage={onSendMessage} queue={queue} />)
+    const input = container.querySelector('input[type="file"]')!
+    fireEvent.change(input, { target: { files: Array.from({ length: 10 }, (_, i) => new File(['x'], `${i}.txt`)) } })
+    fireEvent.click(container.querySelector('[data-queue-edit]')!)
+    const box = screen.getByRole('textbox')
+    fireEvent.keyDown(box, { key: 'Enter' })
+    expect(onSendMessage).not.toHaveBeenCalled()
+    expect(container.querySelector('[data-file-error-note]')).not.toBeNull()
+    expect(screen.getByText('queued.txt')).toBeDefined()
+
+    fireEvent.click(container.querySelector('.composer-att-x')!)
+    fireEvent.keyDown(box, { key: 'Enter' })
+    expect(onSendMessage.mock.calls[0][3]).toHaveLength(10)
+    expect(onSendMessage.mock.calls[0][3]).toContainEqual(queued.files[0])
   })
 
   it('caps files at 10 per message and shows error in TR and EN', () => {

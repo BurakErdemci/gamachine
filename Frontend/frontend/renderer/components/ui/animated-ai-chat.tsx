@@ -470,8 +470,10 @@ export function AnimatedChatInput({
     fileCountRef.current = userFiles.length;
     const phoneFileBytesRef = useRef(0);
     phoneFileBytesRef.current = userFiles.reduce((sum, a) => sum + (a.size ?? 0), 0);
+    const filesOverLimit = userFiles.length > MAX_FILES;
     const hasPendingRead = attachments.some(a => a.pendingRead);
     const [fileError, setFileError] = useState<FileErrorKey | null>(null);
+    const visibleFileError = filesOverLimit ? 'composer.fileRemoveOverLimit' : fileError;
     useEffect(() => {
         if (fileError === 'composer.fileLimit' && fileCountRef.current < MAX_FILES) {
             setFileError(null);
@@ -872,7 +874,7 @@ export function AnimatedChatInput({
     };
 
     const handleSendMessage = async () => {
-        if (hasPendingRead) return;
+        if (hasPendingRead || filesOverLimit) return;
         // While a turn runs the page queues the message instead of sending it.
         if (internalValue.trim() || attachments.length > 0 || chips.length > 0) {
             const trimmed = internalValue.trim();
@@ -1206,7 +1208,7 @@ export function AnimatedChatInput({
                         // back to `idle` but before the restore effect has run — Send
                         // used to stay enabled through both windows (audit findings,
                         // 3 Sep 2026).
-                        disabled={disabled || sendBlockedByDictation || hasPendingRead || !hasDraft}
+                        disabled={disabled || sendBlockedByDictation || hasPendingRead || filesOverLimit || !hasDraft}
                         data-send-button
                         data-guide="composer-send"
                         title={isLoading ? t('queue.addHint') : t('composer.sendTitle')}
@@ -1219,13 +1221,13 @@ export function AnimatedChatInput({
                 )}
             </div>
 
-            {(resolvedMentions.length > 0 || voice.state === 'transcribing' || voice.error || videoCapNotice || fileError) && (
+            {(resolvedMentions.length > 0 || voice.state === 'transcribing' || voice.error || videoCapNotice || visibleFileError) && (
                 <div className="composer-notes">
                     {videoCapNotice && (
                         <span data-video-cap-note className="composer-note is-error">{t('composer.videoLimit')}</span>
                     )}
-                    {fileError && (
-                        <span data-file-error-note className="composer-note is-error">{t(fileError)}</span>
+                    {visibleFileError && (
+                        <span data-file-error-note className="composer-note is-error">{t(visibleFileError)}</span>
                     )}
                     {resolvedMentions.length > 0 && (
                         <div
