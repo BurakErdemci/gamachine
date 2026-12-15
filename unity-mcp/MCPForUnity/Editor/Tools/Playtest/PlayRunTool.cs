@@ -36,7 +36,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
 
     internal static class PlaytestRun
     {
-        private sealed class Spec
+        internal sealed class Spec
         {
             public double Seconds, SampleSeconds, CaptureSeconds;
             public int Frames, SampleFrames, CaptureFrames;
@@ -44,7 +44,9 @@ namespace MCPForUnity.Editor.Tools.Playtest
             public List<int> Seeds;
             public List<string> Watch;
             public StepSpec Step;
-            public bool StopOnError;
+            public bool StopOnError, Headless;
+            public bool TimedCaptures => !Headless && Runs == 1;
+            public JToken CaptureInterval => TimedCaptures ? new JValue(CaptureSeconds) : JValue.CreateNull();
             public string Camera;
             public int Runs => Seeds?.Count ?? 1;
         }
@@ -79,7 +81,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             return !double.IsNaN(value) && !double.IsInfinity(value) && value >= min && value <= max;
         }
 
-        private static string Parse(JObject p, out Spec spec)
+        internal static string Parse(JObject p, out Spec spec)
         {
             spec = new Spec();
             if (!Number(p["seconds"] ?? new JValue(120), 1, 1800, out spec.Seconds)) return "seconds must be a finite number in 1..1800.";
@@ -88,8 +90,11 @@ namespace MCPForUnity.Editor.Tools.Playtest
             if (!Number(p["capture_every_seconds"] ?? new JValue(Math.Max(1, seconds / 8)), 1, double.MaxValue, out spec.CaptureSeconds))
                 return "capture_every_seconds must be a finite number >= 1.";
             spec.CaptureSeconds = Math.Max(spec.CaptureSeconds, seconds / 8);
-            foreach (string name in new[] { "autopilot", "stop_on_error" })
+            foreach (string name in new[] { "autopilot", "stop_on_error", "headless" })
                 if (p[name] != null && p[name].Type != JTokenType.Boolean) return name + " must be a boolean.";
+            spec.Headless = p["headless"]?.Value<bool>() ?? false;
+            if (spec.Headless && (Present(p["camera"]) || Present(p["capture_every_seconds"])))
+                return "headless runs cannot take camera or capture_every_seconds.";
             spec.StopOnError = p["stop_on_error"]?.Value<bool>() ?? true;
             if (Present(p["seeds"]))
             {
@@ -122,7 +127,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             if (Present(p["camera"]) && (p["camera"].Type != JTokenType.String || string.IsNullOrWhiteSpace(p["camera"].Value<string>())))
                 return "camera must be a non-empty string.";
             spec.Camera = Present(p["camera"]) ? p["camera"].Value<string>() : null;
-            if (PlaytestCapture.FindCamera(spec.Camera, out string cameraError) == null) return cameraError;
+            if (!spec.Headless && PlaytestCapture.FindCamera(spec.Camera, out string cameraError) == null) return cameraError;
             spec.Dt = PlaytestSession.FixedDt;
             if (spec.Dt <= 0 || double.IsNaN(spec.Dt) || double.IsInfinity(spec.Dt)) return "play session has no valid fixed timestep.";
             double frames = Math.Ceiling(spec.Seconds / spec.Dt);
@@ -131,7 +136,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             spec.SampleFrames = (int)Math.Min(int.MaxValue, Math.Max(1, Math.Ceiling(spec.SampleSeconds / spec.Dt)));
             spec.CaptureFrames = (int)Math.Min(int.MaxValue, Math.Max(1, Math.Ceiling(spec.CaptureSeconds / spec.Dt)));
             int firstFrames = Math.Min(600, Math.Min(spec.Frames, spec.SampleFrames));
-            if (spec.Runs == 1) firstFrames = Math.Min(firstFrames, spec.CaptureFrames);
+            if (spec.TimedCaptures) firstFrames = Math.Min(firstFrames, spec.CaptureFrames);
             if (Present(p["input"]))
             {
                 if (!(p["input"] is JArray inputs)) return "input must be a list.";
@@ -184,7 +189,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             // Starting on the next editor update lets the command return before any game hook runs.
             EditorApplication.delayCall += () => { _ = Execute(job); };
             data = new JObject { ["job_id"] = job.Id, ["runs"] = spec.Runs, ["seconds"] = spec.Seconds,
-                ["capture_every_seconds"] = spec.Runs == 1 ? new JValue(spec.CaptureSeconds) : JValue.CreateNull(), ["status"] = "running" };
+                ["headless"] = spec.Headless, ["capture_every_seconds"] = spec.CaptureInterval, ["status"] = "running" };
             return null;
         }
 
@@ -293,7 +298,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     await RunOne(job, index);
                     if (job.EndBy != null) break;
                 }
-                BuildImages(job);
+                if (!job.Spec.Headless) BuildImages(job);
             }
             catch (Exception ex)
             {
@@ -340,7 +345,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             var clock = Stopwatch.StartNew();
             long memory = UnityEngine.Profiling.Profiler.GetTotalAllocatedMemoryLong();
             var result = new JObject { ["index"] = index, ["seed"] = seed.HasValue ? new JValue(seed.Value) : JValue.CreateNull(),
-                ["capture_every_seconds"] = spec.Runs == 1 ? new JValue(spec.CaptureSeconds) : JValue.CreateNull(),
+                ["capture_every_seconds"] = spec.CaptureInterval,
                 ["errors"] = 0, ["warnings"] = 0, ["timeline"] = new JArray(), ["captures"] = new JArray(), ["first_errors"] = new JArray() };
             lock (job.LogLock)
             {
@@ -373,7 +378,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     if (StopForErrors(job, ref stoppedBy, ref reason)) break;
                     if (!PlaytestSession.Active) { End(job, "aborted", "Play session ended."); break; }
                     int segment = Math.Min(600, Math.Min(spec.Frames - frames, nextSample - frames));
-                    if (spec.Runs == 1 && timed < 8) segment = (int)Math.Min(segment, nextCapture - frames);
+                    if (spec.TimedCaptures && timed < 8) segment = (int)Math.Min(segment, nextCapture - frames);
                     var step = new StepSpec { Frames = segment, Autopilot = spec.Step.Autopilot,
                         Input = frames == 0 ? spec.Step.Input : null, UntilHook = spec.Step.UntilHook,
                         UntilOp = spec.Step.UntilOp, UntilValue = spec.Step.UntilValue, Watch = new List<string>(),
@@ -409,7 +414,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                         nextSample = (int)Math.Min(int.MaxValue, (long)frames + spec.SampleFrames);
                     }
                     if (StopForErrors(job, ref stoppedBy, ref reason)) break;
-                    if (spec.Runs == 1 && timed < 8 && frames >= nextCapture)
+                    if (spec.TimedCaptures && timed < 8 && frames >= nextCapture)
                     {
                         Capture(job, result, frames, "timed");
                         timed++;
@@ -469,6 +474,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
 
         private static void Capture(Job job, JObject result, int frames, string why)
         {
+            if (job.Spec.Headless) return;
             if (!EditorApplication.isPlaying) return;
             var entry = new JObject { ["frame"] = Time.frameCount, ["t"] = frames * job.Spec.Dt, ["why"] = why };
             try
@@ -543,7 +549,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             if (!job.Done && job.Current != null) frames = Math.Max(frames, Math.Max(0, Time.frameCount - job.StartFrame));
             var data = new JObject { ["job_id"] = job.Id, ["status"] = job.Done ? "done" : "running",
                 ["run_index"] = job.RunIndex, ["runs"] = job.Spec.Runs, ["elapsed_wall_s"] = job.Clock.Elapsed.TotalSeconds,
-                ["capture_every_seconds"] = job.Spec.Runs == 1 ? new JValue(job.Spec.CaptureSeconds) : JValue.CreateNull(),
+                ["headless"] = job.Spec.Headless, ["capture_every_seconds"] = job.Spec.CaptureInterval,
                 ["progress"] = new JObject { ["run"] = job.RunIndex, ["game_seconds"] = frames * job.Spec.Dt } };
             if (job.Done)
             {

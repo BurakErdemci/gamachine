@@ -107,13 +107,72 @@ def test_done_shapes_both_images_without_base64_in_text(sender):
         "status": "done", "image_base64": "/9j/sheet", "mime": "image/jpeg",
         "last_frame": {"image_base64": "iVBORframe", "mime": "image/png", "path": "frame.png"},
     }}
-    result = asyncio.run(tool.play_run(CTX, action="status"))
+    result = asyncio.run(tool.play_run(CTX, action="status", full=True))
     images = [c for c in result.content if isinstance(c, ImageContent)]
     assert [c.data for c in images] == ["/9j/sheet", "iVBORframe"]
     text = next(c.text for c in result.content if isinstance(c, TextContent))
     assert "image_base64" not in text
     assert json.loads(text)["data"]["last_frame"]["path"] == "frame.png"
     assert "image_base64" in sender.return_value["data"]["last_frame"]
+
+
+@pytest.mark.parametrize("options", [{"headless": True}, {"action": "play_bench"}])
+def test_headless_start_reuses_the_same_job_and_validation(sender, options):
+    asyncio.run(tool.play_run(CTX, seeds=[3, 7], **options))
+    params = sender.await_args.args[2]
+    assert params["headless"] is True and params["action"] == "start"
+    assert params["seeds"] == [3, 7]
+    sender.reset_mock()
+    for conflict in ({"camera": "Main"}, {"capture_every_seconds": 5}):
+        assert asyncio.run(tool.play_run(CTX, **options, **conflict))["success"] is False
+    sender.assert_not_called()
+
+
+def _batch():
+    rows = []
+    for i in range(8):
+        timeline = [{"t": t, "frame": 60 * t, "values": {
+            "hp": 100 - t // 2, "score": t * 8 + i, "wave": t // 30,
+            "coins": t // 3, "enemies": 12 - t // 12, "won": t == 120,
+            "position": {"x": t / 2, "y": 0, "z": i}}} for t in range(0, 121, 5)]
+        rows.append({"index": i, "seed": 100 + i, "timeline": timeline,
+                     "frames": 7200, "game_seconds": 120, "wall_seconds": 32.1, "speed_x": 3.74,
+                     "final_state": timeline[-1]["values"], "stopped_by": "until",
+                     "errors": 0, "warnings": 1, "first_errors": [],
+                     "captures": [{"frame": 7200, "why": "end", "t": 120,
+                                   "path": f"Library/GamachineCaptures/run{i}_end.png"}]})
+    return {"success": True, "data": {"job_id": "abc", "status": "done", "runs": 8,
+            "summary": {"runs": 8, "by_stopped_by": {"until": 8}, "errors_total": 0},
+            "results": rows, "image_base64": "/9j/sheet", "mime": "image/jpeg",
+            "sheet_order": [r["captures"][0] for r in rows],
+            "last_frame": {"image_base64": "/9j/end", "mime": "image/jpeg", "path": "end.png"}}}
+
+
+@pytest.mark.parametrize("action", ["wait", "status", "stop"])
+def test_compact_batch_keeps_verdict_and_one_preview_with_full_available(sender, action):
+    sender.return_value = _batch()
+    brief = asyncio.run(tool.play_run(CTX, action=action))
+    full = asyncio.run(tool.play_run(CTX, action="status", full=True))
+    text, preview = brief.content
+    assert preview.data == "/9j/end" and "image_base64" not in text.text
+    sizes = len(full.content[0].text.encode()), len(text.text.encode())
+    assert sizes[1] < sizes[0] // 5
+    data = json.loads(text.text)["data"]
+    assert data["summary"] == sender.return_value["data"]["summary"]
+    assert data["results"][-1]["seed"] == 107
+    assert data["results"][0]["final_state"]["won"]
+    assert "timeline" not in data["results"][0]
+    assert len(json.loads(full.content[0].text)["data"]["results"][0]["timeline"]) == 25
+    assert len(full.content) == 3
+
+
+def test_in_progress_and_failed_runs_keep_diagnostics(sender):
+    row = {"stopped_by": "error", "errors": 1, "first_errors": [{"message": "missing player"}],
+           "captures": [{"error": "camera lost"}], "stop_reason": "exception"}
+    sender.return_value = {"success": True, "data": {"status": "running", "completed_results": [row]}}
+    result = asyncio.run(tool.play_run(CTX, action="status"))["data"]["completed_results"][0]
+    assert result["first_errors"] == row["first_errors"] and result["stop_reason"] == "exception"
+    assert result["capture_errors"] == row["captures"]
 
 
 def test_description_mentions_completed_results():

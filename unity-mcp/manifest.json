@@ -195,7 +195,7 @@
     },
     {
       "name": "play_run",
-      "description": "Run background single or seeded batch plays of the current session, with timelines and a contact sheet (playtest group)"
+      "description": "Run single or seeded plays, optionally headless (play_bench). Summaries by default, full timelines and available captures on request (playtest group)"
     },
     {
       "name": "play_session",

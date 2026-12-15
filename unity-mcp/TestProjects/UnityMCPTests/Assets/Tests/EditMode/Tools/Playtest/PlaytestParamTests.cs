@@ -10,6 +10,23 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
         private static string Parse(JObject p) => PlaytestStepper.Parse(p, out _);
 
         [Test]
+        public void HeadlessRun_NeedsNoCameraAndSchedulesNoCaptures()
+        {
+            var args = new JObject { ["autopilot"] = false, ["headless"] = true, ["watch"] = new JArray() };
+            Assert.IsNull(PlaytestRun.Parse(args, out var spec));
+            Assert.IsTrue(spec.Headless);
+            Assert.IsFalse(spec.TimedCaptures);
+            Assert.AreEqual(JTokenType.Null, spec.CaptureInterval.Type);
+            Assert.IsFalse(spec.Step.CaptureEnd);
+            Assert.IsEmpty(spec.Step.CaptureFrames);
+            args["camera"] = "Main Camera";
+            StringAssert.Contains("headless", PlaytestRun.Parse(args, out _));
+            args.Remove("camera");
+            args["capture_every_seconds"] = 1;
+            StringAssert.Contains("headless", PlaytestRun.Parse(args, out _));
+        }
+
+        [Test]
         public void Step_FramesRange()
         {
             StringAssert.Contains("required", Parse(new JObject()));

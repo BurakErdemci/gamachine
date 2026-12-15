@@ -26,8 +26,32 @@ def _number(value: Any, low: float, high: float | None = None) -> bool:
         return False
 
 
-def _images(response):
+def _result(response, full):
+    data = response.get("data")
+    if not full and isinstance(data, dict):
+        # Keep the last preview, verdicts and per-seed diagnostics. A later
+        # status request can retrieve the same job without replaying it.
+        compact = {k: v for k, v in data.items() if k not in ("image_base64", "mime", "sheet_order")}
+        for key in ("results", "completed_results"):
+            rows = data.get(key)
+            if isinstance(rows, list):
+                compact[key] = [_summary(row) for row in rows]
+        response = {**response, "data": compact}
     return shape_image_result(response, extra_image_keys=("last_frame",))
+
+
+def _summary(row):
+    if not isinstance(row, dict):
+        return row
+    result = {k: v for k, v in row.items()
+              if k not in ("timeline", "captures", "timing_source", "memory_source", "gc_alloc_mb")}
+    captures = row.get("captures") or []
+    if captures:
+        result["capture_count"] = len(captures)
+        failures = [item for item in captures if isinstance(item, dict) and item.get("error")]
+        if failures:
+            result["capture_errors"] = failures
+    return result
 
 
 @mcp_for_unity_tool(
@@ -36,21 +60,21 @@ def _images(response):
         "Background play of an active play_session, up to 1800 game seconds per run. "
         "start returns immediately; status reads progress; wait polls for at most 200 wall "
         "seconds; stop finishes the current job. Optional seeds (1..50) restart through "
-        "level.restart, with a 3600 game-second batch limit. Returns timelines, errors, "
-        "editor-side timing, final state, a contact sheet and the final frame. "
+        "level.restart, with a 3600 game-second batch limit. Returns per-run summaries "
+        "and a final preview. Request status with full=true for timelines, captures and contact sheet. "
+        "Use action=play_bench (start with headless=true) to time runs without camera or image work. "
         "until {hook: state hook name, op: == != < > <= >=, value}: stop when true. "
         "Seeds only seed UnityEngine.Random (see play_session). "
         "Input is applied only in each run's first segment (at most 600 frames, "
         "possibly shorter at the first sample or capture). "
         "capture_every_seconds applies to a single run; a batch captures each run's final frame. "
-        "While a batch runs, status and wait also return completed_results: each finished run's "
-        "result without its timeline, including its final-frame capture path."
+        "During a batch, completed_results lists finished runs without timelines."
     ),
     annotations=ToolAnnotations(title="Play Run", destructiveHint=True),
 )
 async def play_run(
     ctx: Context,
-    action: Literal["start", "status", "wait", "stop"] = "start",
+    action: Literal["start", "play_bench", "status", "wait", "stop"] = "start",
     seconds: Annotated[float, "game seconds per run, 1..1800"] = 120,
     seeds: Annotated[list[int] | None, "1..50 ints; each run restarts via level.restart {seed}"] = None,
     autopilot: bool = True,
@@ -62,12 +86,16 @@ async def play_run(
     capture_every_seconds: Annotated[float | None, "single run only, >= 1"] = None,
     camera: str | None = None,
     timeout_seconds: float = 180,
+    full: bool = False,
+    headless: bool = False,
 ) -> dict[str, Any] | ToolResult:
-    if not isinstance(action, str) or action.lower() not in ("start", "status", "wait", "stop"):
-        return error("action must be start, status, wait or stop.")
+    if not isinstance(action, str) or action.lower() not in ("start", "play_bench", "status", "wait", "stop"):
+        return error("action must be start, play_bench, status, wait or stop.")
     action = action.lower()
+    if not isinstance(full, bool) or not isinstance(headless, bool):
+        return error("full and headless must be booleans.")
     if action in ("status", "stop"):
-        return _images(await send(ctx, "play_run", {"action": action}))
+        return _result(await send(ctx, "play_run", {"action": action}), full)
     if action == "wait":
         if not _number(timeout_seconds, -math.inf):
             return error("timeout_seconds must be a finite number.")
@@ -86,12 +114,15 @@ async def play_run(
             data = response.get("data")
             status = data.get("status") if isinstance(data, dict) else None
             if response.get("success") is False or status == "done":
-                return _images(response)
+                return _result(response, full)
             if response.get("_mcp_status") != "pending" and status != "running":
-                return _images(response)
+                return _result(response, full)
             await sleep(min(1, max(0, deadline - monotonic())))
-        return _images({**last, "message": f"play_run still running after {budget:g} s; call wait again."})
+        return _result({**last, "message": f"play_run still running after {budget:g} s; call wait again."}, full)
 
+    headless = headless or action == "play_bench"
+    if headless and (camera is not None or capture_every_seconds is not None):
+        return error("headless runs cannot take camera or capture_every_seconds.")
     if not _number(seconds, 1, 1800):
         return error("seconds must be a finite number in 1..1800.")
     batch, err = parse_list(seeds, "seeds")
@@ -139,8 +170,10 @@ async def play_run(
             return error(err)
     params = {"action": "start", "seconds": seconds, "autopilot": autopilot,
               "stop_on_error": stop_on_error, "sample_seconds": sample_seconds}
+    if headless:
+        params["headless"] = True
     for key, value in (("seeds", batch), ("input", items), ("until", condition),
                        ("watch", hooks), ("capture_every_seconds", capture_every_seconds), ("camera", camera)):
         if value is not None:
             params[key] = value
-    return _images(await send(ctx, "play_run", params))
+    return _result(await send(ctx, "play_run", params), full)

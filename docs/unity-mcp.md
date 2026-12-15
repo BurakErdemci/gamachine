@@ -33,7 +33,7 @@ Unifies the [CoplayDev/unity-mcp](https://github.com/CoplayDev/unity-mcp) projec
 | Visual | `manage_material`, `manage_shader`, `manage_texture`, `manage_graphics`, `manage_sprite`, `manage_vfx` |
 | Script | `manage_script`, `script_apply_edits`, `apply_text_edits`, `create_script`, `delete_script`, `validate_script`, `get_sha`, `manage_script_capabilities`, `find_in_file`, `read_console`, `compile_status` |
 | Test & Profiling | `run_tests`, `get_test_job`, `manage_profiler` |
-| **Playtest** | `play_session`, `play_step`, `play_capture`, `game_hooks`, `run_playtest` — deterministic play sessions: frame stepping with input, captures, game-exposed hooks, scenario files |
+| **Playtest** | `play_session`, `play_step`, `play_capture`, `game_hooks`, `run_playtest`, `play_run` — frame stepping, input, captures, hooks, scenarios and seeded runs. In an active session use `play_run(action="play_bench")` for a camera-free start, then `action="wait"` for the summary. Request `action="status", full=true` for timelines and any images from the last job. |
 | Build | `manage_build`, `manage_packages`, `manage_editor`, `refresh_unity`, `manage_probuilder` |
 | Discovery | `unity_docs`, `unity_reflect`, `manage_tools`, `execute_custom_tool`, `debug_request_context` |
 | Orchestration | `batch_execute` (up to 25 commands per call), `execute_code`, `execute_menu_item` |

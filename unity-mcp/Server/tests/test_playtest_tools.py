@@ -140,6 +140,7 @@ def test_http_startup_leaves_playtest_visible(monkeypatch):
         ("run_playtest", {"action": "status"}, READ),
         ("play_run", {}, WRITE),
         ("play_run", {"action": "start"}, WRITE),
+        ("play_run", {"action": "play_bench"}, WRITE),
         ("play_run", {"action": "stop"}, WRITE),
         ("play_run", {"action": "status"}, READ),
         ("play_run", {"action": "wait"}, READ),
