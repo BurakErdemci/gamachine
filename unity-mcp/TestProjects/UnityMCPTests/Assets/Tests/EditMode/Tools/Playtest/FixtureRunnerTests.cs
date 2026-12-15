@@ -1,4 +1,5 @@
 using System.Reflection;
+using MCPForUnity.Editor.Helpers;
 using MCPForUnity.Editor.Tools.Playtest;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -39,6 +40,19 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
         }
 
         private static void Tick() => typeof(FixtureRunner).GetMethod("Tick", Private).Invoke(null, null);
+
+        [Test]
+        public void FixtureBatchBlocksHookCodeAndCapture()
+        {
+            job.phase = "play";
+            foreach (string action in new[] { "call", "get" })
+            {
+                var response = GameHooksTool.HandleCommand(new JObject { ["action"] = action, ["name"] = "test" });
+                StringAssert.Contains("fixture batch", (response as ErrorResponse)?.Error);
+            }
+            var capture = PlayCaptureTool.HandleCommand(new JObject());
+            StringAssert.Contains("fixture batch", (capture as ErrorResponse)?.Error);
+        }
 
         [Test]
         public void ExpiredSharedEntryInEditModePersistsTwoSoloRetries()

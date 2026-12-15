@@ -16,6 +16,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
         public static object HandleCommand(JObject @params)
         {
             @params ??= new JObject();
+            if (FixtureRunner.Running) return new ErrorResponse("A fixture batch is running. Poll run_playtest status.");
             if (!EditorApplication.isPlaying) return new ErrorResponse("play_capture needs play mode; call play_session start first.");
             if (PlaytestStepper.Running) return new ErrorResponse("a play_step is running; capture after it returns.");
             int maxSize = @params["max_size"]?.Value<int?>() ?? 640;

@@ -15,6 +15,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
         {
             @params ??= new JObject();
             string action = @params["action"]?.ToString()?.ToLowerInvariant();
+            if (FixtureRunner.Running && action != "list") return new ErrorResponse("A fixture batch is running. Poll run_playtest status.");
             PlaytestHookDiscovery.Ensure();
             switch (action)
             {
