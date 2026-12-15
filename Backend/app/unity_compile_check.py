@@ -825,6 +825,35 @@ def _newer_than_compile(paths: Dict[str, str], compiled_at: float) -> Optional[s
     return None
 
 
+def _settings_match_prior_commit(project: str, settings: str, compiled_at: float) -> bool:
+    """Corroborate an unchanged resave with the last committed file, without filters or fetches."""
+    if not os.path.isdir(_project_path(project, ".git")):
+        return False
+    budget = _BUDGET.get()
+    timeout = min(2.0, budget.deadline - time.monotonic()) if budget else 2.0
+    if timeout <= 0:
+        return False
+    try:
+        result = unity_lanes._git(
+            project, "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
+            "log", "-1", "--format=%ct", "--raw", "--no-abbrev", "--no-renames",
+            "--no-ext-diff", "--no-textconv", "--no-show-signature", "HEAD", "--", settings,
+            timeout=timeout, utf8=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    match = re.fullmatch(
+        r"(\d+)\s+:\d+ 100644 [0-9a-f]+ ([0-9a-f]+) [AM]\t" + re.escape(settings),
+        result.stdout.strip(),
+    )
+    if result.returncode or not match or int(match[1]) >= int(compiled_at):
+        return False
+    with open(_project_path(project, settings), "rb") as stream:
+        content = stream.read()
+    digest = hashlib.sha256 if len(match[2]) == 64 else hashlib.sha1
+    return digest(b"blob %d\0" % len(content) + content).hexdigest() == match[2]
+
+
 # ---------------------------------------------------------------- staleness gate
 
 def check_staleness(
@@ -997,6 +1026,12 @@ def _check_staleness(
             return None, None, f"no {target} Bee response files found in reference Library"
         compiled_at = dag_compile_time(dag_dir)
         newer = _newer_than_compile(structural, compiled_at)
+        # Unity can rewrite settings at the end of a player build. Only
+        # reconsider that file after a fresh editor check and an exact match
+        # with a blob predating the player build. All other inputs still gate.
+        if (newer == settings and target == "player" and "editor" in responses
+                and _settings_match_prior_commit(reference_project, settings, compiled_at)):
+            newer = _newer_than_compile({k: v for k, v in structural.items() if k != settings}, compiled_at)
         if newer:
             return None, None, f"reference project's {newer} changed after its last Unity {target} compile"
 

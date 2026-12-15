@@ -1,6 +1,7 @@
 """Regression cases for replaying a Unity build without starting the editor."""
 
 import asyncio
+import hashlib
 import json
 import os
 import stat
@@ -376,3 +377,33 @@ def test_unity_injected_symbols_follow_target_and_assembly_profile(project):
         player.write_text(original + f"-define:{symbol}\n")
         _backdate(project)
         assert symbol in _refuse(project)
+
+
+def test_player_settings_resaved_unchanged_before_editor_build(project, monkeypatch):
+    settings = project / "ProjectSettings/ProjectSettings.asset"
+    original = settings.read_bytes()
+    oid = hashlib.sha1(b"blob %d\0" % len(original) + original).hexdigest()
+    player_time = int(_responses(project)[1].stat().st_mtime)
+    (project / ".git").mkdir()
+    record = f":100644 100644 {'0' * 40} {oid} M\tProjectSettings/ProjectSettings.asset"
+    recorded_at = player_time - 100
+
+    def history(root, *args, **kwargs):
+        assert Path(root) == project and "--no-optional-locks" in args
+        return subprocess.CompletedProcess(args, 0, f"{recorded_at}\n\n{record}\n")
+
+    monkeypatch.setattr(ucc.unity_lanes, "_git", history)
+    os.utime(settings, (player_time + 10,) * 2)
+    for rsp in (_responses(project)[0], _responses(project, "Assembly-CSharp-Editor")[0]):
+        os.utime(rsp, (player_time + 30,) * 2)
+    result = ucc.compile_check(str(project), runner=_ok_runner())
+    assert result.verdict == "no_errors_found", result.reason
+
+    recorded_at = player_time + 1
+    assert "player" in _refuse(project)
+    recorded_at = player_time - 100
+    settings.write_bytes(original + b"  activeInputHandler: 2\n")
+    os.utime(settings, (player_time + 10,) * 2)
+    assert "player" in _refuse(project)
+    settings.write_bytes(original)
+    assert "editor" in _refuse(project)
