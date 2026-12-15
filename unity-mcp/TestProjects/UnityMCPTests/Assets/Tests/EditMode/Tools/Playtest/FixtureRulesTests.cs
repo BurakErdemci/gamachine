@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using MCPForUnity.Editor.Tools.Playtest;
 using MCPForUnity.Runtime.Playtest;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using UnityEngine;
 
@@ -9,6 +11,34 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
 {
     public class FixtureRulesTests
     {
+        [Test]
+        public void MixedBatchKeepsDuplicateIndicesAcrossReloadAndRetriesOnlySharedFailures()
+        {
+            var job = new FixtureRunner.Job
+            {
+                paths = new[] { "A", "B", "A", "missing" },
+                reasons = new[] { null, "Static", null, null },
+                results = new JObject[] { null, null, null, new JObject { ["passed"] = false } }
+            };
+            job.Schedule();
+            Assert.AreEqual(2, job.queue.Count);
+            CollectionAssert.AreEqual(new[] { 0, 2 }, job.queue[0]);
+            CollectionAssert.AreEqual(new[] { 1 }, job.queue[1]);
+            job.current = job.queue[0];
+            job.queue.RemoveAt(0);
+
+            var restored = JsonConvert.DeserializeObject<FixtureRunner.Job>(JsonConvert.SerializeObject(job));
+            Assert.IsFalse(restored.RetryAlone(null));
+            Assert.IsTrue(restored.RetryAlone("timeout"));
+            Assert.AreEqual(3, restored.queue.Count);
+            CollectionAssert.AreEqual(new[] { 0 }, restored.queue[1]);
+            CollectionAssert.AreEqual(new[] { 2 }, restored.queue[2]);
+            CollectionAssert.AreEqual(new[] { "timeout", "Static", "timeout", null }, restored.reasons);
+            Assert.IsFalse(restored.results[3].Value<bool>("passed"));
+            restored.current = restored.queue[1];
+            Assert.IsFalse(restored.RetryAlone("timeout"));
+        }
+
         private sealed class Landing : PlaytestCase
         {
             public Transform body = null;

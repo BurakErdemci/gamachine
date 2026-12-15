@@ -19,7 +19,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
         private const int MaxCases = 10;
         private const double RunSeconds = 60;
 
-        private class Job
+        internal sealed class Job
         {
             public string id = Guid.NewGuid().ToString("N"), original, phase;
             public string error;
@@ -29,6 +29,31 @@ namespace MCPForUnity.Editor.Tools.Playtest
             public JObject[] results;
             public List<int[]> queue = new List<int[]>();
             public int[] current;
+
+            // Index is the identity. A helper can submit the same path more than once.
+            public void Schedule()
+            {
+                var together = new List<int>();
+                for (int i = 0; i < paths.Length; i++)
+                {
+                    if (results[i] != null) continue;
+                    if (reasons[i] == null) together.Add(i);
+                    else queue.Add(new[] { i });
+                }
+                if (together.Count > 0) queue.Insert(0, together.ToArray());
+            }
+
+            public bool RetryAlone(string failure)
+            {
+                if (current.Length < 2 || failure == null) return false;
+                // A shared log or stall has no trustworthy owner. Discard all verdicts.
+                foreach (int i in current)
+                {
+                    reasons[i] = failure;
+                    queue.Add(new[] { i });
+                }
+                return true;
+            }
         }
 
         private static Job job;
@@ -74,7 +99,6 @@ namespace MCPForUnity.Editor.Tools.Playtest
             var plan = new Job { original = scene.path, phase = "ready", started = Now,
                 paths = new string[list.Count], reasons = new string[list.Count], results = new JObject[list.Count] };
             if (Guid.TryParseExact(p.Value<string>("job_id"), "N", out var requestId)) plan.id = requestId.ToString("N");
-            var together = new List<int>();
             for (int i = 0; i < list.Count; i++)
             {
                 var path = list[i].ToString();
@@ -91,12 +115,9 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     plan.results[i] = Result(i, path, "invalid", false, "Expected one enabled PlaytestCase on the active prefab root.");
                     continue;
                 }
-                var reason = p.Value<bool>("sequential") ? "Sequential requested" : FixtureRules.SoloReason(prefab);
-                plan.reasons[i] = reason;
-                if (reason == null) together.Add(i);
-                else plan.queue.Add(new[] { i });
+                plan.reasons[i] = p.Value<bool>("sequential") ? "Sequential requested" : FixtureRules.SoloReason(prefab);
             }
-            if (together.Count > 0) plan.queue.Insert(0, together.ToArray());
+            plan.Schedule();
             job = plan;
             Save();
             return null;
@@ -233,16 +254,10 @@ namespace MCPForUnity.Editor.Tools.Playtest
         {
             Application.logMessageReceived -= OnLog;
             bool shared = job.current.Length > 1;
-            for (int k = 0; k < job.current.Length; k++)
+            bool retry = job.RetryAlone(error);
+            for (int k = 0; !retry && k < job.current.Length; k++)
             {
                 int i = job.current[k];
-                if (shared && error != null)
-                {
-                    // A shared log or stall has no trustworthy owner. Discard all verdicts.
-                    job.reasons[i] = error;
-                    job.queue.Add(new[] { i });
-                    continue;
-                }
                 var c = k < Cases.Count ? Cases[k] : null;
                 var result = Result(i, job.paths[i], shared ? "parallel" : "solo",
                     error == null && c && c.Done && c.Passed, error ?? c?.Message ?? "Missing result");
