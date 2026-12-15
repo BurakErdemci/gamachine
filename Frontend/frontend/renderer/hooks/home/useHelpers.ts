@@ -105,12 +105,15 @@ export function parseHelperList(data: any): { helpers: Helper[]; fuse: FuseState
 export const helperIdParam = (agentId: string): number | string =>
   /^\d+$/.test(agentId) ? Number(agentId) : agentId;
 
+// The parent chat signals its conversation, loading state, and message count.
+type HelperNudge = `${number | null | undefined}:${boolean}:${number}`;
+
 export function useHelpers({ API, conversationId, token, http = axios as unknown as Http, nudge, pollMs = HELPER_POLL_MS }: {
   API?: string;
   conversationId: number | null | undefined;
   token?: string | null;
   http?: Http;
-  nudge?: unknown;
+  nudge?: HelperNudge;
   pollMs?: number;
 }): HelpersApi {
   const [helpers, setHelpers] = useState<Helper[]>([]);
@@ -159,9 +162,10 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
 
   useEffect(() => { if (nudge !== undefined) void refresh(); }, [nudge, refresh]);
 
-  // Poll while a helper runs or results are held for Continue. A tripped fuse with nothing held
-  // waits on the user, not on the backend: no timer for it (audit F4).
-  const live = helpers.some(h => h.status === 'running') || (fuse?.held ?? 0) > 0;
+  const [, parentLoading] = nudge?.split(':') ?? [];
+  // A parent can resume a dismissed helper without adding another message to the turn.
+  const live = helpers.some(h => h.status === 'running' || (parentLoading === 'true' && h.dismissed))
+    || (fuse?.held ?? 0) > 0;
   const wasLive = useRef(live);
   useEffect(() => {
     // The poll is ending: one last read settles what the final tick may have missed.

@@ -141,6 +141,40 @@ describe('helper strip pill toggle & dismiss', () => {
 })
 
 describe('useHelpers dismissFinished & dismissed flag', () => {
+  it('shows a dismissed helper again during the same parent turn', async () => {
+    vi.useRealTimers()
+    vi.useFakeTimers()
+    const pollMs = 40
+    let row = { id: 1, child_conv: 10, name: 'Resumed', status: 'done', dismissed: true }
+    const http = {
+      get: vi.fn(async () => ({ data: { agents: [row] } })),
+      post: vi.fn(),
+    }
+    const advancePoll = () => act(async () => { await vi.advanceTimersByTimeAsync(pollMs) })
+
+    function Parent({ loading }: { loading: boolean }) {
+      const state = useHelpers({ API: 'http://x', conversationId: 12, http, nudge: `12:${loading}:3`, pollMs })
+      return <HelperStrip {...state} onOpen={() => {}} onStop={() => {}} onStopAll={() => {}} onClear={() => {}} />
+    }
+
+    const { rerender } = render(<Parent loading={false} />)
+    await act(async () => {})
+    expect(http.get).toHaveBeenCalled()
+    expect(screen.queryByTestId('helper-strip')).toBeNull()
+    const beforeTurn = http.get.mock.calls.length
+    await advancePoll()
+    expect(http.get).toHaveBeenCalledTimes(beforeTurn)
+
+    await act(async () => { rerender(<Parent loading />) })
+    expect(screen.queryByTestId('helper-strip')).toBeNull()
+    row = { ...row, status: 'running', dismissed: false }
+    await advancePoll()
+    expect(screen.getByTestId('helper-strip').textContent).toBe('1 working')
+    row = { ...row, status: 'done' }
+    await advancePoll()
+    expect(screen.getByTestId('helper-strip').textContent).toBe('1 helper')
+  })
+
   it('defaults missing dismissed to false and preserves true', () => {
     const { helpers } = parseHelperList({
       agents: [

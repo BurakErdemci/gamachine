@@ -200,8 +200,7 @@ export default function Home() {
     onOwnersChange: chat.setBridgeGates,
   });
 
-  // 4.1.0: the chat's helpers (sub-agents), polled only while one runs; re-read when a turn starts
-  // or ends and when a message lands, since that is when helpers start, finish or report.
+  // Re-read helpers at turn boundaries and when messages land, and signal when the parent can resume one.
   const helpers = useHelpers({
     API, conversationId: chat.activeConvId, token: auth.user?.sessionToken,
     nudge: `${chat.activeConvId}:${chat.loading}:${chat.messages.length}`,
