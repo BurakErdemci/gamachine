@@ -1,12 +1,15 @@
 import json
-import os
 
 import pytest
 
 from unity_ai_mcp import unity_mcp_manager as module
 
-# The writable copy Gamachine itself puts in the user profile; only the string is compared.
-OURS = "file:" + os.path.join(os.path.expanduser("~"), ".unity_architect_ai", "unity-mcp", "MCPForUnity")
+
+@pytest.fixture
+def writable_package_source(tmp_path, monkeypatch):
+    data_dir = tmp_path / "home" / ".unity_architect_ai"
+    monkeypatch.setenv("GAMACHINE_DATA_DIR", str(data_dir))
+    return f"file:{data_dir / 'unity-mcp' / 'MCPForUnity'}"
 
 
 @pytest.fixture(autouse=True)
@@ -30,8 +33,9 @@ def prepared(tmp_path, monkeypatch, text):
 
 
 @pytest.mark.parametrize("failure", ["serialize", "fsync", "replace", None])
-def test_manifest_migration_preserves_original_on_failure(tmp_path, monkeypatch, failure):
-    original = json.dumps({"dependencies": {"com.example.game": "1.2.3", "com.coplaydev.unity-mcp": OURS},
+def test_manifest_migration_preserves_original_on_failure(tmp_path, monkeypatch, failure, writable_package_source):
+    original = json.dumps({"dependencies": {"com.example.game": "1.2.3",
+                                            "com.coplaydev.unity-mcp": writable_package_source},
                            "scopedRegistries": []})
     manifest, manager = prepared(tmp_path, monkeypatch, original)
 
@@ -59,9 +63,11 @@ def test_manifest_migration_preserves_original_on_failure(tmp_path, monkeypatch,
 
 @pytest.mark.parametrize("continuous", [False, True])
 @pytest.mark.parametrize("edit_at", ["serialize", "fsync"])
-def test_concurrent_manifest_changes_are_merged_or_rejected(tmp_path, monkeypatch, caplog, continuous, edit_at):
+def test_concurrent_manifest_changes_are_merged_or_rejected(
+        tmp_path, monkeypatch, caplog, continuous, edit_at, writable_package_source):
     manifest, manager = prepared(
-        tmp_path, monkeypatch, json.dumps({"dependencies": {"game": "1.0", "com.coplaydev.unity-mcp": OURS}}))
+        tmp_path, monkeypatch, json.dumps({"dependencies": {"game": "1.0",
+                                                           "com.coplaydev.unity-mcp": writable_package_source}}))
     dumps = module.json.dumps
     fsync = module.os.fsync
     edits = []

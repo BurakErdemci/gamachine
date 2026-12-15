@@ -13,15 +13,17 @@ from unity_ai_mcp import unity_mcp_manager as module
 def resources(tmp_path, monkeypatch):
     root = tmp_path / "bundle"
     home = tmp_path / "home"
+    data_dir = home / ".unity_architect_ai"
     for sub, marker in (("Server", "pyproject.toml"), ("MCPForUnity", "package.json")):
         source = root / "unity-mcp" / sub
         source.mkdir(parents=True)
         (source / marker).write_text("same version", encoding="utf-8")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(module.os.path, "expanduser", lambda _: str(home))
+    monkeypatch.setenv("GAMACHINE_DATA_DIR", str(data_dir))
     manager = module.UnityMCPManager()
     manager.project_root = str(root)
-    return manager, root, home / ".unity_architect_ai" / "unity-mcp"
+    return manager, root, data_dir / "unity-mcp"
 
 
 def test_refreshes_added_file_without_marker_mtime_change(resources):

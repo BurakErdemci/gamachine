@@ -18,6 +18,7 @@ TOKEN = "s3cret-token-value-xyz"
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("GAMACHINE_DATA_DIR", str(tmp_path / ".unity_architect_ai"))
     monkeypatch.delenv("GAMACHINE_NO_UNITY_MCP", raising=False)
     return tmp_path
 
