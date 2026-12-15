@@ -367,3 +367,30 @@ def test_patch_without_an_end_keeps_the_task(monkeypatch):
         assert sess.trusted_background_task is True
 
     asyncio.run(run())
+
+
+def _bash_card_owner(env, gate_id):
+    approval_mode.set_mode("balanced", source="test")
+    r = env.client.post("/mcp-approval-request", json={
+        "gate_id": gate_id, "tool": "bash", "conversation_id": CID,
+        "params": {"command": "rm -rf x"}, "workspace_path": ""}).json()
+    assert r["status"] == "ok", r
+    return owner(env, gate_id)
+
+
+def test_ledger_error_keeps_a_bridge_card_unowned(env, monkeypatch):
+    import unity_tool_policy
+    _session(monkeypatch)
+    ledger = unity_tool_policy._load()
+
+    def boom(*_a, **_k):
+        raise ValueError("corrupt ledger")
+    monkeypatch.setattr(ledger, "load_ledger", boom)
+    assert _bash_card_owner(env, "ledger-raises") is None
+
+
+def test_ledger_without_is_critical_keeps_a_bridge_card_unowned(env, monkeypatch):
+    import unity_tool_policy
+    _session(monkeypatch)
+    monkeypatch.delattr(unity_tool_policy._load(), "is_critical")
+    assert _bash_card_owner(env, "ledger-incomplete") is None

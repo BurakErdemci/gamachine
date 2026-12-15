@@ -3482,14 +3482,21 @@ Max 300 kelime. Türkçe yaz.
 
     def _is_unity_mcp_tool(tool: Any) -> bool:
         """A tool the Unity MCP ledger knows by name. The unityai bridge tools
-        (bash, write_file, delete_file), unknown names and a missing ledger
-        answer False."""
+        (bash, write_file, delete_file), unknown names, a missing or incomplete
+        ledger and any ledger error answer False."""
         if not isinstance(tool, str) or not tool:
             return False
         import unity_tool_policy
-        bare = unity_tool_policy.strip_prefix(tool) or tool
-        return (unity_tool_policy.ledger_available()
-                and unity_tool_policy.unity_action_risk(bare, {}) != "unknown")
+        try:
+            bare = unity_tool_policy.strip_prefix(tool) or tool
+            # Asked of the ledger itself: unity_action_risk answers "critical"
+            # on a ledger error, which would pass here as a known tool.
+            ledger = unity_tool_policy._load()
+            if ledger is None or not hasattr(ledger, "is_critical"):
+                return False
+            return isinstance(ledger.tool_entry(bare), dict)
+        except Exception:
+            return False
 
     def _mcp_summary(tool: Any, params: Any) -> Any:
         p = params if isinstance(params, dict) else {}
