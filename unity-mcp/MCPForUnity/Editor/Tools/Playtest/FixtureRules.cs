@@ -42,7 +42,16 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     {
                         if (property.propertyType == SerializedPropertyType.ManagedReference)
                             return "Unverified managed reference: " + property.propertyPath;
-                        if (property.propertyType != SerializedPropertyType.ObjectReference || property.name == "m_Script") continue;
+                        if (property.propertyType != SerializedPropertyType.ObjectReference) continue;
+                        // Unity stores prefab ownership on saved components; nested fields are still user references.
+                        switch (property.propertyPath)
+                        {
+                            case "m_Script":
+                            case "m_PrefabAsset":
+                            case "m_PrefabInstance":
+                            case "m_CorrespondingSourceObject":
+                                continue;
+                        }
                         var obj = property.objectReferenceValue;
                         if (!obj) continue;
                         var tr = obj is Component c ? c.transform : (obj as GameObject)?.transform;

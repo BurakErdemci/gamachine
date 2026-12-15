@@ -5,6 +5,7 @@ using MCPForUnity.Runtime.Playtest;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
+using UnityEditor;
 using UnityEngine;
 
 namespace MCPForUnityTests.Editor.Tools.Playtest
@@ -119,6 +120,61 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
         }
 
         private static void ExternalCall() => Time.timeScale = 0;
+
+        private readonly List<string> prefabPaths = new List<string>();
+
+        [TearDown]
+        public void DeleteSavedPrefabs()
+        {
+            for (int i = prefabPaths.Count - 1; i >= 0; i--)
+                AssetDatabase.DeleteAsset(prefabPaths[i]);
+            prefabPaths.Clear();
+        }
+
+        private GameObject SavePrefab()
+        {
+            string path = AssetDatabase.GenerateUniqueAssetPath("Assets/FixtureRulesTest.prefab");
+            prefabPaths.Add(path);
+            var root = new GameObject("Fixture");
+            try
+            {
+                new GameObject("Body").transform.SetParent(root.transform);
+                PrefabUtility.SaveAsPrefabAsset(root, path, out bool saved);
+                Assert.IsTrue(saved);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(root);
+            }
+            return AssetDatabase.LoadAssetAtPath<GameObject>(path);
+        }
+
+        private static void AddLanding(GameObject prefab, Transform body)
+        {
+            // Nested test scripts cannot survive reimport, so attach directly to the saved asset.
+            var landing = prefab.AddComponent<Landing>();
+            landing.body = body;
+            Assert.IsTrue(EditorUtility.IsPersistent(landing));
+            using var serialized = new SerializedObject(landing);
+            Assert.IsNotNull(serialized.FindProperty("m_PrefabAsset").objectReferenceValue);
+        }
+
+        [Test]
+        public void SavedPrefabWithInternalReferencesCanShare()
+        {
+            var prefab = SavePrefab();
+            AddLanding(prefab, prefab.transform.GetChild(0));
+            Assert.IsNull(FixtureRules.SoloReason(prefab));
+        }
+
+        [Test]
+        public void SavedPrefabReferencingAnotherPrefabsComponentRunsSolo()
+        {
+            var other = SavePrefab();
+            var prefab = SavePrefab();
+            AddLanding(prefab, other.transform);
+            Assert.AreEqual("Shared reference: body", FixtureRules.SoloReason(prefab));
+        }
 
         [Test]
         public void LocalReferencesAndSceneQueriesCanShare()
