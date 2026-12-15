@@ -59,9 +59,9 @@ counts it.
   allows it (measure each provider first; agy cuts every MCP call at 180 s).
 - The Unity MCP server is never started by this feature (toggle only).
 - The "the app never downloads at runtime" rule is about the installed app
-  being complete (no "please wait, downloading"). Relay traffic carries
-  encrypted messages, never app code and never a file transfer (none exists),
-  and does not break it. It does carry chat text: the last 50 messages of an
+  being complete (no "please wait, downloading"). The relay carries encrypted
+  messages and streams chat files shared with the paired web client (up to
+  30 MB per file). It also carries the last 50 messages of an
   opened chat (up to 100,000 characters each) and the live text events of its
   turns, so code an agent printed into a chat reaches the phone, encrypted end
   to end.
@@ -362,7 +362,7 @@ forgets it until the renderer's next report.
 | Someone photographs the QR | single-use secret + 5 min + SAS code confirmed on the PC |
 | Relay operator reads traffic | end-to-end encryption; relay sees opaque frames |
 | Relay operator serves a malicious page | accepted for v1 (page and relay ship from this repo); users can run their own relay; stated in SECURITY.md |
-| Stolen phone | Remove device on the PC; scope excludes other settings, keys, files. It can approve cards, run slash commands, change the approval mode, switch a chat's model (which also sets the default a new chat opens on; only to a provider that is ready on the PC and a model the plan allows; API keys stay on the PC and the phone never sees them) and change the desktop's effort level, all of which it could do to the same effect by approving cards one by one |
+| Stolen phone | Remove the device on the PC. A paired web client can download files shared in accessible chats. The download route gives no general access to PC files, keys or other settings. The phone can approve cards, run slash commands, change the approval mode, switch a chat's model (which also sets the default a new chat opens on; only to a provider that is ready on the PC and a model the plan allows; API keys stay on the PC and the phone never sees them) and change the desktop's effort level, all of which it could do to the same effect by approving cards one by one |
 | The phone changes the approval mode without the UI secret | Owner decision, 28 Sep 2026. The local `POST /approval-mode` demands a UI secret so that the Unity MCP server and model-run children, which can read the app token, cannot flip themselves into auto. The phone path never touches that route: `set_approval_mode` runs in-process, behind the paired device's end-to-end session keys (only a phone whose hello passed reaches it), calls the same function the route ends in (`apply_approval_mode`) and logs source `phone`. The route itself is unchanged and still refuses without the secret. Every change is announced on the desktop with the phone's name |
 | Replay of an approval | per-direction counters; card ids are single use |
 | Phone approves while desktop also answers | first answer wins, both sides see who answered |
