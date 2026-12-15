@@ -325,12 +325,12 @@ def test_new_and_edited_cs_files_pass_staleness_gate(monkeypatch, tmp_path):
         return 0, "", 0.02, False
 
     res = ucc.compile_check(str(lane), runner=fake_runner)
-    assert res.verdict == ucc.VERDICT_COMPILES
+    assert res.verdict == ucc.VERDICT_NO_ERRORS
     assert res.targets_checked == ["editor", "player"]
     assert len(invocations) == 3  # editor: Assembly-CSharp + Assembly-CSharp-Editor; player: Assembly-CSharp
     assert any("Assets/Scripts/BrandNew.cs" in rsp_text for _, rsp_text in invocations)
     formatted = res.format_text()
-    assert 'not unity\'s "clean"' in formatted.lower()
+    assert 'before tests or merge' in formatted.lower()
 
 
 # ---------------------------------------------------------------- path rewrite, diagnostics, cleanup, concurrency
@@ -506,13 +506,13 @@ def test_mcp_tool_registered_and_invocable(monkeypatch, tmp_path):
 
     reply = asyncio.run(mcp.call_tool("compile_check", {}))
     text = reply.content[0].text if hasattr(reply, "content") else str(reply)
-    assert "verdict: compiles" in text
-    assert 'NOT Unity\'s "clean"' in text
+    assert "verdict: no_errors_found" in text
+    assert 'before tests or merge' in text.lower()
 
     # Explicit matching reference_project is also allowed
     reply2 = asyncio.run(mcp.call_tool("compile_check", {"reference_project": str(ref)}))
     text2 = reply2.content[0].text if hasattr(reply2, "content") else str(reply2)
-    assert "verdict: compiles" in text2
+    assert "verdict: no_errors_found" in text2
 
 
 def _call_mcp_text(mcp, args):
@@ -748,12 +748,71 @@ def test_scripting_settings_and_embedded_packages_gate(monkeypatch, tmp_path, mu
     assert calls == []
 
 
+def test_package_checkout_eol_only_for_text(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, ref = _make_lane_pair(tmp_path)
+    for root, eol in ((ref, b"\r\n"), (lane, b"\n")):
+        pkg = _add_embedded_package(root)
+        (pkg / "Runtime/Api.cs").write_bytes(b"class Api {}" + eol)
+        (pkg / "package.json").write_bytes(b"{}" + eol)
+        (pkg / "Plugin.dll").write_bytes(b"MZ\r\n")
+    result = ucc.compile_check(str(lane), runner=_ok_runner())
+    assert result.verdict == "no_errors_found", result.format_text()
+    (pkg / "Plugin.dll").write_bytes(b"MZ\n")
+    assert "Plugin.dll" in ucc.compile_check(str(lane), runner=_ok_runner()).reason
+
+
+@pytest.mark.parametrize("option", ["-unsafe+", "-define:FOO"])
+def test_player_must_reflect_scripting_options(monkeypatch, tmp_path, option):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    settings = "  allowUnsafeCode: 1\n" if option == "-unsafe+" else "  scriptingDefineSymbols:\n    Standalone: FOO\n"
+    lane, ref = _make_lane_pair(tmp_path, defines_yaml=settings)
+    for dag in ("abcd1111.dag", "efgh2222.dag"):
+        rsp = ref / "Library/Bee/artifacts" / dag / "Assembly-CSharp.rsp"
+        with rsp.open("a") as stream:
+            stream.write(option + "\n")
+        result = ucc.compile_check(str(lane), runner=_ok_runner())
+        if dag == "abcd1111.dag":
+            assert result.verdict == "unity_needed" and "player" in result.reason
+        else:
+            assert result.verdict == "no_errors_found"
+
+
+def test_unrelated_self_settings_save_still_checks_both_targets(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    proj = _make_fake_project(tmp_path / "Main")
+    _backdate(proj)
+    with (proj / "ProjectSettings/ProjectSettings.asset").open("a") as stream:
+        stream.write("  companyName: Another\n")
+    result = ucc.compile_check(str(proj), runner=_ok_runner())
+    assert result.verdict == "no_errors_found" and result.targets_checked == ["editor", "player"]
+
+
+@pytest.mark.parametrize("name", ["Assembly-CSharp-firstpass", "Core"])
+def test_cached_reference_cannot_replace_deleted_assembly(monkeypatch, tmp_path, name):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, ref = _make_lane_pair(tmp_path, extra_assemblies=[(name, [])])
+    for root in (ref, lane):
+        plugins = root / "Assets/Plugins"
+        plugins.mkdir()
+        if name == "Core":
+            (plugins / "Core.asmdef").write_text('{"name":"Core"}')
+    (ref / "Assets/Plugins/Last.cs").write_text("class Last {}")
+    for dag in ("abcd1111.dag", "efgh2222.dag"):
+        path = ref / "Library/Bee/artifacts" / dag
+        (path / f"{name}.ref.dll").write_bytes(b"old")
+        with (path / "Assembly-CSharp.rsp").open("a") as stream:
+            stream.write(f'-r:"Library/Bee/artifacts/{dag}/{name}.ref.dll"\n')
+    result = ucc.compile_check(str(lane), runner=_ok_runner())
+    assert result.verdict == "unity_needed" and name in result.reason
+
+
 def test_unrelated_project_settings_change_still_compiles(monkeypatch, tmp_path):
     _patch_fake_hub(monkeypatch, tmp_path)
     lane, _ = _make_lane_pair(tmp_path)
     settings = lane / "ProjectSettings" / "ProjectSettings.asset"
     settings.write_text(settings.read_text(encoding="utf-8").replace("otherField: 1", "otherField: 2"), encoding="utf-8")
-    assert ucc.compile_check(str(lane), runner=_ok_runner()).verdict == ucc.VERDICT_COMPILES
+    assert ucc.compile_check(str(lane), runner=_ok_runner()).verdict == ucc.VERDICT_NO_ERRORS
 
 
 def test_local_file_package_with_different_content_is_unity_needed(monkeypatch, tmp_path):
@@ -766,12 +825,17 @@ def test_local_file_package_with_different_content_is_unity_needed(monkeypatch, 
         local.mkdir()
         (local / "package.json").write_text('{"name": "com.example.local"}\n', encoding="utf-8")
         (local / "Local.cs").write_text("public class Local {}\n", encoding="utf-8")
-    assert ucc.compile_check(str(lane), runner=_ok_runner()).verdict == ucc.VERDICT_COMPILES
+    assert ucc.compile_check(str(lane), runner=_ok_runner()).verdict == ucc.VERDICT_NO_ERRORS
 
     (lane / "LocalPkg" / "Local.cs").write_text("public class Local { int changed; }\n", encoding="utf-8")
     res = ucc.compile_check(str(lane), runner=_ok_runner())
     assert res.verdict == ucc.VERDICT_UNITY_NEEDED
     assert "com.example.local" in res.reason
+
+    _backdate(ref)
+    shutil.copyfile(lane / "LocalPkg/Local.cs", ref / "LocalPkg/Local.cs")
+    res = ucc.compile_check(str(lane), runner=_ok_runner())
+    assert res.verdict == "unity_needed" and "Local.cs" in res.reason
 
 
 @pytest.mark.parametrize("bad_line", [
@@ -853,7 +917,47 @@ def test_slot_released_when_setup_after_acquire_fails(monkeypatch, tmp_path):
         assert "disk full" in res.reason
         assert sem.acquire(timeout=0.1), f"slot leaked after {name} failure"
         sem.release()
-    assert ucc.compile_check(str(lane), runner=_ok_runner(), semaphore=sem).verdict == ucc.VERDICT_COMPILES
+    assert ucc.compile_check(str(lane), runner=_ok_runner(), semaphore=sem).verdict == ucc.VERDICT_NO_ERRORS
+
+
+def test_checked_sources_are_frozen_before_waiting(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, _ = _make_lane_pair(tmp_path)
+    source = Path("Assets/Scripts/Player.cs")
+    original = (lane / source).read_bytes()
+    seen = []
+
+    class Slot(threading.BoundedSemaphore):
+        def acquire(self, **kwargs):
+            (lane / source).write_text("class Replacement {}")
+            return super().acquire(**kwargs)
+
+    def run(cmd, *, cwd, **kwargs):
+        if Path(cmd[-1][1:]).stem == "Assembly-CSharp":
+            seen.append((Path(cwd) / source).read_bytes())
+        return 0, "", 0, False
+
+    result = ucc.compile_check(str(lane), runner=run, semaphore=Slot())
+    assert seen == [original, original]
+    assert result.verdict == "no_errors_found"
+
+
+def test_deadline_rechecked_after_rewrite(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, _ = _make_lane_pair(tmp_path)
+    rewrite = ucc.rewrite_rsp_lines
+    now = 10
+
+    def slow_rewrite(*args, **kwargs):
+        nonlocal now
+        now += 6
+        return rewrite(*args, **kwargs)
+
+    monkeypatch.setattr(ucc.time, "monotonic", lambda: now)
+    monkeypatch.setattr(ucc, "rewrite_rsp_lines", slow_rewrite)
+    calls = []
+    result = ucc.compile_check(str(lane), timeout_s=5, runner=_ok_runner(calls))
+    assert result.verdict == "unity_needed" and not calls
 
 
 def test_slot_wait_counts_against_timeout(monkeypatch, tmp_path):
@@ -891,7 +995,9 @@ def test_diagnostics_with_parentheses_and_spaces_in_path(monkeypatch, tmp_path):
     bad.write_text("public class Bad { int x = ; }\n", encoding="utf-8")
     res = ucc.compile_check(
         str(lane),
-        runner=lambda cmd, **k: (1, f"{bad}(1,28): error CS1525: Invalid expression term ';'\n", 0.01, False),
+        runner=lambda cmd, cwd, **k: (
+            1, f"{Path(cwd) / bad.relative_to(lane)}(1,28): error CS1525: Invalid expression term ';'\n", 0.01, False
+        ),
     )
     assert res.verdict == ucc.VERDICT_ERRORS, res.format_text()
     assert res.diagnostics[0]["file"] == "Assets/Scripts/Copy (1)/Bad.cs"
@@ -942,14 +1048,14 @@ def test_self_reference_loads_analyzers_only_from_unity_data(monkeypatch, tmp_pa
     lane = proj / ".gamachine" / "lanes" / "feat-a"
     for sub in ("Assets", "Packages", "ProjectSettings"):
         shutil.copytree(proj / sub, lane / sub)
-    assert ucc.compile_check(str(lane), runner=_ok_runner()).verdict == ucc.VERDICT_COMPILES
+    assert ucc.compile_check(str(lane), runner=_ok_runner()).verdict == ucc.VERDICT_NO_ERRORS
 
     # Unity's own analyzers are loaded in the self-reference case
     data_analyzer = exe.parent / "Data" / "Tools" / "Unity.Analyzers.dll"
     data_analyzer.parent.mkdir(parents=True)
     data_analyzer.write_bytes(b"MZ")
     proj2 = _make_self_reference_project(tmp_path / "second", data_analyzer.as_posix())
-    assert ucc.compile_check(str(proj2), runner=_ok_runner()).verdict == ucc.VERDICT_COMPILES
+    assert ucc.compile_check(str(proj2), runner=_ok_runner()).verdict == ucc.VERDICT_NO_ERRORS
 
 
 def test_mcp_tool_self_workspace_refuses_workspace_analyzer(monkeypatch, tmp_path):
@@ -1018,7 +1124,7 @@ def test_reference_inputs_newer_than_last_compile_are_unity_needed(monkeypatch, 
     for dag in ("abcd1111.dag", "efgh2222.dag"):
         (proj / "Library" / "Bee" / "artifacts" / dag / "Game.rsp").write_text("-target:library\n", encoding="utf-8")
     _backdate(proj)
-    assert ucc.compile_check(str(proj), runner=_ok_runner()).verdict == ucc.VERDICT_COMPILES
+    assert ucc.compile_check(str(proj), runner=_ok_runner()).verdict == ucc.VERDICT_NO_ERRORS
 
     if mutation == "asmdef":
         (proj / "Assets" / "Game" / "Game.asmdef").write_text('{"name": "Game", "references": []}\n', encoding="utf-8")
@@ -1045,6 +1151,51 @@ def test_reference_inputs_newer_than_last_compile_are_unity_needed(monkeypatch, 
         shutil.copytree(proj / sub, lane / sub)
     res_lane = ucc.compile_check(str(lane), runner=_ok_runner())
     assert res_lane.verdict == ucc.VERDICT_UNITY_NEEDED and "last unity" in res_lane.reason.lower(), res_lane.reason
+
+
+def test_editor_and_player_platforms_must_match(tmp_path):
+    ref = _make_fake_project(tmp_path / "Main")
+    artifacts = ref / "Library/Bee/artifacts"
+    android = artifacts / "android.dag"
+    android.mkdir()
+    rsp = android / "Assembly-CSharp.rsp"
+    rsp.write_text("-target:library\n-define:UNITY_ANDROID\n")
+    future = time.time() + 100
+    os.utime(rsp, (future, future))
+    dags, err = ucc.discover_dags(str(ref))
+    assert err is None and Path(dags["player"]).name == "efgh2222.dag"
+    (artifacts / "efgh2222.dag/Assembly-CSharp.rsp").unlink()
+    assert "platform" in ucc.discover_dags(str(ref))[1]
+
+
+def test_build_order_follows_rewritten_arguments(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, ref = _make_lane_pair(tmp_path, extra_assemblies=[("ZCore", [])])
+    for root in (ref, lane):
+        core = root / "Assets/ZCore"
+        core.mkdir()
+        (core / "Core.asmdef").write_text('{"name":"ZCore"}')
+        (core / "Core.cs").write_text("public class Core {}")
+    for dag in ("abcd1111.dag", "efgh2222.dag"):
+        rsp = ref / "Library/Bee/artifacts" / dag / "Assembly-CSharp.rsp"
+        with rsp.open("a") as stream:
+            stream.write(f'-nowarn:1701 -r:Api="Library/Bee/artifacts/{dag}/ZCore.ref.dll"\n')
+    calls = []
+    result = ucc.compile_check(str(lane), runner=_ok_runner(calls))
+    assert result.verdict == "no_errors_found", result.reason
+    for target in ("editor", "player"):
+        order = [name for kind, name, _ in calls if kind == target]
+        assert order.index("ZCore") < order.index("Assembly-CSharp")
+
+
+def test_asmdef_guid_change_requires_unity(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, ref = _make_lane_pair(tmp_path, extra_assemblies=[("Game", [])])
+    for root, guid in ((lane, "aa"), (ref, "bb")):
+        (root / "Assets/Scripts/Game.asmdef").write_text('{"name": "Game"}')
+        (root / "Assets/Scripts/Game.asmdef.meta").write_text(f"guid: {guid}")
+    result = ucc.compile_check(str(lane), runner=_ok_runner())
+    assert result.verdict == "unity_needed" and "Game.asmdef.meta" in result.reason
 
 
 def test_discover_dags_prefers_newest_compile_over_old_default_rsp(tmp_path):
@@ -1120,17 +1271,29 @@ def test_live_compile_check_against_reference_project(tmp_path):
         if p.is_file()
     }
 
-    # Copy ONLY Assets, Packages, ProjectSettings into temp source root (no Library, like a lane).
+    # Use a real checkout when available so Git EOL conversion is exercised.
+    lane = ref / ".gamachine/lanes/ram-probe"
+    checkout = lane if (lane / "Assets").is_dir() else ref
+
+    def measure(root):
+        start = time.perf_counter()
+        result = ucc.compile_check(str(root), None if root == checkout else str(ref))
+        print(f"{root.name}: {time.perf_counter() - start:.3f}s, {result.format_text()}")
+        return result
+
+    res_clean = measure(checkout)
+    assert res_clean.verdict == ucc.VERDICT_NO_ERRORS, res_clean.format_text()
+    assert res_clean.targets_checked == ["editor", "player"]
+    assert 'before tests or merge' in res_clean.format_text().lower()
+    if checkout != ref:
+        assert Path(res_clean.reference_project).samefile(ref)
+        assert ucc.compile_check(str(ref)).verdict == ucc.VERDICT_NO_ERRORS
+
+    # Copy only source inputs. All edits happen in this disposable checkout.
     src = tmp_path / "lane_copy"
     src.mkdir()
     for folder in ("Assets", "Packages", "ProjectSettings"):
-        shutil.copytree(ref / folder, src / folder)
-
-    # 1. Clean source -> compiles (both editor and player)
-    res_clean = ucc.compile_check(str(src), str(ref))
-    assert res_clean.verdict == ucc.VERDICT_COMPILES, res_clean.format_text()
-    assert res_clean.targets_checked == ["editor", "player"]
-    assert 'NOT Unity\'s "clean"' in res_clean.format_text()
+        shutil.copytree(checkout / folder, src / folder)
 
     # 2. Injected syntax error -> errors with exact file and line
     syntax_file = src / "Assets" / "Scripts" / "__CompileCheckLiveSyntaxError.cs"
@@ -1146,7 +1309,7 @@ def test_live_compile_check_against_reference_project(tmp_path):
         encoding="utf-8",
     )
     try:
-        res_syntax = ucc.compile_check(str(src), str(ref))
+        res_syntax = measure(src)
         assert res_syntax.verdict == ucc.VERDICT_ERRORS, res_syntax.format_text()
         errs = [d for d in res_syntax.diagnostics if d["severity"] == "error"]
         assert errs
@@ -1172,7 +1335,7 @@ def test_live_compile_check_against_reference_project(tmp_path):
         encoding="utf-8",
     )
     try:
-        res_leak = ucc.compile_check(str(src), str(ref))
+        res_leak = measure(src)
         assert res_leak.verdict == ucc.VERDICT_ERRORS, res_leak.format_text()
         assert res_leak.failed_target == "player", res_leak.to_dict()
         errs = [d for d in res_leak.diagnostics if d["severity"] == "error"]
