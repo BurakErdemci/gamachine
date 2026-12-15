@@ -90,6 +90,24 @@ describe('browser_snapshot default element limit', () => {
     expect(snap.omitted_elements).toBeUndefined()
   })
 
+  it.each([[2_000, {}], [100_000, { full: true }], [5, { max_chars: 5 }]] as const)(
+    'keeps Unicode characters whole at the %i-character limit', async (limit, args) => {
+      const f = fixture()
+      const prefix = 'x'.repeat(limit - 1)
+      const label = 'x'.repeat(119)
+      const value = 'x'.repeat(199)
+      await open(f, `${prefix}😀suffix<input aria-label="${label}😀" value="${value}😀">`)
+      const snap = await snapshot(f, args)
+      expect(snap.truncated).toBe(true)
+      expect(snap.text).toHaveLength(limit - 1)
+      expect(snap.text).toBe(prefix)
+      expect(snap.elements).toMatchObject([{ name: label, value }])
+      if (limit < 100_000) {
+        expect((await snapshot(f, { full: true })).text).toBe(`${prefix}😀suffix`)
+      }
+    },
+  )
+
   it.each([[1920, 1080, false, { width: 768 }], [900, 1600, false, { height: 768 }],
     [1920, 1080, true, { width: 1280 }]] as const)('resizes %i by %i, full=%s', async (width, height, full, expected) => {
     const f = fixture()

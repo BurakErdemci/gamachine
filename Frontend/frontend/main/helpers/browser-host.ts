@@ -331,7 +331,9 @@ export const PAGE_LIB = String.raw`(() => {
   if (globalThis.__gmBrowser) return;
   const SELECTOR = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], [role=checkbox], [role=radio], [role=tab], [role=menuitem], [role=option], [role=combobox], [role=textbox], [role=searchbox], [contenteditable=""], [contenteditable="true"]';
   let current = null;
-  const clean = (s, n) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  // Keep the UTF-16 budget and back up when it falls inside a surrogate pair.
+  const textPrefix = (s, n) => s.slice(0, s.codePointAt(n - 1) > 0xffff ? n - 1 : n);
+  const clean = (s, n) => textPrefix(String(s || '').replace(/\s+/g, ' ').trim(), n);
   const shown = (el) => {
     if (!el.getClientRects().length) return false;
     const st = getComputedStyle(el);
@@ -522,13 +524,13 @@ export const PAGE_LIB = String.raw`(() => {
         const item = { ref, role: roleOf(el), name: nameOf(el), kind: kindOf(el) };
         if (tag(el) === 'a' && el.href) item.href = el.href;
         if (tag(el) === 'select') item.value = clean(el.selectedOptions[0] ? el.selectedOptions[0].text : '', 200);
-        else if ((tag(el) === 'input' && item.kind === 'input' && inputType(el) !== 'password') || tag(el) === 'textarea') item.value = String(el.value || '').slice(0, 200);
+        else if ((tag(el) === 'input' && item.kind === 'input' && inputType(el) !== 'password') || tag(el) === 'textarea') item.value = textPrefix(String(el.value || ''), 200);
         elements.push(item);
       }
       current = { id: a.snapshotId, refs };
       const body = document.body ? document.body.innerText : '';
       const text = String(body || '').replace(/[ \t]+/g, ' ').replace(/\n\s*\n\s*\n+/g, '\n\n').trim();
-      return { text: text.slice(0, a.maxChars), truncated: text.length > a.maxChars, elements, ...(omitted ? { omitted_elements: omitted } : {}) };
+      return { text: textPrefix(text, a.maxChars), truncated: text.length > a.maxChars, elements, ...(omitted ? { omitted_elements: omitted } : {}) };
     },
     click(a) {
       const r = resolve(a.snapshotId, a.ref);
