@@ -616,3 +616,31 @@ async def test_deleted_chat_owner_can_finish_and_replay_reserved_lane(lane_env, 
     assert await apply(env, other, "survivor", op) == result
     assert seen == [other] and not env.db.lane_operations(subagents._real_path(state.proj))
     subagents._check_claims((1, subagents._real_path(state.proj), "another"), ["Assets/a.txt.meta"])
+
+
+@pytest.mark.parametrize("name,stage", [
+    ("Provider.cs", True), ("Provider.cs", False), ("a.txt.meta", True), ("New.cs", False),
+])
+def test_refresh_rejects_a_local_unity_dependency(project, name, stage):
+    root = Path(project)
+    dependency = root / "Assets" / name
+    if name != "New.cs":
+        dependency.write_text("original")
+        _git(project, "add", "Assets")
+        _git(project, "commit", "-m", "Track provider")
+    base = ul._git_out(project, "rev-parse", "HEAD")
+    rec = ul.create_lane(project, "consumer", editorless=True)
+    (Path(rec.dir) / "Assets/a.txt").write_text("needs local dependency")
+    def refresh():
+        dependency.write_text("user")
+        if stage:
+            _git(project, "add", "--", f"Assets/{name}")
+        return {"verdict": "clean"}
+    result = ul.merge_lane(project, rec, commit_pending=True, operation_id="dependency", refresh=refresh)
+    assert result.get("kind") == "interrupted", result
+    assert ul._git_out(project, "rev-parse", "HEAD") == base
+    assert (root / "Assets/a.txt").read_text() == "x" and Path(rec.dir).exists()
+    assert dependency.read_text() == "user"
+    assert _git(project, "diff", "--cached", "--name-only").stdout.splitlines() == (
+        [f"Assets/{name}"] if stage else [])
+    assert not Path(ul._apply_marker(project)).exists()

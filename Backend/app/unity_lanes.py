@@ -1505,22 +1505,27 @@ def _refresh_verdict(ctx):
 
 
 def _verify_apply(project, record, ctx, base, head, tree, files, deleted, timeout_s):
-    """Publish exactly the provisional tree Unity saw, only if main has not moved."""
+    """Check all Unity inputs, including dependencies the helper never touched."""
     incoming = set(files)
+
+    def relevant(path):
+        return (path in incoming or path.casefold().startswith(("assets/", "packages/", "projectsettings/"))
+                or path.casefold().endswith((".cs", ".meta", ".asmdef", ".asmref", ".rsp", ".dll")))
+
     def unchanged():
         if _git_out(project, "rev-parse", "HEAD") != base:
             return False
-        # commit-tree uses the prepared tree, so unrelated staged edits stay
-        # in the user's index and never enter the lane commit.
-        staged = _git_names(project, "diff", "--cached", "--name-only", "--no-renames", tree)
-        if staged is None or incoming.intersection(staged):
-            return False
-        modified = _git_names(project, "diff", "--name-only", "--no-renames")
-        return (modified is not None and not incoming.intersection(modified)
-                and not _recreated_files(project, deleted))
+        for command in (("diff", "--cached", "--name-only", "--no-renames", tree),
+                        ("diff", "--name-only", "--no-renames"),
+                        ("ls-files", "--others", "--exclude-standard")):
+            changes = _git_names(project, *command)
+            if changes is None or any(map(relevant, changes)):
+                return False
+        return not _recreated_files(project, deleted)
 
     def interrupted():
-        return _refused(files, "Main changed during apply. Review the preserved edits before retrying.",
+        return _refused(files, "Main differs from the proposed Unity inputs. Review local changes "
+                        "and commit or set them aside before retrying.",
                         "interrupted")
 
     if not unchanged():
