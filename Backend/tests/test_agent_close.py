@@ -236,6 +236,28 @@ async def test_agent_list_shows_session_open_then_released_then_cleared_on_resum
     assert "released" not in resumed_list["text"]
 
 
+@pytest.mark.parametrize("started", [True, False], ids=["exited", "never-started"])
+async def test_agent_list_omits_open_marker_for_dead_claude_session(env, reg, started):
+    parent = _main(env)
+    kid = await _start(env, parent, model=CLAUDE)
+    child = kid["chat_id"]
+    await _idle(parent, child)
+    sess = reg[child] = cs.ClaudeSDKSession(child)
+    sess._started = started
+    if started:
+        sess._client = types.SimpleNamespace(
+            _transport=types.SimpleNamespace(_process=types.SimpleNamespace(returncode=0)),
+        )
+    sess.session_id = "sess-dead"
+    sess._resumable = True
+
+    listed = await _ep(env.srouter, "/subagents/list")(conversation_id=parent, x_session_token="")
+    assert "session open" not in listed["text"]
+    out = await _post(env, "/subagents/close", conversation_id=parent, agent_id=kid["agent_id"])
+    assert out["released"] is False
+    assert "has no open CLI session" in out["text"]
+
+
 async def test_agent_close_tool_surface_call_and_docs(monkeypatch):
     assert "agent_close" in subagents.TOOLS
     assert agent_tools.TOOLS == subagents.TOOLS

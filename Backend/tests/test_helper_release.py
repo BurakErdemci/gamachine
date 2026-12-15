@@ -34,6 +34,10 @@ class _Sess:
         self.close_s = close_s
         self.closed = False
 
+    @property
+    def is_live(self):
+        return not self.closed and not self._broken
+
     def _retire(self):
         pass
 

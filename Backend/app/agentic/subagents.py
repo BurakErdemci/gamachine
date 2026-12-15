@@ -1304,7 +1304,6 @@ def list_text(parent: int) -> str:
     with _LOCK:
         released = set(_RELEASED)
     from providers import claude_sdk_session
-    live = set(claude_sdk_session.live_session_ids())
     lines = []
     for r in rows:
         line = f"#{r['id']} \"{r['name']}\" {r['model_name']} (effort {r['effort']}): {r['status']}"
@@ -1312,7 +1311,7 @@ def list_text(parent: int) -> str:
             cid = r.get("child_conv")
             if cid in released:
                 line += " - released; agent_message continues it"
-            elif cid in live:
+            elif claude_sdk_session.peek_session(cid) is not None:
                 line += " - session open; agent_close frees it"
         if r.get("last_result"):
             line += f" - {_preview(r['last_result'])}"

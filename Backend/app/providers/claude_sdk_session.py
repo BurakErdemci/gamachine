@@ -1121,7 +1121,13 @@ class ClaudeSDKSession:
         kendiliğinden `start()` çağırıyor ve bir GET süreç doğuruyordu
         (denetim, 30 Ağu 2026).
         """
-        return self._started and not self._broken
+        if not self._started or self._broken:
+            return False
+        transport = getattr(self._client, "_transport", None)
+        if transport is None:
+            return True
+        process = getattr(transport, "_process", None)
+        return process is not None and process.returncode is None
 
     async def start(self):
         if self._started:
@@ -2666,7 +2672,7 @@ async def release_idle_session(conversation_id: int, idle_s: float = 0.0) -> boo
     runs on a tracked background task so callers and sweep cancellations never
     wait on or abort it.
     """
-    sess = _SESSIONS.get(conversation_id)
+    sess = peek_session(conversation_id)
     if sess is None:
         return False
     if sess._turn_lock.locked():
