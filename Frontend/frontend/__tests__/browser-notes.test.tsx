@@ -954,7 +954,7 @@ describe('composer chips', () => {
     const send = screen.getAllByRole('button').find(b => b.getAttribute('data-guide') === 'composer-send' || /gönder|send/i.test(b.getAttribute('aria-label') || ''))!
     expect(send).toBeTruthy()
     fireEvent.click(send)
-    expect(onSend).toHaveBeenCalledWith('', [], [])
+    expect(onSend).toHaveBeenCalledWith('', [], [], undefined)
   })
 })
 

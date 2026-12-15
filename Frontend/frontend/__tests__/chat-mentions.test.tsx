@@ -157,14 +157,14 @@ describe('composer @ menu', () => {
     await menuGone()
     expect(textarea.value).toBe('@1')
     fireEvent.keyDown(textarea, { key: 'Enter' })
-    expect(onSendMessage).toHaveBeenCalledWith('@1', [], [])
+    expect(onSendMessage).toHaveBeenCalledWith('@1', [], [], undefined)
   })
 
   it('Enter sends when no menu is open', () => {
     const { type, textarea, onSendMessage } = mount()
     type('selam dünya')
     fireEvent.keyDown(textarea, { key: 'Enter' })
-    expect(onSendMessage).toHaveBeenCalledWith('selam dünya', [], [])
+    expect(onSendMessage).toHaveBeenCalledWith('selam dünya', [], [], undefined)
   })
 
   it('Enter sends when the @query matches nothing', () => {
@@ -172,7 +172,7 @@ describe('composer @ menu', () => {
     type('@999')
     expect(screen.queryByTestId('mention-menu')).toBeNull()
     fireEvent.keyDown(textarea, { key: 'Enter' })
-    expect(onSendMessage).toHaveBeenCalledWith('@999', [], [])
+    expect(onSendMessage).toHaveBeenCalledWith('@999', [], [], undefined)
   })
 
   it('the slash palette still works and does not open the @ menu', () => {
@@ -216,7 +216,7 @@ describe('composer @ menu', () => {
     fireEvent.keyDown(textarea, { key: 'Enter', ...composing })
     expect(onSendMessage).not.toHaveBeenCalled()
     fireEvent.keyDown(textarea, { key: 'Enter' })
-    expect(onSendMessage).toHaveBeenCalledWith('selam', [], [])
+    expect(onSendMessage).toHaveBeenCalledWith('selam', [], [], undefined)
   })
 })
 

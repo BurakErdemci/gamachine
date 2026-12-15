@@ -743,7 +743,7 @@ describe('message queue · composer', () => {
     expect(document.querySelector('[data-send-button]')).not.toBeNull()
 
     fireEvent.keyDown(textarea, { key: 'Enter' })
-    expect(onSendMessage).toHaveBeenCalledWith('later please', [], [])
+    expect(onSendMessage).toHaveBeenCalledWith('later please', [], [], undefined)
     expect(textarea.value).toBe('')
   })
 
