@@ -29,6 +29,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 
 import process_tree
 import unity_lanes
+from path_containment import is_within
 from spawn_env import build_spawn_env
 
 logger = logging.getLogger(__name__)
@@ -76,14 +77,77 @@ _OUTPUT_FLAG_PREFIXES = (
 )
 
 _REF_FLAG_PREFIXES = ("r:", "reference:")
-_PATH_FLAG_PREFIXES = (
+_SINGLE_PATH_FLAG_PREFIXES = (
     "a:",
     "analyzer:",
     "additionalfile:",
     "analyzerconfig:",
     "ruleset:",
+    "keyfile:",
     "link:",
+    "l:",
+    "appconfig:",
+    "win32icon:",
+    "win32res:",
+    "win32manifest:",
+    "sourcelink:",
 )
+_RESOURCE_FLAG_PREFIXES = ("resource:", "res:", "linkresource:", "linkres:")
+_MULTI_PATH_FLAG_PREFIXES = ("addmodule:", "lib:", "embed:")
+_SAFE_BOOL_FLAGS = frozenset(
+    {
+        "checked", "checked+", "checked-",
+        "debug", "debug+", "debug-",
+        "delaysign", "delaysign+", "delaysign-",
+        "deterministic", "deterministic+", "deterministic-",
+        "errorendlocation",
+        "fullpaths",
+        "highentropyva", "highentropyva+", "highentropyva-",
+        "noconfig",
+        "nologo",
+        "nostdlib", "nostdlib+", "nostdlib-",
+        "nullable", "nullable+", "nullable-",
+        "optimize", "optimize+", "optimize-",
+        "parallel", "parallel+", "parallel-",
+        "produceoutputs",
+        "publicsign", "publicsign+", "publicsign-",
+        "refonly",
+        "reportanalyzer",
+        "unsafe", "unsafe+", "unsafe-",
+        "utf8output",
+        "warnaserror", "warnaserror+", "warnaserror-",
+    }
+)
+_SAFE_NONPATH_VALUE_FLAGS = frozenset(
+    {
+        "baseaddress:",
+        "checksumalgorithm:",
+        "codepage:",
+        "d:",
+        "debug:",
+        "define:",
+        "errorreport:",
+        "features:",
+        "filealign:",
+        "keycontainer:",
+        "langversion:",
+        "m:",
+        "main:",
+        "modulename:",
+        "nowarn:",
+        "nullable:",
+        "platform:",
+        "preferreduilang:",
+        "runtimemetadataversion:",
+        "subsystemversion:",
+        "target:",
+        "warn:",
+        "warnaserror:",
+        "warnaserror+:",
+        "warnaserror-:",
+    }
+)
+_PATH_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
 
 _FIRSTPASS_ROOTS = ("Plugins", "Standard Assets", "Pro Standard Assets")
 _EDITOR_ONLY_PREDEFINED = frozenset(
@@ -784,9 +848,48 @@ def _extract_ref_assembly_name(path: str) -> Optional[str]:
     return None
 
 
-def _is_library_relative(path: str) -> bool:
-    norm = _to_posix(path)
-    return norm.lower().startswith("library/")
+def _is_project_relative_allowed(path: str) -> bool:
+    norm = _to_posix(path).lower()
+    return norm.startswith("library/") or norm.startswith("packages/")
+
+
+def _looks_like_path(value: str) -> bool:
+    raw = value.strip()
+    if not raw:
+        return False
+    unq = _unquote(raw)
+    if any(ch in unq for ch in ("/", "\\", '"', "~")):
+        return True
+    if ".." in unq:
+        return True
+    if re.match(r"^[A-Za-z]:", unq):
+        return True
+    if _PATH_EXT_RE.search(unq):
+        return True
+    return False
+
+
+def _resolve_allowed_rsp_path(
+    raw_path: str,
+    abs_ref: str,
+    allowed_roots: Sequence[str],
+) -> Optional[str]:
+    """Resolve a path carried in a reference rsp and require realpath inside allowed_roots."""
+    path = _unquote(raw_path.strip())
+    if not path:
+        return None
+    expanded = os.path.expanduser(path)
+    if os.path.isabs(expanded):
+        joined = expanded
+    else:
+        joined = os.path.join(abs_ref, *(_to_posix(expanded).split("/")))
+    try:
+        resolved = os.path.realpath(joined)
+    except OSError:
+        return None
+    if not any(is_within(resolved, root) for root in allowed_roots):
+        return None
+    return resolved
 
 
 def _split_flag(line: str) -> Optional[Tuple[str, str, str]]:
@@ -811,36 +914,57 @@ def rewrite_rsp_lines(
     source_root: str,
     reference_project: str,
     tmp_dir: str,
+    unity_data_dir: Optional[str] = None,
 ) -> Tuple[List[str], Optional[str]]:
     """Rewrite a reference Bee .rsp into an isolated response file writing only into tmp_dir.
 
-    - Strips original .cs source lines and all output-file flags (-out, -refout, -pdb, -doc, ...).
+    - Rejects any ``@include`` directive and any unexpected non-flag non-``.cs`` entry.
+    - Strips original ``.cs`` source lines and all output-file flags (``-out``, ``-refout``, ``-pdb``, ``-doc``, ...).
+    - Requires every path-bearing flag (known or unknown) to resolve via ``realpath`` inside:
+      1. ``<reference_project>/Library`` (including ``Library/PackageCache``),
+      2. ``<reference_project>/Packages``, or
+      3. ``unity_data_dir`` (the Unity install's ``Editor/Data`` directory).
+      Any path outside those roots fails closed with a ``unity_needed`` reason naming the flag.
     - Rewrites references to project-owned assemblies being compiled in this run to ``tmp_dir/<dep>.ref.dll``.
-    - Rewrites project-relative ``Library/...`` paths to absolute paths under ``reference_project``
-      and verifies they exist on disk.
     - Redirects ``*.UnityAdditionalFile.txt`` to a temp file pointing at ``source_root``.
-    - Appends ``-out:``, ``-refout:``, and the ``source_root`` .cs file list.
+    - Appends ``-out:``, ``-refout:``, and the ``source_root`` ``.cs`` file list.
 
-    Returns ``(rewritten_lines, missing_ref_reason)``.
+    Returns ``(rewritten_lines, refusal_or_missing_reason)``.
     """
     out: List[str] = []
-    abs_src = os.path.abspath(source_root)
-    abs_ref = os.path.abspath(reference_project)
+    abs_src = os.path.realpath(source_root)
+    abs_ref = os.path.realpath(reference_project)
+
+    allowed_roots: List[str] = [
+        os.path.realpath(os.path.join(abs_ref, "Library")),
+        os.path.realpath(os.path.join(abs_ref, "Packages")),
+    ]
+    if unity_data_dir:
+        allowed_roots.append(os.path.realpath(unity_data_dir))
 
     for raw in rsp_lines:
         line = raw.strip()
         if not line:
             continue
 
-        # Strip source file lines (non-flag entries ending with .cs)
+        # Never pass through @include directives
+        if line.startswith("@") or _unquote(line).startswith("@"):
+            return [], f"disallowed @include directive in reference rsp: {line}"
+
+        # Strip source file lines; fail closed on any other bare path/argument
         if line[0] not in ("-", "/"):
             if _unquote(line).lower().endswith(".cs"):
                 continue
-            out.append(line)
-            continue
+            return [], f"disallowed bare argument in reference rsp: {line}"
 
         parsed = _split_flag(line)
         if parsed is None:
+            opt_name = line[1:].lower()
+            if opt_name in _SAFE_BOOL_FLAGS:
+                out.append(line)
+                continue
+            if _looks_like_path(line[1:]) or not re.fullmatch(r"[a-z0-9_]+[+-]?", opt_name):
+                return [], f"disallowed flag in reference rsp: {line}"
             out.append(line)
             continue
 
@@ -860,36 +984,86 @@ def rewrite_rsp_lines(
                     alias = maybe_alias + "="
                     val = rest
             path = _unquote(val)
+            resolved = _resolve_allowed_rsp_path(val, abs_ref, allowed_roots)
+            if resolved is None:
+                return [], f"disallowed path outside allowed roots in flag {prefix} ({path})"
             dep_name = _extract_ref_assembly_name(path)
             if dep_name and dep_name in project_assemblies and dep_name != assembly_name:
                 tmp_ref = _to_posix(os.path.join(tmp_dir, f"{dep_name}.ref.dll"))
                 out.append(f'{prefix}{alias}"{tmp_ref}"')
                 continue
-            if _is_library_relative(path):
-                abs_target = os.path.join(abs_ref, *(_to_posix(path).split("/")))
-                if not os.path.isfile(abs_target):
-                    return [], f"missing reference assembly in reference Library: {path}"
-                out.append(f'{prefix}{alias}"{_to_posix(abs_target)}"')
-                continue
-            out.append(line)
+            if _is_project_relative_allowed(path) and not os.path.isfile(resolved):
+                return [], f"missing reference assembly in reference project: {path}"
+            out.append(f'{prefix}{alias}"{_to_posix(resolved)}"')
             continue
 
-        # Other path-bearing input flags (analyzers, additionalfile, ruleset, etc.)
-        if opt_lower in _PATH_FLAG_PREFIXES:
+        # Single-path input flags (analyzers, additionalfile, ruleset, keyfile, link, etc.)
+        if opt_lower in _SINGLE_PATH_FLAG_PREFIXES:
             path = _unquote(raw_val)
+            resolved = _resolve_allowed_rsp_path(raw_val, abs_ref, allowed_roots)
+            if resolved is None:
+                return [], f"disallowed path outside allowed roots in flag {prefix} ({path})"
             if opt_lower == "additionalfile:" and _to_posix(path).lower().endswith("unityadditionalfile.txt"):
                 add_file = os.path.join(tmp_dir, f"{assembly_name}.UnityAdditionalFile.txt")
                 with open(add_file, "w", encoding="utf-8") as fh:
                     fh.write(abs_src + "\n")
                 out.append(f'{prefix}"{_to_posix(add_file)}"')
                 continue
-            if _is_library_relative(path):
-                abs_target = os.path.join(abs_ref, *(_to_posix(path).split("/")))
-                if not os.path.isfile(abs_target):
-                    return [], f"missing input file in reference Library: {path}"
-                out.append(f'{prefix}"{_to_posix(abs_target)}"')
-                continue
+            if _is_project_relative_allowed(path) and not os.path.isfile(resolved):
+                return [], f"missing input file in reference project: {path}"
+            out.append(f'{prefix}"{_to_posix(resolved)}"')
+            continue
+
+        # Resource flags (<file>[,<ident>[,public|private]])
+        if opt_lower in _RESOURCE_FLAG_PREFIXES:
+            file_part, sep, rest = raw_val.partition(",")
+            resolved = _resolve_allowed_rsp_path(file_part, abs_ref, allowed_roots)
+            if resolved is None:
+                return [], f"disallowed path outside allowed roots in flag {prefix} ({_unquote(file_part)})"
+            suffix = f"{sep}{rest}" if sep else ""
+            out.append(f'{prefix}"{_to_posix(resolved)}"{suffix}')
+            continue
+
+        # Multi-path flags (addmodule, lib, embed)
+        if opt_lower in _MULTI_PATH_FLAG_PREFIXES:
+            parts = [p for p in re.split(r"[;,]", raw_val) if p.strip()]
+            if not parts:
+                return [], f"disallowed empty path flag in reference rsp: {prefix}"
+            resolved_parts = []
+            for part in parts:
+                resolved = _resolve_allowed_rsp_path(part, abs_ref, allowed_roots)
+                if resolved is None:
+                    return [], f"disallowed path outside allowed roots in flag {prefix} ({_unquote(part)})"
+                resolved_parts.append(f'"{_to_posix(resolved)}"')
+            out.append(f"{prefix}{';'.join(resolved_parts)}")
+            continue
+
+        # Known safe non-path value flags
+        if opt_lower in _SAFE_NONPATH_VALUE_FLAGS:
             out.append(line)
+            continue
+
+        # Unknown value flag: fail closed whenever it carries a path (or path-like token)
+        if _looks_like_path(raw_val) or any(ch in raw_val for ch in ("=", ";", ",")):
+            tokens = [t.strip() for t in re.split(r"[;,=]", raw_val) if t.strip()]
+            if not tokens:
+                return [], f"disallowed unknown path flag in reference rsp: {prefix}"
+            for tok in tokens:
+                if _looks_like_path(tok) or len(tokens) == 1:
+                    if _resolve_allowed_rsp_path(tok, abs_ref, allowed_roots) is None:
+                        return [], f"disallowed path in unknown flag {prefix} ({_unquote(tok)})"
+            resolved = _resolve_allowed_rsp_path(raw_val, abs_ref, allowed_roots)
+            if resolved is None:
+                return [], f"disallowed unknown path flag in reference rsp: {prefix} ({raw_val})"
+            out.append(f'{prefix}"{_to_posix(resolved)}"')
+            continue
+
+        # Unknown flag whose value is an existing path relative to ref -> check containment too
+        if os.path.exists(os.path.join(abs_ref, _unquote(raw_val))):
+            resolved = _resolve_allowed_rsp_path(raw_val, abs_ref, allowed_roots)
+            if resolved is None:
+                return [], f"disallowed path in unknown flag {prefix} ({_unquote(raw_val)})"
+            out.append(f'{prefix}"{_to_posix(resolved)}"')
             continue
 
         out.append(line)
@@ -1224,6 +1398,7 @@ def _compile_check_impl(
                     source_root=src,
                     reference_project=ref,
                     tmp_dir=target_tmp,
+                    unity_data_dir=toolchain.data_dir,
                 )
                 if missing_err:
                     return _unity_needed(
