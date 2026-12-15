@@ -95,7 +95,8 @@ def test_owner_streams_get_turn_live_frames_and_others_do_not():
         turn_events.RING.text(MINE, "hello")
         await _until(desktop, lambda fs: any(f["kind"] == "text" for f in _live(fs)))
         tap.end("done")
-        done = lambda fs: any(f["kind"] == "turn_end" for f in _live(fs))
+        turn_events.RING.append(MINE, "tool_result", name="Subagent", summary="finished", standalone=True)
+        done = lambda fs: any(f["kind"] == "tool_result" for f in _live(fs))
         await _until(desktop, done)
         await _until(browser, done)
         await asyncio.sleep(0.2)
@@ -108,7 +109,7 @@ def test_owner_streams_get_turn_live_frames_and_others_do_not():
     for frames in (desktop, browser):
         live = _live(frames)
         assert [(f["conversation_id"], f["kind"]) for f in live] == [
-            (MINE, "turn_start"), (MINE, "text"), (MINE, "turn_end")]
+            (MINE, "turn_start"), (MINE, "text"), (MINE, "turn_end"), (MINE, "tool_result")]
         for f in live:
             assert set(f) == {"type", "conversation_id", "kind", "seq"}
             assert isinstance(f["seq"], int)

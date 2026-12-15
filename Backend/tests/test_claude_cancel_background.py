@@ -501,6 +501,8 @@ def test_an_unprompted_cli_turn_is_recorded_and_not_followed_by_a_wake():
             await sess._on_message(_started("b", "npm run build", "local_bash"))
             await sess._on_message(_notified("b"))
             assert sess._drain_state == "grace"
+            idle = turn_events.RING.since(sess.conversation_id)
+            assert [e["kind"] for e in idle["events"]] == ["tool_result"]
             # ~50 ms later the CLI answers the task result by itself (case A).
             await sess._on_message(_stream_event({"type": "message_start"}))
             assert sess.unprompted_turn_active
@@ -514,7 +516,7 @@ def test_an_unprompted_cli_turn_is_recorded_and_not_followed_by_a_wake():
         saver.assert_called_once()
         assert saver.call_args.args[1] == "Build is green."
         turn_events.RING.flush(sess.conversation_id)
-        events = turn_events.RING.since(sess.conversation_id)["events"]
+        events = turn_events.RING.since(sess.conversation_id, idle["last_seq"])["events"]
         kinds = [e["kind"] for e in events]
         assert kinds[0] == "turn_start" and kinds[-1] == "turn_end", kinds
         assert events[0]["origin"] == "agent"
@@ -643,6 +645,48 @@ def test_every_task_start_and_end_is_published():
 def _updated(task_id="t", status="completed"):
     from claude_agent_sdk import TaskUpdatedMessage
     return TaskUpdatedMessage("task_updated", {}, task_id, {"status": status}, status=status)
+
+
+@pytest.mark.parametrize("wait_for_listener", [True, False])
+def test_task_result_reaches_the_ring_after_the_turn(wait_for_listener):
+    from agentic.turn_events import RING
+
+    async def run():
+        sess = _live_session()
+        cid = sess.conversation_id
+        listener = await _start_stream(sess, "start work", [])
+        await sess._on_message(_started("job", "scene check"))
+        await sess._on_message(_result("working"))
+        if wait_for_listener:
+            await listener
+        cursor = RING.since(cid)["last_seq"]
+        await sess._on_message(_updated("job"))
+        await sess._on_message(_notified("job"))
+        await listener
+        sess._cancel_grace()
+        events = RING.since(cid, cursor)["events"]
+        results = [e for e in events if e["kind"] == "tool_result"]
+        assert len(results) == 1 and "scene check" in results[0]["summary"]
+        assert not RING.turn_open(cid) and not sess._turn_active
+
+    asyncio.run(run())
+
+
+def test_stream_close_recovers_an_unread_task_result():
+    async def run():
+        sess = _live_session()
+        stream = sess.stream("start", lock_timeout=0)
+        sess._client.query.side_effect = lambda text: None
+        first = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0)
+        await sess._on_message(_started("queued"))
+        assert (await asyncio.wait_for(first, 2))["type"] == "status"
+        await sess._on_message(_notified("queued"))
+        await stream.aclose()
+        events = turn_events.RING.since(sess.conversation_id)["events"]
+        assert [e["kind"] for e in events] == ["tool_result"]
+
+    asyncio.run(run())
 
 
 def test_the_two_end_events_of_one_task_count_once():

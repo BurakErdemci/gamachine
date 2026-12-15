@@ -1797,7 +1797,7 @@ export const useChat = (
     const f = followOf(convId);
     let i = -1;
     events.forEach((e, k) => { if (e?.kind === 'turn_start') i = k; });
-    const tail = i < 0 ? events : events.slice(i + 1);
+    const tail = (i < 0 ? events : events.slice(i + 1)).filter(e => !e?.standalone);
     const text = tail.filter(e => e?.kind === 'text').map(e => String(e.content ?? '')).join('');
     const end = tail.find(e => e?.kind === 'turn_end');
     if (i >= 0) {
@@ -1810,7 +1810,22 @@ export const useChat = (
       if (!end) showFollowedLive(convId, tail);
     }
     if (end) await endFollow(convId, String(end.status ?? 'done'), f.start !== null || wasFollowing, !resync);
-    return i >= 0 || !!end;
+    // Results between turns have no live placeholder. Keep them separate
+    // from the next turn's calls, even if both arrived in one ring read.
+    const late = events.filter(e => e?.kind === 'tool_result' && e.standalone);
+    if (late.length) {
+      const row: Message = {
+        id: nextClientMsgId(), role: 'assistant', content: '', smells: [], timestamp: new Date().toISOString(),
+        tool_calls: late.map(e => ({ tool: String(e.name), success: !!e.success, summary: e.summary })),
+      };
+      patchConv(convId, r => {
+        const at = f.start === null ? -1 : r.messages.findIndex(m => m.id === f.aiId);
+        const messages = [...r.messages];
+        messages.splice(at < 0 ? messages.length : at, 0, row);
+        return { messages, unread: activeConvIdRef.current !== convId };
+      });
+    }
+    return i >= 0 || !!end || late.length > 0;
   };
   // A failed ring read is tried again with a growing wait while the chat is
   // followed. After a turn_end frame, or 30 s of failures, the turn is ended

@@ -159,6 +159,21 @@ const USER_ROW = { id: 11, role: 'user', content: 'from the browser', smells: []
 const REPLY_ROW = { id: 12, role: 'assistant', content: 'Hello world', smells: [], timestamp: 't2' }
 
 describe('turn_live · a renderer that did not start the turn', () => {
+  it('shows a late task result once without starting another turn', async () => {
+    const { result } = hook()
+    stored[5] = [USER_ROW, REPLY_ROW]
+    await open(result, 5)
+    await flush()
+    await emit(5, 'tool_result', { standalone: true, name: 'Subagent', success: true, summary: 'built scene' })
+    wakeStreams.forEach(push => push({ type: 'turn_live', conversation_id: 5, kind: 'tool_result', seq: 1 }))
+    await flush()
+    expect(result.current.messages.flatMap(m => m.tool_calls ?? [])).toEqual([
+      { tool: 'Subagent', success: true, summary: 'built scene' },
+    ])
+    expect(result.current.loading).toBe(false)
+    expect(turns).toEqual([])
+  })
+
   it('shows the user message, the streamed text, then the stored messages', async () => {
     const { result } = hook()
     await open(result, 5)

@@ -1610,6 +1610,18 @@ class ClaudeSDKSession:
             # An unprompted CLI turn: the ring is how the desktop and the
             # browser remote follow it live (turn_live frames).
             self._agent_tap.feed(_TapEvent(ev.get("type", ""), ev))
+        elif ev.get("type") == "tool_result" and "task_id" in ev:
+            self._publish_idle_result(ev)
+
+    def _publish_idle_result(self, ev: dict) -> None:
+        # A task can finish between turns. Do not invent a model turn (which
+        # would also enable Stop and block the user's next message).
+        if self._retired:
+            return
+        from agentic import turn_events
+        turn_events.RING.append(self.conversation_id, "tool_result", name=ev["tool"],
+                                success=ev["success"], summary=turn_events.summarize(ev["summary"]),
+                                standalone=True)
 
     def _notify_inject(self, frame: dict) -> None:
         for fn in list(_INJECT_LISTENERS):
@@ -2058,6 +2070,10 @@ class ClaudeSDKSession:
                     self._resumable = True
                 await q.put({"type": "done", "session_id": self.session_id})
             await q.put(None)  # sentinel → stream() biter
+            # The consumer still owns its local queue until it reads None.
+            # No later event can be consumed from that queue.
+            if self._turn_lock.locked():
+                self._out_q = None
         elif final and not error:
             # SSE kapalıyken biten tur (Durdur/kopma sonrası otonom devam) → kaybolmasın.
             # Its text lives only here: an unprompted turn's ring record carries
@@ -2245,7 +2261,7 @@ class ClaudeSDKSession:
             desc, counted = self._task_ended(msg.task_id, msg.status)
             ok = msg.status == "completed"
             icon = "✅" if ok else ("🛑" if msg.status == "stopped" else "❌")
-            await self._emit({"type": "tool_result", "tool": "Subagent", "success": ok,
+            await self._emit({"type": "tool_result", "tool": "Subagent", "task_id": msg.task_id, "success": ok,
                               "summary": f"{icon} {desc}: {(msg.summary or msg.status)[:200]}"})
             await self._emit({"type": "status",
                               "detail": f"{icon} Görev bitti: {desc}",
@@ -2273,7 +2289,7 @@ class ClaudeSDKSession:
             if msg.status in TERMINAL_TASK_STATUSES and msg.task_id in self._active_tasks:
                 desc, _ = self._task_ended(msg.task_id, msg.status)
                 ok = msg.status == "completed"
-                await self._emit({"type": "tool_result", "tool": "Subagent", "success": ok,
+                await self._emit({"type": "tool_result", "tool": "Subagent", "task_id": msg.task_id, "success": ok,
                                   "summary": f"{'✅' if ok else '❌'} {desc}: {msg.status}"})
                 self._maybe_tasks_drained()
             return
@@ -2522,12 +2538,12 @@ class ClaudeSDKSession:
         finally:
             self._lock_waiters -= 1
 
+        out_q: asyncio.Queue = asyncio.Queue()
         try:
             await self._drop_pending_injects(stale_only=True)
             # Read before this stream installs its queue: a turn running with no
             # queue is an autonomous one.
             autonomous = self._turn_active and self._out_q is None
-            out_q: asyncio.Queue = asyncio.Queue()
             self._out_q = out_q
             self._cancel_event = asyncio.Event()
             self._active_gate_ids.clear()
@@ -2594,6 +2610,12 @@ class ClaudeSDKSession:
             # through the ring and stored, never put on a queue nobody reads
             # (audit CC-1). The lock stays held until the reading is done.
             self._out_q = None
+            # Cancellation may have overtaken a queued result. Only recover
+            # events the stream never yielded to the route's tap.
+            while not out_q.empty():
+                pending = out_q.get_nowait()
+                if pending and pending.get("type") == "tool_result" and "task_id" in pending:
+                    self._publish_idle_result(pending)
             try:
                 await self._refresh_context_reading()
                 if self._post_compact_read_owed():

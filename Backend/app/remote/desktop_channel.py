@@ -77,7 +77,7 @@ content through the ownership-checked `GET /conversations/{id}/turn-events`.
 It does not go through CHANNEL: the route puts it on its own stream's queue.
 
     {"type": "turn_live", "conversation_id": int,
-     "kind": "turn_start" | "text" | "tool_call" | "turn_end", "seq": int}
+     "kind": "turn_start" | "text" | "tool_call" | "tool_result" | "turn_end", "seq": int}
 
 A chat's running background tasks (claude_sdk_session's snapshot) ride the
 same stream, owner-checked like `turn_live`, whenever they change and once per
@@ -109,7 +109,7 @@ IPC_TYPE = "remote_ipc"
 IPC_SUBSCRIBE_TYPE = "remote_ipc_subscribe"
 TURN_LIVE_TYPE = "turn_live"
 BG_TASKS_TYPE = "bg_tasks"
-TURN_LIVE_KINDS = frozenset({"turn_start", "text", "tool_call", "turn_end"})
+TURN_LIVE_KINDS = frozenset({"turn_start", "text", "tool_call", "tool_result", "turn_end"})
 DESKTOP_ONLY_TYPES = frozenset({FRAME_TYPE, EFFORT_SET_TYPE, IPC_TYPE, IPC_SUBSCRIBE_TYPE})
 QUEUE_SIZE = 100
 
