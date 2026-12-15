@@ -76,6 +76,14 @@ def test_search_finds_the_right_note(query, expected):
     assert any(note_id.startswith(expected) for note_id in ids), (query, ids)
 
 
+@pytest.mark.parametrize("query", ["side-by-side", "PlaytestCase", "yan yana paralel"])
+def test_helpers_can_discover_fixture_contract(query):
+    ids = [item["id"] for item in harness_notes.search(query, limit=3)]
+    assert "unity-side-by-side" in ids
+    note = harness_notes.notes()["unity-side-by-side"]
+    assert "run_playtest" in note.covers
+
+
 def test_search_folds_turkish_letters_and_returns_summaries():
     assert harness_notes.fold("İĞÜŞÖÇ ıi") == "igusoc ii"
     results = harness_notes.search("tarayici sekme")
