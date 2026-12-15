@@ -11,6 +11,8 @@ monkeypatch ile kaldırıp 503'ü doğrulayabilir.
 """
 
 import errno
+import hashlib
+import json
 import os
 import stat
 import subprocess
@@ -61,49 +63,49 @@ if _APP not in sys.path:
     sys.path.insert(0, _APP)
 
 
-def _config_mtime(path: Path) -> int:
-    try:
-        return path.stat(follow_symlinks=False).st_mtime_ns
-    except PermissionError:
-        # Windows directory entries expose file times even when a locked file
-        # cannot be opened for a stat call.
-        with os.scandir(path.parent) as entries:
-            for entry in entries:
-                if os.path.normcase(entry.name) == os.path.normcase(path.name):
-                    return entry.stat(follow_symlinks=False).st_mtime_ns
-        raise FileNotFoundError(path)
+_PROVIDER_CONFIG_PATHS = (
+    ".codex/config.toml",
+    ".claude.json",
+    ".gemini/settings.json",
+    # AgyProvider._register_mcp writes both the legacy and migrated MCP files.
+    ".gemini/antigravity-cli/mcp_config.json",
+    ".gemini/config/mcp_config.json",
+)
 
 
-def _provider_config_walk_error(error: OSError) -> None:
-    if not isinstance(error, FileNotFoundError):
-        raise error
-
-
-def _provider_config_mtimes(profile: Path) -> dict[Path, int]:
-    gemini = profile / ".gemini"
-    paths = [profile / ".codex" / "config.toml", profile / ".claude.json", gemini]
-    if not gemini.is_symlink():
-        for directory, _, names in os.walk(gemini, onerror=_provider_config_walk_error):
-            paths.extend(Path(directory) / name for name in names)
-    mtimes = {}
-    for path in paths:
+def _provider_config_hashes(profile: Path) -> dict[str, str]:
+    hashes = {}
+    for relative in _PROVIDER_CONFIG_PATHS:
         try:
-            mtimes[path.relative_to(profile)] = _config_mtime(path)
+            contents = (profile / relative).read_bytes()
         except FileNotFoundError:
             continue
-    return mtimes
+
+        if relative == ".claude.json":
+            try:
+                config = json.loads(contents)
+            except ValueError:
+                raise ValueError("Cannot parse .claude.json as JSON") from None
+            if not isinstance(config, dict):
+                raise ValueError("Expected a JSON object in .claude.json")
+            if "mcpServers" not in config:
+                continue
+            contents = json.dumps(config["mcpServers"], sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+        hashes[relative] = hashlib.sha256(contents).hexdigest()
+    return hashes
 
 
 @contextmanager
 def _unchanged_provider_configs(profile: Path):
-    before = _provider_config_mtimes(profile)
+    before = _provider_config_hashes(profile)
     try:
         yield
     finally:
-        after = _provider_config_mtimes(profile)
-        changed = sorted(path.as_posix() for path in before.keys() | after.keys()
+        after = _provider_config_hashes(profile)
+        changed = sorted(path for path in before.keys() | after.keys()
                          if before.get(path) != after.get(path))
-        assert not changed, "Provider config mtimes changed during pytest: " + ", ".join(changed)
+        assert not changed, "Provider config content changed during pytest: " + ", ".join(changed)
 
 
 _PROVIDER_CONFIG_GUARD = pytest.StashKey()
@@ -113,8 +115,8 @@ def pytest_sessionstart(session):
     guard = _unchanged_provider_configs(Path.home())
     try:
         guard.__enter__()
-    except OSError as exc:
-        raise pytest.UsageError(f"Cannot record provider config mtimes before pytest: {exc}") from exc
+    except (OSError, ValueError) as exc:
+        raise pytest.UsageError(f"Cannot hash provider configs before pytest: {exc}") from exc
     session.stash[_PROVIDER_CONFIG_GUARD] = guard
 
 
@@ -124,7 +126,7 @@ def pytest_sessionfinish(session, exitstatus):
         return
     try:
         guard.__exit__(None, None, None)
-    except (AssertionError, OSError) as exc:
+    except (AssertionError, OSError, ValueError) as exc:
         detail = f"Provider config guard failed: {exc}"
         reporter = session.config.pluginmanager.get_plugin("terminalreporter")
         if reporter is None:
@@ -136,7 +138,7 @@ def pytest_sessionfinish(session, exitstatus):
 
 
 @pytest.fixture
-def guard_provider_config_mtimes():
+def guard_provider_config_contents():
     return _unchanged_provider_configs
 
 

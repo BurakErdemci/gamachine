@@ -361,15 +361,46 @@ def test_claude_codex_agy_and_oneshot_cli_receive_files_and_cleanup(tmp_path, mo
     ".gemini/antigravity-cli/mcp_config.json",
     ".gemini/config/mcp_config.json",
 ])
-def test_provider_config_mtime_guard_detects_writes(tmp_path, guard_provider_config_mtimes, relative_path):
+def test_provider_config_guard_detects_content_changes_with_same_mtime(
+    tmp_path, guard_provider_config_contents, relative_path,
+):
     config = tmp_path / relative_path
     config.parent.mkdir(parents=True, exist_ok=True)
-    config.write_text("before", encoding="utf-8")
+    content = (b'[mcp_servers.unityai]\ncommand = "old"\n' if config.suffix == ".toml"
+               else b'{"mcpServers": {"unityai": {"command": "old"}}}')
+    config.write_bytes(content)
     original = config.stat()
-    with pytest.raises(AssertionError) as error, guard_provider_config_mtimes(tmp_path):
-        config.write_text("after", encoding="utf-8")
-        os.utime(config, ns=(original.st_atime_ns, original.st_mtime_ns + 2_000_000_000))
+    with pytest.raises(AssertionError) as error, guard_provider_config_contents(tmp_path):
+        config.write_bytes(content.replace(b'old', b'new'))
+        os.utime(config, ns=(original.st_atime_ns, original.st_mtime_ns))
     assert relative_path in str(error.value)
+
+
+def test_provider_config_guard_ignores_unrelated_claude_keys(tmp_path, guard_provider_config_contents):
+    config = tmp_path / ".claude.json"
+    config.write_text('{"numStartups": 1, "mcpServers": {"unityai": {"command": "test", "args": []}}}',
+                      encoding="utf-8")
+    original = config.stat()
+    with guard_provider_config_contents(tmp_path):
+        config.write_text('{"mcpServers": {"unityai": {"args": [], "command": "test"}}, "numStartups": 2}',
+                          encoding="utf-8")
+        os.utime(config, ns=(original.st_atime_ns, original.st_mtime_ns + 2_000_000_000))
+
+
+def test_provider_config_guard_ignores_gemini_conversation_wal(tmp_path, guard_provider_config_contents):
+    wal = tmp_path / ".gemini" / "antigravity-cli" / "conversations" / "session.db-wal"
+    wal.parent.mkdir(parents=True)
+    with guard_provider_config_contents(tmp_path):
+        wal.write_bytes(b"active session data")
+
+
+def test_provider_config_guard_ignores_timestamp_only_changes(tmp_path, guard_provider_config_contents):
+    config = tmp_path / ".codex" / "config.toml"
+    config.parent.mkdir()
+    config.write_bytes(b'[mcp_servers.unityai]\ncommand = "test"\n')
+    original = config.stat()
+    with guard_provider_config_contents(tmp_path):
+        os.utime(config, ns=(original.st_atime_ns, original.st_mtime_ns + 2_000_000_000))
 
 
 # ── 4. API providers: UTF-8 <= 200 KB inline vs binary/oversize note ─────────
