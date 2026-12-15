@@ -45,7 +45,8 @@ def env(tmp_path, monkeypatch):
     approval_mode.set_ui_secret("")
 
 
-def _session(monkeypatch, *, task=True, foreground=False, reader_done=False, broken=False):
+def _session(monkeypatch, *, task=True, foreground=False, reader_done=False, broken=False,
+             backgrounded=True):
     """A real session in the module registry, no CLI: the turn is over and one task runs."""
     sess = css.ClaudeSDKSession(conversation_id=CID)
     sess._started = True
@@ -55,7 +56,8 @@ def _session(monkeypatch, *, task=True, foreground=False, reader_done=False, bro
     if task:
         sess._active_tasks["t1"] = "Build round.autoplay hook baseline"
         sess._task_meta["t1"] = {"kind": "agent", "started_at": 0.0,
-                                 "foreground": foreground, "subagent_owned": False}
+                                 "foreground": foreground, "subagent_owned": False,
+                                 "backgrounded": backgrounded}
     sess._broken = broken
     monkeypatch.setitem(css._SESSIONS, CID, sess)
     return sess
@@ -130,7 +132,9 @@ def test_retired_session_stops_vouching(env, monkeypatch):
 @pytest.mark.parametrize("kwargs", [
     {"reader_done": True},   # the reader hit EOF: the task list is stale
     {"broken": True},
-    {"foreground": True},    # a foreground tool left over is not background work
+    # A foreground tool left over (is_backgrounded=false at start) is not background work.
+    {"foreground": True, "backgrounded": False},
+    {"backgrounded": False}, # the CLI never said is_backgrounded=true
 ])
 def test_unproven_task_stays_unowned(env, monkeypatch, kwargs):
     _session(monkeypatch, **kwargs)
@@ -152,6 +156,48 @@ def test_subagent_start_rule_is_unchanged_by_a_background_task(monkeypatch):
     monkeypatch.setattr(approval_policy, "conversation_turn_in_flight", lambda cid: False)
     _session(monkeypatch)
     assert subagent_routes._turn_in_flight(CID) is False
+
+
+def test_task_with_no_meta_stays_unowned(env, monkeypatch):
+    sess = _session(monkeypatch)
+    sess._task_meta.clear()
+    assert sess.trusted_background_task is False
+    assert request(env, "no-meta")["status"] == "ok"
+    assert owner(env, "no-meta") is None
+
+
+def _started(task_id, task_type, **raw):
+    from claude_agent_sdk import TaskStartedMessage
+    data = {"task_id": task_id, "description": task_id, **raw}
+    return TaskStartedMessage(subtype="task_started", data=data, task_id=task_id,
+                              description=task_id, uuid="u-" + task_id, session_id="s1",
+                              task_type=task_type)
+
+
+def _updated(task_id, patch):
+    from claude_agent_sdk import TaskUpdatedMessage
+    return TaskUpdatedMessage(subtype="task_updated", data={}, task_id=task_id, patch=patch,
+                              status=patch.get("status"))
+
+
+def test_only_an_explicit_is_backgrounded_from_the_cli_vouches(monkeypatch):
+    import asyncio
+    sess = _session(monkeypatch, task=False)
+
+    async def run():
+        await sess._on_message(_started("plain", "local_agent"))
+        assert sess.trusted_background_task is False
+        await sess._on_message(_started("fg", "local_bash", is_backgrounded=False))
+        assert sess.trusted_background_task is False
+        # A later move to the background arrives as a task_updated patch.
+        await sess._on_message(_updated("fg", {"is_backgrounded": True}))
+        assert sess.trusted_background_task is True
+        await sess._on_message(_updated("fg", {"status": "completed"}))
+        assert sess.trusted_background_task is False
+        await sess._on_message(_started("bg", "local_agent", is_backgrounded=True))
+        assert sess.trusted_background_task is True
+
+    asyncio.run(run())
 
 
 def test_browser_claim_from_a_background_task_stays_unowned(env, monkeypatch):

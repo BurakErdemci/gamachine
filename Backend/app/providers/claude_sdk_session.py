@@ -1870,16 +1870,22 @@ class ClaudeSDKSession:
     @property
     def trusted_background_task(self) -> bool:
         """A background task of this session provably runs: the reader is alive,
-        the session unbroken and not retired, and a task the CLI started in the
-        background has not reported its end. Such a task keeps calling tools
-        after its turn ended, with this chat's id in its environment. A
-        foreground task does not count: it is the tool a turn waits on, and that
-        turn vouches for itself while it runs."""
+        the session unbroken and not retired, and a task the CLI explicitly
+        reported as backgrounded has not reported its end. Such a task keeps
+        calling tools after its turn ended, with this chat's id in its
+        environment. Fails closed: a task with no meta, or one whose start did not
+        carry is_backgrounded=true (nor a later task_updated patch), does not
+        count; a foreground task therefore never does."""
         rt = self._reader_task
         if not self._started or self._broken or self._retired or rt is None or rt.done():
             return False
-        return any(not (self._task_meta.get(tid) or {}).get("foreground")
-                   for tid in self._active_tasks)
+        for tid in self._active_tasks:
+            meta = self._task_meta.get(tid)
+            # Not gated on "foreground": that flag is the start's value and
+            # stays set after a later move to the background.
+            if isinstance(meta, dict) and meta.get("backgrounded") is True:
+                return True
+        return False
 
     def _begin_turn(self, unprompted: bool = False):
         self._turn_unprompted = unprompted
@@ -2125,8 +2131,11 @@ class ClaudeSDKSession:
             raw = getattr(msg, "data", None) or {}
             subagent_owned = bool(raw.get("owned_by_subagent"))
             foreground = raw.get("is_backgrounded") is False and not subagent_owned
+            # The CLI documents is_backgrounded for local_agent and local_bash
+            # tasks; only an explicit true lets the task vouch for the chat.
             self._task_meta[msg.task_id] = {"kind": self._task_kind(msg), "started_at": time.time(),
-                                            "foreground": foreground, "subagent_owned": subagent_owned}
+                                            "foreground": foreground, "subagent_owned": subagent_owned,
+                                            "backgrounded": raw.get("is_backgrounded") is True}
             self._tasks_changed()
             await self._emit({"type": "status", "scope": "subagent",
                               "detail": f"🤖 Görev başladı: {desc}",
@@ -2153,6 +2162,13 @@ class ClaudeSDKSession:
                 self._maybe_tasks_drained()
             return
         if isinstance(msg, TaskUpdatedMessage):
+            patch = getattr(msg, "patch", None)
+            meta = self._task_meta.get(msg.task_id)
+            if (isinstance(patch, dict) and patch.get("is_backgrounded") is True
+                    and msg.task_id in self._active_tasks and isinstance(meta, dict)):
+                # A later move to the background arrives as this patch (CLI's
+                # own field description). Only the vouching flag follows it.
+                meta["backgrounded"] = True
             if msg.status in TERMINAL_TASK_STATUSES and msg.task_id in self._active_tasks:
                 desc, _ = self._task_ended(msg.task_id, msg.status)
                 ok = msg.status == "completed"
