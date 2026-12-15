@@ -17,6 +17,7 @@ import os
 import stat
 import subprocess
 import tempfile
+import tomllib
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -67,6 +68,7 @@ _PROVIDER_CONFIG_PATHS = (
     ".codex/config.toml",
     ".claude.json",
     ".gemini/settings.json",
+    ".gemini/antigravity-cli/settings.json",
     # AgyProvider._register_mcp writes both the legacy and migrated MCP files.
     ".gemini/antigravity-cli/mcp_config.json",
     ".gemini/config/mcp_config.json",
@@ -81,18 +83,17 @@ def _provider_config_hashes(profile: Path) -> dict[str, str]:
         except FileNotFoundError:
             continue
 
-        if relative == ".claude.json":
-            try:
-                config = json.loads(contents)
-            except ValueError:
-                raise ValueError("Cannot parse .claude.json as JSON") from None
-            if not isinstance(config, dict):
-                raise ValueError("Expected a JSON object in .claude.json")
-            if "mcpServers" not in config:
-                continue
-            contents = json.dumps(config["mcpServers"], sort_keys=True, separators=(",", ":")).encode("utf-8")
-
-        hashes[relative] = hashlib.sha256(contents).hexdigest()
+        is_toml = relative.endswith(".toml")
+        try:
+            config = tomllib.loads(contents.decode("utf-8")) if is_toml else json.loads(contents)
+        except ValueError:
+            raise ValueError(f"Cannot parse provider config {relative}") from None
+        if not isinstance(config, dict):
+            raise ValueError(f"Expected a config object in {relative}")
+        servers = config.get("mcp_servers" if is_toml else "mcpServers", {})
+        if servers != {}:
+            canonical = json.dumps(servers, sort_keys=True, separators=(",", ":"), default=repr)
+            hashes[relative] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return hashes
 
 

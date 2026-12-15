@@ -387,6 +387,32 @@ def test_provider_config_guard_ignores_unrelated_claude_keys(tmp_path, guard_pro
         os.utime(config, ns=(original.st_atime_ns, original.st_mtime_ns + 2_000_000_000))
 
 
+@pytest.mark.parametrize(("relative_path", "contents"), [
+    (".codex/config.toml", 'model = "old"\n[mcp_servers.unityai]\ncommand = "test"\n'),
+    (".gemini/settings.json", '{"ui":{"theme":"old"},"mcpServers":{"unityai":{"command":"test"}}}'),
+    (".gemini/antigravity-cli/settings.json", '{"colorScheme":"old","mcpServers":{"unityai":{"command":"test"}}}'),
+    (".gemini/antigravity-cli/mcp_config.json", '{"colorScheme":"old","mcpServers":{"unityai":{"command":"test"}}}'),
+    (".gemini/config/mcp_config.json", '{"colorScheme":"old","mcpServers":{"unityai":{"command":"test"}}}'),
+])
+def test_provider_config_guard_ignores_unrelated_settings(
+    tmp_path, guard_provider_config_contents, relative_path, contents,
+):
+    config = tmp_path / relative_path
+    config.parent.mkdir(parents=True)
+    config.write_text(contents, encoding="utf-8")
+    with guard_provider_config_contents(tmp_path):
+        config.write_text(contents.replace('"old"', '"new"'), encoding="utf-8")
+
+
+def test_provider_config_guard_detects_agy_settings_mcp_change(tmp_path, guard_provider_config_contents):
+    relative_path = ".gemini/antigravity-cli/settings.json"
+    config = tmp_path / relative_path
+    config.parent.mkdir(parents=True)
+    config.write_text('{"mcpServers":{"unityai":{"command":"old"}}}', encoding="utf-8")
+    with pytest.raises(AssertionError, match=relative_path), guard_provider_config_contents(tmp_path):
+        config.write_text('{"mcpServers":{"unityai":{"command":"new"}}}', encoding="utf-8")
+
+
 def test_provider_config_guard_ignores_gemini_conversation_wal(tmp_path, guard_provider_config_contents):
     wal = tmp_path / ".gemini" / "antigravity-cli" / "conversations" / "session.db-wal"
     wal.parent.mkdir(parents=True)
