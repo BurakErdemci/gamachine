@@ -374,6 +374,35 @@ def test_new_start_with_the_same_id_gets_its_own_result(monkeypatch):
     assert not sess.trusted_background_task
 
 
+@pytest.mark.parametrize("identity", ["tool_use_id", "run_id"])
+def test_late_end_cannot_consume_a_reused_task_id(monkeypatch, identity):
+    import asyncio
+    sess = _session(monkeypatch, task=False)
+    out = _results(sess)
+
+    def tag(message, run):
+        message.data[identity] = run
+        if identity == "tool_use_id":
+            message.tool_use_id = run
+        else:
+            message.data["tool_use_id"] = "same-tool"
+        return message
+
+    async def run():
+        await sess._on_message(tag(_started("id", "local_agent", is_backgrounded=True), "old"))
+        await sess._on_message(_updated("id", {"status": "killed"}))
+        await sess._on_message(tag(_started("id", "local_agent", is_backgrounded=True), "new"))
+        await sess._on_message(tag(_notification("id", "stopped"), "old"))
+        assert sess.trusted_background_task
+        await sess._on_message(tag(_updated("id", {"status": "failed"}), "old"))
+        assert sess.trusted_background_task
+        await sess._on_message(tag(_notification("id", "completed"), "new"))
+        assert not sess.trusted_background_task
+
+    asyncio.run(run())
+    assert [e["success"] for e in out if e["type"] == "tool_result"] == [False, True]
+
+
 @pytest.mark.parametrize("patch,status,ok", [
     ({"end_time": 1765800000000}, "completed", True),
     ({"end_time": 0}, "completed", True),

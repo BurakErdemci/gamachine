@@ -160,6 +160,21 @@ def bg_tasks_snapshots() -> Dict[int, List[dict]]:
             if sess.is_live and sess._active_tasks}
 
 
+def _task_identity(msg) -> Tuple[Optional[str], Optional[str]]:
+    raw = msg.data or {}
+    return (raw.get("run_id"), getattr(msg, "tool_use_id", None) or raw.get("tool_use_id"))
+
+
+def _different_run(meta: Optional[dict], msg) -> bool:
+    # A resumed agent can reuse its task id. Older CLI updates may carry
+    # neither identifier, so compare the strongest one shared by both events.
+    run, tool = _task_identity(msg)
+    previous_run, previous_tool = (meta or {}).get("identity", (None, None))
+    if run and previous_run:
+        return run != previous_run
+    return bool(tool and previous_tool and tool != previous_tool)
+
+
 def _set_backgrounded(meta: Dict[str, Any], is_backgrounded: Any) -> None:
     """The one place a task's foreground/background state is written, from the
     CLI's raw is_backgrounded (true, false or absent).
@@ -2202,6 +2217,7 @@ class ClaudeSDKSession:
             # main turn waits on; Stop may end it alone (stop_task).
             raw = getattr(msg, "data", None) or {}
             meta = {"kind": self._task_kind(msg), "started_at": time.time(),
+                    "identity": _task_identity(msg),
                     "subagent_owned": bool(raw.get("owned_by_subagent"))}
             _set_backgrounded(meta, raw.get("is_backgrounded"))
             self._task_meta[msg.task_id] = meta
@@ -2210,6 +2226,9 @@ class ClaudeSDKSession:
                               "detail": f"🤖 Görev başladı: {desc}",
                               "tokens": self._turn_tokens})
             return
+        if isinstance(msg, (TaskProgressMessage, TaskNotificationMessage, TaskUpdatedMessage)):
+            if _different_run(self._task_meta.get(msg.task_id), msg):
+                return
         if isinstance(msg, TaskProgressMessage):
             u = msg.usage or {}
             detail = f"🤖 {msg.description or 'Görev sürüyor'}"
