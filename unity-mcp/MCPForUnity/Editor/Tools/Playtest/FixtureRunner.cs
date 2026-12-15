@@ -310,7 +310,6 @@ namespace MCPForUnity.Editor.Tools.Playtest
             job.phase = "exit";
             job.deadline = Now + RunSeconds;
             Save();
-            job.settings?.Restore();
             if (EditorApplication.isPlayingOrWillChangePlaymode) EditorApplication.ExitPlaymode();
             else CompleteExit();
         }
