@@ -1345,12 +1345,14 @@ def merge_lane(project: str, record: LaneRecord, *, timeout_s: int = 300,
                operation_id: Optional[str] = None,
                refresh: Optional[Callable[[], dict]] = None,
                owners: Optional[Dict[str, List[str]]] = None,
+               before_empty_cleanup: Optional[Callable[[], None]] = None,
                before_remove: Optional[Callable[[], None]] = None) -> dict:
     validate_name(record.name)
     if record.editorless and (not operation_id or refresh is None):
         return _refused([], "Editorless apply needs an operation id and a Unity refresh callback.")
     with _merge_lock_for(project):
         ctx: dict = {"before_remove": before_remove, "refresh": refresh,
+                     "before_empty_cleanup": before_empty_cleanup,
                      "operation_id": operation_id, "owners": owners or {}}
         try:
             res = _merge_lane_locked(project, record, timeout_s=timeout_s,
@@ -1502,6 +1504,8 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
 
     noise = (tracked_noise, untracked_noise)
     if ahead == 0:
+        if undo.get("before_empty_cleanup"):
+            undo["before_empty_cleanup"]()
         cleanup_error = _finish_merged_lane(project, record, undo, noise, dirty)
         if cleanup_error:
             return {

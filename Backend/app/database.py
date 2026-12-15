@@ -430,6 +430,8 @@ class DatabaseManager:
                 child_conv INTEGER NOT NULL, claims TEXT NOT NULL, receipt TEXT)''')
             cursor.execute('CREATE UNIQUE INDEX IF NOT EXISTS active_lane '
                            'ON lane_operations(project, lane) WHERE receipt IS NULL')
+            if "empty_cleanup" not in {r[1] for r in cursor.execute("PRAGMA table_info(lane_operations)")}:
+                cursor.execute("ALTER TABLE lane_operations ADD COLUMN empty_cleanup INTEGER DEFAULT 0")
             # Results the runaway fuse kept from waking their parent: stored
             # rows of the parent chat, queued for its next user turn.
             cursor.execute('''CREATE TABLE IF NOT EXISTS subagent_held (
@@ -1020,6 +1022,12 @@ class DatabaseManager:
             conn.execute('INSERT INTO lane_operations (operation_id, project, lane, child_conv, claims) '
                          'VALUES (?, ?, ?, ?, ?)', (op, project, lane, child, json.dumps(claims)))
         return op
+
+    def mark_empty_cleanup(self, operation_id: str) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            if not conn.execute('UPDATE lane_operations SET empty_cleanup = 1 '
+                                'WHERE operation_id = ? AND receipt IS NULL', (operation_id,)).rowcount:
+                raise RuntimeError("The empty lane operation is no longer active.")
 
     def finish_lane_operation(self, operation_id: str, receipt: dict) -> None:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:

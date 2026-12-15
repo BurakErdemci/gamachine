@@ -331,3 +331,22 @@ async def test_chat_deletion_preserves_surviving_lane_and_claims(lane_env, monke
         await start(env, replacement, "other", claimed_files=["Assets/a.txt.meta"])
     assert conflict.value.status_code == 409
     assert lane.exists() and (Path(state.proj) / "Assets/a.txt").read_text().strip() == "x"
+
+
+async def test_empty_cleanup_survives_receipt_failure(lane_env, monkeypatch):
+    env, state = lane_env
+    parent = _main(env)
+    a = await start(env, parent, "empty")
+    await _lanes_idle()
+    def fail(*args):
+        raise OSError("receipt failed")
+    with monkeypatch.context() as m:
+        m.setattr(env.db, "finish_lane_operation", fail)
+        with pytest.raises(OSError, match="receipt failed"):
+            await apply(env, parent, "empty", a["operation_id"])
+    assert not Path(ul.lane_dir(state.proj, "empty")).exists()
+    subagents.configure(env.db)
+    result = await apply(env, parent, "empty", a["operation_id"])
+    assert result["result"] == "empty"
+    assert await apply(env, parent, "empty", a["operation_id"]) == result
+    assert not env.db.lane_operations(subagents._real_path(state.proj))

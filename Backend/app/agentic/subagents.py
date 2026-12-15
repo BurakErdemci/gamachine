@@ -1278,6 +1278,7 @@ async def _ordered_apply(main, record, key, parent, op, kwargs):
             kwargs["owners"] = owners
         if op:
             kwargs.update(operation_id=op["operation_id"], refresh=functools.partial(_refresh_main, main, parent))
+            kwargs["before_empty_cleanup"] = lambda: _DB.mark_empty_cleanup(op["operation_id"])
         result = await asyncio.to_thread(unity_lanes.merge_lane, main, record, **kwargs)
         result = _merge_response(key[2], op, result)
         if op and result.get("result") in ("merged", "empty"):
@@ -1363,6 +1364,11 @@ async def merge_lane(parent: int, user_id: int, lane: Any, commit_pending: bool 
             lane_ws = unity_lanes.lane_dir(main, lane_name)
             if op:
                 recovered = await asyncio.to_thread(unity_lanes.recover_apply, main, lane_name, operation_id)
+                if not recovered and op.get("empty_cleanup") and not os.path.lexists(lane_ws):
+                    recovered = _merge_response(lane_name, op, {
+                        "result": "empty", "files": [], "operation_id": operation_id,
+                        "message": "Recovered empty lane cleanup.",
+                    })
                 if recovered:
                     _DB.finish_lane_operation(operation_id, recovered)
                     _clear_merged_lane_maps(lane_key)
