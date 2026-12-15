@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import process_tree
 import unity_lanes
@@ -59,8 +59,10 @@ _FALLBACK_DAGS = {
     "player": "1900b0aP.dag",
 }
 
+# The file group is lazy and unrestricted: Windows copies get folders like
+# "Copy (1)", and a "[^(]" file group dropped those diagnostics (audit C4).
 _FILE_DIAG_RE = re.compile(
-    r"^(?P<file>[^\r\n(]+?)\((?P<line>\d+),(?P<col>\d+)\):\s*"
+    r"^(?P<file>.+?)\((?P<line>\d+),(?P<col>\d+)\):\s*"
     r"(?P<sev>error|warning)\s+(?P<code>[A-Za-z]+\d+):\s*(?P<msg>.*)$"
 )
 _GLOBAL_DIAG_RE = re.compile(
@@ -91,9 +93,13 @@ _SINGLE_PATH_FLAG_PREFIXES = (
     "win32res:",
     "win32manifest:",
     "sourcelink:",
+    "addmodule:",
+    "lib:",
+    "embed:",
 )
+# Flags whose file csc loads and runs as code (analyzers and source generators).
+_EXECUTED_PATH_FLAG_PREFIXES = ("a:", "analyzer:")
 _RESOURCE_FLAG_PREFIXES = ("resource:", "res:", "linkresource:", "linkres:")
-_MULTI_PATH_FLAG_PREFIXES = ("addmodule:", "lib:", "embed:")
 _SAFE_BOOL_FLAGS = frozenset(
     {
         "checked", "checked+", "checked-",
@@ -153,6 +159,39 @@ _FIRSTPASS_ROOTS = ("Plugins", "Standard Assets", "Pro Standard Assets")
 _EDITOR_ONLY_PREDEFINED = frozenset(
     {"Assembly-CSharp-Editor", "Assembly-CSharp-Editor-firstpass"}
 )
+
+# Files under Packages/ that feed compilation (embedded/local package sources).
+_PACKAGE_INPUT_SUFFIXES = (".cs", ".asmdef", ".asmref", ".rsp", ".dll")
+
+# PlayerSettings keys that change the generated csc response files. A change in
+# any of them changes defines or flags Unity would pass (audit C3: allowUnsafeCode
+# and activeInputHandler flips gave wrong "errors" verdicts).
+_SCRIPTING_SETTINGS_KEYS = (
+    "scriptingDefineSymbols",
+    "additionalCompilerArguments",
+    "allowUnsafeCode",
+    "activeInputHandler",
+    "apiCompatibilityLevel",
+    "apiCompatibilityLevelPerPlatform",
+    "editorAssembliesCompatibilityLevel",
+    "scriptingBackend",
+    "scriptingRuntimeVersion",
+    "suppressCommonWarnings",
+    "useDeterministicCompilation",
+    "useReferenceAssemblies",
+    "enableRoslynAnalyzers",
+    "il2cppCodeGeneration",
+    "il2cppCompilerConfiguration",
+)
+
+# Bee rewrites only the rsp files whose content changed, so the last compile run
+# is read from <dag> and <dag>_fsmtime next to artifacts/ as well (measured on
+# BenchmarkTest4: player rsp max 1 Dec, player run marker 4 Dec).
+_MTIME_SLACK_S = 1.0
+
+
+class _RefusedTree(Exception):
+    """A scanned tree holds something the check must not follow (a link)."""
 
 
 @dataclass
@@ -286,13 +325,6 @@ def _to_posix(path: str) -> str:
     return path.replace("\\", "/")
 
 
-def _same_path(a: str, b: str) -> bool:
-    try:
-        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
-    except OSError:
-        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
-
-
 # ---------------------------------------------------------------- reference resolution
 
 def resolve_reference_project(
@@ -301,10 +333,14 @@ def resolve_reference_project(
 ) -> Tuple[Optional[str], Optional[str]]:
     """Resolve the reference Unity project holding a compiled Library/.
 
-    Order when ``reference_project`` is omitted:
-    1. If ``source_root`` is a Gamachine lane ``<project>/.gamachine/lanes/<name>``, use ``<project>``.
-    2. If ``source_root`` is a git worktree whose ``.git`` file points to ``<main>/.git/worktrees/<name>``, use ``<main>``.
-    3. If ``source_root`` itself has ``Library/Bee/artifacts``, use ``source_root``.
+    Derivation when ``reference_project`` is omitted reads only the path, never
+    files inside ``source_root`` (a lane can write those: a ``.git`` file used to
+    redirect the reference to any project on disk, audit K3):
+    1. ``source_root`` is a Gamachine lane ``<project>/.gamachine/lanes/<name>``
+       (the layout ``unity_lanes.create_lane`` makes): use ``<project>``.
+    2. ``source_root`` is a project root that is not inside any lane and has
+       ``Library/Bee/artifacts``: use ``source_root`` itself. The caller treats
+       such a reference as writable by the agent (see ``caller_root``).
     """
     if reference_project and reference_project.strip():
         ref = os.path.abspath(reference_project.strip())
@@ -313,39 +349,29 @@ def resolve_reference_project(
         return ref, None
 
     src = os.path.abspath(source_root)
-    # 1. Gamachine lane path: <project>/.gamachine/lanes/<name>
     lanes_dir = os.path.dirname(src)
     gamachine_dir = os.path.dirname(lanes_dir)
-    main_candidate = os.path.dirname(gamachine_dir)
     if (
-        main_candidate
-        and os.path.basename(lanes_dir).casefold() == "lanes"
+        os.path.basename(lanes_dir).casefold() == "lanes"
         and os.path.basename(gamachine_dir).casefold() == ".gamachine"
-        and _is_unity_project_dir(main_candidate)
     ):
-        return main_candidate, None
+        main_project = os.path.dirname(gamachine_dir)
+        if _is_unity_project_dir(main_project):
+            return main_project, None
+        return None, f"lane's main project is not a Unity project: {main_project}"
 
-    # 2. Generic git worktree (.git file containing "gitdir: <main>/.git/worktrees/<name>")
-    dot_git = os.path.join(src, ".git")
-    if os.path.isfile(dot_git):
-        text = _norm_text(dot_git) or ""
-        m = re.match(r"^\s*gitdir:\s*(.+?)\s*$", text, re.M)
-        if m:
-            gitdir = m.group(1)
-            if not os.path.isabs(gitdir):
-                gitdir = os.path.abspath(os.path.join(src, gitdir))
-            worktrees_dir = os.path.dirname(gitdir)
-            common_git = os.path.dirname(worktrees_dir)
-            if os.path.basename(worktrees_dir).casefold() == "worktrees" and os.path.basename(common_git).casefold() == ".git":
-                wt_main = os.path.dirname(common_git)
-                if _is_unity_project_dir(wt_main):
-                    return wt_main, None
+    if _inside_lane(src):
+        return None, "source_root is inside a Gamachine lane but is not the lane root; it cannot be its own reference"
 
-    # 3. Source root itself has a compiled Library/Bee/artifacts
     if os.path.isdir(os.path.join(src, "Library", "Bee", "artifacts")):
         return src, None
 
     return None, "reference project with compiled Library/Bee/artifacts could not be found"
+
+
+def _inside_lane(path: str) -> bool:
+    parts = [p.casefold() for p in _to_posix(os.path.abspath(path)).split("/")]
+    return any(a == ".gamachine" and b == "lanes" for a, b in zip(parts, parts[1:]))
 
 
 # ---------------------------------------------------------------- toolchain discovery
@@ -469,6 +495,21 @@ def _classify_rsp_target(rsp_path: str) -> Optional[str]:
     return "editor" if has_editor_define else "player"
 
 
+def dag_compile_time(dag_dir: str) -> float:
+    """Latest time Unity's Bee ran this DAG: its rsp files and the run markers beside artifacts/."""
+    bee_dir = os.path.dirname(os.path.dirname(dag_dir))
+    name = os.path.basename(dag_dir)
+    paths = [os.path.join(bee_dir, name), os.path.join(bee_dir, name + "_fsmtime")]
+    paths += [os.path.join(dag_dir, r) for r in _list_dag_rsps(dag_dir)]
+    newest = 0.0
+    for path in paths:
+        try:
+            newest = max(newest, os.path.getmtime(path))
+        except OSError:
+            continue
+    return newest
+
+
 def discover_dags(reference_project: str) -> Tuple[Dict[str, str], Optional[str]]:
     """Find editor and player Bee DAG folders under reference_project/Library/Bee/artifacts.
 
@@ -481,7 +522,7 @@ def discover_dags(reference_project: str) -> Tuple[Dict[str, str], Optional[str]
     if not os.path.isdir(artifacts_dir):
         return {}, "reference Library/Bee/artifacts not found; compile once in Unity first"
 
-    candidates: Dict[str, List[Tuple[bool, float, bool, str, str]]] = {
+    candidates: Dict[str, List[Tuple[float, bool, bool, str, str]]] = {
         "editor": [],
         "player": [],
     }
@@ -506,22 +547,17 @@ def discover_dags(reference_project: str) -> Tuple[Dict[str, str], Optional[str]
             r for r in rsps if r != "Assembly-CSharp.rsp"
         ]
         kind: Optional[str] = None
-        probe_path = ""
         for rsp_name in probe_order[:10]:
-            candidate_path = os.path.join(dag_path, rsp_name)
-            kind = _classify_rsp_target(candidate_path)
+            kind = _classify_rsp_target(os.path.join(dag_path, rsp_name))
             if kind is not None:
-                probe_path = candidate_path
                 break
         if kind is None:
             continue
 
-        try:
-            mtime = os.path.getmtime(probe_path)
-        except OSError:
-            mtime = 0.0
+        # Newest compile wins: Unity leaves old *.dag folders behind, and an old
+        # one still holding Assembly-CSharp.rsp used to beat the current DAG.
         is_fallback = entry == _FALLBACK_DAGS[kind]
-        candidates[kind].append((has_default, mtime, is_fallback, entry, dag_path))
+        candidates[kind].append((dag_compile_time(dag_path), is_fallback, has_default, entry, dag_path))
 
     found: Dict[str, str] = {}
     for kind in ("editor", "player"):
@@ -538,23 +574,50 @@ def discover_dags(reference_project: str) -> Tuple[Dict[str, str], Optional[str]
 
 # ---------------------------------------------------------------- source & asmdef scanning
 
+def _is_link(path: str) -> bool:
+    return os.path.islink(path) or os.path.isjunction(path)
+
+
+def _walk_files(project: str, top: str) -> Dict[str, str]:
+    """Return {posix path relative to project: abs path} for every file under ``top``.
+
+    Never follows a symlink or junction: os.walk follows junctions on Windows,
+    which let a link under Assets/ compile and echo a file from outside the
+    workspace (audit K2). A link anywhere in the tree raises ``_RefusedTree``.
+    Hidden and ``~`` folders are skipped as Unity skips them.
+    """
+    if _is_link(top):
+        raise _RefusedTree(f"{_to_posix(os.path.relpath(top, project))} is a symlink/junction; links are not followed")
+    out: Dict[str, str] = {}
+    if not os.path.isdir(top):
+        return out
+    stack = [top]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            if entry.is_symlink() or entry.is_junction():
+                rel = _to_posix(os.path.relpath(entry.path, project))
+                raise _RefusedTree(f"{rel} is a symlink/junction; links are not followed")
+            if entry.is_dir():
+                if not _skip_dir(entry.name):
+                    stack.append(entry.path)
+            elif entry.is_file():
+                out[_to_posix(os.path.relpath(entry.path, project))] = entry.path
+    return out
+
+
 def _scan_assets_files(project: str, suffix: str) -> Dict[str, str]:
     """Return {posix_rel_path: abs_path} for files under Assets/ ending with suffix."""
-    assets_dir = os.path.join(project, "Assets")
-    out: Dict[str, str] = {}
-    if not os.path.isdir(assets_dir):
-        return out
     low_suffix = suffix.lower()
-    for root, dirs, files in os.walk(assets_dir):
-        dirs[:] = sorted(d for d in dirs if not _skip_dir(d))
-        rel_root = _to_posix(os.path.relpath(root, project))
-        for fname in sorted(files):
-            if fname.startswith("."):
-                continue
-            if fname.lower().endswith(low_suffix):
-                rel = f"{rel_root}/{fname}"
-                out[rel] = os.path.join(root, fname)
-    return out
+    return {
+        rel: path
+        for rel, path in _walk_files(project, os.path.join(project, "Assets")).items()
+        if rel.lower().endswith(low_suffix)
+    }
 
 
 def find_asmdefs(project: str) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str], Optional[str]]:
@@ -587,16 +650,8 @@ def assign_sources(project: str, asmdefs_by_dir: Dict[str, Dict[str, Any]]) -> D
     """Map {assembly_name: [posix_rel_cs_paths]} using Unity predefined-assembly & asmdef rules."""
     out: Dict[str, List[str]] = {}
     dirs_sorted = sorted(asmdefs_by_dir, key=len, reverse=True)
-    assets_dir = os.path.join(project, "Assets")
-    if not os.path.isdir(assets_dir):
-        return out
-    for root, dirs, files in os.walk(assets_dir):
-        dirs[:] = sorted(d for d in dirs if not _skip_dir(d))
-        rel_root = _to_posix(os.path.relpath(root, project))
-        for fname in sorted(files):
-            if not fname.endswith(".cs") or fname.startswith("."):
-                continue
-            rel = f"{rel_root}/{fname}"
+    for rel in sorted(_walk_files(project, os.path.join(project, "Assets"))):
+        if rel.endswith(".cs"):
             owner = next((d for d in dirs_sorted if rel.startswith(d + "/")), None)
             if owner is not None:
                 name = asmdefs_by_dir[owner]["name"]
@@ -675,6 +730,90 @@ def _file_sha256(path: str) -> Optional[str]:
         return None
 
 
+def _yaml_key_blocks(text: str, key: str) -> List[str]:
+    """Raw text of every 2-space-indented ``key:`` entry with its deeper-indented or ``  - `` continuation lines."""
+    lines = text.split("\n")
+    blocks: List[str] = []
+    prefix = f"  {key}:"
+    for i, line in enumerate(lines):
+        if not line.startswith(prefix):
+            continue
+        block = [line]
+        for nxt in lines[i + 1:]:
+            if nxt.startswith("   ") or nxt.startswith("  - "):
+                block.append(nxt)
+            else:
+                break
+        blocks.append("\n".join(block))
+    return blocks
+
+
+def _package_inputs(project: str) -> Dict[str, str]:
+    """{posix rel: abs} of compile inputs under Packages/ (embedded package sources, asmdefs, dlls, package.json)."""
+    return {
+        rel: path
+        for rel, path in _walk_files(project, os.path.join(project, "Packages")).items()
+        if rel.lower().endswith(_PACKAGE_INPUT_SUFFIXES) or rel.rsplit("/", 1)[-1] == "package.json"
+    }
+
+
+def _first_content_difference(src_files: Dict[str, str], ref_files: Dict[str, str]) -> Optional[str]:
+    """First rel path present on one side only or whose bytes differ; None when the trees match."""
+    if set(src_files) != set(ref_files):
+        return sorted(set(src_files) ^ set(ref_files))[0]
+    for rel in sorted(src_files):
+        a, b = src_files[rel], ref_files[rel]
+        if os.path.normcase(a) == os.path.normcase(b):
+            continue
+        try:
+            if os.path.getsize(a) != os.path.getsize(b) or _file_sha256(a) != _file_sha256(b):
+                return rel
+        except OSError:
+            return rel
+    return None
+
+
+def _local_package_difference(source_root: str, reference_project: str, manifest_text: str) -> Optional[str]:
+    """Compare ``file:`` packages of the manifest as each project resolves them.
+
+    Unity compiles a local package from where the manifest points, relative to
+    each project's Packages/ folder, so a lane can see different sources than
+    the reference compiled. Same location -> same content; else hash both.
+    """
+    try:
+        deps = json.loads(manifest_text).get("dependencies") or {}
+    except (ValueError, AttributeError):
+        return "Packages/manifest.json cannot be parsed"
+    if not isinstance(deps, dict):
+        return "Packages/manifest.json dependencies cannot be parsed"
+    for name, spec in sorted(deps.items()):
+        if not isinstance(spec, str) or not spec.startswith("file:"):
+            continue
+        rel = spec[len("file:"):]
+        src_p = os.path.realpath(os.path.join(source_root, "Packages", rel))
+        ref_p = os.path.realpath(os.path.join(reference_project, "Packages", rel))
+        if os.path.normcase(src_p) == os.path.normcase(ref_p):
+            continue
+        if os.path.isdir(src_p) and os.path.isdir(ref_p):
+            if _first_content_difference(_walk_files(src_p, src_p), _walk_files(ref_p, ref_p)) is None:
+                continue
+        elif os.path.isfile(src_p) and os.path.isfile(ref_p):
+            if _file_sha256(src_p) == _file_sha256(ref_p):
+                continue
+        return f"local package {name} ({spec}) differs from what the reference project compiled"
+    return None
+
+
+def _newer_than_compile(paths: Dict[str, str], compiled_at: float) -> Optional[str]:
+    for rel in sorted(paths):
+        try:
+            if os.path.getmtime(paths[rel]) > compiled_at + _MTIME_SLACK_S:
+                return rel
+        except OSError:
+            return rel
+    return None
+
+
 # ---------------------------------------------------------------- staleness gate
 
 def check_staleness(
@@ -687,7 +826,28 @@ def check_staleness(
 
     Returns ``(asmdefs_by_dir, sources_by_assembly, staleness_reason)``.
     When ``staleness_reason`` is not None, the caller MUST return ``unity_needed``.
+    A symlink/junction under Assets/, Packages/ or ProjectSettings/ of either
+    project is a staleness reason: the check never reads through links.
     """
+    try:
+        return _check_staleness(source_root, reference_project, dags, targets)
+    except _RefusedTree as exc:
+        return None, None, f"refused: {exc}"
+    except OSError as exc:
+        return None, None, f"cannot scan project files: {exc}"
+
+
+def _check_staleness(
+    source_root: str,
+    reference_project: str,
+    dags: Dict[str, str],
+    targets: Sequence[str],
+) -> Tuple[Optional[Dict[str, Dict[str, Any]]], Optional[Dict[str, List[str]]], Optional[str]]:
+    for project in (source_root, reference_project):
+        for top in ("Assets", "Packages", "ProjectSettings"):
+            if _is_link(os.path.join(project, top)):
+                raise _RefusedTree(f"{top} is a symlink/junction; links are not followed")
+
     # 1. ProjectVersion.txt
     src_ver_txt = _norm_text(os.path.join(source_root, "ProjectSettings", "ProjectVersion.txt"))
     ref_ver_txt = _norm_text(os.path.join(reference_project, "ProjectSettings", "ProjectVersion.txt"))
@@ -709,6 +869,19 @@ def check_staleness(
         if src_exists and _norm_text(src_p) != _norm_text(ref_p):
             return None, None, f"Packages/{pkg_file} differs from reference project"
 
+    # Embedded packages are compiled by Unity from their sources; the check only
+    # reuses the reference's compiled package dlls, so any source difference
+    # would give a false verdict (audit C1/C2).
+    src_pkg_inputs = _package_inputs(source_root)
+    ref_pkg_inputs = _package_inputs(reference_project)
+    pkg_diff = _first_content_difference(src_pkg_inputs, ref_pkg_inputs)
+    if pkg_diff:
+        return None, None, f"{pkg_diff} differs from reference project (package sources compile only in Unity)"
+    manifest_text = _norm_text(os.path.join(reference_project, "Packages", "manifest.json")) or ""
+    local_diff = _local_package_difference(source_root, reference_project, manifest_text)
+    if local_diff:
+        return None, None, local_diff
+
     # 4. Assets/csc.rsp and any other *.rsp under Assets/
     src_rsps = _scan_assets_files(source_root, ".rsp")
     ref_rsps = _scan_assets_files(reference_project, ".rsp")
@@ -719,54 +892,48 @@ def check_staleness(
         if _norm_text(src_path) != _norm_text(ref_rsps[rel]):
             return None, None, f"{rel} differs from reference project"
 
-    # 5. ProjectSettings/ProjectSettings.asset scriptingDefineSymbols & additionalCompilerArguments
+    # 5. ProjectSettings.asset fields that feed the generated rsp files
     src_ps = _norm_text(os.path.join(source_root, "ProjectSettings", "ProjectSettings.asset"))
     ref_ps = _norm_text(os.path.join(reference_project, "ProjectSettings", "ProjectSettings.asset"))
     if src_ps is None or ref_ps is None:
         return None, None, "ProjectSettings/ProjectSettings.asset missing"
+    if src_ps != ref_ps:
+        for key in _SCRIPTING_SETTINGS_KEYS:
+            if _yaml_key_blocks(src_ps, key) != _yaml_key_blocks(ref_ps, key):
+                return None, None, f"{key} in ProjectSettings.asset differs from reference project"
     src_defines = _parse_yaml_string_map(src_ps, "scriptingDefineSymbols")
-    ref_defines = _parse_yaml_string_map(ref_ps, "scriptingDefineSymbols")
-    if src_defines != ref_defines:
-        return None, None, "scriptingDefineSymbols in ProjectSettings.asset differ from reference project"
-    src_extra_args = _parse_yaml_string_map(src_ps, "additionalCompilerArguments")
-    ref_extra_args = _parse_yaml_string_map(ref_ps, "additionalCompilerArguments")
-    if src_extra_args != ref_extra_args:
-        return None, None, "additionalCompilerArguments in ProjectSettings.asset differ from reference project"
 
     # Even when source_root == reference_project, verify Standalone defines & Assets/csc.rsp
     # tokens are reflected in the reference editor rsp (catches edits made after the last Unity compile).
-    if src_defines:
+    ed_default = os.path.join(dags["editor"], "Assembly-CSharp.rsp") if "editor" in dags else ""
+    ed_default_lines = _parse_rsp(ed_default) if ed_default and os.path.isfile(ed_default) else None
+    if src_defines and ed_default_lines is not None:
         standalone_syms: Set[str] = set()
         for group_key in ("Standalone", "1"):
             raw = src_defines.get(group_key, "")
             standalone_syms.update(s.strip() for s in raw.split(";") if s.strip())
-        if standalone_syms and "editor" in dags:
-            ed_default = os.path.join(dags["editor"], "Assembly-CSharp.rsp")
-            if os.path.isfile(ed_default):
-                rsp_syms = _rsp_defined_symbols(_parse_rsp(ed_default))
-                missing_syms = sorted(standalone_syms - rsp_syms)
-                if missing_syms:
-                    return (
-                        None,
-                        None,
-                        f"scriptingDefineSymbols not reflected in reference Bee rsp: {', '.join(missing_syms)}",
-                    )
+        missing_syms = sorted(standalone_syms - _rsp_defined_symbols(ed_default_lines))
+        if missing_syms:
+            return (
+                None,
+                None,
+                f"scriptingDefineSymbols not reflected in reference Bee rsp: {', '.join(missing_syms)}",
+            )
 
-    if "Assets/csc.rsp" in src_rsps and "editor" in dags:
-        ed_default = os.path.join(dags["editor"], "Assembly-CSharp.rsp")
-        if os.path.isfile(ed_default):
-            rsp_lines_set = set(_parse_rsp(ed_default))
-            csc_text = _norm_text(src_rsps["Assets/csc.rsp"]) or ""
-            for raw_line in csc_text.splitlines():
-                token = raw_line.strip()
-                if not token or token.startswith("#"):
-                    continue
-                if token.lower().startswith(("-define:", "/define:")):
-                    wanted = {s.strip() for s in re.split(r"[;,]", token.split(":", 1)[1]) if s.strip()}
-                    if wanted and not wanted <= _rsp_defined_symbols(list(rsp_lines_set)):
-                        return None, None, f"Assets/csc.rsp define not reflected in reference Bee rsp: {token}"
-                elif token not in rsp_lines_set:
-                    return None, None, f"Assets/csc.rsp flag not reflected in reference Bee rsp: {token}"
+    if "Assets/csc.rsp" in src_rsps and ed_default_lines is not None:
+        rsp_lines_set = set(ed_default_lines)
+        rsp_syms = _rsp_defined_symbols(ed_default_lines)
+        csc_text = _norm_text(src_rsps["Assets/csc.rsp"]) or ""
+        for raw_line in csc_text.splitlines():
+            token = raw_line.strip()
+            if not token or token.startswith("#"):
+                continue
+            if token.lower().startswith(("-define:", "/define:")):
+                wanted = {s.strip() for s in re.split(r"[;,]", token.split(":", 1)[1]) if s.strip()}
+                if wanted and not wanted <= rsp_syms:
+                    return None, None, f"Assets/csc.rsp define not reflected in reference Bee rsp: {token}"
+            elif token not in rsp_lines_set:
+                return None, None, f"Assets/csc.rsp flag not reflected in reference Bee rsp: {token}"
 
     # 6. Any .asmref files (not modelled)
     src_asmrefs = _scan_assets_files(source_root, ".asmref")
@@ -793,31 +960,56 @@ def check_staleness(
             return None, None, f"asmdef uses defineConstraints (not modelled): {dir_rel}/{data['name']}"
         if data.get("versionDefines"):
             return None, None, f"asmdef uses versionDefines (not modelled): {dir_rel}/{data['name']}"
-        if data.get("includePlatforms") or data.get("excludePlatforms"):
+        if (data.get("includePlatforms") or data.get("excludePlatforms")) and not _is_editor_only_asmdef(data):
             return None, None, f"asmdef uses platform lists (not modelled): {dir_rel}/{data['name']}"
 
-    # 9. Precompiled .dll files under Assets/ (extra safeguard beyond SPEC)
-    if not _same_path(source_root, reference_project):
-        src_dlls = _scan_assets_files(source_root, ".dll")
-        ref_dlls = _scan_assets_files(reference_project, ".dll")
-        if set(src_dlls) != set(ref_dlls):
-            diff = sorted(set(src_dlls) ^ set(ref_dlls))
-            return None, None, f"precompiled dll under Assets differs from reference project: {diff[0]}"
-        for rel, src_dll in src_dlls.items():
-            ref_dll = ref_dlls[rel]
-            try:
-                if os.path.getsize(src_dll) != os.path.getsize(ref_dll) or _file_sha256(src_dll) != _file_sha256(ref_dll):
-                    return None, None, f"precompiled dll under Assets differs from reference project: {rel}"
-            except OSError:
-                return None, None, f"cannot inspect precompiled dll under Assets: {rel}"
+    # 9. Precompiled .dll files under Assets/
+    src_dlls = _scan_assets_files(source_root, ".dll")
+    ref_dlls = _scan_assets_files(reference_project, ".dll")
+    dll_diff = _first_content_difference(src_dlls, ref_dlls)
+    if dll_diff:
+        return None, None, f"precompiled dll under Assets differs from reference project: {dll_diff}"
 
-    # 10. Source assignment & reference .rsp existence for every project assembly in every target
+    # 10. The reference's own inputs must be older than its last Unity compile.
+    # The comparisons above are vacuous when source_root IS the reference (the
+    # main project checking itself), and a lane equal to an edited-but-not-
+    # recompiled main project would pass them too (second audit, item 1).
+    # ProjectSettings.asset is gated against the editor DAG only: Unity saves it
+    # after player builds without rebuilding the player DAG (measured on
+    # BenchmarkTest4: saved 41 s after the player DAG's last run).
+    structural: Dict[str, str] = {}
+    for rel in ("ProjectSettings/ProjectVersion.txt", "Packages/manifest.json", "Packages/packages-lock.json"):
+        path = os.path.join(reference_project, *rel.split("/"))
+        if os.path.isfile(path):
+            structural[rel] = path
+    structural.update(ref_pkg_inputs)
+    structural.update(ref_rsps)
+    structural.update(_scan_assets_files(reference_project, ".asmdef"))
+    structural.update(ref_dlls)
+    for target in targets:
+        dag_dir = dags.get(target)
+        if not dag_dir:
+            continue
+        gated = dict(structural)
+        if target == "editor":
+            gated["ProjectSettings/ProjectSettings.asset"] = os.path.join(
+                reference_project, "ProjectSettings", "ProjectSettings.asset"
+            )
+        newer = _newer_than_compile(gated, dag_compile_time(dag_dir))
+        if newer:
+            return None, None, (
+                f"reference project's {newer} changed after its last Unity {target} compile; "
+                "the reference Library is stale"
+            )
+
+    # 11. Source assignment & reference .rsp existence for every project assembly in every target
     sources = assign_sources(source_root, src_asmdefs)
+    editor_only = editor_only_assemblies(src_asmdefs)
     for target in targets:
         dag_dir = dags.get(target)
         if not dag_dir:
             return None, None, f"no {target} Bee response files found in reference Library"
-        target_assemblies = _target_sources(sources, target)
+        target_assemblies = _target_sources(sources, target, editor_only)
         for asm_name in sorted(target_assemblies):
             rsp_path = os.path.join(dag_dir, f"{asm_name}.rsp")
             if not os.path.isfile(rsp_path):
@@ -826,13 +1018,27 @@ def check_staleness(
     return src_asmdefs, sources, None
 
 
-def _target_sources(sources: Dict[str, List[str]], target: str) -> Dict[str, List[str]]:
+def _is_editor_only_asmdef(data: Dict[str, Any]) -> bool:
+    return data.get("includePlatforms") == ["Editor"] and not data.get("excludePlatforms")
+
+
+def editor_only_assemblies(asmdefs_by_dir: Dict[str, Dict[str, Any]]) -> Set[str]:
+    """Assemblies Unity leaves out of player builds: the predefined editor ones and Editor-only asmdefs."""
+    names = set(_EDITOR_ONLY_PREDEFINED)
+    names.update(data["name"] for data in asmdefs_by_dir.values() if _is_editor_only_asmdef(data))
+    return names
+
+
+def _target_sources(
+    sources: Dict[str, List[str]],
+    target: str,
+    editor_only: Optional[Set[str]] = None,
+) -> Dict[str, List[str]]:
+    # Unity decides editor-only by platform, never by name: an asmdef named
+    # "Game-Editor" without includePlatforms is a player assembly (audit C5).
     if target == "player":
-        return {
-            name: files
-            for name, files in sources.items()
-            if name not in _EDITOR_ONLY_PREDEFINED and not name.endswith("-Editor")
-        }
+        skip = _EDITOR_ONLY_PREDEFINED if editor_only is None else editor_only
+        return {name: files for name, files in sources.items() if name not in skip}
     return dict(sources)
 
 
@@ -846,11 +1052,6 @@ def _extract_ref_assembly_name(path: str) -> Optional[str]:
     if base.endswith(".dll"):
         return base[: -len(".dll")]
     return None
-
-
-def _is_project_relative_allowed(path: str) -> bool:
-    norm = _to_posix(path).lower()
-    return norm.startswith("library/") or norm.startswith("packages/")
 
 
 def _looks_like_path(value: str) -> bool:
@@ -905,6 +1106,55 @@ def _split_flag(line: str) -> Optional[Tuple[str, str, str]]:
     return prefix, opt_lower, value
 
 
+def _split_rsp_line(line: str) -> Tuple[List[str], Optional[str]]:
+    """Split one response-file line into arguments the way csc does.
+
+    csc treats whitespace outside double quotes as an argument separator inside
+    a response file line, so "-nowarn:1701 -analyzer:C:/x.dll" is two arguments
+    (measured with Unity's csc, audit K1). Escaped quotes and '#' comments are
+    refused rather than modelled. Quotes stay in the returned arguments.
+    """
+    if '\\"' in line:
+        return [], "escaped quote"
+    tokens: List[str] = []
+    cur: List[str] = []
+    in_quotes = False
+    for ch in line:
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif not in_quotes and ch.isspace():
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+            continue
+        elif not in_quotes and ch == "#":
+            return [], "'#' outside quotes"
+        cur.append(ch)
+    if in_quotes:
+        return [], "unbalanced quote"
+    if cur:
+        tokens.append("".join(cur))
+    return tokens, None
+
+
+def _path_list(raw_val: str) -> List[str]:
+    """Split a csc file-list value on ',' / ';' outside quotes and drop the quotes, as csc does."""
+    parts: List[str] = []
+    cur: List[str] = []
+    in_quotes = False
+    for ch in raw_val:
+        if ch == '"':
+            in_quotes = not in_quotes
+            continue
+        if not in_quotes and ch in ",;":
+            parts.append("".join(cur).strip())
+            cur = []
+            continue
+        cur.append(ch)
+    parts.append("".join(cur).strip())
+    return parts
+
+
 def rewrite_rsp_lines(
     rsp_lines: Sequence[str],
     *,
@@ -915,16 +1165,18 @@ def rewrite_rsp_lines(
     reference_project: str,
     tmp_dir: str,
     unity_data_dir: Optional[str] = None,
+    reference_writable: bool = False,
 ) -> Tuple[List[str], Optional[str]]:
     """Rewrite a reference Bee .rsp into an isolated response file writing only into tmp_dir.
 
-    - Rejects any ``@include`` directive and any unexpected non-flag non-``.cs`` entry.
-    - Strips original ``.cs`` source lines and all output-file flags (``-out``, ``-refout``, ``-pdb``, ``-doc``, ...).
-    - Requires every path-bearing flag (known or unknown) to resolve via ``realpath`` inside:
-      1. ``<reference_project>/Library`` (including ``Library/PackageCache``),
-      2. ``<reference_project>/Packages``, or
-      3. ``unity_data_dir`` (the Unity install's ``Editor/Data`` directory).
-      Any path outside those roots fails closed with a ``unity_needed`` reason naming the flag.
+    - Splits every line into arguments like csc and judges each argument alone.
+    - Rejects any ``@include`` argument and any unexpected non-flag non-``.cs`` entry.
+    - Strips original ``.cs`` source arguments and all output-file flags (``-out``, ``-refout``, ``-pdb``, ...).
+    - Requires every path-bearing flag to carry exactly one path that resolves via
+      ``realpath`` inside ``<reference_project>/Library``, ``<reference_project>/Packages``
+      or ``unity_data_dir`` and exists there; else a ``unity_needed`` reason.
+    - When ``reference_writable`` (the reference lies inside the caller's workspace),
+      analyzers, which csc runs as code, load only from ``unity_data_dir``.
     - Rewrites references to project-owned assemblies being compiled in this run to ``tmp_dir/<dep>.ref.dll``.
     - Redirects ``*.UnityAdditionalFile.txt`` to a temp file pointing at ``source_root``.
     - Appends ``-out:``, ``-refout:``, and the ``source_root`` ``.cs`` file list.
@@ -939,134 +1191,126 @@ def rewrite_rsp_lines(
         os.path.realpath(os.path.join(abs_ref, "Library")),
         os.path.realpath(os.path.join(abs_ref, "Packages")),
     ]
-    if unity_data_dir:
-        allowed_roots.append(os.path.realpath(unity_data_dir))
+    data_roots = [os.path.realpath(unity_data_dir)] if unity_data_dir else []
+    allowed_roots += data_roots
+    executed_roots = data_roots if reference_writable else allowed_roots
+
+    def checked(prefix: str, raw_val: str, *, must_exist: bool = True) -> Tuple[Optional[str], Optional[str], str]:
+        paths = _path_list(raw_val)
+        if len(paths) != 1 or not paths[0]:
+            return None, f"disallowed path list in flag {prefix} ({raw_val})", ""
+        path = paths[0]
+        executed = prefix[1:].lower() in _EXECUTED_PATH_FLAG_PREFIXES
+        resolved = _resolve_allowed_rsp_path(path, abs_ref, executed_roots if executed else allowed_roots)
+        if resolved is None:
+            if executed and reference_writable:
+                return None, (
+                    f"refused analyzer in flag {prefix} ({path}): the reference project is writable from the "
+                    "workspace, so only Unity's own analyzers are loaded"
+                ), path
+            return None, f"disallowed path outside allowed roots in flag {prefix} ({path})", path
+        if must_exist and not os.path.exists(resolved):
+            return None, f"missing input in reference project for flag {prefix} ({path})", path
+        return resolved, None, path
 
     for raw in rsp_lines:
         line = raw.strip()
         if not line:
             continue
+        args, split_err = _split_rsp_line(line)
+        if split_err:
+            return [], f"disallowed reference rsp line ({split_err}): {line}"
 
-        # Never pass through @include directives
-        if line.startswith("@") or _unquote(line).startswith("@"):
-            return [], f"disallowed @include directive in reference rsp: {line}"
+        for arg in args:
+            # Never pass through @include directives, wherever they sit on the line
+            if arg.lstrip('"').startswith("@"):
+                return [], f"disallowed @include directive in reference rsp: {arg}"
 
-        # Strip source file lines; fail closed on any other bare path/argument
-        if line[0] not in ("-", "/"):
-            if _unquote(line).lower().endswith(".cs"):
+            # Strip source file arguments; fail closed on any other bare path/argument
+            if arg[0] not in ("-", "/"):
+                if _unquote(arg).lower().endswith(".cs"):
+                    continue
+                return [], f"disallowed bare argument in reference rsp: {arg}"
+
+            parsed = _split_flag(arg)
+            if parsed is None:
+                opt_name = arg[1:].lower()
+                if opt_name in _SAFE_BOOL_FLAGS:
+                    out.append(arg)
+                    continue
+                if _looks_like_path(arg[1:]) or not re.fullmatch(r"[a-z0-9_]+[+-]?", opt_name):
+                    return [], f"disallowed flag in reference rsp: {arg}"
+                out.append(arg)
                 continue
-            return [], f"disallowed bare argument in reference rsp: {line}"
 
-        parsed = _split_flag(line)
-        if parsed is None:
-            opt_name = line[1:].lower()
-            if opt_name in _SAFE_BOOL_FLAGS:
-                out.append(line)
+            prefix, opt_lower, raw_val = parsed
+
+            # Strip all output flags so csc never writes outside tmp_dir
+            if opt_lower in _OUTPUT_FLAG_PREFIXES:
                 continue
-            if _looks_like_path(line[1:]) or not re.fullmatch(r"[a-z0-9_]+[+-]?", opt_name):
-                return [], f"disallowed flag in reference rsp: {line}"
-            out.append(line)
-            continue
 
-        prefix, opt_lower, raw_val = parsed
-
-        # Strip all output flags so csc never writes outside tmp_dir
-        if opt_lower in _OUTPUT_FLAG_PREFIXES:
-            continue
-
-        # Reference flags (-r: / /r: / -reference: / /reference:)
-        if opt_lower in _REF_FLAG_PREFIXES:
-            alias = ""
-            val = raw_val
-            if "=" in val and not val.startswith('"'):
-                maybe_alias, rest = val.split("=", 1)
-                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", maybe_alias):
-                    alias = maybe_alias + "="
-                    val = rest
-            path = _unquote(val)
-            resolved = _resolve_allowed_rsp_path(val, abs_ref, allowed_roots)
-            if resolved is None:
-                return [], f"disallowed path outside allowed roots in flag {prefix} ({path})"
-            dep_name = _extract_ref_assembly_name(path)
-            if dep_name and dep_name in project_assemblies and dep_name != assembly_name:
-                tmp_ref = _to_posix(os.path.join(tmp_dir, f"{dep_name}.ref.dll"))
-                out.append(f'{prefix}{alias}"{tmp_ref}"')
+            if opt_lower in _SAFE_NONPATH_VALUE_FLAGS:
+                out.append(arg)
                 continue
-            if _is_project_relative_allowed(path) and not os.path.isfile(resolved):
-                return [], f"missing reference assembly in reference project: {path}"
-            out.append(f'{prefix}{alias}"{_to_posix(resolved)}"')
-            continue
 
-        # Single-path input flags (analyzers, additionalfile, ruleset, keyfile, link, etc.)
-        if opt_lower in _SINGLE_PATH_FLAG_PREFIXES:
-            path = _unquote(raw_val)
-            resolved = _resolve_allowed_rsp_path(raw_val, abs_ref, allowed_roots)
-            if resolved is None:
-                return [], f"disallowed path outside allowed roots in flag {prefix} ({path})"
-            if opt_lower == "additionalfile:" and _to_posix(path).lower().endswith("unityadditionalfile.txt"):
-                add_file = os.path.join(tmp_dir, f"{assembly_name}.UnityAdditionalFile.txt")
-                with open(add_file, "w", encoding="utf-8") as fh:
-                    fh.write(abs_src + "\n")
-                out.append(f'{prefix}"{_to_posix(add_file)}"')
+            # Reference flags (-r: / /r: / -reference: / /reference:), optional alias=
+            if opt_lower in _REF_FLAG_PREFIXES:
+                alias = ""
+                val = raw_val
+                m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)$", val)
+                if m:
+                    alias = m.group(1) + "="
+                    val = m.group(2)
+                resolved, err, path = checked(prefix, val, must_exist=False)
+                if err:
+                    return [], err
+                dep_name = _extract_ref_assembly_name(path)
+                if dep_name and dep_name in project_assemblies and dep_name != assembly_name:
+                    tmp_ref = _to_posix(os.path.join(tmp_dir, f"{dep_name}.ref.dll"))
+                    out.append(f'{prefix}{alias}"{tmp_ref}"')
+                    continue
+                if not os.path.isfile(resolved):
+                    return [], f"missing reference assembly in reference project: {path}"
+                out.append(f'{prefix}{alias}"{_to_posix(resolved)}"')
                 continue
-            if _is_project_relative_allowed(path) and not os.path.isfile(resolved):
-                return [], f"missing input file in reference project: {path}"
-            out.append(f'{prefix}"{_to_posix(resolved)}"')
-            continue
 
-        # Resource flags (<file>[,<ident>[,public|private]])
-        if opt_lower in _RESOURCE_FLAG_PREFIXES:
-            file_part, sep, rest = raw_val.partition(",")
-            resolved = _resolve_allowed_rsp_path(file_part, abs_ref, allowed_roots)
-            if resolved is None:
-                return [], f"disallowed path outside allowed roots in flag {prefix} ({_unquote(file_part)})"
-            suffix = f"{sep}{rest}" if sep else ""
-            out.append(f'{prefix}"{_to_posix(resolved)}"{suffix}')
-            continue
+            # Single-path input flags (analyzers, additionalfile, ruleset, keyfile, lib, ...)
+            if opt_lower in _SINGLE_PATH_FLAG_PREFIXES:
+                is_unity_additional = opt_lower == "additionalfile:" and _to_posix(
+                    "".join(_path_list(raw_val))
+                ).lower().endswith("unityadditionalfile.txt")
+                resolved, err, _ = checked(prefix, raw_val, must_exist=not is_unity_additional)
+                if err:
+                    return [], err
+                if is_unity_additional:
+                    add_file = os.path.join(tmp_dir, f"{assembly_name}.UnityAdditionalFile.txt")
+                    with open(add_file, "w", encoding="utf-8") as fh:
+                        fh.write(abs_src + "\n")
+                    out.append(f'{prefix}"{_to_posix(add_file)}"')
+                    continue
+                out.append(f'{prefix}"{_to_posix(resolved)}"')
+                continue
 
-        # Multi-path flags (addmodule, lib, embed)
-        if opt_lower in _MULTI_PATH_FLAG_PREFIXES:
-            parts = [p for p in re.split(r"[;,]", raw_val) if p.strip()]
-            if not parts:
-                return [], f"disallowed empty path flag in reference rsp: {prefix}"
-            resolved_parts = []
-            for part in parts:
-                resolved = _resolve_allowed_rsp_path(part, abs_ref, allowed_roots)
-                if resolved is None:
-                    return [], f"disallowed path outside allowed roots in flag {prefix} ({_unquote(part)})"
-                resolved_parts.append(f'"{_to_posix(resolved)}"')
-            out.append(f"{prefix}{';'.join(resolved_parts)}")
-            continue
+            # Resource flags (<file>[,<ident>[,public|private]])
+            if opt_lower in _RESOURCE_FLAG_PREFIXES:
+                parts = _path_list(raw_val)
+                if any(not re.fullmatch(r"[\w.\-]+", p) for p in parts[1:]):
+                    return [], f"disallowed resource flag in reference rsp: {arg}"
+                resolved, err, _ = checked(prefix, f'"{parts[0]}"')
+                if err:
+                    return [], err
+                suffix = "".join("," + p for p in parts[1:])
+                out.append(f'{prefix}"{_to_posix(resolved)}"{suffix}')
+                continue
 
-        # Known safe non-path value flags
-        if opt_lower in _SAFE_NONPATH_VALUE_FLAGS:
-            out.append(line)
-            continue
-
-        # Unknown value flag: fail closed whenever it carries a path (or path-like token)
-        if _looks_like_path(raw_val) or any(ch in raw_val for ch in ("=", ";", ",")):
-            tokens = [t.strip() for t in re.split(r"[;,=]", raw_val) if t.strip()]
-            if not tokens:
-                return [], f"disallowed unknown path flag in reference rsp: {prefix}"
-            for tok in tokens:
-                if _looks_like_path(tok) or len(tokens) == 1:
-                    if _resolve_allowed_rsp_path(tok, abs_ref, allowed_roots) is None:
-                        return [], f"disallowed path in unknown flag {prefix} ({_unquote(tok)})"
-            resolved = _resolve_allowed_rsp_path(raw_val, abs_ref, allowed_roots)
-            if resolved is None:
+            # Unknown value flag: fail closed whenever its value could name a file
+            if (
+                _looks_like_path(raw_val)
+                or any(ch in raw_val for ch in ("=", ";", ","))
+                or os.path.exists(os.path.join(abs_ref, _unquote(raw_val)))
+            ):
                 return [], f"disallowed unknown path flag in reference rsp: {prefix} ({raw_val})"
-            out.append(f'{prefix}"{_to_posix(resolved)}"')
-            continue
-
-        # Unknown flag whose value is an existing path relative to ref -> check containment too
-        if os.path.exists(os.path.join(abs_ref, _unquote(raw_val))):
-            resolved = _resolve_allowed_rsp_path(raw_val, abs_ref, allowed_roots)
-            if resolved is None:
-                return [], f"disallowed path in unknown flag {prefix} ({_unquote(raw_val)})"
-            out.append(f'{prefix}"{_to_posix(resolved)}"')
-            continue
-
-        out.append(line)
+            out.append(arg)
 
     out.append(f'-out:"{_to_posix(os.path.join(tmp_dir, assembly_name + ".dll"))}"')
     out.append(f'-refout:"{_to_posix(os.path.join(tmp_dir, assembly_name + ".ref.dll"))}"')
@@ -1203,9 +1447,17 @@ def _run_csc(
     except subprocess.TimeoutExpired:
         process_tree.end_tree_sync(proc)
         try:
-            proc.wait(timeout=5.0)
-        except (subprocess.TimeoutExpired, OSError):
+            # A second communicate() reaps the process and closes its pipe once
+            # the tree is gone (audit L4: the pipe was left to the GC).
+            proc.communicate(timeout=5.0)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
             pass
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
         wall = time.perf_counter() - t0
         return -1, "", wall, True
 
@@ -1220,6 +1472,7 @@ def compile_check(
     acquire_timeout_s: float = DEFAULT_ACQUIRE_TIMEOUT_S,
     runner: Optional[Callable[..., Tuple[int, str, float, bool]]] = None,
     semaphore: Optional[threading.BoundedSemaphore] = None,
+    caller_root: Optional[str] = None,
 ) -> CompileCheckResult:
     """Run an editorless C# compile check for ``source_root`` against ``reference_project``.
 
@@ -1227,6 +1480,10 @@ def compile_check(
     assembly/target). Never writes to any Unity project's Library, Assets, or
     ProjectSettings, and always removes its single temporary output directory.
     Never raises to callers: unexpected issues return ``verdict="unity_needed"``.
+
+    ``timeout_s`` caps the whole call, including the wait for a free slot.
+    ``caller_root`` is the folder the caller can write (default ``source_root``);
+    a reference inside it is treated as untrusted for analyzers.
     """
     t_start = time.perf_counter()
     try:
@@ -1238,6 +1495,7 @@ def compile_check(
             acquire_timeout_s=acquire_timeout_s,
             runner=runner,
             semaphore=semaphore,
+            caller_root=caller_root,
         )
     except Exception as exc:
         logger.warning("[compile_check] unexpected failure: %s", exc)
@@ -1258,121 +1516,84 @@ def _compile_check_impl(
     acquire_timeout_s: float,
     runner: Optional[Callable[..., Tuple[int, str, float, bool]]],
     semaphore: Optional[threading.BoundedSemaphore],
+    caller_root: Optional[str],
 ) -> CompileCheckResult:
-    src = os.path.abspath(source_root) if source_root else ""
-    if not src or not _is_unity_project_dir(src):
-        return _unity_needed(
-            f"source_root is not a Unity project (missing Assets/ or ProjectSettings/): {src or source_root!r}",
-            source_root=src,
-            wall_s=time.perf_counter() - t_start,
-        )
-
     clamped_timeout = max(MIN_TIMEOUT_S, min(MAX_TIMEOUT_S, float(timeout_s)))
+    deadline = time.monotonic() + clamped_timeout
+    src = os.path.abspath(source_root) if source_root else ""
+    ref: str = ""
+    assemblies_report: List[Dict[str, Any]] = []
+    all_diagnostics: List[Dict[str, Any]] = []
+    targets_checked: List[str] = []
 
-    ref, ref_err = resolve_reference_project(src, reference_project)
-    if ref_err or not ref:
+    def need(reason: str, checked: Optional[List[str]] = None) -> CompileCheckResult:
         return _unity_needed(
-            ref_err or "reference project not found",
+            reason,
             source_root=src,
-            reference_project=reference_project or "",
+            reference_project=ref or reference_project or "",
+            targets_checked=targets_checked if checked is None else checked,
+            assemblies=assemblies_report,
             wall_s=time.perf_counter() - t_start,
         )
+
+    if not src or not _is_unity_project_dir(src):
+        return need(f"source_root is not a Unity project (missing Assets/ or ProjectSettings/): {src or source_root!r}")
+
+    resolved_ref, ref_err = resolve_reference_project(src, reference_project)
+    if ref_err or not resolved_ref:
+        return need(ref_err or "reference project not found")
+    ref = resolved_ref
 
     toolchain, tc_err = discover_toolchain(ref)
     if tc_err or toolchain is None:
-        return _unity_needed(
-            tc_err or "Unity DotNetSdk toolchain not found",
-            source_root=src,
-            reference_project=ref,
-            wall_s=time.perf_counter() - t_start,
-        )
+        return need(tc_err or "Unity DotNetSdk toolchain not found")
 
     dags, dag_err = discover_dags(ref)
     if dag_err:
-        return _unity_needed(
-            dag_err,
-            source_root=src,
-            reference_project=ref,
-            wall_s=time.perf_counter() - t_start,
-        )
+        return need(dag_err)
 
     targets = ["editor", "player"]
     for t in targets:
         if t not in dags:
-            return _unity_needed(
-                f"no {t} Bee response files found in reference Library; compile in Unity first",
-                source_root=src,
-                reference_project=ref,
-                wall_s=time.perf_counter() - t_start,
-            )
+            return need(f"no {t} Bee response files found in reference Library; compile in Unity first")
 
-    _, sources, stale_reason = check_staleness(src, ref, dags, targets)
-    if stale_reason or sources is None:
-        return _unity_needed(
-            stale_reason or "project state differs from reference Library",
-            source_root=src,
-            reference_project=ref,
-            wall_s=time.perf_counter() - t_start,
-        )
+    asmdefs, sources, stale_reason = check_staleness(src, ref, dags, targets)
+    if stale_reason or sources is None or asmdefs is None:
+        return need(stale_reason or "project state differs from reference Library")
+    editor_only = editor_only_assemblies(asmdefs)
+    reference_writable = is_within(os.path.realpath(ref), os.path.realpath(caller_root or src))
 
     sem = _COMPILE_SEMAPHORE if semaphore is None else semaphore
-    acquired = sem.acquire(timeout=max(0.0, float(acquire_timeout_s)))
-    if not acquired:
-        return _unity_needed(
-            f"compile check busy (max {MAX_CONCURRENT_CHECKS} concurrent checks); retry shortly or check in Unity",
-            source_root=src,
-            reference_project=ref,
-            wall_s=time.perf_counter() - t_start,
-        )
+    wait_s = max(0.0, min(float(acquire_timeout_s), deadline - time.monotonic()))
+    if not sem.acquire(timeout=wait_s):
+        return need(f"compile check busy (max {MAX_CONCURRENT_CHECKS} concurrent checks per server); retry shortly or check in Unity")
 
-    run_fn = _run_csc if runner is None else runner
-    env = build_spawn_env(
-        overrides={
-            "DOTNET_HOST_PATH": toolchain.dotnet,
-            "DOTNET_MULTILEVEL_LOOKUP": "0",
-            "DOTNET_SYSTEM_GLOBALIZATION_USENLS": "1",
-            "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
-        }
-    )
-
-    assemblies_report: List[Dict[str, Any]] = []
-    all_diagnostics: List[Dict[str, Any]] = []
-    targets_checked: List[str] = []
-    deadline = time.monotonic() + clamped_timeout
-    tmp_root = tempfile.mkdtemp(prefix="gm-cchk-")
-
+    # Everything after the acquire sits inside the try, so the slot comes back
+    # on every path (audit L1: a failing mkdtemp kept it forever).
+    tmp_root: Optional[str] = None
     try:
+        run_fn = _run_csc if runner is None else runner
+        env = build_spawn_env(
+            overrides={
+                "DOTNET_HOST_PATH": toolchain.dotnet,
+                "DOTNET_MULTILEVEL_LOOKUP": "0",
+                "DOTNET_SYSTEM_GLOBALIZATION_USENLS": "1",
+                "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+            }
+        )
+        tmp_root = tempfile.mkdtemp(prefix="gm-cchk-")
+
         for target in targets:
             dag_dir = dags[target]
-            target_sources = _target_sources(sources, target)
+            target_sources = _target_sources(sources, target, editor_only)
             if not target_sources:
                 targets_checked.append(target)
                 continue
 
-            rsps: Dict[str, List[str]] = {}
-            for asm_name in target_sources:
-                rsp_file = os.path.join(dag_dir, f"{asm_name}.rsp")
-                if not os.path.isfile(rsp_file):
-                    return _unity_needed(
-                        f"no reference rsp for assembly {asm_name} in {target} target",
-                        source_root=src,
-                        reference_project=ref,
-                        targets_checked=targets_checked,
-                        assemblies=assemblies_report,
-                        wall_s=time.perf_counter() - t_start,
-                    )
-                rsps[asm_name] = _parse_rsp(rsp_file)
-
+            rsps = {asm: _parse_rsp(os.path.join(dag_dir, f"{asm}.rsp")) for asm in target_sources}
             order, cycle_err = topological_order(rsps)
             if cycle_err:
-                return _unity_needed(
-                    cycle_err,
-                    source_root=src,
-                    reference_project=ref,
-                    targets_checked=targets_checked,
-                    assemblies=assemblies_report,
-                    wall_s=time.perf_counter() - t_start,
-                )
+                return need(cycle_err)
 
             target_tmp = os.path.join(tmp_root, target)
             os.makedirs(target_tmp, exist_ok=True)
@@ -1381,14 +1602,7 @@ def _compile_check_impl(
             for asm_name in order:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return _unity_needed(
-                        f"compile check timed out after {clamped_timeout:.0f}s",
-                        source_root=src,
-                        reference_project=ref,
-                        targets_checked=targets_checked,
-                        assemblies=assemblies_report,
-                        wall_s=time.perf_counter() - t_start,
-                    )
+                    return need(f"compile check timed out after {clamped_timeout:.0f}s")
 
                 rewritten, missing_err = rewrite_rsp_lines(
                     rsps[asm_name],
@@ -1399,27 +1613,24 @@ def _compile_check_impl(
                     reference_project=ref,
                     tmp_dir=target_tmp,
                     unity_data_dir=toolchain.data_dir,
+                    reference_writable=reference_writable,
                 )
                 if missing_err:
-                    return _unity_needed(
-                        missing_err,
-                        source_root=src,
-                        reference_project=ref,
-                        targets_checked=targets_checked,
-                        assemblies=assemblies_report,
-                        wall_s=time.perf_counter() - t_start,
-                    )
+                    return need(missing_err)
 
                 tmp_rsp = os.path.join(target_tmp, f"{asm_name}.rsp")
                 with open(tmp_rsp, "w", encoding="utf-8") as fh:
                     fh.write("\n".join(rewritten) + "\n")
 
+                # /utf8output: without it csc writes diagnostics in the console
+                # code page (Turkish text came back garbled in the audit runs).
                 cmd = [
                     toolchain.dotnet,
                     "exec",
                     toolchain.csc,
                     "/nostdlib",
                     "/noconfig",
+                    "/utf8output",
                     f"@{tmp_rsp}",
                 ]
                 try:
@@ -1430,24 +1641,10 @@ def _compile_check_impl(
                         timeout_s=remaining,
                     )
                 except OSError as exc:
-                    return _unity_needed(
-                        f"failed to launch compiler: {exc}",
-                        source_root=src,
-                        reference_project=ref,
-                        targets_checked=targets_checked,
-                        assemblies=assemblies_report,
-                        wall_s=time.perf_counter() - t_start,
-                    )
+                    return need(f"failed to launch compiler: {exc}")
 
                 if timed_out:
-                    return _unity_needed(
-                        f"compile check timed out after {clamped_timeout:.0f}s during {target}/{asm_name}",
-                        source_root=src,
-                        reference_project=ref,
-                        targets_checked=targets_checked,
-                        assemblies=assemblies_report,
-                        wall_s=time.perf_counter() - t_start,
-                    )
+                    return need(f"compile check timed out after {clamped_timeout:.0f}s during {target}/{asm_name}")
 
                 diags = parse_diagnostics(
                     out,
@@ -1474,13 +1671,9 @@ def _compile_check_impl(
                     if not errs:
                         tail = (out or "").strip()[-400:]
                         detail = f": {tail}" if tail else ""
-                        return _unity_needed(
+                        return need(
                             f"compiler exited with code {rc} without C# diagnostics in {target}/{asm_name}{detail}",
-                            source_root=src,
-                            reference_project=ref,
-                            targets_checked=targets_checked + [target],
-                            assemblies=assemblies_report,
-                            wall_s=time.perf_counter() - t_start,
+                            checked=targets_checked + [target],
                         )
                     return CompileCheckResult(
                         verdict=VERDICT_ERRORS,
@@ -1507,5 +1700,6 @@ def _compile_check_impl(
             note=COMPILES_NOTE,
         )
     finally:
-        shutil.rmtree(tmp_root, ignore_errors=True)
+        if tmp_root:
+            shutil.rmtree(tmp_root, ignore_errors=True)
         sem.release()

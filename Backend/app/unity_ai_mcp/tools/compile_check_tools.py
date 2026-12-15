@@ -2,7 +2,10 @@
 
 Never modifies any Unity project's Library, Assets, or ProjectSettings.
 Defaults ``source_root`` to the current workspace/lane and ``reference_project``
-to that workspace's derived main Unity project (or the workspace itself if compiled).
+to the lane's main Unity project, taken from the lane path
+(``<project>/.gamachine/lanes/<name>``), or to the workspace itself when it is
+a compiled project root outside any lane. Files inside the workspace never pick
+the reference.
 Strictly contains both roots and honours read-only turns.
 """
 
@@ -32,10 +35,12 @@ _DESCRIPTION = (
     "'errors' (Unity-format file(line,col): error CSxxxx: message diagnostics; stops at "
     "the first failing assembly), or "
     "'unity_needed' (with the reason when packages, asmdefs, defines, csc.rsp, Unity "
-    "version, or reference Bee files differ/missing, or a path is refused). "
+    "version, embedded package sources, scripting settings, or reference Bee files differ/are "
+    "missing or newer than the last Unity compile, or a path or link is refused). "
     "`source_root` defaults to the current workspace/lane (must be the workspace or inside it); "
-    "`reference_project` defaults to the workspace's derived main Unity project (or the "
-    "workspace itself if compiled); `timeout_s` caps total runtime (default 60, range 5-180)."
+    "`reference_project` defaults to the lane's main Unity project (or the workspace itself "
+    "when it is a compiled project outside any lane); `timeout_s` caps total runtime including "
+    "the wait for a free slot (default 60, range 5-180)."
 )
 
 
@@ -124,5 +129,6 @@ def register_compile_check_tools(mcp: MCPServer, get_workspace: Callable[[], str
             resolved_source,
             resolved_ref,
             timeout_s=timeout_val,
+            caller_root=workspace_real,
         )
         return result.format_text()

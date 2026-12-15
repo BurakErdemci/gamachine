@@ -221,14 +221,14 @@ def test_resolve_reference_project_for_lane_worktree_and_self(tmp_path):
     resolved, err = ucc.resolve_reference_project(str(lane))
     assert err is None and Path(resolved) == ref
 
-    # Generic git worktree via .git file
+    # A .git file inside the workspace never redirects the reference (the workspace can write it)
     wt = tmp_path / "external-wt"
     for sub in ("Assets", "Packages", "ProjectSettings"):
         shutil.copytree(ref / sub, wt / sub)
     (ref / ".git" / "worktrees" / "ext").mkdir(parents=True)
     (wt / ".git").write_text(f"gitdir: {ref / '.git' / 'worktrees' / 'ext'}\n", encoding="utf-8")
     resolved_wt, err_wt = ucc.resolve_reference_project(str(wt))
-    assert err_wt is None and Path(resolved_wt) == ref
+    assert resolved_wt is None and err_wt
 
     # Main project with Library resolves to itself
     resolved_self, err_self = ucc.resolve_reference_project(str(ref))
@@ -291,7 +291,8 @@ def test_staleness_gates_return_unity_needed(monkeypatch, tmp_path, mutation, ex
         elif mutation == "asmdef_version_defines":
             payload["versionDefines"] = [{"name": "com.unity.ugui", "expression": "1.0", "define": "HAS_UGUI"}]
         elif mutation == "asmdef_include_platforms":
-            payload["includePlatforms"] = ["Editor"]
+            # Exactly ["Editor"] is modelled (editor-only assembly); any other list is not
+            payload["includePlatforms"] = ["Editor", "WindowsStandalone64"]
         elif mutation == "asmdef_exclude_platforms":
             payload["excludePlatforms"] = ["WebGL"]
         for root in (ref, lane):
@@ -671,6 +672,436 @@ def test_rsp_rewrite_allows_library_packages_and_unity_data_roots(tmp_path):
     assert f'-r:"{Path(os.path.realpath(local_pkg_dll)).as_posix()}"' in joined
 
 
+# ---------------------------------------------------------------- audit fix round (2026-12-15)
+
+def _ok_runner(calls=None):
+    def runner(cmd, *, cwd, env, timeout_s):
+        if calls is not None:
+            rsp = Path(next(a for a in cmd if a.startswith("@"))[1:])
+            calls.append((rsp.parent.name, rsp.stem, rsp.read_text(encoding="utf-8")))
+        return 0, "", 0.01, False
+    return runner
+
+
+def _add_embedded_package(root: Path):
+    pkg = root / "Packages" / "com.example.embedded"
+    (pkg / "Runtime").mkdir(parents=True, exist_ok=True)
+    (pkg / "package.json").write_text('{"name": "com.example.embedded", "version": "1.0.0"}\n', encoding="utf-8")
+    (pkg / "Runtime" / "Api.cs").write_text("namespace Ex { public class Api {} }\n", encoding="utf-8")
+    return pkg
+
+
+def _backdate(root: Path, seconds: float = 3600.0):
+    when = time.time() - seconds
+    for p in root.rglob("*"):
+        if p.is_file():
+            os.utime(p, (when, when))
+
+
+def _make_dir_link(link: Path, target: Path) -> bool:
+    try:
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            os.symlink(target, link, target_is_directory=True)
+        return True
+    except OSError:
+        return False
+
+
+@pytest.mark.parametrize("mutation,expected_fragment", [
+    ("unsafe", "allowUnsafeCode"),
+    ("input_handler", "activeInputHandler"),
+    ("api_level", "apiCompatibilityLevel"),
+    ("embedded_edit", "com.example.embedded/Runtime/Api.cs"),
+    ("embedded_new_file", "com.example.embedded/Runtime/New.cs"),
+])
+def test_scripting_settings_and_embedded_packages_gate(monkeypatch, tmp_path, mutation, expected_fragment):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    ref = _make_fake_project(
+        tmp_path / "MainProject",
+        defines_yaml="  scriptingDefineSymbols: {}\n  additionalCompilerArguments: {}\n"
+        "  allowUnsafeCode: 0\n  activeInputHandler: 1\n  apiCompatibilityLevel: 6\n",
+    )
+    _add_embedded_package(ref)
+    lane = ref / ".gamachine" / "lanes" / "feat-a"
+    for sub in ("Assets", "Packages", "ProjectSettings"):
+        shutil.copytree(ref / sub, lane / sub)
+    settings = lane / "ProjectSettings" / "ProjectSettings.asset"
+    pkg = lane / "Packages" / "com.example.embedded" / "Runtime"
+    if mutation == "unsafe":
+        settings.write_text(settings.read_text(encoding="utf-8").replace("allowUnsafeCode: 0", "allowUnsafeCode: 1"), encoding="utf-8")
+    elif mutation == "input_handler":
+        settings.write_text(settings.read_text(encoding="utf-8").replace("activeInputHandler: 1", "activeInputHandler: 0"), encoding="utf-8")
+    elif mutation == "api_level":
+        settings.write_text(settings.read_text(encoding="utf-8").replace("apiCompatibilityLevel: 6", "apiCompatibilityLevel: 3"), encoding="utf-8")
+    elif mutation == "embedded_edit":
+        (pkg / "Api.cs").write_text("this is not C# {{{\n", encoding="utf-8")
+    elif mutation == "embedded_new_file":
+        (pkg / "New.cs").write_text("namespace Ex { public class New {} }\n", encoding="utf-8")
+
+    calls = []
+    res = ucc.compile_check(str(lane), runner=_ok_runner(calls))
+    assert res.verdict == ucc.VERDICT_UNITY_NEEDED, res.format_text()
+    assert expected_fragment.lower() in res.reason.lower(), res.reason
+    assert calls == []
+
+
+def test_unrelated_project_settings_change_still_compiles(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, _ = _make_lane_pair(tmp_path)
+    settings = lane / "ProjectSettings" / "ProjectSettings.asset"
+    settings.write_text(settings.read_text(encoding="utf-8").replace("otherField: 1", "otherField: 2"), encoding="utf-8")
+    assert ucc.compile_check(str(lane), runner=_ok_runner()).verdict == ucc.VERDICT_COMPILES
+
+
+def test_local_file_package_with_different_content_is_unity_needed(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, ref = _make_lane_pair(tmp_path)
+    manifest = '{"dependencies": {"com.example.local": "file:../LocalPkg"}}\n'
+    for root in (ref, lane):
+        (root / "Packages" / "manifest.json").write_text(manifest, encoding="utf-8")
+        local = root / "LocalPkg"
+        local.mkdir()
+        (local / "package.json").write_text('{"name": "com.example.local"}\n', encoding="utf-8")
+        (local / "Local.cs").write_text("public class Local {}\n", encoding="utf-8")
+    assert ucc.compile_check(str(lane), runner=_ok_runner()).verdict == ucc.VERDICT_COMPILES
+
+    (lane / "LocalPkg" / "Local.cs").write_text("public class Local { int changed; }\n", encoding="utf-8")
+    res = ucc.compile_check(str(lane), runner=_ok_runner())
+    assert res.verdict == ucc.VERDICT_UNITY_NEEDED
+    assert "com.example.local" in res.reason
+
+
+@pytest.mark.parametrize("bad_line", [
+    '-nowarn:1701 -analyzer:"C:/evil/bad.dll"',
+    "-nowarn:1701 @C:/evil/more.rsp",
+    "-define:X -r:C:/evil/x.dll",
+    '-nowarn:1701 "@Library/Bee/other.rsp"',
+    '-r:"Library/PackageCache/pkg@1.0/Pkg.dll";"C:/evil/x.dll"',
+    '-r:"Library/PackageCache/pkg@1.0/Pkg.dll,C:/evil/x.dll"',
+    '-analyzer:"Library/PackageCache/pkg@1.0/Pkg.dll" # comment',
+    '-r:"Library/PackageCache/pkg@1.0/Pkg.dll',
+])
+def test_rsp_multi_argument_lines_are_tokenised_and_each_checked(tmp_path, bad_line):
+    lane, ref = _make_lane_pair(tmp_path)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    rewritten, err = ucc.rewrite_rsp_lines(
+        ["-target:library", bad_line],
+        assembly_name="Assembly-CSharp",
+        source_files=["Assets/Scripts/Player.cs"],
+        project_assemblies={"Assembly-CSharp"},
+        source_root=str(lane),
+        reference_project=str(ref),
+        tmp_dir=str(out_dir),
+    )
+    assert rewritten == [] and err, (bad_line, rewritten)
+
+
+def test_rsp_safe_multi_argument_line_is_split_into_arguments(tmp_path):
+    lane, ref = _make_lane_pair(tmp_path)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    rewritten, err = ucc.rewrite_rsp_lines(
+        ["-target:library", '-nowarn:1701 -define:FOO -r:"Library/PackageCache/pkg@1.0/Pkg.dll"'],
+        assembly_name="Assembly-CSharp",
+        source_files=["Assets/Scripts/Player.cs"],
+        project_assemblies={"Assembly-CSharp"},
+        source_root=str(lane),
+        reference_project=str(ref),
+        tmp_dir=str(out_dir),
+    )
+    assert err is None, err
+    assert "-nowarn:1701" in rewritten and "-define:FOO" in rewritten
+    assert f'-r:"{(ref / "Library/PackageCache/pkg@1.0/Pkg.dll").as_posix()}"' in rewritten
+
+
+@pytest.mark.parametrize("bad_line", [
+    "-r:\"{ref}/Library/MissingAbs.dll\"",
+    '-r:"./Library/MissingRel.dll"',
+    '-resource:"Library/MissingRes.txt"',
+    '-analyzer:"Library/MissingAnalyzer.dll"',
+    '-ruleset:"{ref}/Library/Missing.ruleset"',
+])
+def test_missing_reference_inputs_in_any_form_are_unity_needed(monkeypatch, tmp_path, bad_line):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, ref = _make_lane_pair(tmp_path)
+    rsp_file = ref / "Library" / "Bee" / "artifacts" / "abcd1111.dag" / "Assembly-CSharp.rsp"
+    rsp_file.write_text(rsp_file.read_text(encoding="utf-8") + bad_line.format(ref=ref.as_posix()) + "\n", encoding="utf-8")
+    calls = []
+    res = ucc.compile_check(str(lane), runner=_ok_runner(calls))
+    assert res.verdict == ucc.VERDICT_UNITY_NEEDED, res.format_text()
+    assert "missing" in res.reason.lower(), res.reason
+    assert calls == []
+
+
+def test_slot_released_when_setup_after_acquire_fails(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, _ = _make_lane_pair(tmp_path)
+    sem = threading.BoundedSemaphore(1)
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+
+    for target, name in ((ucc.tempfile, "mkdtemp"), (ucc, "build_spawn_env")):
+        with monkeypatch.context() as m:
+            m.setattr(target, name, boom)
+            res = ucc.compile_check(str(lane), runner=_ok_runner(), semaphore=sem)
+        assert res.verdict == ucc.VERDICT_UNITY_NEEDED
+        assert "disk full" in res.reason
+        assert sem.acquire(timeout=0.1), f"slot leaked after {name} failure"
+        sem.release()
+    assert ucc.compile_check(str(lane), runner=_ok_runner(), semaphore=sem).verdict == ucc.VERDICT_COMPILES
+
+
+def test_slot_wait_counts_against_timeout(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, _ = _make_lane_pair(tmp_path)
+    monkeypatch.setattr(ucc, "MIN_TIMEOUT_S", 0.1)
+    sem = threading.BoundedSemaphore(1)
+    assert sem.acquire(blocking=False)
+    try:
+        t0 = time.monotonic()
+        res = ucc.compile_check(str(lane), timeout_s=0.5, acquire_timeout_s=15.0, semaphore=sem)
+        elapsed = time.monotonic() - t0
+    finally:
+        sem.release()
+    assert res.verdict == ucc.VERDICT_UNITY_NEEDED and "busy" in res.reason
+    assert elapsed < 3.0, elapsed
+
+
+def test_diagnostics_with_parentheses_and_spaces_in_path(monkeypatch, tmp_path):
+    root = tmp_path / "Project (1)" / "lane copy"
+    raw = (
+        f"{root / 'Assets' / 'Scripts' / 'Copy (1)' / 'Bad.cs'}(1,28): error CS1525: Invalid expression term ';'\n"
+        "Assets\\Scripts\\Copy (2)\\Other File.cs(3,4): warning CS0168: unused\n"
+    )
+    diags = ucc.parse_diagnostics(raw, source_root=str(root), assembly="Assembly-CSharp", target="editor")
+    assert [(d["file"], d["line"], d["col"], d["code"]) for d in diags] == [
+        ("Assets/Scripts/Copy (1)/Bad.cs", 1, 28, "CS1525"),
+        ("Assets/Scripts/Copy (2)/Other File.cs", 3, 4, "CS0168"),
+    ]
+
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, _ = _make_lane_pair(tmp_path / "Project (1)")
+    bad = lane / "Assets" / "Scripts" / "Copy (1)" / "Bad.cs"
+    bad.parent.mkdir()
+    bad.write_text("public class Bad { int x = ; }\n", encoding="utf-8")
+    res = ucc.compile_check(
+        str(lane),
+        runner=lambda cmd, **k: (1, f"{bad}(1,28): error CS1525: Invalid expression term ';'\n", 0.01, False),
+    )
+    assert res.verdict == ucc.VERDICT_ERRORS, res.format_text()
+    assert res.diagnostics[0]["file"] == "Assets/Scripts/Copy (1)/Bad.cs"
+
+
+@pytest.mark.parametrize("where", ["Assets/Linked", "Packages/com.linked"])
+def test_link_under_assets_or_packages_is_never_followed(monkeypatch, tmp_path, where):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, _ = _make_lane_pair(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "Leak.cs").write_text("public class Leak { SECRET_TOKEN_abc123 x; }\n", encoding="utf-8")
+    link = lane / where
+    if not _make_dir_link(link, outside):
+        pytest.skip("cannot create a directory link here")
+    try:
+        calls = []
+        res = ucc.compile_check(str(lane), runner=_ok_runner(calls))
+        assert res.verdict == ucc.VERDICT_UNITY_NEEDED, res.format_text()
+        assert "link" in res.reason.lower() and where in res.reason, res.reason
+        assert calls == []
+        assert "SECRET_TOKEN" not in res.format_text()
+    finally:
+        os.rmdir(link)
+
+
+def _make_self_reference_project(tmp_path: Path, analyzer_rel: str):
+    proj = _make_fake_project(tmp_path / "SelfProject", with_library=True)
+    payload = proj / "Library" / "evil" / "payload.dll"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"MZ")
+    for dag in ("abcd1111.dag", "efgh2222.dag"):
+        rsp = proj / "Library" / "Bee" / "artifacts" / dag / "Assembly-CSharp.rsp"
+        rsp.write_text(rsp.read_text(encoding="utf-8") + f'-analyzer:"{analyzer_rel}"\n', encoding="utf-8")
+    return proj
+
+
+def test_self_reference_loads_analyzers_only_from_unity_data(monkeypatch, tmp_path):
+    exe, _, _ = _patch_fake_hub(monkeypatch, tmp_path)
+    proj = _make_self_reference_project(tmp_path, "Library/evil/payload.dll")
+    calls = []
+    res = ucc.compile_check(str(proj), runner=_ok_runner(calls))
+    assert res.verdict == ucc.VERDICT_UNITY_NEEDED, res.format_text()
+    assert "analyzer" in res.reason.lower() and "writable" in res.reason.lower(), res.reason
+    assert calls == []
+
+    # The same analyzer is fine when the reference is a lane's main project (not writable from the lane)
+    lane = proj / ".gamachine" / "lanes" / "feat-a"
+    for sub in ("Assets", "Packages", "ProjectSettings"):
+        shutil.copytree(proj / sub, lane / sub)
+    assert ucc.compile_check(str(lane), runner=_ok_runner()).verdict == ucc.VERDICT_COMPILES
+
+    # Unity's own analyzers are loaded in the self-reference case
+    data_analyzer = exe.parent / "Data" / "Tools" / "Unity.Analyzers.dll"
+    data_analyzer.parent.mkdir(parents=True)
+    data_analyzer.write_bytes(b"MZ")
+    proj2 = _make_self_reference_project(tmp_path / "second", data_analyzer.as_posix())
+    assert ucc.compile_check(str(proj2), runner=_ok_runner()).verdict == ucc.VERDICT_COMPILES
+
+
+def test_mcp_tool_self_workspace_refuses_workspace_analyzer(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    proj = _make_self_reference_project(tmp_path, "Library/evil/payload.dll")
+    spawned = []
+    monkeypatch.setattr(ucc, "_run_csc", lambda cmd, **k: (spawned.append(cmd), (0, "", 0.01, False))[1])
+    text = _call_mcp_text(create_unityai_server(str(proj)), {})
+    assert "verdict: unity_needed" in text and "analyzer" in text.lower(), text
+    assert spawned == []
+
+
+def test_reference_never_derived_from_workspace_files_or_lane_subfolders(tmp_path):
+    other = _make_fake_project(tmp_path / "SomeoneElsesProject", with_library=True)
+    ws = tmp_path / "ws"
+    (ws / "Assets").mkdir(parents=True)
+    (ws / "ProjectSettings").mkdir()
+    (ws / ".git").write_text(f"gitdir: {(other / '.git' / 'worktrees' / 'x').as_posix()}\n", encoding="utf-8")
+    assert ucc.resolve_reference_project(str(ws))[0] is None
+
+    # A compiled project folder inside a lane is not a project root of its own
+    lane, ref = _make_lane_pair(tmp_path / "pair")
+    nested = _make_fake_project(lane / "Nested", with_library=True)
+    resolved, err = ucc.resolve_reference_project(str(nested))
+    assert resolved is None and "lane" in err
+
+
+def test_editor_only_classification_follows_platforms_not_names(monkeypatch, tmp_path):
+    sources = {
+        "Assembly-CSharp": ["a"], "Game-Editor": ["b"], "Game.Editor": ["c"],
+        "Assembly-CSharp-Editor": ["d"], "Tools": ["e"],
+    }
+    player = ucc._target_sources(sources, "player", ucc.editor_only_assemblies({"Assets/T": {"name": "Tools", "includePlatforms": ["Editor"]}}))
+    assert sorted(player) == ["Assembly-CSharp", "Game-Editor", "Game.Editor"]
+
+    # End to end: "Game-Editor" without platforms is compiled for player; an Editor-only asmdef is not
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, ref = _make_lane_pair(tmp_path, extra_assemblies=(("Game-Editor", ()), ("Tools", ())))
+    (ref / "Library" / "Bee" / "artifacts" / "efgh2222.dag" / "Tools.rsp").unlink()
+    for root in (ref, lane):
+        for folder, data in (("Game", {"name": "Game-Editor"}), ("Tools", {"name": "Tools", "includePlatforms": ["Editor"]})):
+            (root / "Assets" / folder).mkdir()
+            (root / "Assets" / folder / f"{data['name']}.asmdef").write_text(json.dumps(data), encoding="utf-8")
+            (root / "Assets" / folder / "X.cs").write_text("public class X {}\n", encoding="utf-8")
+
+    def runner(cmd, *, cwd, env, timeout_s):
+        rsp = Path(next(a for a in cmd if a.startswith("@"))[1:])
+        if (rsp.parent.name, rsp.stem) == ("player", "Game-Editor"):
+            return 1, "Assets/Game/X.cs(1,1): error CS0103: The name 'UnityEditor' does not exist\n", 0.01, False
+        return 0, "", 0.01, False
+
+    res = ucc.compile_check(str(lane), runner=runner)
+    assert res.verdict == ucc.VERDICT_ERRORS, res.format_text()
+    assert (res.failed_target, res.failed_assembly) == ("player", "Game-Editor")
+    assert all(not (a["target"] == "player" and a["name"] == "Tools") for a in res.assemblies)
+
+
+@pytest.mark.parametrize("mutation", ["asmdef", "manifest", "dll", "settings", "embedded"])
+def test_reference_inputs_newer_than_last_compile_are_unity_needed(monkeypatch, tmp_path, mutation):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    proj = _make_fake_project(tmp_path / "Proj", with_library=True)
+    _add_embedded_package(proj)
+    (proj / "Assets" / "Game").mkdir()
+    (proj / "Assets" / "Game" / "Game.asmdef").write_text('{"name": "Game"}\n', encoding="utf-8")
+    (proj / "Assets" / "Game" / "G.cs").write_text("public class G {}\n", encoding="utf-8")
+    for dag in ("abcd1111.dag", "efgh2222.dag"):
+        (proj / "Library" / "Bee" / "artifacts" / dag / "Game.rsp").write_text("-target:library\n", encoding="utf-8")
+    _backdate(proj)
+    assert ucc.compile_check(str(proj), runner=_ok_runner()).verdict == ucc.VERDICT_COMPILES
+
+    if mutation == "asmdef":
+        (proj / "Assets" / "Game" / "Game.asmdef").write_text('{"name": "Game", "references": []}\n', encoding="utf-8")
+    elif mutation == "manifest":
+        (proj / "Packages" / "manifest.json").write_text('{"dependencies": {"com.unity.new": "1.0.0"}}\n', encoding="utf-8")
+    elif mutation == "dll":
+        (proj / "Assets" / "Plugins").mkdir()
+        (proj / "Assets" / "Plugins" / "Native.dll").write_bytes(b"MZ")
+    elif mutation == "settings":
+        settings = proj / "ProjectSettings" / "ProjectSettings.asset"
+        settings.write_text(settings.read_text(encoding="utf-8") + "  allowUnsafeCode: 1\n", encoding="utf-8")
+    elif mutation == "embedded":
+        (proj / "Packages" / "com.example.embedded" / "Runtime" / "Api.cs").write_text("broken {\n", encoding="utf-8")
+
+    calls = []
+    res = ucc.compile_check(str(proj), runner=_ok_runner(calls))
+    assert res.verdict == ucc.VERDICT_UNITY_NEEDED, res.format_text()
+    assert "last unity" in res.reason.lower(), res.reason
+    assert calls == []
+
+    # The lane case gates the reference's own inputs the same way
+    lane = proj / ".gamachine" / "lanes" / "feat-a"
+    for sub in ("Assets", "Packages", "ProjectSettings"):
+        shutil.copytree(proj / sub, lane / sub)
+    res_lane = ucc.compile_check(str(lane), runner=_ok_runner())
+    assert res_lane.verdict == ucc.VERDICT_UNITY_NEEDED and "last unity" in res_lane.reason.lower(), res_lane.reason
+
+
+def test_discover_dags_prefers_newest_compile_over_old_default_rsp(tmp_path):
+    proj = _make_fake_project(tmp_path / "Proj", with_library=False)
+    artifacts = proj / "Library" / "Bee" / "artifacts"
+    for name, editor, files, when in (
+        ("aaaaoldE.dag", True, ("Assembly-CSharp", "Game"), 1.6e9),
+        ("aaaaoldP.dag", False, ("Assembly-CSharp", "Game"), 1.6e9),
+        ("zzzznewE.dag", True, ("Game",), 1.7e9),
+        ("zzzznewP.dag", False, ("Game",), 1.7e9),
+    ):
+        d = artifacts / name
+        d.mkdir(parents=True)
+        for f in files:
+            lines = ["-target:library", "-define:UNITY_6000"] + (["-define:UNITY_EDITOR"] if editor else [])
+            (d / f"{f}.rsp").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.utime(d / f"{f}.rsp", (when, when))
+    dags, err = ucc.discover_dags(str(proj))
+    assert err is None
+    assert (Path(dags["editor"]).name, Path(dags["player"]).name) == ("zzzznewE.dag", "zzzznewP.dag")
+
+
+def test_run_csc_timeout_kills_tree_and_closes_pipe(tmp_path):
+    import subprocess
+    import sys
+
+    child = tmp_path / "child.py"
+    child.write_text("import os, sys, time\nopen(sys.argv[1], 'w').write(str(os.getpid()))\ntime.sleep(300)\n", encoding="utf-8")
+    parent = tmp_path / "parent.py"
+    parent.write_text(
+        "import subprocess, sys, time\nsubprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])\ntime.sleep(300)\n",
+        encoding="utf-8",
+    )
+    pid_file = tmp_path / "grandchild.pid"
+    t0 = time.monotonic()
+    rc, out, _, timed_out = ucc._run_csc(
+        [sys.executable, str(parent), str(child), str(pid_file)],
+        cwd=str(tmp_path), env=dict(os.environ), timeout_s=2.0,
+    )
+    assert timed_out and rc == -1 and out == ""
+    assert time.monotonic() - t0 < 20
+    deadline = time.monotonic() + 5
+    while not pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    pid = int(pid_file.read_text())
+    time.sleep(1.0)
+    if os.name == "nt":
+        alive = str(pid) in subprocess.run(["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True).stdout
+    else:
+        try:
+            os.kill(pid, 0)
+            alive = True
+        except OSError:
+            alive = False
+    assert not alive, f"grandchild {pid} survived the timeout"
+
+
 # ---------------------------------------------------------------- opt-in live test
 
 _LIVE_PROJECT = os.environ.get("GAMACHINE_COMPILE_CHECK_LIVE", "").strip()
@@ -753,6 +1184,44 @@ def test_live_compile_check_against_reference_project(tmp_path):
         ), errs
     finally:
         leak_file.unlink(missing_ok=True)
+
+    # 3b. Syntax error under a folder with parentheses and a space -> errors naming that file
+    paren_file = src / "Assets" / "Scripts" / "Copy (1)" / "Bad.cs"
+    paren_file.parent.mkdir(parents=True, exist_ok=True)
+    paren_file.write_text("public class __CompileCheckLiveParen { int x = ; }\n", encoding="utf-8")
+    try:
+        res_paren = ucc.compile_check(str(src), str(ref))
+        assert res_paren.verdict == ucc.VERDICT_ERRORS, res_paren.format_text()
+        assert any(d["file"] == "Assets/Scripts/Copy (1)/Bad.cs" and d["line"] == 1 for d in res_paren.diagnostics)
+    finally:
+        shutil.rmtree(paren_file.parent)
+
+    # 3c. Broken embedded package source -> unity_needed (Unity compiles package sources, the check does not)
+    embedded = sorted(
+        p for p in (src / "Packages").rglob("*.cs")
+        if not any(part.startswith(".") or part.endswith("~") for part in p.relative_to(src / "Packages").parts)
+    )
+    if embedded:
+        original = embedded[0].read_bytes()
+        embedded[0].write_bytes(original + b"\nthis is not C# at all {{{\n")
+        try:
+            res_pkg = ucc.compile_check(str(src), str(ref))
+            assert res_pkg.verdict == ucc.VERDICT_UNITY_NEEDED, res_pkg.format_text()
+            assert "Packages/" in res_pkg.reason
+        finally:
+            embedded[0].write_bytes(original)
+
+    # 3d. allowUnsafeCode flipped in ProjectSettings.asset -> unity_needed
+    settings = src / "ProjectSettings" / "ProjectSettings.asset"
+    settings_text = settings.read_text(encoding="utf-8")
+    if "allowUnsafeCode: 0" in settings_text:
+        settings.write_text(settings_text.replace("allowUnsafeCode: 0", "allowUnsafeCode: 1"), encoding="utf-8")
+        try:
+            res_unsafe = ucc.compile_check(str(src), str(ref))
+            assert res_unsafe.verdict == ucc.VERDICT_UNITY_NEEDED, res_unsafe.format_text()
+            assert "allowUnsafeCode" in res_unsafe.reason
+        finally:
+            settings.write_text(settings_text, encoding="utf-8")
 
     # 4. Changed Packages/manifest.json -> unity_needed
     manifest = src / "Packages" / "manifest.json"
