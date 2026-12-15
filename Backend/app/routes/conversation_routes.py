@@ -2420,6 +2420,7 @@ Max 300 kelime. Türkçe yaz.
             origin=request.origin, http=True, user_id=user_id, language=request.language,
             ui_language=_stream_language(request, x_ui_lang), editor_code=request.editor_code,
             thinking_level=request.thinking_level, images=request.images, videos=request.videos,
+            files=request.files,
             effort_level=request.effort_level, ultracode=request.ultracode)
         _remember_turn_settings(turn)
         # Accepting stores this turn's input now, inside the request (its row,
@@ -2858,6 +2859,7 @@ Max 300 kelime. Türkçe yaz.
                 conversation_id=turn.conversation_id,
                 images=turn.images,
                 videos=turn.videos,
+                files=turn.files,
                 # The global mode decides; `request.generation_mode` is still
                 # accepted for old clients but no longer trusted for approval.
                 generation_mode=approval_mode.current_mode(),

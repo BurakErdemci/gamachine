@@ -1,5 +1,5 @@
 from typing import List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class AIConfigRequest(BaseModel):
@@ -56,6 +56,38 @@ class ChatRequest(BaseModel):
     # bunları kare data-URI'leri + transkripte çevirip images'a katar (video_extract).
     # 5 video: her biri kare çıkarma + transkripsiyon tetikliyor, pahalı taraf orası.
     videos: Optional[List[dict]] = Field(default=None, max_length=5)
+    # User-attached non-image/non-video files: [{"name":..., "path":...} | {"name":..., "data":...}].
+    files: Optional[List[dict]] = Field(default=None, max_length=10)
+
+    @field_validator("files")
+    @classmethod
+    def _validate_files(cls, v: Optional[List[dict]]) -> Optional[List[dict]]:
+        if v is None:
+            return None
+        from providers._attachments import decode_file_data_uri_checked
+        for idx, item in enumerate(v):
+            if not isinstance(item, dict):
+                raise ValueError(f"files[{idx}] must be an object")
+            name = item.get("name")
+            if not isinstance(name, str) or not name.strip() or "\x00" in name:
+                raise ValueError(f"files[{idx}].name must be a non-empty string")
+            has_path = "path" in item and item["path"] is not None
+            has_data = "data" in item and item["data"] is not None
+            if has_path == has_data:
+                raise ValueError(f"files[{idx}] must provide exactly one of 'path' or 'data'")
+            if has_path:
+                path = item["path"]
+                if not isinstance(path, str) or not path.strip() or "\x00" in path:
+                    raise ValueError(f"files[{idx}].path must be a non-empty string")
+            else:
+                data = item["data"]
+                if not isinstance(data, str):
+                    raise ValueError(f"files[{idx}].data must be a data-URI string")
+                try:
+                    decode_file_data_uri_checked(data)
+                except ValueError as exc:
+                    raise ValueError(f"files[{idx}].data invalid: {exc}") from exc
+        return v
     # Claude-only (subscription + model_name "claude-" ile başlar). Diğer sağlayıcılarda
     # yok sayılır. effort_level → ClaudeAgentOptions.effort; ultracode → mesaj keyword'ü.
     effort_level: str = "medium"  # low | medium | high | max

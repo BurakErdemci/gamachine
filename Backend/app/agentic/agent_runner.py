@@ -1235,6 +1235,7 @@ class _GeminiAdapter(_APIHistory):
         self.contents = []
         self._load_history(runner)
         parts = [gtypes.Part(text=user_message)]
+        parts.extend(gtypes.Part(text=b) for b in getattr(runner, "_api_file_blocks", ()))
         parts.extend(gtypes.Part(inline_data=gtypes.Blob(mime_type=mime, data=data))
                      for mime, data in images)
         self.contents.append(gtypes.Content(role="user", parts=parts))
@@ -1419,6 +1420,7 @@ class _AnthropicAdapter(_APIHistory):
         self.messages = []
         self._load_history(runner)
         parts = [{"type": "text", "text": user_message}]
+        parts.extend({"type": "text", "text": b} for b in getattr(runner, "_api_file_blocks", ()))
         parts.extend({"type": "image", "source": {"type": "base64", "media_type": mime,
                                                   "data": data}} for mime, data in images)
         self.messages.append({"role": "user", "content": parts})
@@ -1593,6 +1595,7 @@ class _OpenAIAdapter(_APIHistory):
             system_content = [{"type": "text", "text": system,
                                "cache_control": {"type": "ephemeral"}}]
         parts = [{"type": "text", "text": user_message}]
+        parts.extend({"type": "text", "text": b} for b in getattr(runner, "_api_file_blocks", ()))
         parts.extend({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}
                      for mime, data in images)
         self.messages = [{"role": "system", "content": system_content}]
@@ -1770,6 +1773,7 @@ class _OpenAIResponsesAdapter(_APIHistory):
         self.input = []
         self._load_history(runner)
         parts = [{"type": "input_text", "text": user_message}]
+        parts.extend({"type": "input_text", "text": b} for b in getattr(runner, "_api_file_blocks", ()))
         parts.extend({"type": "input_image", "image_url": f"data:{mime};base64,{data}",
                       "detail": "auto"} for mime, data in images)
         self.input.append({"role": "user", "content": parts})
@@ -1873,6 +1877,7 @@ class AgentRunner:
         effort_level: str = "medium",
         ultracode: bool = False,
         videos: Optional[List[dict]] = None,
+        files: Optional[List[dict]] = None,
         resume_id: Optional[str] = None,
         read_only: bool = False,
         mail_depth: int = 0,
@@ -1919,6 +1924,8 @@ class AgentRunner:
         self.effort_level = effort_level
         self.ultracode = ultracode
         self.videos = videos  # [{"kind":"path"|"url", ...}] → _prepare_videos ile kareye çevrilir
+        self.files = files    # [{"name":..., "path"|"data":...}] → _attachments.materialize_files
+        self._api_file_blocks: tuple = ()
         self.use_thinking = thinking_level != "off"
         self._agent_guide = ""
         # API-key loop only: the stored conversation as user/assistant turns
@@ -2413,6 +2420,55 @@ class AgentRunner:
         message = ("".join(blocks) + "\n" + user_message) if blocks else user_message
         return message, warnings
 
+    def _prepare_cli_files(self, tag: str, turn_dir: Optional[str] = None):
+        """Materialize user files for CLI providers; returns (entries, dir, suffix, warnings, errors)."""
+        from providers._attachments import materialize_files, format_cli_files_suffix
+
+        entries, active_dir, errors = materialize_files(
+            self.files, self.workspace_path, tag, turn_dir=turn_dir,
+            language=getattr(self, "language", "tr"),
+        )
+        warnings = [
+            AgentEvent("warning", {
+                "code": err["code"],
+                "message": err["message"],
+                "detail": err["name"],
+            })
+            for err in errors
+        ]
+        suffix = format_cli_files_suffix(entries)
+        if errors:
+            refused_lines = "\n".join(
+                f"[DOSYA EKLENEMEDİ: {err['name']} — {err['message']}]"
+                for err in errors
+            )
+            suffix = f"{suffix}\n\n{refused_lines}" if suffix else f"\n\n{refused_lines}"
+        return entries, active_dir, suffix, warnings, errors
+
+    def _prepare_api_files(self, tag: str):
+        """Materialize user files and format API text/binary blocks; returns (entries, blocks, dir, warnings, errors)."""
+        from providers._attachments import materialize_files, build_api_file_blocks
+
+        entries, active_dir, errors = materialize_files(
+            self.files, self.workspace_path, tag,
+            language=getattr(self, "language", "tr"),
+        )
+        blocks = build_api_file_blocks(entries)
+        warnings = [
+            AgentEvent("warning", {
+                "code": err["code"],
+                "message": err["message"],
+                "detail": err["name"],
+            })
+            for err in errors
+        ]
+        if errors:
+            blocks.extend(
+                f"[DOSYA EKLENEMEDİ: {err['name']} — {err['message']}]"
+                for err in errors
+            )
+        return entries, blocks, active_dir, warnings, errors
+
     async def run(self, user_message: str) -> AsyncGenerator[AgentEvent, None]:
         """Turun MODUNU kaydeder, sonra asıl döngüyü çalıştırır.
 
@@ -2602,13 +2658,35 @@ class AgentRunner:
         yield AgentEvent("status", {"detail": "🗜️ Eski turlar özetlendi, devam ediliyor"})
 
     async def _api_turns(self, adapter, user_message, toolset):
-        from secret_redaction import redact_secrets
-        from providers import model_catalog
+        from providers._attachments import cleanup_dir
 
         preflight = adapter.preflight(self)
         if preflight is not None:
             yield preflight
             return
+        file_entries, file_blocks, file_dir, file_warnings, file_errors = self._prepare_api_files(
+            f"api_conv{self.conversation_id}")
+        for w in file_warnings:
+            yield w
+        if file_errors and not file_entries and not user_message.strip() and not (self.images or []):
+            cleanup_dir(file_dir)
+            yield AgentEvent("error", {
+                "code": "user_file_refused",
+                "message": "; ".join(e["message"] for e in file_errors),
+            })
+            return
+        self._api_file_blocks = tuple(file_blocks)
+        try:
+            async for event in self._api_turns_inner(adapter, user_message, toolset):
+                yield event
+        finally:
+            self._api_file_blocks = ()
+            cleanup_dir(file_dir)
+
+    async def _api_turns_inner(self, adapter, user_message, toolset):
+        from secret_redaction import redact_secrets
+        from providers import model_catalog
+
         images = []
         for image in self.images or []:
             try:
@@ -2850,6 +2928,19 @@ class AgentRunner:
     async def _run_simple(self, user_message: str) -> AsyncGenerator[AgentEvent, None]:
         """Function calling desteklemeyen provider'lar için basit akış."""
         from ai_providers import AIProviderManager
+        from providers._attachments import cleanup_dir
+
+        file_entries, file_blocks, file_dir, file_warnings, file_errors = self._prepare_api_files(
+            f"simple_conv{self.conversation_id}")
+        for w in file_warnings:
+            yield w
+        if file_errors and not file_entries and not user_message.strip() and not (self.images or []):
+            cleanup_dir(file_dir)
+            yield AgentEvent("error", {
+                "code": "user_file_refused",
+                "message": "; ".join(e["message"] for e in file_errors),
+            })
+            return
 
         yield AgentEvent("thinking", {"text": "Direkt yanıt hazırlıyorum..."})
 
@@ -2863,6 +2954,9 @@ class AgentRunner:
             provider._agent_guide = self._agent_guide
             provider._language = getattr(self, "language", "tr")
 
+            if file_blocks:
+                joined = "\n\n".join(file_blocks)
+                user_message = f"{user_message}\n\n{joined}" if user_message else joined
             _notes = [text for _, text in self._turn_notes() if text]
             if _notes and not _is_slash_command(user_message):
                 user_message = "\n\n".join(_notes + [user_message])
@@ -2905,6 +2999,8 @@ class AgentRunner:
         except Exception as e:
             logger.error(f"[AgentRunner] Error in simple run: {str(e)}", exc_info=True)
             yield AgentEvent("error", {"message": str(e)})
+        finally:
+            cleanup_dir(file_dir)
 
     # ═══════════════════════════════════════════════
     # AGY KALICI SESSION (disk-resume + conversation-db okuma)
@@ -2924,6 +3020,17 @@ class AgentRunner:
             session.auto_approve = (self.generation_mode == "auto")
         image_paths, attachment_dir = materialize_images(
             self.images, self.workspace_path, f"agy_conv{self.conversation_id}")
+        file_entries, attachment_dir, _file_suffix, _file_warnings, _file_errors = self._prepare_cli_files(
+            f"agy_conv{self.conversation_id}", turn_dir=attachment_dir)
+        for _w in _file_warnings:
+            yield _w
+        if _file_errors and not file_entries and not user_message.strip() and not image_paths:
+            cleanup_dir(attachment_dir)
+            yield AgentEvent("error", {
+                "code": "user_file_refused",
+                "message": "; ".join(e["message"] for e in _file_errors),
+            })
+            return
         message = user_message
         if side_turn is not None:
             # A side question runs in the side chat's own agy session (keyed
@@ -2947,6 +3054,8 @@ class AgentRunner:
         if image_paths:
             message += "\n\nAttached images; open these files to inspect them:\n"
             message += "\n".join(f"- {path}" for path in image_paths)
+        if _file_suffix:
+            message += _file_suffix
         # The agy session sends the guide and the notes its process lacks.
         session.turn_notes = () if _is_slash_command(user_message) else self._turn_notes()
         turn_complete = False
@@ -3098,10 +3207,23 @@ class AgentRunner:
         from providers._attachments import materialize_images, cleanup_dir
         _img_paths, _att_dir = materialize_images(
             self.images, self.workspace_path, f"{cli_key}_conv{self.conversation_id}")
+        _file_entries, _att_dir, _file_suffix, _file_warnings, _file_errors = self._prepare_cli_files(
+            f"{cli_key}_conv{self.conversation_id}", turn_dir=_att_dir)
+        for _w in _file_warnings:
+            yield _w
+        if _file_errors and not _file_entries and not user_message.strip() and not _img_paths:
+            cleanup_dir(_att_dir)
+            yield AgentEvent("error", {
+                "code": "user_file_refused",
+                "message": "; ".join(e["message"] for e in _file_errors),
+            })
+            return
         if _img_paths:
             _lines = "\n".join(f"- {p}" for p in _img_paths)
             enriched_prompt += ("\n\n[EKLİ GÖRSELLER] Kullanıcı bu turda görsel ekledi. "
                                 "İncelemen için (read aracıyla aç):\n" + _lines)
+        if _file_suffix:
+            enriched_prompt += _file_suffix
 
         if _notes:
             enriched_prompt = "\n\n".join(_notes + [enriched_prompt])
@@ -3440,6 +3562,17 @@ class AgentRunner:
         from providers._attachments import materialize_images, cleanup_dir
         _img_paths, _att_dir = materialize_images(
             self.images, self.workspace_path, f"claude_conv{self.conversation_id}")
+        _file_entries, _att_dir, _file_suffix, _file_warnings, _file_errors = self._prepare_cli_files(
+            f"claude_conv{self.conversation_id}", turn_dir=_att_dir)
+        for _w in _file_warnings:
+            yield _w
+        if _file_errors and not _file_entries and not user_message.strip() and not _img_paths:
+            cleanup_dir(_att_dir)
+            yield AgentEvent("error", {
+                "code": "user_file_refused",
+                "message": "; ".join(e["message"] for e in _file_errors),
+            })
+            return
         _img_suffix = ""
         if _img_paths:
             _lines = "\n".join(f"- {p}" for p in _img_paths)
@@ -3475,8 +3608,8 @@ class AgentRunner:
             # CLI bu kelimeyi görünce çok-ajanlı ultracode akışını tetikler (belgesiz; sürüme bağlı).
             if self.ultracode:
                 message = f"{message}\n\nultracode"
-            # Ekli görsel yolları (varsa) mesaja eklenir → Claude Read ile açar.
-            message = f"{message}{_img_suffix}"
+            # Ekli görsel ve dosya yolları (varsa) mesaja eklenir → Claude Read ile açar.
+            message = f"{message}{_img_suffix}{_file_suffix}"
             # The close above (or a reset) killed background tasks: the new
             # session's model hears it in this turn, never after a delay.
             # A slash command takes and carries no note: the reset notice stays
@@ -3511,6 +3644,7 @@ class AgentRunner:
                 # A turn that did not end normally may not have reached the model.
                 agent_guide.briefing_of(session).forget()
                 session._handoff_pending = _handoff
+                cleanup_dir(_att_dir)
                 raise
             except Exception as e:
                 # The notes may never have reached the model: say them again.
@@ -3837,6 +3971,19 @@ class AgentRunner:
         from providers._attachments import materialize_images, cleanup_dir
         image_paths, _att_dir = materialize_images(
             self.images, self.workspace_path, f"codex_conv{self.conversation_id}")
+        file_entries, _att_dir, _file_suffix, _file_warnings, _file_errors = self._prepare_cli_files(
+            f"codex_conv{self.conversation_id}", turn_dir=_att_dir)
+        for _w in _file_warnings:
+            yield _w
+        if _file_errors and not file_entries and not user_message.strip() and not image_paths:
+            cleanup_dir(_att_dir)
+            yield AgentEvent("error", {
+                "code": "user_file_refused",
+                "message": "; ".join(e["message"] for e in _file_errors),
+            })
+            return
+        if _file_suffix:
+            message = f"{message}{_file_suffix}"
         from providers.oneshot_cli import CODEX_PLAN_ERROR_RE, QUOTA_ERROR_RE
         _turn_ok = False
         _failed = False

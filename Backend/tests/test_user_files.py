@@ -1,0 +1,423 @@
+"""Tests for user-attached non-image files: schema validation, path security,
+materialization & cleanup, CLI prompt suffixes, API inline vs binary note, and route wiring.
+"""
+import asyncio
+import base64
+import os
+import sys
+import types as py_types
+import unittest
+from unittest import mock
+
+import pytest
+from pydantic import ValidationError
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app"))
+
+import action_risk
+import agentic.agent_runner as ar
+from agentic.agent_runner import AgentRunner
+from agentic.turn_runner import TurnInput
+from providers._attachments import (
+    API_TEXT_FILE_MAX_BYTES,
+    MAX_USER_FILE_BYTES,
+    build_api_file_blocks,
+    cleanup_dir,
+    format_cli_files_suffix,
+    materialize_files,
+    materialize_images,
+    sanitize_filename,
+)
+from schemas import ChatRequest
+
+
+def _b64_uri(raw: bytes, mime: str = "text/plain") -> str:
+    return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
+
+
+# ── 1. Schema validation ─────────────────────────────────────────────────────
+
+
+def test_chat_request_files_default_none():
+    req = ChatRequest(conversation_id=1, message="hi", user_id=1)
+    assert req.files is None
+
+
+def test_chat_request_files_accepts_path_and_data():
+    req = ChatRequest(
+        conversation_id=1,
+        message="hi",
+        user_id=1,
+        files=[
+            {"name": "notes.txt", "path": "C:/work/notes.txt"},
+            {"name": "log.txt", "data": _b64_uri(b"hello world")},
+        ],
+    )
+    assert len(req.files) == 2
+    assert req.files[0]["path"] == "C:/work/notes.txt"
+
+
+def test_chat_request_files_max_length_10():
+    ok = [{"name": f"f{i}.txt", "data": _b64_uri(b"x")} for i in range(10)]
+    req = ChatRequest(conversation_id=1, message="hi", user_id=1, files=ok)
+    assert len(req.files) == 10
+
+    too_many = [{"name": f"f{i}.txt", "data": _b64_uri(b"x")} for i in range(11)]
+    with pytest.raises(ValidationError):
+        ChatRequest(conversation_id=1, message="hi", user_id=1, files=too_many)
+
+
+@pytest.mark.parametrize(
+    "bad_item",
+    [
+        {"path": "C:/a.txt"},  # missing name
+        {"name": "", "path": "C:/a.txt"},  # empty name
+        {"name": 123, "path": "C:/a.txt"},  # non-str name
+        {"name": "a.txt"},  # neither path nor data
+        {"name": "a.txt", "path": "C:/a.txt", "data": _b64_uri(b"x")},  # both
+        {"name": "a.txt", "data": "not-a-data-uri"},  # invalid data-URI
+        {"name": "a.txt", "data": "data:text/plain;base64,!!!invalid!!!"},  # bad base64
+    ],
+)
+def test_chat_request_files_rejects_malformed_items(bad_item):
+    with pytest.raises(ValidationError):
+        ChatRequest(conversation_id=1, message="hi", user_id=1, files=[bad_item])
+
+
+def test_chat_request_files_rejects_oversize_data_uri():
+    oversize_raw = b"a" * (MAX_USER_FILE_BYTES + 1)
+    with pytest.raises(ValidationError):
+        ChatRequest(
+            conversation_id=1,
+            message="hi",
+            user_id=1,
+            files=[{"name": "big.bin", "data": _b64_uri(oversize_raw, "application/octet-stream")}],
+        )
+
+
+def test_turn_input_carries_files():
+    ti = TurnInput(conversation_id=7, files=[{"name": "a.txt", "data": _b64_uri(b"hi")}])
+    assert ti.files == [{"name": "a.txt", "data": _b64_uri(b"hi")}]
+
+
+# ── 2. Path refusals & materialization + cleanup ─────────────────────────────
+
+
+def test_materialize_files_writes_data_and_copies_path_into_shared_dir(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    src = tmp_path / "external.txt"
+    src.write_text("from disk", encoding="utf-8")
+
+    # Tiny valid 1x1 PNG data-URI for materialize_images
+    png_1x1 = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    img_paths, att_dir = materialize_images(
+        [_b64_uri(png_1x1, "image/png")], str(ws), "test_conv1"
+    )
+    assert att_dir is not None and len(img_paths) == 1
+
+    entries, returned_dir, errors = materialize_files(
+        [
+            {"name": "../../weird:file?.txt", "data": _b64_uri(b"from data")},
+            {"name": "external.txt", "path": str(src)},
+            {"name": "external.txt", "data": _b64_uri(b"duplicate name")},
+        ],
+        str(ws),
+        "test_conv1",
+        turn_dir=att_dir,
+    )
+    assert errors == []
+    assert returned_dir == att_dir
+    assert len(entries) == 3
+    assert os.path.dirname(entries[0].path) == os.path.abspath(att_dir)
+    assert os.path.basename(entries[0].path) == sanitize_filename("../../weird:file?.txt")
+    assert os.path.basename(entries[1].path) == "external.txt"
+    assert os.path.basename(entries[2].path) == "external_1.txt"
+    assert open(entries[1].path, "rb").read() == b"from disk"
+    assert open(entries[2].path, "rb").read() == b"duplicate name"
+
+    cleanup_dir(returned_dir)
+    assert not os.path.exists(returned_dir)
+
+
+def test_materialize_files_refuses_unc_relative_missing_dir_secret_and_oversize(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    subdir = tmp_path / "adir"
+    subdir.mkdir()
+
+    # Oversize sparse file (> 30 MB)
+    big_file = tmp_path / "huge.bin"
+    with open(big_file, "wb") as f:
+        f.truncate(MAX_USER_FILE_BYTES + 1)
+
+    # Secret target path (fake DB_PATH inside tmp_path so we never touch user home)
+    secret_db = tmp_path / "unity_master_v3.db"
+    secret_db.write_bytes(b"secret")
+    monkeypatch.setenv("DB_PATH", str(secret_db))
+    assert action_risk.gamachine_secret_target(str(secret_db), str(ws)) is not None
+
+    items = [
+        {"name": "unc1.txt", "path": r"\\fileserver\share\unc1.txt"},
+        {"name": "unc2.txt", "path": "//fileserver/share/unc2.txt"},
+        {"name": "rel.txt", "path": "relative/path.txt"},
+        {"name": "dir", "path": str(subdir)},
+        {"name": "missing.txt", "path": str(tmp_path / "nope.txt")},
+        {"name": "secret.db", "path": str(secret_db)},
+        {"name": "huge.bin", "path": str(big_file)},
+    ]
+    entries, att_dir, errors = materialize_files(items, str(ws), "refuse", language="en")
+    assert entries == []
+    assert att_dir is None
+    assert len(errors) == len(items)
+    for err in errors:
+        assert err["code"] == "user_file_refused"
+        assert err["message"]
+
+
+def test_materialize_files_refuses_mapped_network_drive(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr("providers._attachments._get_drive_type", lambda _root: 4)  # DRIVE_REMOTE
+    entries, att_dir, errors = materialize_files(
+        [{"name": "net.txt", "path": r"Z:\folder\net.txt"}],
+        str(ws),
+        "mapped",
+        language="en",
+    )
+    assert entries == []
+    assert att_dir is None
+    assert len(errors) == 1
+    assert "mapped" in errors[0]["message"].lower()
+
+
+def test_agent_runner_emits_clear_error_for_refused_file_without_crashing(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    r = AgentRunner(
+        provider_type="google",
+        api_key="k",
+        model_name="gemini-2.5-flash",
+        workspace_path=str(ws),
+        language="en",
+        files=[{"name": "unc.txt", "path": r"\\server\share\unc.txt"}],
+    )
+
+    async def collect():
+        return [e async for e in r.run("")]
+
+    events = asyncio.run(collect())
+    assert any(e.type == "warning" and e.data.get("code") == "user_file_refused" for e in events)
+    assert events[-1].type == "error"
+    assert events[-1].data.get("code") == "user_file_refused"
+    assert events[-1].data.get("message")
+
+
+# ── 3. CLI provider prompt suffixes & cleanup ────────────────────────────────
+
+
+def test_cli_suffix_contains_heading_name_size_and_path(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    entries, att_dir, errors = materialize_files(
+        [{"name": "design.md", "data": _b64_uri(b"# Design\n")}],
+        str(ws),
+        "sfx",
+    )
+    try:
+        assert not errors
+        suffix = format_cli_files_suffix(entries)
+        assert "[EKLİ DOSYALAR]" in suffix
+        assert "design.md" in suffix
+        assert "9 B" in suffix
+        assert entries[0].path in suffix
+    finally:
+        cleanup_dir(att_dir)
+
+
+def test_claude_codex_agy_and_oneshot_cli_receive_files_and_cleanup(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    files = [{"name": "spec.txt", "data": _b64_uri(b"hello spec")}]
+
+    # --- Claude ---
+    captured_claude = []
+
+    class FakeClaudeSession:
+        session_id = "s1"
+        cwd = str(ws)
+        auto_approve = True
+
+        async def stream(self, message):
+            captured_claude.append(message)
+            # Materialized file exists while streaming
+            assert os.path.isdir(os.path.join(str(ws), ".gamachine_tmp", "attachments"))
+            yield {"type": "text", "content": "ok"}
+            yield {"type": "done", "stop_reason": "complete"}
+
+    with mock.patch("providers.claude_sdk_session.get_session", return_value=FakeClaudeSession()), \
+         mock.patch("providers.claude_sdk_session.peek_session", return_value=None), \
+         mock.patch("providers.claude_sdk_session.take_reset_notice", return_value=""):
+        r = AgentRunner("subscription", "", "claude-sonnet-4-6", str(ws), conversation_id=101, files=files)
+        evs = asyncio.run(_collect_gen(r._run_claude_session("check this")))
+    assert "[EKLİ DOSYALAR]" in captured_claude[0]
+    assert "spec.txt" in captured_claude[0]
+    assert "10 B" in captured_claude[0]
+    assert any(e.type == "done" for e in evs)
+    assert os.listdir(os.path.join(str(ws), ".gamachine_tmp", "attachments")) == []
+
+    # --- Codex ---
+    captured_codex = []
+
+    class FakeCodexSession:
+        thread_id = "t1"
+        is_live = True
+        _ctx_injected = True
+        auto_approve = True
+
+        async def stream(self, message, image_paths=None):
+            captured_codex.append(message)
+            yield {"type": "text", "content": "ok"}
+            yield {"type": "done", "stop_reason": "complete"}
+
+    with mock.patch("providers.codex_session.get_session", return_value=FakeCodexSession()):
+        r = AgentRunner("subscription", "", "gpt-5-codex", str(ws), conversation_id=102, files=files)
+        evs = asyncio.run(_collect_gen(r._run_codex_session("check this")))
+    assert "[EKLİ DOSYALAR]" in captured_codex[0]
+    assert "spec.txt" in captured_codex[0]
+    assert os.listdir(os.path.join(str(ws), ".gamachine_tmp", "attachments")) == []
+
+    # --- agy ---
+    captured_agy = []
+
+    class FakeAgySession:
+        session_id = "a1"
+        cwd = str(ws)
+        auto_approve = True
+        turn_notes = ()
+        agent_guide = ""
+
+        async def stream(self, message, **_kw):
+            captured_agy.append(message)
+            yield {"type": "text", "content": "ok"}
+            yield {"type": "done", "stop_reason": "complete"}
+
+    with mock.patch("providers.agy_session.get_session", return_value=FakeAgySession()):
+        r = AgentRunner("subscription", "", "gemini-3-pro-agy", str(ws), conversation_id=103, files=files)
+        evs = asyncio.run(_collect_gen(r._run_agy_session("check this")))
+    assert "[EKLİ DOSYALAR]" in captured_agy[0]
+    assert "spec.txt" in captured_agy[0]
+    assert os.listdir(os.path.join(str(ws), ".gamachine_tmp", "attachments")) == []
+
+    # --- generic CLI (oneshot_cli: cursor / opencode) ---
+    captured_cli = []
+
+    class FakeCliProvider:
+        async def analyze_code(self, prompt, **_kw):
+            captured_cli.append(prompt)
+            yield {"type": "delta", "text": "ok"}
+            yield {"type": "final", "text": "ok"}
+
+    class FakeOneshotSess:
+        session_id = None
+        ctx_injected = False
+        auto_approve = True
+        active_provider = None
+        context_reading = None
+        context_reading_at = 0.0
+
+    with mock.patch("ai_providers.AIProviderManager.get_provider", return_value=FakeCliProvider()), \
+         mock.patch("providers.oneshot_cli.get_session", return_value=FakeOneshotSess()):
+        r = AgentRunner("subscription", "", "opencode-glm-5", str(ws), conversation_id=104, files=files)
+        evs = asyncio.run(_collect_gen(r._run_oneshot_cli_session("check this", "opencode")))
+    assert "[EKLİ DOSYALAR]" in captured_cli[0]
+    assert "spec.txt" in captured_cli[0]
+    assert os.listdir(os.path.join(str(ws), ".gamachine_tmp", "attachments")) == []
+
+
+# ── 4. API providers: UTF-8 <= 200 KB inline vs binary/oversize note ─────────
+
+
+def test_api_file_blocks_inline_text_and_note_binary_or_large(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    big_text = b"x" * (API_TEXT_FILE_MAX_BYTES + 1)
+    entries, att_dir, errors = materialize_files(
+        [
+            {"name": "hello.cs", "data": _b64_uri("using UnityEngine;\n// türkçe".encode("utf-8"))},
+            {"name": "sprite.bin", "data": _b64_uri(b"\x89PNG\x00\xff\xfe", "application/octet-stream")},
+            {"name": "big.txt", "data": _b64_uri(big_text)},
+        ],
+        str(ws),
+        "api",
+    )
+    try:
+        assert not errors
+        blocks = build_api_file_blocks(entries)
+        assert len(blocks) == 3
+        assert "hello.cs" in blocks[0]
+        assert "using UnityEngine;" in blocks[0]
+        assert "sprite.bin" in blocks[1]
+        assert "\n" not in blocks[1]
+        assert "binary" in blocks[1].lower() or "ikili" in blocks[1].lower()
+        assert "big.txt" in blocks[2]
+        assert "\n" not in blocks[2]
+    finally:
+        cleanup_dir(att_dir)
+
+
+def test_api_adapters_receive_file_blocks_and_cleanup(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    files = [
+        {"name": "readme.txt", "data": _b64_uri(b"project readme content")},
+        {"name": "data.bin", "data": _b64_uri(b"\x00\x01\x02\xff", "application/octet-stream")},
+    ]
+
+    from providers import model_catalog
+
+    for provider_type, model_name, adapter_cls in (
+        ("google", "gemini-2.5-flash", ar._GeminiAdapter),
+        ("anthropic", "claude-sonnet-4-6", ar._AnthropicAdapter),
+        ("openai", "gpt-4o", ar._OpenAIAdapter),
+        ("openai", "gpt-6", ar._OpenAIResponsesAdapter),
+    ):
+        runner = AgentRunner(provider_type, "test-key", model_name, str(ws), conversation_id=201, files=files)
+        adapter = adapter_cls()
+        recorded_parts = []
+
+        orig_prepare = adapter.prepare
+
+        def wrapped_prepare(r, system, msg, imgs, _orig=orig_prepare, _ad=adapter, _rec=recorded_parts):
+            _orig(r, system, msg, imgs)
+            if hasattr(_ad, "contents"):
+                _rec.append([getattr(p, "text", None) for p in _ad.contents[-1].parts])
+            elif hasattr(_ad, "input"):
+                _rec.append([p.get("text") for p in _ad.input[-1]["content"] if isinstance(p, dict)])
+            else:
+                _rec.append([p.get("text") for p in _ad.messages[-1]["content"] if isinstance(p, dict)])
+
+        adapter.prepare = wrapped_prepare
+        adapter.refresh_tools = lambda _r: None
+
+        async def _fake_req(_r):
+            return object()
+
+        adapter.request = _fake_req
+        adapter.view = lambda _resp: ar._APITurn(["ok"], [], [], False, 1, 1)
+
+        with mock.patch.object(model_catalog, "context_window", return_value=100_000):
+            evs = asyncio.run(_collect_gen(runner._api_turns(adapter, "inspect", None)))
+        assert any(e.type == "done" for e in evs)
+        texts = [t for t in recorded_parts[0] if t]
+        joined = "\n".join(texts)
+        assert "readme.txt" in joined
+        assert "project readme content" in joined
+        assert "data.bin" in joined
+        assert os.listdir(os.path.join(str(ws), ".gamachine_tmp", "attachments")) == []
+
+
+async def _collect_gen(gen):
+    return [ev async for ev in gen]

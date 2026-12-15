@@ -79,6 +79,7 @@ class TurnInput:
     thinking_level: str = "medium"
     images: Optional[list] = None
     videos: Optional[list] = None
+    files: Optional[list] = None
     effort_level: str = "medium"
     ultracode: bool = False
     # Sent at once by a turn that has to wait for the gate.
