@@ -231,13 +231,15 @@ async def test_fifo_spans_refresh_and_rejects_unannounced_write_to_reserved_file
     monkeypatch.setattr(subagents, "_refresh_main", refresh)
     one = asyncio.create_task(apply(env, parent, "first", a["operation_id"]))
     assert await asyncio.to_thread(inside.wait, 15)
-    with pytest.raises(HTTPException) as busy:
-        await start(env, parent, "late", claimed_files=["Assets/Extra.txt.meta"])
-    assert busy.value.status_code == 409 and "applying" in str(busy.value.detail)
-    two = asyncio.create_task(apply(env, parent, "second", b["operation_id"]))
-    await asyncio.sleep(.1)
-    assert not two.done()
-    release.set()
+    try:
+        with pytest.raises(HTTPException) as busy:
+            await start(env, parent, "late", claimed_files=["Assets/Extra.txt.meta"])
+        assert busy.value.status_code == 409 and "applying" in str(busy.value.detail)
+        two = asyncio.create_task(apply(env, parent, "second", b["operation_id"]))
+        await asyncio.sleep(.1)
+        assert not two.done()
+    finally:
+        release.set()
     results = await asyncio.gather(one, two)
     assert [r["result"] for r in results] == ["merged", "merged"], results
     assert seen == [["First.cs"], ["First.cs", "Second.cs"]]
@@ -441,22 +443,34 @@ def test_formatter_cannot_change_the_verified_merge_tree(project):
 
 
 @pytest.mark.parametrize("abrupt", [False, True])
-def test_interrupt_restores_main_and_retry_is_safe(project, monkeypatch, abrupt):
+def test_interrupt_restores_main_and_retry_is_safe(project, tmp_path, abrupt):
     rec = ul.create_lane(project, "interrupt", editorless=True)
     (Path(rec.dir) / "Assets/a.txt").write_text("helper")
     (Path(rec.dir) / "Assets/b.txt").write_text("new")
     _git(rec.dir, "add", "Assets")
     _git(rec.dir, "commit", "-m", "Lane changes")
     before = ul._git_out(project, "rev-parse", "HEAD")
-    def interrupt():
-        assert (Path(project) / "Assets/b.txt").exists()
-        if abrupt:
-            # Simulate no finally block running until a new backend takes over.
-            scoped.setattr(ul, "_recover_pending", lambda *_: None)
-        raise KeyboardInterrupt()
-    with monkeypatch.context() as scoped, pytest.raises(KeyboardInterrupt):
-        ul.merge_lane(project, rec, operation_id="stop", refresh=interrupt)
-    if not abrupt:
+    if abrupt:
+        # One disposable process. os._exit skips the backend's finally blocks.
+        worker = tmp_path / "interrupt.py"
+        worker.write_text("""import os, sys
+sys.path.insert(0, sys.argv[1])
+import unity_lanes as ul
+project = sys.argv[2]
+rec = ul.LaneRecord("interrupt", ul.lane_dir(project, "interrupt"), "gamachine/interrupt", editorless=True)
+def stop():
+    assert os.path.isfile(os.path.join(project, "Assets", "b.txt"))
+    os._exit(27)
+ul.merge_lane(project, rec, operation_id="stop", refresh=stop)
+""")
+        proc = subprocess.run([sys.executable, worker, Path(ul.__file__).parent, project], timeout=30)
+        assert proc.returncode == 27
+    else:
+        def interrupt():
+            assert (Path(project) / "Assets/b.txt").exists()
+            raise KeyboardInterrupt()
+        with pytest.raises(KeyboardInterrupt):
+            ul.merge_lane(project, rec, operation_id="stop", refresh=interrupt)
         assert not ul._git_out(project, "status", "--porcelain")
     retry = ul.merge_lane(project, rec, operation_id="stop", refresh=lambda: {"verdict": "errors"})
     assert retry["kind"] == "apply_failed"
