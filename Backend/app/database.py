@@ -719,7 +719,7 @@ class DatabaseManager:
                 conn.execute('UPDATE conversations SET updated_at = ? WHERE id = ?', (now, root_id))
                 conn.commit()
             except Exception:
-                chat_files.discard_files(made_files)
+                chat_files.discard_files(self.db_path, made_files)
                 raise
         return {"id": new_id, "title": new_title, "parent_id": root_id, "hidden": False,
                 "created_at": now, "updated_at": now}

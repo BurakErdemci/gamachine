@@ -15,6 +15,7 @@ import base64
 import io
 import os
 import sqlite3
+import stat
 import types
 from contextlib import closing
 from urllib.parse import unquote
@@ -444,6 +445,41 @@ def test_restart_removes_locked_orphans_and_preserves_live_files(env, monkeypatc
     assert os.path.isdir(os.path.dirname(path))
     DatabaseManager(env.db.db_path)
     assert not os.path.exists(os.path.dirname(path))
+
+
+@pytest.mark.parametrize("blocked_by", ["folder_reparse", "blob_reparse", "resolved_path"])
+def test_prune_only_unlinks_plain_blobs_inside_chat_files(env, monkeypatch, blocked_by):
+    chat = env.db.create_conversation(1, "A")
+    record, _ = chat_files.add_file(env.db, chat, _write(env, "note.txt", b"note"), kind="file")
+    blob = chat_files.file_path(env.db.db_path, record)
+    folder = os.path.dirname(blob)
+    lstat, realpath, unlink = os.lstat, os.path.realpath, os.unlink
+    deletes = []
+
+    def file_info(path, *args, **kwargs):
+        info = lstat(path, *args, **kwargs)
+        if (blocked_by, os.fspath(path)) in (("folder_reparse", folder), ("blob_reparse", blob)):
+            return types.SimpleNamespace(st_mode=info.st_mode, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return info
+
+    def resolve(path, *args, **kwargs):
+        if blocked_by == "resolved_path" and os.fspath(path) == blob:
+            return str(env.src / "outside.bin")
+        return realpath(path, *args, **kwargs)
+
+    def record_unlink(path, *args, **kwargs):
+        if os.fspath(path) == blob:
+            deletes.append(path)
+        else:
+            unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "lstat", file_info)
+        patch.setattr(os.path, "realpath", resolve)
+        patch.setattr(os, "unlink", record_unlink)
+        chat_files.prune_unreferenced(env.db.db_path, chat)
+    assert chat_files.get_file(env.db, record["id"]) is None
+    assert deletes == []
 
 
 class _FakeSession:

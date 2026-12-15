@@ -451,9 +451,27 @@ def _clone(conn: sqlite3.Connection, db_path: str, source_id: int, new_id: int,
     return record["id"]
 
 
-def discard_files(paths: Iterable[str]) -> None:
+def _is_reparse_point(info: os.stat_result) -> bool:
+    return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _plain_directory(path: str) -> bool:
+    info = os.lstat(path)
+    return stat.S_ISDIR(info.st_mode) and not _is_reparse_point(info)
+
+
+def discard_files(db_path: str, paths: Iterable[str]) -> None:
+    root = _root(db_path)
     for path in paths:
         try:
+            folder = os.path.dirname(path)
+            if os.path.dirname(folder) != root or not (_plain_directory(root) and _plain_directory(folder)):
+                continue
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode) or _is_reparse_point(info):
+                continue
+            if not Path(os.path.realpath(path, strict=True)).is_relative_to(os.path.realpath(root, strict=True)):
+                continue
             os.unlink(path)
         except FileNotFoundError:
             pass
@@ -467,19 +485,14 @@ def sweep_orphans(db_path: str) -> None:
     if not os.path.isdir(root):
         return
 
-    def plain_directory(path):
-        info = os.lstat(path)
-        return stat.S_ISDIR(info.st_mode) and not (
-            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-
     try:
-        if not plain_directory(root):
+        if not _plain_directory(root):
             return
         with _lock, closing(sqlite3.connect(db_path)) as conn:
             # A store or branch transaction can create the file before its row.
             conn.execute("BEGIN IMMEDIATE")
             for folder in os.scandir(root):
-                if not re.fullmatch(r"[0-9]+", folder.name) or not plain_directory(folder.path):
+                if not re.fullmatch(r"[0-9]+", folder.name) or not _plain_directory(folder.path):
                     continue
                 live = {row[0] for row in conn.execute(
                     "SELECT id FROM chat_files WHERE conversation_id = ?", (folder.name,))}
@@ -488,7 +501,7 @@ def sweep_orphans(db_path: str) -> None:
                     if (stem not in live and (ext == ".bin" or ext in _EXT.values())
                             and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", stem)
                             and entry.is_file(follow_symlinks=False)):
-                        discard_files([entry.path])
+                        discard_files(db_path, [entry.path])
                 if not live:
                     try:
                         os.rmdir(folder.path)
@@ -519,7 +532,7 @@ def prune_unreferenced(db_path: str, conversation_id: int) -> None:
     except (OSError, sqlite3.Error) as e:
         logger.warning("[chat_files] prune failed: %s", e)
     else:
-        discard_files(gone)
+        discard_files(db_path, gone)
 
 
 def get_file(db: Any, file_id: Any) -> Optional[Dict[str, Any]]:
