@@ -3397,9 +3397,11 @@ Max 300 kelime. Türkçe yaz.
         and finds it non-empty after the call. A caller that needs the turn's
         mail depth passes allow_unprompted=False: the CLI's own continuation
         turn has no registry entry, so its depth would read as 0.
-        Only the computer-use and Unity MCP cards pass allow_background_task=True:
-        there a live background task of the chat's Claude session also vouches.
-        Every other gate (browser, connectors, batch-step, mail) keeps the turn rule.
+        Only the computer-use card and a Unity MCP tool's card pass
+        allow_background_task=True: there a live background task of the chat's
+        Claude session also vouches. Every other gate (browser, connectors,
+        batch-step, mail, unityai bridge tools) keeps the turn rule.
+        allow_background_task has no effect when allow_unprompted is False.
         """
         if claimed is None:
             return _UNKNOWN_OWNER, "no conversation_id in the body"
@@ -3477,6 +3479,17 @@ Max 300 kelime. Türkçe yaz.
             return {"kind": "shell", "command": params.get("command"),
                     "cwd": workspace, "workspace": workspace}
         return {"kind": "unity", "tool": tool, "args": params}
+
+    def _is_unity_mcp_tool(tool: Any) -> bool:
+        """A tool the Unity MCP ledger knows by name. The unityai bridge tools
+        (bash, write_file, delete_file), unknown names and a missing ledger
+        answer False."""
+        if not isinstance(tool, str) or not tool:
+            return False
+        import unity_tool_policy
+        bare = unity_tool_policy.strip_prefix(tool) or tool
+        return (unity_tool_policy.ledger_available()
+                and unity_tool_policy.unity_action_risk(bare, {}) != "unknown")
 
     def _mcp_summary(tool: Any, params: Any) -> Any:
         p = params if isinstance(params, dict) else {}
@@ -3590,8 +3603,11 @@ Max 300 kelime. Türkçe yaz.
                 "automatic": True,
                 "gate_id": gate_id,
             }
+        # A background subagent vouches for Unity tool calls only; a bridge
+        # tool (shell, file write/delete) keeps the running-turn rule.
         mcp_owner, why_unowned = _verified_mcp_owner(
-            body.get("conversation_id"), x_session_token, allow_background_task=True)
+            body.get("conversation_id"), x_session_token,
+            allow_background_task=_is_unity_mcp_tool(body.get("tool")))
         _register_gate(gate_id, mcp_owner, kind="external")
         _mcp_pending[gate_id] = {
             "tool": body.get("tool"),

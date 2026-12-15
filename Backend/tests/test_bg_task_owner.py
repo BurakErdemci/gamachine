@@ -249,3 +249,19 @@ def test_backgrounded_shell_task_leaves_the_computer_card_unowned(env, monkeypat
     _session(monkeypatch, kind="bash")
     assert request(env, "shell")["status"] == "ok"
     assert owner(env, "shell") is None
+
+
+@pytest.mark.parametrize("tool,params", [
+    ("bash", {"command": "rm -rf build"}),
+    ("delete_file", {"path": "Assets/a.cs"}),
+    ("write_file", {"path": "Assets/a.cs", "content": "x"}),
+    ("not_a_unity_tool", {"action": "delete"}),
+])
+def test_bridge_tool_card_from_a_background_task_stays_unowned(env, monkeypatch, tool, params):
+    _session(monkeypatch)
+    approval_mode.set_mode("balanced", source="test")
+    r = env.client.post("/mcp-approval-request", json={
+        "gate_id": "bridge-" + tool.replace("_", "-"), "tool": tool, "conversation_id": CID,
+        "params": params, "workspace_path": ""}).json()
+    assert r["status"] == "ok", r
+    assert owner(env, r["gate_id"]) is None
