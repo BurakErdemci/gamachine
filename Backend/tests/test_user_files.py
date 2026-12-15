@@ -172,6 +172,44 @@ def test_attachments_use_os_temp_without_a_workspace(tmp_path, monkeypatch, work
     assert not list(os_temp.iterdir())
 
 
+@pytest.mark.parametrize("relative_path", [".gamachine_tmp", ".gamachine_tmp/attachments"])
+def test_attachments_bypass_linked_workspace_staging(tmp_path, monkeypatch, relative_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    os_temp = tmp_path / "os-temp"
+    os_temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(os_temp))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = workspace / relative_path
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(link))
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+
+    directory = None
+    try:
+        entries, directory, errors = materialize_files(
+            [{"name": "note.txt", "data": _b64_uri(b"note")}], str(workspace), "test",
+        )
+        assert not errors
+        assert directory
+        assert Path(directory).resolve().parent == os_temp.resolve()
+        assert len(entries) == 1
+        assert Path(entries[0].path).read_bytes() == b"note"
+        assert not list(outside.iterdir())
+    finally:
+        cleanup_dir(directory)
+        if os.name == "nt":
+            link.rmdir()
+        else:
+            link.unlink()
+    assert not list(os_temp.iterdir())
+
+
 def test_materialize_files_refuses_unc_relative_missing_dir_secret_and_oversize(tmp_path, monkeypatch):
     ws = tmp_path / "ws"
     ws.mkdir()

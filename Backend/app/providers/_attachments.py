@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 _EXT = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
 
-_TMP_SUBDIR = os.path.join(".gamachine_tmp", "attachments")
+_TMP_SUBDIR = (".gamachine_tmp", "attachments")
 
 # Bu iki sayının sebebi diskte değil, ajanın CEVAP yolunda.
 #
@@ -157,11 +157,20 @@ def kucult(ham: bytes) -> Optional[bytes]:
 
 
 def _create_turn_dir(workspace: Optional[str], tag: str) -> str:
-    if not workspace or not os.path.isdir(workspace):
-        return tempfile.mkdtemp(prefix=f"gamachine-attachments-{tag}_")
-    root = os.path.join(workspace, _TMP_SUBDIR)
-    os.makedirs(root, exist_ok=True)
-    return tempfile.mkdtemp(prefix=f"{tag}_", dir=root)
+    if workspace and os.path.isdir(workspace):
+        root = workspace
+        for component in _TMP_SUBDIR:
+            root = os.path.join(root, component)
+            try:
+                os.mkdir(root)
+            except FileExistsError:
+                existing = os.lstat(root)
+                reparse_point = getattr(existing, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                if not stat.S_ISDIR(existing.st_mode) or reparse_point:
+                    break
+        else:
+            return tempfile.mkdtemp(prefix=f"{tag}_", dir=root)
+    return tempfile.mkdtemp(prefix=f"gamachine-attachments-{tag}_")
 
 
 def materialize_images(images: Optional[List[str]], workspace: Optional[str],
