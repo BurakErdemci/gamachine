@@ -13,6 +13,7 @@ from mcp.types import ToolAnnotations
 from models import MCPResponse
 from services.registry import mcp_for_unity_tool
 from services.tools import get_unity_instance_from_context
+from services.tools.utils import coerce_bool
 import transport.unity_transport as unity_transport
 import transport.legacy.unity_connection as _legacy_conn
 from transport.legacy.unity_connection import _extract_response_reason
@@ -161,7 +162,8 @@ async def verify_edit_by_sha(
     description=(
         "Request a Unity asset database refresh and optionally a script compilation. Can optionally wait for readiness. "
         "With compile='request', or when the refresh picks up changed scripts, the result carries data.compile: the "
-        "verdict of that compile (errors with CS code/file/line, clean, stale, timeout or unknown). Call this after "
+        "verdict of that compile (errors with CS code/file/line, clean, stale, timeout or unknown), plus warning_count "
+        "and at most 5 warnings by default (pass include_warnings=true to return all). Call this after "
         "writing .cs files with your own file tools - Unity does not import them on its own while unfocused."
     ),
     annotations=ToolAnnotations(
@@ -178,8 +180,11 @@ async def refresh_unity(
                        "Whether to request compilation"] = "none",
     wait_for_ready: Annotated[bool,
                               "If true, wait until editor_state.advice.ready_for_tools is true"] = True,
+    include_warnings: Annotated[bool,
+                                "If true, return all compiler warnings instead of only the first 5"] = False,
 ) -> MCPResponse | dict[str, Any]:
     unity_instance = await get_unity_instance_from_context(ctx)
+    include_all = bool(coerce_bool(include_warnings, default=False))
 
     params: dict[str, Any] = {
         "mode": mode,
@@ -263,7 +268,9 @@ async def refresh_unity(
     except Exception:
         pass
 
-    compile_verdict = await _compile_verdict_after_refresh(unity_instance, baseline, compile)
+    compile_verdict = await _compile_verdict_after_refresh(
+        unity_instance, baseline, compile, include_warnings=include_all
+    )
 
     if recovered_from_disconnect:
         data: dict[str, Any] = {"recovered_from_disconnect": True}
@@ -295,6 +302,8 @@ async def _compile_verdict_after_refresh(
     unity_instance: str | None,
     baseline: CompileBaseline,
     compile: str,
+    *,
+    include_warnings: bool = False,
 ) -> dict[str, Any] | None:
     """The compile verdict for a refresh, or None when a readable status proves the
     refresh touched no scripts and the last compile is final and clean. A status
@@ -306,19 +315,23 @@ async def _compile_verdict_after_refresh(
     errors (5/5 compiles, Matchday, 11 Sep 2026).
     """
     if compile == "request" or baseline.problem == "unsupported":
-        return await await_compile_verdict(unity_instance, baseline)
+        return await await_compile_verdict(
+            unity_instance, baseline, include_warnings=include_warnings
+        )
     after = await read_compile_status(unity_instance, scan=True, attempts=2)
     status = after.status
     if status is None or malformed_field(status):
-        return live_verdict(status, after.problem)
+        return live_verdict(status, after.problem, include_warnings=include_warnings)
     epoch = status["epoch"]
     if baseline.epoch is not None and epoch < baseline.epoch:
         return restarted_verdict(status, baseline.epoch)
     busy = status["is_compiling"] or status["is_updating"] or epoch > status["finished_epoch"]
     changed = status["scripts_changed_since_compile"]["count"]
     if (baseline.epoch is not None and epoch > baseline.epoch) or busy or changed:
-        return await await_compile_verdict(unity_instance, baseline)
-    verdict = live_verdict(status)
+        return await await_compile_verdict(
+            unity_instance, baseline, include_warnings=include_warnings
+        )
+    verdict = live_verdict(status, include_warnings=include_warnings)
     # Without a baseline there is no proof the refresh compiled nothing, so even
     # a clean verdict is reported.
     if verdict["verdict"] == "clean" and baseline.epoch is not None:

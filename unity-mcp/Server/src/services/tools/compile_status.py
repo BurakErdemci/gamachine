@@ -12,19 +12,21 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import Annotated, Any, Awaitable, Callable
 
 from fastmcp import Context
 from mcp.types import ToolAnnotations
 
 from services.registry import mcp_for_unity_tool
 from services.tools import get_unity_instance_from_context
+from services.tools.utils import coerce_bool
 import transport.legacy.unity_connection as _legacy_conn
 import transport.unity_transport as unity_transport
 
 VERDICTS = ("errors", "clean", "compiling", "pending", "stale", "timeout", "unknown")
 
 COMMAND = "get_compile_status"
+MAX_WARNINGS = 5
 
 # Bounds of the post-mutation wait. Module-level so tests can shrink them.
 MAX_WAIT_S = 90.0
@@ -179,11 +181,42 @@ def restarted_verdict(status: dict[str, Any], epoch_before: int) -> dict[str, An
                  status)
 
 
-def _errors_verdict(status: dict[str, Any], note: str | None = None) -> dict[str, Any]:
+def _attach_warnings(
+    out: dict[str, Any],
+    status: dict[str, Any],
+    *,
+    include_warnings: bool = False,
+) -> None:
+    """Attach warning_count and at most MAX_WARNINGS warnings (or all when requested)."""
+    raw_warnings = status.get("warnings")
+    if not isinstance(raw_warnings, list) or not raw_warnings:
+        return
+    count = status.get("warning_count")
+    total = count if _is_int(count) else len(raw_warnings)
+    out["warning_count"] = total
+    if include_warnings:
+        out["warnings"] = list(raw_warnings)
+        return
+    shown = list(raw_warnings[:MAX_WARNINGS])
+    out["warnings"] = shown
+    if len(raw_warnings) > MAX_WARNINGS or total > MAX_WARNINGS:
+        out["warnings_hint"] = (
+            f"Showing first {len(shown)} of {total} warnings; "
+            "pass include_warnings=true to return all."
+        )
+
+
+def _errors_verdict(
+    status: dict[str, Any],
+    note: str | None = None,
+    *,
+    include_warnings: bool = False,
+) -> dict[str, Any]:
     out = _base("errors", note, status)
     out["errors"] = status.get("errors") or []
     out["error_count"] = status.get("error_count")
     out["warning_count"] = status.get("warning_count")
+    _attach_warnings(out, status, include_warnings=include_warnings)
     return out
 
 
@@ -194,7 +227,12 @@ def _untracked_errors_verdict(status: dict[str, Any], note: str) -> dict[str, An
     return out
 
 
-def live_verdict(status: dict[str, Any] | None, problem: str | None = None) -> dict[str, Any]:
+def live_verdict(
+    status: dict[str, Any] | None,
+    problem: str | None = None,
+    *,
+    include_warnings: bool = False,
+) -> dict[str, Any]:
     """Verdict for the Editor's state right now, from one get_compile_status read."""
     if status is None:
         return unknown_verdict(problem)
@@ -205,9 +243,13 @@ def live_verdict(status: dict[str, Any] | None, problem: str | None = None) -> d
     epoch = status["epoch"]
     finished = status["finished_epoch"]
     if status["is_compiling"] or epoch > finished:
-        return _base("compiling", "compilation in progress - error list is not final", status)
+        out = _base("compiling", "compilation in progress - error list is not final", status)
+        _attach_warnings(out, status, include_warnings=include_warnings)
+        return out
     if status["is_updating"]:
-        return _base("pending", "asset import in progress - a compile may follow", status)
+        out = _base("pending", "asset import in progress - a compile may follow", status)
+        _attach_warnings(out, status, include_warnings=include_warnings)
+        return out
 
     changed = status["scripts_changed_since_compile"]["count"]
     if changed:
@@ -219,18 +261,23 @@ def live_verdict(status: dict[str, Any] | None, problem: str | None = None) -> d
         )
         if status["last_failed"]:
             out["last_compile_errors"] = status.get("errors") or []
+        _attach_warnings(out, status, include_warnings=include_warnings)
         return out
 
     if epoch == 0:
         if status["compilation_failed_now"]:
             return _untracked_errors_verdict(
                 status, "Unity reports failed script compilation from before compiles were tracked in this session")
-        return _base("clean", "no compile this session and no scripts changed since the domain loaded", status)
+        out = _base("clean", "no compile this session and no scripts changed since the domain loaded", status)
+        _attach_warnings(out, status, include_warnings=include_warnings)
+        return out
 
     if status["last_failed"]:
-        return _errors_verdict(status)
+        return _errors_verdict(status, include_warnings=include_warnings)
     if not status["reload_done_after_finish"]:
-        return _base("pending", "compile finished without errors; domain reload not done yet", status)
+        out = _base("pending", "compile finished without errors; domain reload not done yet", status)
+        _attach_warnings(out, status, include_warnings=include_warnings)
+        return out
     if status["compilation_failed_now"]:
         # A compile only rebuilds the assemblies whose sources changed, so a clean
         # epoch can follow a failed one while the failed assembly is still broken.
@@ -240,6 +287,7 @@ def live_verdict(status: dict[str, Any] | None, problem: str | None = None) -> d
     out = _base("clean", None, status)
     out["error_count"] = 0
     out["warning_count"] = status.get("warning_count")
+    _attach_warnings(out, status, include_warnings=include_warnings)
     return out
 
 
@@ -264,6 +312,7 @@ async def await_compile_verdict(
     *,
     max_wait_s: float | None = None,
     start_window_s: float | None = None,
+    include_warnings: bool = False,
 ) -> dict[str, Any]:
     """Wait for the compile that follows a change and return its verdict.
 
@@ -298,7 +347,7 @@ async def await_compile_verdict(
         status = read.status
         if status is not None and e0 is not None and _is_int(status.get("epoch")) and status["epoch"] < e0:
             return restarted_verdict(status, e0)
-        return live_verdict(status, read.problem)
+        return live_verdict(status, read.problem, include_warnings=include_warnings)
 
     while True:
         read = await read_compile_status(unity_instance, scan=False)
@@ -322,7 +371,7 @@ async def await_compile_verdict(
 
             if started and not busy:
                 if e0 is not None and status["last_failed"]:
-                    return _finish(_errors_verdict(status))
+                    return _finish(_errors_verdict(status, include_warnings=include_warnings))
                 if status["last_failed"] or status["reload_done_after_finish"]:
                     verdict = _judge(await read_compile_status(unity_instance, scan=True, attempts=2))
                     if verdict["verdict"] not in ("compiling", "pending"):
@@ -360,6 +409,7 @@ async def await_compile_verdict(
         "finished, domain reloaded, no script changed on disk since), compiling, pending (import or "
         "domain reload still running), stale (script files changed on disk since the last compile - "
         "call refresh_unity to compile), unknown (status unreadable - not the same as clean). "
+        "Returns warning_count and at most 5 warnings by default; pass include_warnings=true to return all. "
         "After writing .cs files with your own file tools, call refresh_unity (it returns this verdict) "
         "or this tool; read_console alone can show 0 errors before Unity has compiled."
     ),
@@ -368,10 +418,22 @@ async def await_compile_verdict(
         readOnlyHint=True,
     ),
 )
-async def compile_status(ctx: Context) -> dict[str, Any]:
+async def compile_status(
+    ctx: Context,
+    include_warnings: Annotated[
+        bool,
+        "If true, return all compiler warnings instead of only the first 5",
+    ] = False,
+) -> dict[str, Any]:
     unity_instance = await get_unity_instance_from_context(ctx)
+    include_all = bool(coerce_bool(include_warnings, default=False))
     read = await read_compile_status(unity_instance, scan=True, attempts=3)
-    verdict = live_verdict(read.status, read.problem)
+    verdict = live_verdict(read.status, read.problem, include_warnings=include_all)
     if read.status is not None:
-        verdict["status"] = read.status
+        status_out = dict(read.status)
+        if "warnings" in verdict:
+            # Warnings are already placed on the top-level verdict; keeping the raw
+            # list inside status would re-emit every warning in the response.
+            status_out.pop("warnings", None)
+        verdict["status"] = status_out
     return {"success": True, "message": f"compile verdict: {verdict['verdict']}", "data": verdict}
