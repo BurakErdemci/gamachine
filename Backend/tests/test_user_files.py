@@ -7,6 +7,7 @@ import os
 import sys
 import types as py_types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -239,10 +240,18 @@ def test_claude_codex_agy_and_oneshot_cli_receive_files_and_cleanup(tmp_path, mo
     from providers.codex_provider import CodexProvider
     from unity_ai_mcp.unity_mcp_manager import unity_mcp_manager
 
+    profile = Path.home()
+    assert profile.is_relative_to(tmp_path)
+    assert Path(os.environ["HOME"]) == Path(os.environ["USERPROFILE"]) == profile
+    assert Path(os.environ["CODEX_HOME"]) == profile / ".codex"
+    assert Path(os.environ["CLAUDE_CONFIG_DIR"]) == profile / ".claude"
+    assert Path(os.environ["GEMINI_CONFIG_DIR"]) == profile / ".gemini"
+
     spawn = mock.Mock(side_effect=OSError("this test must not start subprocesses"))
     monkeypatch.setattr("subprocess.Popen", spawn)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(unity_mcp_manager, "mcp_url", lambda: None)
+    monkeypatch.setattr(unity_mcp_manager, "is_running", lambda: False)
     monkeypatch.setattr(CodexProvider, "_write_mcp_config", lambda *_: None)
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -343,6 +352,24 @@ def test_claude_codex_agy_and_oneshot_cli_receive_files_and_cleanup(tmp_path, mo
     assert "spec.txt" in captured_cli[0]
     assert os.listdir(os.path.join(str(ws), ".gamachine_tmp", "attachments")) == []
     assert not spawn.called
+
+
+@pytest.mark.parametrize("relative_path", [
+    ".codex/config.toml",
+    ".claude.json",
+    ".gemini/settings.json",
+    ".gemini/antigravity-cli/mcp_config.json",
+    ".gemini/config/mcp_config.json",
+])
+def test_provider_config_mtime_guard_detects_writes(tmp_path, guard_provider_config_mtimes, relative_path):
+    config = tmp_path / relative_path
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text("before", encoding="utf-8")
+    original = config.stat()
+    with pytest.raises(AssertionError) as error, guard_provider_config_mtimes(tmp_path):
+        config.write_text("after", encoding="utf-8")
+        os.utime(config, ns=(original.st_atime_ns, original.st_mtime_ns + 2_000_000_000))
+    assert relative_path in str(error.value)
 
 
 # ── 4. API providers: UTF-8 <= 200 KB inline vs binary/oversize note ─────────
@@ -469,6 +496,7 @@ def test_closing_turn_at_file_warning_cleans_staging(tmp_path, monkeypatch, prov
     monkeypatch.setattr(claude_sdk_session, "peek_session", lambda *_: None)
     monkeypatch.setattr(AIProviderManager, "get_provider", lambda *_: py_types.SimpleNamespace())
     monkeypatch.setattr(unity_mcp_manager, "mcp_url", lambda: None)
+    monkeypatch.setattr(unity_mcp_manager, "is_running", lambda: False)
     monkeypatch.setattr(CodexProvider, "_write_mcp_config", lambda *_: None)
     monkeypatch.setattr("subprocess.run", mock.Mock())
 

@@ -15,6 +15,8 @@ import os
 import stat
 import subprocess
 import tempfile
+from contextlib import contextmanager
+from pathlib import Path
 
 import sys
 
@@ -57,6 +59,100 @@ socket.socket.connect_ex = _guarded_connect_ex
 _APP = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app"))
 if _APP not in sys.path:
     sys.path.insert(0, _APP)
+
+
+def _config_mtime(path: Path) -> int:
+    try:
+        return path.stat(follow_symlinks=False).st_mtime_ns
+    except PermissionError:
+        # Windows directory entries expose file times even when a locked file
+        # cannot be opened for a stat call.
+        with os.scandir(path.parent) as entries:
+            for entry in entries:
+                if os.path.normcase(entry.name) == os.path.normcase(path.name):
+                    return entry.stat(follow_symlinks=False).st_mtime_ns
+        raise FileNotFoundError(path)
+
+
+def _provider_config_walk_error(error: OSError) -> None:
+    if not isinstance(error, FileNotFoundError):
+        raise error
+
+
+def _provider_config_mtimes(profile: Path) -> dict[Path, int]:
+    gemini = profile / ".gemini"
+    paths = [profile / ".codex" / "config.toml", profile / ".claude.json", gemini]
+    if not gemini.is_symlink():
+        for directory, _, names in os.walk(gemini, onerror=_provider_config_walk_error):
+            paths.extend(Path(directory) / name for name in names)
+    mtimes = {}
+    for path in paths:
+        try:
+            mtimes[path.relative_to(profile)] = _config_mtime(path)
+        except FileNotFoundError:
+            continue
+    return mtimes
+
+
+@contextmanager
+def _unchanged_provider_configs(profile: Path):
+    before = _provider_config_mtimes(profile)
+    try:
+        yield
+    finally:
+        after = _provider_config_mtimes(profile)
+        changed = sorted(path.as_posix() for path in before.keys() | after.keys()
+                         if before.get(path) != after.get(path))
+        assert not changed, "Provider config mtimes changed during pytest: " + ", ".join(changed)
+
+
+_PROVIDER_CONFIG_GUARD = pytest.StashKey()
+
+
+def pytest_sessionstart(session):
+    guard = _unchanged_provider_configs(Path.home())
+    try:
+        guard.__enter__()
+    except OSError as exc:
+        raise pytest.UsageError(f"Cannot record provider config mtimes before pytest: {exc}") from exc
+    session.stash[_PROVIDER_CONFIG_GUARD] = guard
+
+
+def pytest_sessionfinish(session, exitstatus):
+    guard = session.stash.get(_PROVIDER_CONFIG_GUARD, None)
+    if guard is None:
+        return
+    try:
+        guard.__exit__(None, None, None)
+    except (AssertionError, OSError) as exc:
+        detail = f"Provider config guard failed: {exc}"
+        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+        if reporter is None:
+            print(detail, file=sys.stderr)
+        else:
+            reporter.write_line(detail, red=True)
+        if exitstatus == pytest.ExitCode.OK:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+@pytest.fixture
+def guard_provider_config_mtimes():
+    return _unchanged_provider_configs
+
+
+@pytest.fixture(autouse=True)
+def _provider_configs_off_real_home(monkeypatch, tmp_path):
+    profile = tmp_path / "provider-home"
+    profile.mkdir()
+    for key, path in {
+        "HOME": profile,
+        "USERPROFILE": profile,
+        "CODEX_HOME": profile / ".codex",
+        "CLAUDE_CONFIG_DIR": profile / ".claude",
+        "GEMINI_CONFIG_DIR": profile / ".gemini",
+        "GAMACHINE_DATA_DIR": profile / ".unity_architect_ai",
+    }.items():
+        monkeypatch.setenv(key, str(path))
 
 
 @pytest.fixture(autouse=True)
