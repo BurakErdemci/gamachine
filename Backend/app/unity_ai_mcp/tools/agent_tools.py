@@ -160,7 +160,7 @@ def register_agent_tools(mcp: MCPServer) -> None:
     @mcp.tool(name=TOOL_CLOSE, description=(
         "Closes a finished sub-agent's (`agent_id`) CLI session immediately to free memory "
         "when you will not follow up; keep it open if a follow-up is likely. Allowed only when "
-        "status is done, idle, error or stopped (use agent_stop for a running helper). Closing "
+        "status is done, idle, error, stopped or interrupted (use agent_stop for a running helper). Closing "
         "does not lose the helper: agent_message can resume a closed helper on its stored session."))
     async def agent_close_tool(agent_id: int) -> str:
         return await agent_close(agent_id)

@@ -457,6 +457,7 @@ async def test_agent_close_tool_surface_call_and_docs(monkeypatch):
     assert "agent_close" in unity_tools
 
     close_desc = claude_tools["agent_close"].description.lower()
+    assert "interrupted" in close_desc and "interrupted" in unity_tools["agent_close"].description.lower()
     assert "follow up" in close_desc and "keep it open" in close_desc
     assert "agent_message" in close_desc and "resume" in close_desc
     assert "resumes a closed helper" in claude_tools["agent_message"].description.lower()
