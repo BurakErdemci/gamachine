@@ -92,3 +92,32 @@ def test_subsecond_manifest_change(project):
     manifest.write_text('{"dependencies":{}}')
     os.utime(manifest, (stamp, stamp))
     assert "manifest" in _refuse(project)
+
+
+@pytest.mark.parametrize("change", ["duplicate", "delete", "last_source", "rename"])
+def test_cached_assembly_must_still_belong_to_project(project, change):
+    core = project / "Assets/Core"
+    core.mkdir()
+    definition = core / "Core.asmdef"
+    definition.write_text('{"name":"Core"}')
+    source = core / "Core.cs"
+    source.write_text("class Core {}")
+    for rsp in _responses(project):
+        rsp.with_name("Core.rsp").write_text('-target:library\n"Assets/Core/Core.cs"\n')
+        rsp.with_name("Core.ref.dll").write_bytes(b"cached")
+        rsp.write_text(rsp.read_text() + f'-r:"Library/Bee/artifacts/{rsp.parent.name}/Core.ref.dll"\n')
+    if change == "duplicate":
+        extra = project / "Assets/Extra"
+        extra.mkdir()
+        (extra / "Duplicate.asmdef").write_text(definition.read_text())
+        (extra / "Extra.cs").write_text("class Extra {}")
+    elif change == "rename":
+        definition.write_text('{"name":"Renamed"}')
+        for rsp in _responses(project, "Core"):
+            rsp.with_name("Renamed.rsp").write_text(rsp.read_text())
+    else:
+        source.unlink()
+        if change == "delete":
+            definition.unlink()
+    _backdate(project)
+    _refuse(project)

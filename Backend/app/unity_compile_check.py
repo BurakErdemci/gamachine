@@ -608,6 +608,7 @@ def find_asmdefs(assets: Dict[str, str]) -> Tuple[Dict[str, Dict[str, Any]], Dic
     files = _matching(assets, ".asmdef")
     by_dir: Dict[str, Dict[str, Any]] = {}
     raw_by_file: Dict[str, str] = {}
+    names = set()
     for rel, abs_path in files.items():
         text = _norm_text(abs_path)
         if text is None:
@@ -621,6 +622,10 @@ def find_asmdefs(assets: Dict[str, str]) -> Tuple[Dict[str, Dict[str, Any]], Dic
             return {}, {}, f"asmdef missing valid name: {rel}"
         if not re.fullmatch(r"[\w. -]+", data["name"]) or data["name"] in (".", ".."):
             return {}, {}, f"unsupported assembly name in {rel}"
+        name = data["name"].casefold()
+        if name in names:
+            return {}, {}, f"duplicate assembly name {data['name']} in {rel}"
+        names.add(name)
         dir_rel = rel.rsplit("/", 1)[0]
         if dir_rel in by_dir:
             return {}, {}, f"multiple asmdef files in same directory: {dir_rel}"
@@ -748,6 +753,23 @@ def _local_package_inputs(project: str, manifest_text: str) -> Dict[str, str]:
         else:
             raise _RefusedTree(f"{key} missing")
     return files
+
+
+def _package_response(lines: Sequence[str]) -> bool:
+    """An unmatched Bee response must identify itself as package code."""
+    found = False
+    for line in lines:
+        args, error = _split_rsp_line(line)
+        if error:
+            return False
+        for arg in args:
+            path = _to_posix(_unquote(arg)).lower()
+            if not path.endswith(".cs") or arg.startswith(("-", "/")):
+                continue
+            if not path.startswith(("packages/", "library/packagecache/")):
+                return False
+            found = True
+    return found
 
 
 def _newer_than_compile(paths: Dict[str, str], compiled_at: float) -> Optional[str]:
@@ -956,6 +978,13 @@ def _check_staleness(
             )
             if mismatch:
                 return None, None, f"{mismatch} in last Unity {target} response for {name}"
+
+        # Comparing two live trees cannot reveal an assembly removed from
+        # both. Never substitute its old Bee reference for a fresh build.
+        for rsp in _list_dag_rsps(dag_dir):
+            name = rsp[:-4]
+            if name not in responses[target] and not _package_response(_parse_rsp(_project_path(dag_dir, rsp))):
+                return None, None, f"unmatched assembly {name} in last Unity {target} compile"
 
     if snapshot:
         for paths in sources.values():
