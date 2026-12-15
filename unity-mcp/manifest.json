@@ -215,7 +215,7 @@
     },
     {
       "name": "run_playtest",
-      "description": "Run *.playtest.json scenario files, each in a fresh play session (playtest group)"
+      "description": "Run *.playtest.json scenarios or side-by-side PlaytestCase prefab fixtures with automatic solo fallback (playtest group)"
     },
     {
       "name": "run_tests",

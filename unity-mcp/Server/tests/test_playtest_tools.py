@@ -476,6 +476,36 @@ def test_run_playtest_default_leaves_glob_to_unity(unity):
     assert unity.calls == [("run_playtest", {"action": "status"}), ("run_playtest", {"action": "start"})]
 
 
+@pytest.mark.parametrize("sequential", [False, True])
+def test_fixtures_keep_order_duplicates_and_solo_reasons(unity, monkeypatch, sequential):
+    monkeypatch.setattr("services.tools.run_playtest.uuid4", lambda: SimpleNamespace(hex="batch"))
+    paths = ["Assets/Jump.prefab", "Assets/Score.prefab", "Assets/Jump.prefab"]
+    results = [{"index": i, "scenario": path, "passed": i != 1} for i, path in enumerate(paths)]
+    results[1]["solo_reason"] = "Static state"
+    unity.responses = [_running("batch"), _done("batch", results)]
+    result = run(run_playtest(CTX, fixtures=paths, sequential=sequential))
+    assert result["data"]["results"] == results
+    assert unity.calls == [
+        ("run_playtest", {"action": "fixtures", "fixtures": paths, "sequential": sequential, "job_id": "batch"}),
+        ("run_playtest", {"action": "status"}),
+    ]
+    assert classify("run_playtest", {"fixtures": paths}) == WRITE
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"fixtures": []}, {"fixtures": ["Assets/a.prefab"] * 11},
+    {"fixtures": ["Assets/../a.prefab"]}, {"fixtures": ["Assets/a.unity"]},
+    {"fixtures": ["Assets/a.prefab"], "seed_override": 0},
+    {"fixtures": ["Assets/a.prefab"], "action": "status"},
+    {"fixtures": ["Assets/a.prefab"], "path": "Assets/Tests"},
+    {"fixtures": ["Assets/a.prefab"], "glob": "Assets/*"},
+    {"fixtures": ["Assets/a.prefab"], "sequential": "true"}, {"sequential": True},
+])
+def test_bad_fixture_requests_do_not_touch_editor(unity, kwargs):
+    assert run(run_playtest(CTX, **kwargs))["success"] is False
+    assert not unity.calls
+
+
 def test_run_playtest_path_and_seed_override(unity):
     unity.responses = [NO_JOB, _done("new")]
     run(run_playtest(CTX, path="Assets/Playtests/LoopLab/walk.playtest.json", seed_override=9))
@@ -538,6 +568,15 @@ def test_run_playtest_status_action_only_reads(unity):
 
 LOST = {"success": False, "error": "Unity plugin session abc disconnected while awaiting command_result",
         "hint": "retry"}
+
+
+def test_fixture_start_loss_never_adopts_another_helpers_result(unity):
+    unity.responses = [LOST, _done("other")]
+    result = run(run_playtest(CTX, fixtures=["Assets/a.prefab"]))
+    assert result["success"] is False and "matching result" in result["error"]
+    assert [params["action"] for _, params in unity.calls] == ["fixtures", "status"]
+
+
 STARTED = {"success": True, "message": "Play session started.", "data": {
     "playing": True, "paused": True, "frame": 3, "time": 0.05, "scene": "Assets/Scenes/Loop.unity",
     "session": True, "hooks": 7, "seed": 0, "fixed_dt": 0.0167, "restarted": True}}
