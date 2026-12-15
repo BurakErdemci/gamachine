@@ -499,7 +499,7 @@ def sweep_orphans(db_path: str) -> None:
                     "SELECT id FROM chat_files WHERE conversation_id = ?", (folder.name,))}
                 for entry in os.scandir(folder.path):
                     stem, ext = os.path.splitext(entry.name)
-                    if (stem not in live and (ext == ".bin" or ext in _EXT.values())
+                    if (stem not in live and (ext in (".bin", ".tmp") or ext in _EXT.values())
                             and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", stem)
                             and entry.is_file(follow_symlinks=False)):
                         discard_files(db_path, [entry.path])

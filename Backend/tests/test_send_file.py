@@ -18,6 +18,7 @@ import sqlite3
 import stat
 import types
 from contextlib import closing
+from pathlib import Path
 from urllib.parse import unquote
 
 import httpx
@@ -445,6 +446,24 @@ def test_restart_removes_locked_orphans_and_preserves_live_files(env, monkeypatc
     assert os.path.isdir(os.path.dirname(path))
     DatabaseManager(env.db.db_path)
     assert not os.path.exists(os.path.dirname(path))
+
+
+def test_sweep_cleans_crashed_store_temps_and_empty_chat_folder(env):
+    root = Path(env.root)
+    empty_chat = root / "1"
+    other_chat = root / "2"
+    empty_chat.mkdir(parents=True)
+    other_chat.mkdir()
+    temp_name = "2d7cb8a9-a3c1-407e-aaf3-afe1ab84296b.tmp"
+    (empty_chat / temp_name).write_bytes(b"incomplete store")
+    (other_chat / temp_name).mkdir()
+    (other_chat / "notes.tmp").write_bytes(b"unrelated file")
+
+    chat_files.sweep_orphans(env.db.db_path)
+
+    assert not empty_chat.exists()
+    assert (other_chat / temp_name).is_dir()
+    assert (other_chat / "notes.tmp").read_bytes() == b"unrelated file"
 
 
 @pytest.mark.parametrize("blocked_by", ["folder_reparse", "blob_reparse", "resolved_path"])
