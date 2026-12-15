@@ -625,6 +625,10 @@ _client = _UnityMCPClient()
 
 # ── Result mapping ────────────────────────────────────────────────────────────
 
+def is_full_play_run(tool_name: str, arguments: Dict[str, Any]) -> bool:
+    return tool_name == "play_run" and arguments.get("full") is True
+
+
 def _result_to_dict(result) -> Dict[str, Any]:
     """MCP CallToolResult → the dict shape the provider loops consume.
 

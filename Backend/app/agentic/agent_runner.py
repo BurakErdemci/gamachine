@@ -43,6 +43,7 @@ from tools.tool_registry import (
     get_openai_tool_declarations, get_gemini_tool_declarations, _all_tool_definitions,
     run_tool_definitions,
 )
+from tools.unity_mcp_tools import is_full_play_run
 from prompts import SYSTEM_PROMPT as _PRODUCT_PROMPT
 
 # Base system prompt of the API-key agent loop. English and language-neutral:
@@ -2867,7 +2868,7 @@ class AgentRunner:
                     screenshot = result.pop("image_base64", None)
                     summary = self._summarize_result(name, result)
                 result_str = json.dumps(result, ensure_ascii=False)
-                if not denied:
+                if not denied and not is_full_play_run(name, args):
                     result_str = _cut_tool_result(result_str)
                 yield AgentEvent("tool_result", {
                     "tool": name, "success": result.get("success", False), "summary": summary,

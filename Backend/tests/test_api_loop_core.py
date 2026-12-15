@@ -429,6 +429,19 @@ def test_tool_output_is_cut_at_30000_chars_with_an_english_note(run):
     assert "kısaltıldı" not in sent
 
 
+def test_full_play_run_delivers_the_entire_result(run):
+    args = {"action": "status", "full": True}
+    detail = {"results": [{"timeline": "x" * 35_000}, {"stop_reason": "final seed diagnostic"}]}
+    result = {"success": True, "result": json.dumps(detail)}
+    _, client, executed, _ = run("anthropic", [
+        anthropic_stream(tool=("play_run", args)), anthropic_reply(),
+    ], results={"play_run": result})
+    sent = client.requests[1]["messages"][-1]["content"][0]["content"]
+    assert executed == [("play_run", args)]
+    assert len(sent) > 35_000
+    assert json.loads(json.loads(sent)["result"]) == detail
+
+
 def anthropic_reply_tool():
     return NS(content=[NS(type="tool_use", id="t9", name="read_file", input={})],
               stop_reason="tool_use", usage=NS(input_tokens=1, output_tokens=1))
