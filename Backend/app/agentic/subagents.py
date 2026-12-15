@@ -996,7 +996,7 @@ async def close(parent: int, agent_id: Any) -> dict:
             f"Sub-agent #{row['id']} \"{row['name']}\" is still running; use agent_stop to stop it.",
             "running",
         )
-    if row["status"] not in (DONE, IDLE, ERROR, STOPPED):
+    if row["status"] not in (DONE, IDLE, ERROR, STOPPED, INTERRUPTED):
         raise SubagentError(
             409,
             f"Sub-agent #{row['id']} \"{row['name']}\" is {row['status']}; cannot close it.",

@@ -112,6 +112,24 @@ async def test_agent_close_reports_release_refusal(env, reg, monkeypatch, blocke
     assert child not in subagents._RELEASED
 
 
+async def test_agent_close_releases_interrupted_helper(env, reg):
+    parent = _main(env)
+    kid = await _start(env, parent, model=CLAUDE)
+    child = kid["chat_id"]
+    await _idle(parent, child)
+    env.db.set_subagent_status(kid["agent_id"], subagents.INTERRUPTED)
+    sess = reg[child] = _Sess(child)
+
+    out = await _post(env, "/subagents/close", conversation_id=parent, agent_id=kid["agent_id"])
+
+    assert out["released"] is True
+    assert out["status"] == subagents.INTERRUPTED
+    assert env.db.get_subagent(kid["agent_id"])["status"] == subagents.INTERRUPTED
+    assert child not in reg
+    await asyncio.sleep(0.05)
+    assert sess.closed
+
+
 async def test_agent_close_on_other_chat_or_child_refuses_and_needs_no_running_turn(env, reg):
     parent_a = _main(env, title="A")
     parent_b = _main(env, title="B")
