@@ -1161,7 +1161,8 @@ def _evidence_dest(project: str, name: str) -> str:
     base = os.path.join(project, "Library", "GamachineCaptures", "lanes", name,
                         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
     dest, n = base, 1
-    while os.path.exists(dest):
+    _plain_path(project, base)
+    while os.path.lexists(dest):
         n += 1
         dest = f"{base}-{n}"
     return dest
@@ -1186,6 +1187,8 @@ def _keep_evidence(project: str, record: LaneRecord, dirty: List[str]) -> dict:
                 continue
             try:
                 dest = os.path.join(dest_root, *rel.split("/"))
+                _plain_path(record.dir, full)
+                _plain_path(project, dest)
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 shutil.copy2(full, dest)
                 used += size
@@ -1275,6 +1278,8 @@ def _finish_merged_lane(project: str, record: LaneRecord, ctx: dict, noise: tupl
     except LaneError as exc:
         return str(exc)
     ctx["evidence"] = _keep_evidence(project, record, dirty)
+    if ctx["evidence"].get("error"):
+        return f"Evidence could not be saved. Retained the lane: {ctx['evidence']['error']}"
     _clean_lane_noise(record, *noise)
     return _try_remove_after_merge(project, record, ctx.get("before_remove"))
 
@@ -1449,6 +1454,7 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
             mismatch_msg="Şerit klasörü beklenen konumda değil; birleştirme reddedildi.",
         )
         _plain_worktree(record.dir)
+        _plain_path(project, os.path.join(project, "Library", "GamachineCaptures", "lanes", record.name))
     except LaneError as exc:
         return _refused([], str(exc))
     if record.proc is not None and record.proc.poll() is None:

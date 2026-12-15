@@ -397,3 +397,16 @@ def test_apply_refuses_linked_destination(project, tmp_path, delete):
     assert result["result"] == "refused" and "linked" in result["message"]
     assert (outside / "keep").read_text() == "original"
     assert not (outside / "new").exists()
+
+
+def test_linked_library_cannot_receive_lane_evidence(project, tmp_path):
+    rec = ul.create_lane(project, "capture", editorless=True)
+    shot = Path(rec.dir) / "Library/GamachineCaptures/shot.png"
+    shot.parent.mkdir(parents=True)
+    shot.write_bytes(b"capture")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link_folder(Path(project) / "Library", outside)
+    result = ul.merge_lane(project, rec, operation_id="capture", refresh=lambda: {"verdict": "clean"})
+    assert result["result"] == "refused" and "linked" in result["message"]
+    assert not list(outside.iterdir()) and shot.read_bytes() == b"capture"
