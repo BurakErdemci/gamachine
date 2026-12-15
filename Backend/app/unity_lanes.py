@@ -1359,6 +1359,19 @@ def _apply_marker(project: str) -> str:
     return path
 
 
+def _recreated_files(project: str, base: str, tree: str, paths: List[str]) -> set:
+    # A deletion makes a subsequent user save invisible to git diff. On a
+    # case-insensitive disk the destination of a case-only rename also exists.
+    deleted = _git_names(project, "diff", "--name-only", "--no-renames", "--diff-filter=D", base, tree)
+    if deleted is None:
+        raise LaneError("Cannot check deleted paths.")
+    if not deleted:
+        return set()
+    fold = str.casefold if _git_out(project, "config", "--bool", "core.ignorecase") == "true" else str
+    present = {fold(p) for p in set(paths) - set(deleted)}
+    return {p for p in deleted if fold(p) not in present and os.path.lexists(os.path.join(project, p))}
+
+
 def _restore_apply(project: str, base: str, tree: str) -> None:
     if _git_out(project, "rev-parse", "HEAD") != base:
         raise LaneError("Main moved during apply. Inspect the project before retrying.")
@@ -1369,12 +1382,10 @@ def _restore_apply(project: str, base: str, tree: str) -> None:
         _plain_path(project, os.path.join(project, path))
     staged = _git_names(project, "diff", "--cached", "--name-only", "--no-renames", tree)
     edited = _git_names(project, "diff", "--name-only", "--no-renames")
-    deleted = _git_names(project, "diff", "--name-only", "--no-renames", "--diff-filter=D", base, tree)
-    if staged is None or edited is None or deleted is None:
+    if staged is None or edited is None:
         raise LaneError("Cannot distinguish provisional files from user edits.")
-    # Recreating a file deleted by the lane is an untracked edit. A staged
-    # user change owns both the index entry and the file on disk.
-    keep = set(edited) | {p for p in deleted if os.path.lexists(os.path.join(project, p))}
+    # A staged user change owns both the index entry and the file on disk.
+    keep = set(edited) | _recreated_files(project, base, tree, paths)
     owned = set(paths) - set(staged)
     for group, flags in ((owned & keep, []), (owned - keep, ["--worktree"])):
         names = sorted(group)
@@ -1450,7 +1461,8 @@ def _verify_apply(project, record, ctx, base, head, tree, files, timeout_s):
                 or _git_out(project, "write-tree") != tree):
             return False
         modified = _git_names(project, "diff", "--name-only", "--no-renames")
-        return modified is not None and not set(files).intersection(modified)
+        return (modified is not None and not set(files).intersection(modified)
+                and not _recreated_files(project, base, tree, files))
 
     def interrupted():
         return _refused(files, "Main changed during apply. Review the preserved edits before retrying.",

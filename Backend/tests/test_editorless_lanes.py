@@ -480,3 +480,19 @@ ul.merge_lane(project, rec, operation_id="stop", refresh=stop)
     assert (Path(project) / "Assets/a.txt").read_text() == "x"
     assert not (Path(project) / ".git/MERGE_HEAD").exists()
     assert (Path(rec.dir) / "Assets/b.txt").read_text() == "new"
+
+
+def test_recreated_user_file_survives_a_lane_deletion(project):
+    rec = ul.create_lane(project, "recreate", editorless=True)
+    (Path(rec.dir) / "Assets/a.txt").unlink()
+    (Path(rec.dir) / "Assets/b.txt").write_text("helper")
+    dst = Path(project) / "Assets/a.txt"
+    def refresh():
+        if not dst.exists():
+            dst.write_text("user")
+        return {"verdict": "clean"}
+    result = ul.merge_lane(project, rec, commit_pending=True, operation_id="recreate", refresh=refresh)
+    assert result.get("kind") == "interrupted"
+    assert dst.read_text() == "user"
+    assert not (Path(project) / "Assets/b.txt").exists()
+    assert _git(project, "status", "--porcelain").stdout.splitlines() == [" M Assets/a.txt"]
