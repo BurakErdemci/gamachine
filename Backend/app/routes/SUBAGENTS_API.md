@@ -120,12 +120,18 @@ the original `unity` report and `rollback_unity` after rollback. Check generated
 If the user edits a lane path during verification, `interrupted` preserves that
 edit and rolls back the other provisional paths. Reconcile these edits before
 retrying. A forced process exit can leave the provisional checkout visible until
-the next apply, which reads the recovery record in the project's Git directory.
-The helper worktree stays on failure.
+the next apply. With a Git directory the recovery record is in `.git`. With
+a `.git` pointer file the record and a local ignore file live under
+`.gamachine/lanes/` in that checkout. The helper worktree stays on failure.
+Unrelated staged changes during refresh remain staged, outside the lane
+commit. An independent commit interrupts the apply. Retry with the same ID
+after the lane paths have been restored.
 
 Editorless apply uses Git's `merge-tree --write-tree` and a conditional ref update.
-It publishes the exact verified tree with `commit-tree`, so normal `git commit`
-hooks do not run for that merge. Pending helper commits still run their hooks.
+It publishes the exact verified tree with `commit-tree`. This skips normal
+`git commit` hooks, including `pre-commit` and `commit-msg`, for the main merge.
+Projects requiring those checks should use their normal reviewed Git workflow.
+Pending helper commits still run their hooks.
 Linked folders on the apply, evidence or cleanup paths block the operation.
 New reservations wait for the caller to retry after the project's apply finishes.
 Deleting a chat keeps its open reservations. Once the helper chat is gone, a

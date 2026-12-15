@@ -206,6 +206,9 @@ def register_agent_tools(mcp: MCPServer) -> None:
         "<name>') and then merged; use it when the helper's result says its lane holds "
         "uncommitted work you want. For editorless lanes pass the operation_id from agent_start. "
         "Gamachine applies one lane at a time and waits for a clean Unity verdict before committing. "
+        "The editorless main merge skips Git commit hooks, including pre-commit and commit-msg. "
+        "If the original chat was deleted, the same project owner can request its operation ID "
+        "by calling lane_merge without an ID, then review the lane and retry with that ID. "
         "Retry with the same id if disconnected. For editor lanes run refresh_unity after merging."))
     async def lane_merge_tool(lane: str, commit_pending: bool = False, operation_id: str = "") -> str:
         return await lane_merge(lane, commit_pending, operation_id)
