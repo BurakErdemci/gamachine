@@ -306,3 +306,24 @@ def test_refresh_targets_only_main_and_requires_its_own_verdict(project, monkeyp
                          "scope": "all", "compile": "request", "wait_for_ready": True}, 9)
     reply["success"] = False
     assert subagents._refresh_main(project, 9)["verdict"] == "unknown"
+
+
+async def test_chat_deletion_preserves_surviving_lane_and_claims(lane_env, monkeypatch):
+    env, state = lane_env
+    origin, replacement = _main(env), _main(env)
+    a = await start(env, origin, "orphan", claimed_files=["Assets/a.txt"])
+    await _lanes_idle()
+    lane = Path(ul.lane_dir(state.proj, "orphan"))
+    (lane / "Assets/a.txt").write_text("helper")
+    _git(lane, "commit", "-am", "Helper work")
+    env.db.delete_conversation_family_and_sides(origin)
+    subagents.configure(env.db)
+    monkeypatch.setattr(subagents, "_refresh_main", lambda *_: {"verdict": "errors"})
+    with pytest.raises(HTTPException) as refused:
+        await apply(env, replacement, "orphan", None)
+    assert refused.value.status_code == 409
+    assert env.db.lane_operation(a["chat_id"], a["operation_id"])["claims"] == ["Assets/a.txt"]
+    with pytest.raises(HTTPException) as conflict:
+        await start(env, replacement, "other", claimed_files=["Assets/a.txt.meta"])
+    assert conflict.value.status_code == 409
+    assert lane.exists() and (Path(state.proj) / "Assets/a.txt").read_text().strip() == "x"

@@ -857,7 +857,10 @@ class DatabaseManager:
         conn.execute(f'DELETE FROM subagents WHERE parent_conv IN ({marks}) '
                      f'OR child_conv IN ({marks})', every + every)
         conn.execute(f'DELETE FROM subagent_held WHERE parent_conv IN ({marks})', every)
-        conn.execute(f'DELETE FROM lane_operations WHERE child_conv IN ({marks})', every)
+        # Deleting a chat leaves its Git worktree intact. Its open operation
+        # still identifies the lane as editorless and owns the reserved files.
+        conn.execute(f'DELETE FROM lane_operations WHERE receipt IS NOT NULL '
+                     f'AND child_conv IN ({marks})', every)
         return child_ids
 
     @staticmethod
