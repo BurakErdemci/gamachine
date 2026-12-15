@@ -142,8 +142,9 @@ def test_no_token_at_all_is_refused(client, monkeypatch, tmp_path):
 # ── the answer ───────────────────────────────────────────────────────────────
 
 def test_the_right_token_gets_the_digest_of_the_mounted_tree(client, monkeypatch, tmp_path):
-    _build_tree(str(tmp_path), PROJECT_A)
-    response = _ask(client, monkeypatch, tmp_path)
+    workspace = tmp_path / "workspace"
+    _build_tree(str(workspace), PROJECT_A)
+    response = _ask(client, monkeypatch, workspace)
     assert response.status_code == 200
     body = response.json()
     assert body["mounted"] is True
