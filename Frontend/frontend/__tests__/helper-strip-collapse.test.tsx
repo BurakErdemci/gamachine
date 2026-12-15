@@ -98,6 +98,17 @@ describe('helper strip collapse', () => {
     expect(screen.queryByRole('button', { name: 'Show all' })).toBeNull()
   })
 
+  it.each([1, 5])('keeps focus on the disclosure when toggling a %i-helper strip', count => {
+    strip(Array.from({ length: count }, (_, i) => helper({ name: `h${i}` })))
+    const pill = screen.getByTestId('helper-strip')
+    pill.focus()
+    openStrip()
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Close' }))
+
+    closeStrip()
+    expect(document.activeElement).toBe(screen.getByTestId('helper-strip'))
+  })
+
   it('renders and still toggles when storage throws', () => {
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied') })
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('denied') })

@@ -222,6 +222,13 @@ export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onO
   const [expanded, setExpanded] = useState(false);
   const [open, setOpen] = useState(loadOpen);
   const [now, setNow] = useState(() => Date.now());
+  const toggleButton = useRef<HTMLButtonElement>(null);
+  const restoreToggleFocus = useRef(false);
+  useEffect(() => {
+    if (!restoreToggleFocus.current) return;
+    restoreToggleFocus.current = false;
+    toggleButton.current?.focus({ preventScroll: true });
+  }, [open]);
   const visible = helpers.filter(h => !h.dismissed);
   const ticking = visible.some(h => h.status === 'running');
   useEffect(() => {
@@ -238,6 +245,7 @@ export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onO
   const count = (s: HelperShown) => shown.filter(v => v === s).length;
   const rest = count('idle') + count('stopped') + count('interrupted');
   const toggleOpen = (next: boolean) => {
+    restoreToggleFocus.current = document.activeElement === toggleButton.current;
     setOpen(next);
     if (!next) setExpanded(false);
     saveOpen(next);
@@ -251,7 +259,7 @@ export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onO
     const needsAttn = problem.length > 0;
     const pillLabel = t(needsAttn ? 'helper.pill.attn' : 'helper.pill.open', { text: pillText });
     return (
-      <button type="button" className="crew-pill" data-testid="helper-strip"
+      <button ref={toggleButton} type="button" className="crew-pill" data-testid="helper-strip"
         data-attn={needsAttn ? '1' : undefined} aria-expanded={false}
         aria-label={pillLabel} title={pillLabel} onClick={() => toggleOpen(true)}>
         <CrewIc />
@@ -266,7 +274,7 @@ export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onO
       onClick={onClear}>{t('helper.clear')}</button>
   );
   const closeBtn = (
-    <button type="button" className="crew-close" aria-expanded={true}
+    <button ref={toggleButton} type="button" className="crew-close" aria-expanded={true}
       title={t('helper.close')} aria-label={t('helper.close')}
       onClick={() => toggleOpen(false)}><CloseIc /></button>
   );
