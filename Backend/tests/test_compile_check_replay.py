@@ -178,3 +178,13 @@ def test_diagnostics_resolve_linked_temp_root(tmp_path):
         assert diags[0]["file"] == "Assets/Code.cs"
     finally:
         link.rmdir() if os.name == "nt" else link.unlink()
+
+
+@pytest.mark.parametrize("language", ["en", "tr"])
+@pytest.mark.parametrize("state", ["connected", "off"])
+def test_shared_guide_does_not_require_a_tool_missing_from_claude(language, state):
+    import agent_guide
+
+    guide = agent_guide.compose(language, project_open=True, unity_state=state)
+    assert "compile_check" not in guide
+    assert "compile_status" in guide and "no_errors_found" in guide
