@@ -19,6 +19,7 @@ import { mentionQueryAt, mentionTargets, findMentions, mentionLabel } from "../.
 import { chipLabel, dismissBrowserChip, noteNumber, useBrowserChips } from "../../lib/browserNotes";
 import { MessageQueue, type MessageQueueProps, type QueueItemView } from "./message-queue";
 import { isRemotePage, UPLOAD_TOTAL_MAX } from "../../lib/remote/transport";
+import { phoneChatSizeError, serializeChatRequest, type PhoneChatSizeError } from "../../lib/chatRequest";
 import type { UserFileAttachment } from "../../hooks/home/useChat";
 
 interface UseAutoResizeTextareaProps {
@@ -120,7 +121,7 @@ type FileErrorKey =
     | 'composer.fileLimit'
     | 'composer.fileTooLarge'
     | 'composer.filePhoneLimit'
-    | 'composer.phoneBodyLimit'
+    | PhoneChatSizeError
     | 'composer.fileReadError';
 
 /** Keeps at most MAX_VIDEOS video attachments (first ones win); other attachments pass through untouched. */
@@ -168,7 +169,7 @@ export function AnimatedChatInput({
 }: {
     value: string;
     setValue: (val: string) => void;
-    onSendMessage: (val: string, images?: string[], videos?: any[], files?: UserFileAttachment[]) => void;
+    onSendMessage: (val: string, images?: string[], videos?: any[], files?: UserFileAttachment[]) => void | Promise<void | false | PhoneChatSizeError>;
     onCommand?: (cmd: string) => boolean;
     onStop?: () => void;
     isLoading: boolean;
@@ -200,6 +201,9 @@ export function AnimatedChatInput({
     const initialDraft = useRef<{ list: ComposerAttachment[]; cut: boolean } | null>(null);
     if (!initialDraft.current) initialDraft.current = capVideos(drafts?.get(draftKey)?.attachments ?? []);
     const [attachments, setAttachments] = useState<ComposerAttachment[]>(() => initialDraft.current!.list);
+    const pendingSends = useRef(new Set<string>());
+    const latestDraft = useRef({ draftKey, text: internalValue, attachments });
+    latestDraft.current = { draftKey, text: internalValue, attachments };
     const { t, lang } = useLang();
     const chips = useBrowserChips(currentChatId);
     const [activeSuggestion, setActiveSuggestion] = useState<number>(-1);
@@ -875,7 +879,7 @@ export function AnimatedChatInput({
     };
 
     const handleSendMessage = async () => {
-        if (hasPendingRead || filesOverLimit) return;
+        if (hasPendingRead || filesOverLimit || pendingSends.current.has(draftKey)) return;
         // While a turn runs the page queues the message instead of sending it.
         if (internalValue.trim() || attachments.length > 0 || chips.length > 0) {
             const trimmed = internalValue.trim();
@@ -915,11 +919,36 @@ export function AnimatedChatInput({
                 })
                 .filter((x): x is UserFileAttachment => x !== null);
 
-            if (isRemotePage() && new Blob([JSON.stringify({ message: finalMsg, images, videos, files: filesToSend })]).size > UPLOAD_TOTAL_MAX) {
-                setFileError('composer.phoneBodyLimit');
+            const onPhone = isRemotePage();
+            const content = { message: finalMsg.trim(), images, videos, files: filesToSend };
+            const minimumBody = onPhone ? serializeChatRequest(content) : '';
+            if (isRemotePage() && new Blob([minimumBody]).size > UPLOAD_TOTAL_MAX) {
+                setFileError(phoneChatSizeError(new Blob([minimumBody]).size, content));
                 return;
             }
-            onSendMessage(finalMsg, images, videos, filesToSend.length > 0 ? filesToSend : undefined);
+            const sent = onSendMessage(finalMsg, images, videos, filesToSend.length > 0 ? filesToSend : undefined);
+            if (onPhone && sent) {
+                pendingSends.current.add(draftKey);
+                let result: Awaited<typeof sent>;
+                try {
+                    result = await sent;
+                } finally {
+                    pendingSends.current.delete(draftKey);
+                }
+                const current = latestDraft.current;
+                const stillEditing = hostRef.current && current.draftKey === draftKey;
+                if (typeof result === 'string') {
+                    if (stillEditing) setFileError(result);
+                    return;
+                }
+                if (result === false) return;
+                if (!stillEditing) {
+                    const stored = drafts?.get(draftKey);
+                    if (stored?.text === internalValue && stored?.attachments === attachments) drafts?.delete(draftKey);
+                    return;
+                }
+                if (current.text !== internalValue || current.attachments !== attachments) return;
+            }
             setInternalValue("");
             setValue("");
             setAttachments([]);

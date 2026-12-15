@@ -17,6 +17,7 @@ import {
 } from '../../lib/remoteControl';
 import { handleRemoteIpcFrame } from '../../lib/remote/desktopRunner';
 import { isRemotePage, UPLOAD_TOTAL_MAX } from '../../lib/remote/transport';
+import { phoneChatSizeError, serializeChatRequest, type PhoneChatSizeError } from '../../lib/chatRequest';
 import { addBrowserChips, captureNoteShots, clearBrowserPins, dropChatBrowser, formatBrowserContext, MAX_MESSAGE_IMAGES, notesTab, releaseBrowser, CAPTURE_WAIT_MS, RELEASE_WAIT_MS, takeBrowserChips, withinMs, type BrowserChip } from '../../lib/browserNotes';
 
 const ipc = typeof window !== 'undefined' ? (window as any).ipc : null;
@@ -952,6 +953,7 @@ export const useChat = (
     // Set when a queued message is sent: the chips it was queued with (the composer's belong to the next message).
     queuedChips?: readonly BrowserChip[],
     files?: UserFileAttachment[],
+    onDispatch?: (sizeError?: PhoneChatSizeError) => void,
   ) => {
     if (!user || !API) return;
     if (files && files.length > 10) {
@@ -962,18 +964,43 @@ export const useChat = (
     // The composer's browser chips (page notes, pages asked about) ride along with the user's own message.
     const chips = origin === 'user' && !remote ? (queuedChips ?? takeBrowserChips(requested)) : [];
     const slot = rt(keyOf(requested));
+    const onPhone = isRemotePage();
+    const requestFields = (convId: number) => ({
+      conversation_id: convId, language: lang, user_id: user.id, editor_code: code || '',
+      // Older backends derive use_thinking from thinking_level. The full effort goes in effort_level.
+      thinking_level: thinkingLevel === 'off' || ['low', 'medium', 'high'].includes(thinkingLevel)
+        ? thinkingLevel : 'medium',
+      generation_mode: genMode, generation_confirmed: false, effort_level: thinkingLevel,
+      ultracode: !!ultracode, origin,
+    });
+    const browserContext = formatBrowserContext(chips);
+    const messageWithContext = browserContext
+      ? (messageContent.trim() ? `${messageContent}\n\n${browserContext}` : browserContext)
+      : messageContent;
     // Only THIS chat's running turn blocks a send; other chats run independently.
     if (slot.loading) {
       // Owner: a message typed while the agent runs must not stop the turn;
       // it waits and goes out when the turn ends.
       if (origin === 'user') {
+        if (onPhone) {
+          const content = { message: messageWithContext, images, videos, files };
+          const size = new Blob([serializeChatRequest(content, requestFields(requested ?? 0))]).size;
+          if (size > UPLOAD_TOTAL_MAX) {
+            addBrowserChips(requested, chips);
+            const reason = phoneChatSizeError(size, content);
+            if (onDispatch) onDispatch(reason);
+            else showToast(cevir(reason), 'warning');
+            return;
+          }
+        }
         const item: QueuedMessage = {
           id: ++eventSeqRef.current, text: messageContent, draft: draft ?? messageContent,
           code, lang, genMode, thinkingLevel, setPendingGenFiles, setPendingDelete,
           images, videos, files, ultracode, remote, ...(chips.length > 0 ? { chips } : {}),
         };
         patchConv(keyOf(requested), r => ({ queue: [...r.queue, item] }));
-        if (targetOverride == null) setChatInput('');
+        if (targetOverride == null && !onDispatch) setChatInput('');
+        onDispatch?.();
         // Terminal Claude Code: a message typed while Claude works reaches it
         // at the next tool boundary of the same turn, without stopping it.
         if (requested != null && requested === activeConvIdRef.current) void injectQueuedRef.current(requested, item.id);
@@ -982,8 +1009,7 @@ export const useChat = (
     }
     // A wake never jumps a queued user message (see `startWake`).
     if (origin === 'wake' && unsentOf(slot.queue).length > 0) return;
-    const browserContext = formatBrowserContext(chips);
-    if (browserContext) messageContent = messageContent.trim() ? `${messageContent}\n\n${browserContext}` : browserContext;
+    messageContent = messageWithContext;
     patchConv(keyOf(requested), () => ({ loading: true }));
     if (origin === 'user') {
       lastSendArgsRef.current = { lang, genMode, thinkingLevel, setPendingGenFiles, setPendingDelete };
@@ -1056,7 +1082,7 @@ export const useChat = (
     updateMessages(prev => [...prev, userMsg]);
     // The message box holds the user's draft for the chat on screen; a wake
     // turn (possibly of a chat in the background) never typed into it.
-    if (origin === 'user' && targetOverride == null) setChatInput('');
+    if (origin === 'user' && targetOverride == null && !onPhone) setChatInput('');
 
     // Özel kart render edilen slash komutları → asistan mesajını etiketle.
     //   /usage   → Claude (Claude Code) + Codex (app-server rateLimits kartı)
@@ -1139,32 +1165,25 @@ export const useChat = (
           filesToSend.push(file);
         }
       }
-      const body = JSON.stringify({
-          conversation_id: targetConvId, message: messageContent, language: lang, user_id: user.id,
-          editor_code: code || '',
-          // thinking_level: geriye-uyum alanı (use_thinking türetimi için).
-          // off dışındaki her şey (auto dahil) → 'medium' nötr değeri; gerçek
-          // seviye effort_level'da gider, backend kayıtçısı (effort_caps) eşler.
-          thinking_level: (thinkingLevel === 'off' ? 'off'
-            : ['low', 'medium', 'high'].includes(thinkingLevel) ? thinkingLevel : 'medium'),
-          generation_mode: genMode, generation_confirmed: false,
-          images: images,
-          videos: videosToSend,
-          ...(filesToSend.length > 0 ? { files: filesToSend } : {}),
-          // effort_level: birleşik seçicinin TAM değeri (auto/off/minimal/low..max).
-          // Backend her provider dalında effort_caps kayıtçısıyla gerçek parametreye çevirir.
-          effort_level: thinkingLevel,
-          ultracode: !!ultracode,
-          origin,
-      });
-      if (isRemotePage() && new Blob([body]).size > UPLOAD_TOTAL_MAX) {
-        settleChips(false);
-        lossy = true;
+      const content = { message: messageContent, images, videos: videosToSend, files: filesToSend };
+      const body = serializeChatRequest(content, requestFields(targetConvId));
+      const bodyBytes = onPhone ? new Blob([body]).size : 0;
+      if (bodyBytes > UPLOAD_TOTAL_MAX) {
+        // A refused queue item gets its original chips back with the rest of the draft.
+        if (queuedChips === undefined || !onDispatch) settleChips(false);
         errored = true;
-        updateMessages(prev => prev.map(msg => msg.id === aiMsgId
-          ? { ...msg, content: cevir('composer.phoneBodyLimit') } : msg));
+        const reason = phoneChatSizeError(bodyBytes, content);
+        if (onDispatch) {
+          updateMessages(prev => prev.filter(msg => msg.id !== userMsg.id && msg.id !== aiMsgId));
+          onDispatch(reason);
+        } else {
+          lossy = true;
+          updateMessages(prev => prev.map(msg => msg.id === aiMsgId ? { ...msg, content: cevir(reason) } : msg));
+        }
         return;
       }
+      if (onPhone && origin === 'user' && targetOverride == null && !onDispatch && onScreen()) setChatInput('');
+      onDispatch?.();
       const response = await fetch(`${API}/chat-stream`, {
         method: 'POST',
         signal: controller.signal,
@@ -1524,14 +1543,19 @@ export const useChat = (
     const next = r.queue.find(q => q.state !== 'sent');
     if (r.loading || r.queuePaused || !next) return false;
     patchConv(convId, rr => ({ queue: rr.queue.filter(q => q.id !== next.id) }));
+    const reportPhoneDispatch = (sizeError?: PhoneChatSizeError) => {
+      if (!sizeError) return;
+      patchConv(convId, rr => ({ queue: [next, ...rr.queue], queuePaused: true }));
+      showToast(cevir(sizeError), 'warning');
+    };
     void sendMessageRef.current(
       next.text, next.code, next.lang, next.genMode, next.thinkingLevel,
       next.setPendingGenFiles, next.setPendingDelete,
       next.images, next.ultracode, next.videos, 'user', convId, undefined, next.remote, next.chips ?? [],
-      next.files,
+      next.files, isRemotePage() ? reportPhoneDispatch : undefined,
     );
     return true;
-  }, [patchConv, rt]);
+  }, [patchConv, rt, showToast]);
   drainQueueRef.current = drainQueue;
 
   // Only a plain typed message goes into a running Claude or Codex turn

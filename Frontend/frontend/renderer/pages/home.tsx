@@ -36,6 +36,7 @@ import { UnityMcpToggle } from '../components/home/UnityMcpToggle';
 import { launchWithToast, installFromLaunchToast } from '../lib/hub';
 import { confirmDialog } from '../components/ui/ConfirmDialog';
 import { isRemotePage } from '../lib/remote/transport';
+import type { PhoneChatSizeError } from '../lib/chatRequest';
 import { AnimatedChatInput, type ComposerPickers, type ComposerDraft } from '../components/ui/animated-ai-chat';
 import { ToastContainer } from '../components/ui/Toast';
 
@@ -767,7 +768,7 @@ export default function Home() {
     // typing never updates (a card's deleted prompt went out with the image).
     const draft = msg ?? chat.chatInput;
     let input = draft.trim();
-    if (!input && (!images || images.length === 0) && (!videos || videos.length === 0) && (!files || files.length === 0) && !hasBrowserChips(chat.activeConvId)) return;
+    if (!input && (!images || images.length === 0) && (!videos || videos.length === 0) && (!files || files.length === 0) && !hasBrowserChips(chat.activeConvId)) return false;
 
     // Send-gate: aktif bulut sağlayıcının API key'i yoksa göndermeyi engelle (net uyarı +
     // Ayarlar). Optimistic model seçimiyle beraber → keyless modele geçilse bile sessizce
@@ -784,7 +785,7 @@ export default function Home() {
       const _sebep = _hazir?.needs ? t(`gate.needs.${_hazir.needs}`) : t('gate.hint');
       showToast(`${_sebep} (${_hazir?.provider ?? ''})`.trim(), 'warning');
       openSettings('modeller');
-      return;
+      return false;
     }
 
     const fileMatches = input.match(/\[File Attached: (.*?)\]/g);
@@ -805,7 +806,14 @@ export default function Home() {
     // Diskteki açık dosyayı her mesajda yeniden modele basma. Ajan gerektiğinde
     // dosyayı kendisi okuyabilir; yalnız kaydedilmemiş buffer ayrıca gönderilir.
     const unsavedEditorContext = getUnsavedEditorContext(fs.code, fs.isDirty);
-    chat.sendMessage(input, unsavedEditorContext, lang, chat.generationMode, thinkingLevel, fs.setPendingGenFiles, fs.setPendingDelete, images, ultracode, videos, 'user', undefined, draft, undefined, undefined, files);
+    const dispatch = (onDispatch?: (sizeError?: PhoneChatSizeError) => void) =>
+      chat.sendMessage(input, unsavedEditorContext, lang, chat.generationMode, thinkingLevel, fs.setPendingGenFiles, fs.setPendingDelete, images, ultracode, videos, 'user', undefined, draft, undefined, undefined, files, onDispatch);
+    if (isRemotePage()) {
+      return new Promise<void | false | PhoneChatSizeError>(resolve => {
+        void dispatch(resolve).then(() => resolve(false), () => resolve(false));
+      });
+    }
+    void dispatch();
   };
 
   const toggleSideChat = async (convId: number) => {

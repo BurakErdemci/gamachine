@@ -2,9 +2,10 @@ import React, { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import axios from 'axios'
-import { AnimatedChatInput } from '../renderer/components/ui/animated-ai-chat'
+import { AnimatedChatInput, ComposerDraftContext, type ComposerDraft } from '../renderer/components/ui/animated-ai-chat'
 import { LangContext, ceviriUygula, tr, en, type Lang } from '../renderer/lib/i18n'
 import { useChat } from '../renderer/hooks/home/useChat'
+import type { PhoneChatSizeError } from '../renderer/lib/chatRequest'
 
 vi.mock('axios', () => {
   const post = vi.fn()
@@ -271,7 +272,7 @@ describe('composer user file attachments', () => {
     mockedAxios.get.mockResolvedValue({ data: { conversations: [], messages: [] } })
     mockedAxios.post.mockResolvedValue({ data: { id: 42 } })
 
-    const fetchMock = vi.fn(async (url: string) => {
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
       if (String(url).endsWith('/chat-stream')) {
         const chunk = new TextEncoder().encode('data: {"type":"done","stop_reason":"complete"}\n\n')
         let readOnce = false
@@ -341,6 +342,54 @@ describe('composer user file attachments', () => {
     expect(chatBody(withinBudget).images).toHaveLength(1)
     const exceeded = await sendWithChatHook({ files, images, videos })
     expect(chatBody(exceeded)).toBeUndefined()
+  })
+
+  it.each([16, -16, 512])('keeps the editable phone draft when the full request exceeds the limit (partial body margin %i)', async (margin) => {
+    vi.stubGlobal('location', { protocol: 'https:', hostname: 'remote.example.com' })
+    mockedAxios.get.mockResolvedValue({ data: { conversations: [], messages: [] } })
+    const fetchMock = vi.fn(async () => ({ ok: true, body: null }))
+    vi.stubGlobal('fetch', fetchMock)
+    const text = 'review this photo and file'
+    const file = { name: 'note.bin', data: 'data:application/octet-stream;base64,' + 'A'.repeat(24 * 1024 * 1024) }
+    const prefix = 'data:image/png;base64,'
+    const baseBytes = new Blob([JSON.stringify({ message: text, images: [prefix], videos: [], files: [file] })]).size
+    const image = prefix + 'A'.repeat(Math.floor((32 * 1024 * 1024 - baseBytes - margin) / 4) * 4)
+    const drafts = new Map<string, ComposerDraft>([['42', { text, attachments: [
+      { ...file, type: 'file', size: 18 * 1024 * 1024 },
+      { name: 'photo.png', data: image, type: 'image' },
+    ] }]])
+    const send = vi.fn()
+    function PhoneComposer() {
+      const chat = useChat('http://127.0.0.1:59999', { id: 1, name: 'u', sessionToken: 'tok' } as any,
+        { provider_type: 'anthropic', model_name: 'claude-sonnet-4-6' } as any, '/ws', vi.fn(), vi.fn(), name => name)
+      return <LangContext.Provider value={{ lang: 'en', setLang: () => {}, t: (key, params) => ceviriUygula('en', key, params) }}>
+        <ComposerDraftContext.Provider value={drafts}>
+          <AnimatedChatInput value={chat.chatInput} setValue={chat.setChatInput} currentChatId={42} isLoading={false}
+            onSendMessage={(message, images, videos, files) => new Promise<void | false | PhoneChatSizeError>(resolve => {
+              send()
+              void chat.sendMessage(message, 'x'.repeat(1024), 'en', 'auto', 'medium', vi.fn(), vi.fn(),
+                images, false, videos, 'user', 42, undefined, undefined, undefined, files, resolve)
+                .then(() => resolve(false))
+            })} />
+        </ComposerDraftContext.Provider>
+      </LangContext.Provider>
+    }
+
+    const { container } = render(<PhoneComposer />)
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement
+    const button = container.querySelector<HTMLButtonElement>('[data-send-button]')!
+    await act(async () => fireEvent.click(button))
+    expect(box.value).toBe(text)
+    expect(drafts.get('42')?.attachments.map(attachment => attachment.name)).toEqual(['note.bin', 'photo.png'])
+    expect(chatBody(fetchMock)).toBeUndefined()
+    expect(send).toHaveBeenCalledTimes(margin === 512 ? 1 : 0)
+    expect(container.querySelector('[data-file-error-note]')?.textContent).toMatch(/files.+32 MB/i)
+
+    fireEvent.click(container.querySelector<HTMLButtonElement>('.composer-att-x')!)
+    await act(async () => fireEvent.click(button))
+    expect(chatBody(fetchMock)).toMatchObject({ message: text, images: [image] })
+    expect(box.value).toBe('')
+    expect(drafts.has('42')).toBe(false)
   })
 })
 
