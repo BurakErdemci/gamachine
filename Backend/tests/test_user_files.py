@@ -76,8 +76,7 @@ def test_chat_request_files_max_length_10():
         {"name": 123, "path": "C:/a.txt"},  # non-str name
         {"name": "a.txt"},  # neither path nor data
         {"name": "a.txt", "path": "C:/a.txt", "data": _b64_uri(b"x")},  # both
-        {"name": "a.txt", "data": "not-a-data-uri"},  # invalid data-URI
-        {"name": "a.txt", "data": "data:text/plain;base64,!!!invalid!!!"},  # bad base64
+        {"name": "a.txt", "data": 123},  # non-string data
     ],
 )
 def test_chat_request_files_rejects_malformed_items(bad_item):
@@ -85,15 +84,13 @@ def test_chat_request_files_rejects_malformed_items(bad_item):
         ChatRequest(conversation_id=1, message="hi", user_id=1, files=[bad_item])
 
 
-def test_chat_request_files_rejects_oversize_data_uri():
+def test_staging_refuses_oversize_data_uri(tmp_path):
     oversize_raw = b"a" * (MAX_USER_FILE_BYTES + 1)
-    with pytest.raises(ValidationError):
-        ChatRequest(
-            conversation_id=1,
-            message="hi",
-            user_id=1,
-            files=[{"name": "big.bin", "data": _b64_uri(oversize_raw, "application/octet-stream")}],
-        )
+    req = ChatRequest(conversation_id=1, message="hi", user_id=1,
+                      files=[{"name": "big.bin", "data": _b64_uri(oversize_raw, "application/octet-stream")}])
+    entries, directory, errors = materialize_files(req.files, str(tmp_path), "oversize")
+    assert not entries and directory is None
+    assert errors[0]["code"] == "user_file_refused"
 
 
 def test_turn_input_carries_files():
@@ -516,7 +513,6 @@ async def test_chat_stream_close_at_file_warning_cleans_staging(db, router, tmp_
     assert not list((tmp_path / ".gamachine_tmp" / "attachments").iterdir())
 
 
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("background", [False, True], ids=["next-http", "background"])
 async def test_disconnected_queued_files_are_delivered_or_reported(db, router, background):
@@ -544,3 +540,30 @@ async def test_disconnected_queued_files_are_delivered_or_reported(db, router, b
         row["role"] == "system" and "file attachment" in row["content"]
         and "not delivered" in row["content"] for row in messages
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["not-a-data-uri", "data:text/plain;base64,!!!"])
+async def test_invalid_file_data_uri_is_refused_in_chat(db, router, monkeypatch, invalid):
+    import httpx
+    from fastapi import FastAPI
+    from routes import conversation_routes
+
+    class ApiRunner(AgentRunner):
+        def run(self, message):
+            return self._api_turns(ar._OpenAIAdapter(), message, None)
+
+    monkeypatch.setattr(conversation_routes, "AgentRunner", ApiRunner)
+    cid = db.create_conversation(1, "Invalid file")
+    db.save_ai_config(1, "openai", "gpt-4o", "fake-key")
+    app = FastAPI()
+    app.include_router(router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/chat-stream", headers={"X-Session-Token": ""}, json={
+            "conversation_id": cid, "user_id": 1, "message": "", "language": "en",
+            "files": [{"name": "broken.txt", "data": invalid}],
+        })
+    assert response.status_code == 200
+    assert '"code": "user_file_refused"' in response.text
+    assert '"type": "error"' in response.text
+    assert "broken.txt" in response.text

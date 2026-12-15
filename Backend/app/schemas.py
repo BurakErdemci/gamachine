@@ -64,7 +64,6 @@ class ChatRequest(BaseModel):
     def _validate_files(cls, v: Optional[List[dict]]) -> Optional[List[dict]]:
         if v is None:
             return None
-        from providers._attachments import decode_file_data_uri_checked
         for idx, item in enumerate(v):
             if not isinstance(item, dict):
                 raise ValueError(f"files[{idx}] must be an object")
@@ -79,14 +78,10 @@ class ChatRequest(BaseModel):
                 path = item["path"]
                 if not isinstance(path, str) or not path.strip() or "\x00" in path:
                     raise ValueError(f"files[{idx}].path must be a non-empty string")
-            else:
-                data = item["data"]
-                if not isinstance(data, str):
-                    raise ValueError(f"files[{idx}].data must be a data-URI string")
-                try:
-                    decode_file_data_uri_checked(data)
-                except ValueError as exc:
-                    raise ValueError(f"files[{idx}].data invalid: {exc}") from exc
+            elif not isinstance(item["data"], str):
+                raise ValueError(f"files[{idx}].data must be a data-URI string")
+            # File contents and size are checked during staging, where a refusal
+            # can be shown in the chat without rejecting the rest of the turn.
         return v
     # Claude-only (subscription + model_name "claude-" ile başlar). Diğer sağlayıcılarda
     # yok sayılır. effort_level → ClaudeAgentOptions.effort; ultracode → mesaj keyword'ü.
