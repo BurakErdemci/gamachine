@@ -74,6 +74,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
         public static string Start(string path, string glob, int? seedOverride, out string jobId)
         {
             jobId = null;
+            if (FixtureRunner.Running) return "A fixture batch is running. Poll run_playtest status.";
             if (PlaytestRun.Running) return "a play_run job is running; stop it or wait for it first.";
             if (Running) return $"run_playtest job {s_Job.jobId} is still running; poll status.";
             if (PlaytestSession.Busy || PlaytestSession.Active || EditorApplication.isPlaying)
@@ -109,6 +110,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 started = Now,
             };
             s_StepsTask = null;
+            FixtureRunner.ClearFinished();
             Save();
             jobId = s_Job.jobId;
             return null;

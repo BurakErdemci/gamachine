@@ -15,6 +15,12 @@ namespace MCPForUnity.Editor.Tools.Playtest
             @params ??= new JObject();
             string action = @params["action"]?.ToString()?.ToLowerInvariant() ?? "start";
             if (action == "status") return Status();
+            if (action == "fixtures")
+            {
+                var error = FixtureRunner.Start(@params);
+                return error == null ? Status() : new ErrorResponse(error);
+            }
+            if (@params["fixtures"] != null) return new ErrorResponse("Use the fixtures action for prefab tests.");
             if (action != "start") return new ErrorResponse($"Unknown action '{action}'. Use start (default) or status.");
 
             string path = @params["path"]?.Type == JTokenType.Null ? null : @params["path"]?.ToString();
@@ -27,10 +33,11 @@ namespace MCPForUnity.Editor.Tools.Playtest
 
         private static object Status()
         {
-            var d = PlaytestRunner.StatusData(includeResults: true);
+            var d = FixtureRunner.Status() ?? PlaytestRunner.StatusData(includeResults: true);
             if (d == null) return new ErrorResponse("No run_playtest job in this editor session.");
             if (d["status"]?.ToString() == "running")
                 return new PendingResponse($"run_playtest {d["done"]}/{d["total"]} done, now {d["current"]} ({d["phase"]}); poll status.", 1.0, d);
+            if (d["error"] != null) return new ErrorResponse(d.Value<string>("error"), d);
             return new SuccessResponse($"run_playtest: {d["passed"]}/{d["total"]} scenarios passed.", d);
         }
     }

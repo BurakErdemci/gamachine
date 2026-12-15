@@ -119,6 +119,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
         /// <summary>Starts a session. Returns an error message, or null when the start is under way (poll status).</summary>
         public static string BeginStart(string scene, int seed, float fixedDt, bool paused, double timeoutS, bool restoreSceneOnStop)
         {
+            if (FixtureRunner.Running) return "A fixture batch is running. Poll run_playtest status.";
             if (Busy) return $"play_session is busy ({s.op}, phase {s.phase}); poll status or stop first.";
             if (fixedDt <= 0f || fixedDt > 1f) return $"fixed_dt must be in (0, 1] (got {fixedDt}).";
             if (EditorApplication.isCompiling) return "Unity is compiling; retry when it is done.";
@@ -178,6 +179,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
         /// <summary>Stops the session. Returns an error, or null when the stop is under way (poll status).</summary>
         public static string BeginStop()
         {
+            if (FixtureRunner.Running) return "A fixture batch is running. Poll run_playtest status.";
             if (s.op == OpStop) return null;
             if (s.op == OpStart) Fail("start cancelled by stop");
             RestoreRuntime();
