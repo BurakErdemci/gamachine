@@ -272,6 +272,8 @@ def test_interrupt_reaps_compiler_without_job(tmp_path, monkeypatch):
 
     class Interrupted(subprocess.Popen):
         def communicate(self, *args, **kwargs):
+            if self.args[0] != sys.executable:
+                return super().communicate(*args, **kwargs)
             spawned.append(self)
             raise KeyboardInterrupt
 

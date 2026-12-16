@@ -600,7 +600,11 @@ def test_claude_command_line_disables_tools_mcp_and_settings(tmp_path):
     t = SubprocessCLITransport(prompt="x", options=ct.claude_title_options("claude-haiku-4-5", str(tmp_path)))
     t._cli_path = "claude"
     cmd = t._build_command()
-    assert cmd[cmd.index("--tools") + 1] == ""
+    # SDK versions serialize the same empty tool list in split or joined form.
+    if "--tools" in cmd:
+        assert cmd[cmd.index("--tools") + 1] == ""
+    else:
+        assert "--tools=" in cmd
     assert "--strict-mcp-config" in cmd and "--mcp-config" not in cmd
     assert "--setting-sources=" in cmd
     assert "--resume" not in cmd and "--continue" not in cmd

@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -158,7 +159,7 @@ def _make_lane_pair(tmp_path: Path, **ref_kwargs):
 
 def _patch_fake_hub(monkeypatch, tmp_path: Path, version: str = "6000.6.8f1", sdk_versions=("8.0.318",)):
     hub = tmp_path / "UnityHub"
-    exe, dotnet, cscs = _make_fake_unity_install(hub, version=version, sdk_versions=sdk_versions, platform="win32")
+    exe, dotnet, cscs = _make_fake_unity_install(hub, version=version, sdk_versions=sdk_versions, platform=sys.platform)
     monkeypatch.setattr(unity_lanes, "_hub_roots", lambda: [str(hub)])
     return exe, dotnet, cscs
 
@@ -1026,7 +1027,10 @@ def test_link_under_assets_or_packages_is_never_followed(monkeypatch, tmp_path, 
         assert calls == []
         assert "SECRET_TOKEN" not in res.format_text()
     finally:
-        os.rmdir(link)
+        if os.name == "nt":
+            link.rmdir()
+        else:
+            link.unlink()
 
 
 def _make_self_reference_project(tmp_path: Path, analyzer_rel: str):

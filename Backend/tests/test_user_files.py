@@ -245,6 +245,7 @@ def test_materialize_files_refuses_unc_relative_missing_dir_secret_and_oversize(
         assert err["message"]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Mapped network drive letters are Windows-only")
 def test_materialize_files_refuses_mapped_network_drive(tmp_path, monkeypatch):
     ws = tmp_path / "ws"
     ws.mkdir()
