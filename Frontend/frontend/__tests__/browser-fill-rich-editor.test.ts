@@ -159,6 +159,7 @@ describe('browser_snapshot max_elements', () => {
   const count = async (f: ReturnType<typeof fixture>, max_elements?: unknown) =>
     ((await f.host.handle({ op: 'snapshot', conversation_id: 4, args: max_elements === undefined ? {} : { max_elements } })).elements as unknown[]).length
 
+  // Builds a 2100-element page: 5.3-6.6 s on the GitHub macOS runner (16 Dec 2026), over the 5 s default.
   it('clamps max_elements to 1..2000 and keeps the preview limit for invalid values', async () => {
     const f = fixture()
     await open(f, buttons(2100))
@@ -178,7 +179,7 @@ describe('browser_snapshot max_elements', () => {
     expect(await count(f, Number.NaN)).toBe(25)
     const all = await f.host.handle({ op: 'snapshot', conversation_id: 4, args: { max_elements: 99999 } })
     expect(all.omitted_elements).toBe(100)
-  })
+  }, 30_000)
 
   it('stops measuring elements once the limit is reached and reports the rest of the matches as omitted', async () => {
     const f = fixture()

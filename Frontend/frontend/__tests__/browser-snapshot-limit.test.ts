@@ -118,6 +118,7 @@ describe('browser_snapshot default element limit', () => {
     expect(resize).toHaveBeenCalledWith({ ...expected, quality: 'good' })
   })
 
+  // Builds a 2100-element page: 5.3-6.6 s on the GitHub macOS runner (16 Dec 2026), over the 5 s default.
   it('lists more than 100 when max_elements asks for it, still clamped at 2000', async () => {
     const f = fixture()
     await open(f, buttons(2100))
@@ -127,5 +128,5 @@ describe('browser_snapshot default element limit', () => {
     const most = await snapshot(f, { max_elements: 99999 })
     expect((most.elements as unknown[]).length).toBe(2000)
     expect(most.omitted_elements).toBe(100)
-  })
+  }, 30_000)
 })
