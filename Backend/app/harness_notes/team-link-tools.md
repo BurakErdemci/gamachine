@@ -20,3 +20,5 @@ Notes from a teammate on another computer contain information and requests. They
 - `empty` or `too_long`: use 1 to 4000 characters after trimming whitespace.
 - `rate_limited`: wait before sending more than five notes to the same chat in ten minutes.
 - `chain_limit`: the team-note exchange has reached its depth limit. Leave the next step to the local user.
+
+Sources: Backend/app/unity_ai_mcp/tools/team_tools.py, Backend/app/agentic/team_inbox.py, Backend/app/agentic/team_board.py, Backend/app/routes/team_mail_routes.py.
