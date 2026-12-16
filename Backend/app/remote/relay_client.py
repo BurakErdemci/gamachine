@@ -35,7 +35,7 @@ class TokenOpError(Exception):
     pass
 
 
-class RelayClient:
+class ReconnectPolicy:
     # Tests shrink these.
     backoff_base_s = 1.0
     backoff_cap_s = 60.0
@@ -54,6 +54,21 @@ class RelayClient:
     stable_after_s = 30.0
     open_timeout_s = 15.0
 
+    def _backoff(self, attempt: int) -> float:
+        # Capped exponent: 2 ** 1024 no longer fits a float (OverflowError).
+        return min(self.backoff_cap_s, self.backoff_base_s * (2 ** min(attempt, 16))) * random.uniform(0.5, 1.0)
+
+    def _refused(self, exc: InvalidStatus) -> tuple[str, Optional[float]]:
+        status = exc.response.status_code
+        if status == 429:
+            retry = _retry_after(exc.response.headers.get("Retry-After"))
+            return "rate_limited", min(self.rate_limit_cap_s, max(self.rate_limit_min_s, retry or 0))
+        if status in (401, 403, 404):
+            return f"refused_{status}", self.refused_delay_s
+        return f"http_{status}", None
+
+
+class RelayClient(ReconnectPolicy):
     def __init__(self, ws_origin: str, pair_id: str, room_key: str,
                  handler: Callable[[dict], Awaitable[None]],
                  on_disconnect: Optional[Callable[[], Awaitable[None]]] = None):
@@ -152,10 +167,6 @@ class RelayClient:
                 pass
 
     # ── connection loop ────────────────────────────────────────────────
-    def _backoff(self, attempt: int) -> float:
-        # Capped exponent: 2 ** 1024 no longer fits a float (OverflowError).
-        return min(self.backoff_cap_s, self.backoff_base_s * (2 ** min(attempt, 16))) * random.uniform(0.5, 1.0)
-
     async def _run(self) -> None:
         self._attempt = 0
         while not self._stopping:
@@ -182,15 +193,7 @@ class RelayClient:
                 status = exc.response.status_code
                 logger.warning("[remote] relay refused the PC socket: http %s, connects=%d",
                                status, self.connects)
-                if status == 429:
-                    retry = _retry_after(exc.response.headers.get("Retry-After"))
-                    delay = min(self.rate_limit_cap_s, max(self.rate_limit_min_s, retry or 0))
-                    self.last_error = "rate_limited"
-                elif status in (401, 403, 404):
-                    delay = self.refused_delay_s
-                    self.last_error = f"refused_{status}"
-                else:
-                    self.last_error = f"http_{status}"
+                self.last_error, delay = self._refused(exc)
             except ConnectionClosed as exc:
                 code = exc.rcvd.code if exc.rcvd is not None else None
                 if not self._stopping:

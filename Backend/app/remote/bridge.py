@@ -22,10 +22,12 @@ from providers.effort_caps import EFFORT_LEVELS
 from remote import chats
 from remote import crypto as C
 from remote.pairing import PairingManager, qr_url
+from remote.peer_client import PeerClient
 from remote.relay_client import RelayClient, TokenOpError
 from remote.rpc import Dispatcher, request_id
 from remote.session import PhoneSession, handle_hello
-from remote.store import MAX_DEVICES, DEFAULT_RELAY_URL, Keys, RemoteStore, ws_origin
+from remote.store import MAX_DEVICES, DEFAULT_RELAY_URL, Device, Keys, RemoteStore, ws_origin
+from remote.team_link import PROJECT, TeamLink
 from remote.webpush import PushSender
 
 logger = logging.getLogger(__name__)
@@ -66,6 +68,9 @@ class RemoteBridge:
         self.keys: Optional[Keys] = None
         self.client: Optional[RelayClient] = None
         self.pairing = PairingManager(lambda: self.keys.static, self._send_to, clock)
+        self._team_lock = asyncio.Lock()
+        self._hub_link: Optional[TeamLink] = None
+        self.peer_client: Optional[PeerClient] = None
         # `app` is the FastAPI app the web remote's ui_http runs against.
         self.rpc = Dispatcher(self, app=app)
         self.push = PushSender(self.store, lambda: self.keys.vapid if self.keys else None)
@@ -88,12 +93,21 @@ class RemoteBridge:
     # ── lifecycle ──────────────────────────────────────────────────────
     async def startup(self) -> None:
         self._loop = asyncio.get_running_loop()
+        device = self.store.peer()
+        if device is not None:
+            self._bind_hub(device)
+        else:
+            self.peer_client = PeerClient.restore(self.db)
         if self.store.enabled():
             self.keys = self.store.ensure_keys()
             self._start_relay()
         self._sweep_task = self._loop.create_task(self._sweep_loop())
 
     async def shutdown(self) -> None:
+        if self.peer_client is not None:
+            await self.peer_client.stop()
+        if self._hub_link is not None:
+            self._hub_link.close()
         task, self._sweep_task = self._sweep_task, None
         if task is not None:
             task.cancel()
@@ -123,11 +137,13 @@ class RemoteBridge:
         self.push.cancel()
         self.pairing.cancel()
         client, self.client = self.client, None
+        self._drop_connections("stop")
         if client is not None:
             await client.stop()
-        self._drop_connections("stop")
 
     def _drop_connections(self, why: str) -> None:
+        if self._hub_link is not None:
+            self._hub_link.disconnect()
         phones, pairs, sessions = len(self._phones), len(self._pairs), len(self.sessions)
         for session in self.sessions.values():
             session.close()
@@ -172,6 +188,7 @@ class RemoteBridge:
                 await temporary.stop()
         await self._stop_relay()
         self.store.remove_all_devices()
+        self._unbind_hub()
         self.store.delete_keys()
         self.store.set_enabled(False)
         self.keys = None
@@ -196,7 +213,7 @@ class RemoteBridge:
             "gave_up": bool(client and client.gave_up),
             "pair_id": self.keys.pair_id if self.keys else None,
             "devices": self.store.count_devices(),
-            "phones_online": len(self.sessions),
+            "phones_online": sum(s.device.kind != "peer" for s in self.sessions.values()),
             "keep_awake": keep_awake,
             "keep_awake_active": enabled and keep_awake,
             "pairing": {"offer_expires_at": int(offer.expires * 1000) if offer else None,
@@ -218,16 +235,53 @@ class RemoteBridge:
         self.store.set_keep_awake(on)
         return {"keep_awake": on, "keep_awake_active": on and self.store.enabled()}
 
+    @property
+    def team_link(self) -> Optional[TeamLink]:
+        if self.peer_client is not None and self.peer_client.link.state != "off":
+            return self.peer_client.link
+        return self._hub_link
+
+    def _bind_hub(self, device: Device) -> None:
+        self._hub_link = TeamLink(self.db, "hub", self.db.get_setting(PROJECT) or None,
+                                  "Gamachine", device.device_id, device.name)
+        self._hub_link.activate()
+
+    def _unbind_hub(self) -> None:
+        if self._hub_link is not None:
+            self._hub_link.close()
+            self._hub_link = None
+            self.db.set_setting(PROJECT, "")
+
+    async def join_team(self, url: str, project: str, name: str) -> str:
+        async with self._team_lock:
+            if self.team_link is not None or self.store.peer() is not None:
+                raise BridgeError("already_linked")
+            self.peer_client, sas = await PeerClient.join(self.db, url, project, name)
+            return sas
+
+    async def remove_team(self) -> None:
+        async with self._team_lock:
+            if self.pairing.offer is not None and self.pairing.offer.source == "team":
+                self.pairing.cancel()
+            device = self.store.peer()
+            if device is not None:
+                await self._forget_device(device.device_id)
+            elif self.peer_client is not None:
+                await self.peer_client.stop(forget=True)
+                self.peer_client = None
+
     # ── pairing ────────────────────────────────────────────────────────
-    async def start_pairing(self, source: str = "qr") -> dict:
+    async def start_pairing(self, source: str = "qr", project: Optional[str] = None) -> dict:
         if not self.store.enabled() or self.client is None:
             raise BridgeError("remote_off")
-        if self.store.count_devices() >= MAX_DEVICES:
+        if self.store.count_devices() >= MAX_DEVICES and not (source == "team" and self.store.peer()):
             raise BridgeError("too_many_devices")
         # The room must exist when the phone scans (else `no_room`).
         if not await self.client.wait_connected(self.connect_wait_s):
             raise BridgeError("relay_unreachable", 503)
-        offer = self.pairing.create_offer(source)
+        if source == "team" and self.team_link is not None and self.team_link.role == "peer":
+            raise BridgeError("already_linked")
+        offer = self.pairing.create_offer(source, project)
         return {"qr_url": qr_url(self.store.relay_url(), self.keys.pair_id, self.keys.static.public_raw, offer),
                 "expires_at": int(offer.expires * 1000), "pair_id": self.keys.pair_id}
 
@@ -235,6 +289,13 @@ class RemoteBridge:
         return self.pairing.pending_public()
 
     async def approve_pairing(self) -> dict:
+        pending = self.pairing.pending
+        async with self._team_lock:
+            if pending is not self.pairing.pending:
+                raise BridgeError("no_pending_pairing", 404)
+            return await self._approve_pairing()
+
+    async def _approve_pairing(self) -> dict:
         # Checked before take_pending: the pending must survive until the
         # welcome says whether its pairing socket is still there.
         if self.pairing.pending_public() is not None and self.client is not None and (
@@ -254,15 +315,34 @@ class RemoteBridge:
         token = C.random_b64u(32)
         token_hash = C.token_hash(token)
         name = pending.device_name
-        self.store.add_device(device_id, name, pending.phone_pub, token_hash, pending.kind)
+        team = pending.source == "team"
+        if team:
+            if self.team_link is not None and self.team_link.role == "peer":
+                raise BridgeError("already_linked")
+            previous = self.store.peer()
+            if previous is not None:
+                await self._forget_device(previous.device_id)
+            if self.client is None or pending.conn not in self._pairs:
+                raise BridgeError("phone_left")
+            self.db.set_setting(PROJECT, pending.project or "")
+        # Older phone clients omit the display label. Only our own offer
+        # determines whether this device belongs to the team dispatcher.
+        kind = "peer" if team else ("web" if pending.kind == "web" else "phone")
+        device = self.store.add_device(device_id, name, pending.phone_pub, token_hash, kind)
         try:
             # README: register the hash before the pair_ok that carries the token.
             await self.client.token_op({"type": "register_tokens", "hashes": [token_hash]})
         except TokenOpError as exc:
             logger.warning("[remote] approve refused: token registration failed (%s)", exc)
             self.store.remove_device(device_id)
+            if team:
+                self.db.set_setting(PROJECT, "")
             await self._send_to(pending.conn, {"type": "pair_reject", "reason": "rejected"})
             raise BridgeError(f"relay_{exc}", 503)
+        if self.store.get_device(device_id) is None:
+            raise BridgeError("phone_left")
+        if team:
+            self._bind_hub(device)
         ok = C.pair_ok(pending.k_pair, {"device_id": device_id, "token": token,
                                         "vapid_pub": C.b64u(self.keys.vapid.public_raw)})
         if not await self._send_to(pending.conn, ok):
@@ -272,7 +352,7 @@ class RemoteBridge:
             raise BridgeError("phone_left")
         # The relay answers `gone` when the socket left before `to` reached it.
         self._pair_ok_sent[pending.conn] = device_id
-        return {"device": self.store.get_device(device_id).public()}
+        return {"device": device.public()}
 
     async def reject_pairing(self) -> bool:
         return await self.pairing.reject_pending()
@@ -289,6 +369,8 @@ class RemoteBridge:
         device = self.store.remove_device(device_id)
         if device is None:
             return False
+        if device.kind == "peer":
+            self._unbind_hub()
         for conn, session in list(self.sessions.items()):
             if session.device.device_id == device_id:
                 session.close()
@@ -320,6 +402,7 @@ class RemoteBridge:
 
     async def remove_all_devices(self) -> int:
         count = self.store.remove_all_devices()
+        self._unbind_hub()
         for session in self.sessions.values():
             session.close()
         self.sessions.clear()
@@ -377,7 +460,7 @@ class RemoteBridge:
             self._pairs.pop(conn, None)
             session = self.sessions.pop(conn, None)
             if session is not None:
-                session.close()
+                self._close_session(session)
             self.pairing.on_socket_gone(conn)
         elif mtype == "from" and isinstance(m.get("data"), str):
             if conn in self._pairs:
@@ -385,6 +468,11 @@ class RemoteBridge:
                                                     is_live=lambda c: c in self._pairs))
             elif conn in self._phones:
                 await self._on_phone_data(conn, m["data"])
+
+    def _close_session(self, session: PhoneSession) -> None:
+        if session.device.kind == "peer" and self._hub_link is not None:
+            self._hub_link.disconnect()
+        session.close()
 
     async def _on_phone_data(self, conn: str, data: str) -> None:
         try:
@@ -398,12 +486,21 @@ class RemoteBridge:
                                            self.clock())
             old = self.sessions.pop(conn, None)
             if old is not None:
-                old.close()
-            await self._send_to(conn, reply)
+                self._close_session(old)
             if accepted is not None:
                 device, channel = accepted
-                self.sessions[conn] = PhoneSession(conn, device, channel, self._send_to)
+                session = self.sessions[conn] = PhoneSession(conn, device, channel, self._send_to)
+                if device.kind == "peer":
+                    # The relay permits several sockets with one token. Only
+                    # the newest authenticated channel may answer our calls.
+                    for other, prior in list(self.sessions.items()):
+                        if other != conn and prior.device.kind == "peer":
+                            self._close_session(self.sessions.pop(other))
+                    if self._hub_link is None:
+                        self._bind_hub(device)
+                    self._hub_link.attach(session.send)
                 self._touch(device.device_id, force=True)
+            await self._send_to(conn, reply)
             return
         session = self.sessions.get(conn)
         if session is None or "c" not in msg:
@@ -412,6 +509,10 @@ class RemoteBridge:
         if obj is None:
             return
         self._touch(session.device.device_id)
+        if session.device.kind == "peer":
+            if self._hub_link is not None and self._hub_link.peer_id == session.device.device_id:
+                await self._hub_link.receive(obj)
+            return
         if not session.spawn(self.rpc.handle(session, obj)):
             session.reply_busy(request_id(obj.get("id")) if isinstance(obj, dict) else None)
 
@@ -529,7 +630,8 @@ class RemoteBridge:
 
     def _broadcast(self, obj: dict) -> None:
         for session in list(self.sessions.values()):
-            self._spawn(session.send(obj))
+            if session.device.kind in ("phone", "web"):
+                self._spawn(session.send(obj))
 
     def _chat_changed(self, conv_id: Optional[int]) -> None:
         if conv_id is None or not self.sessions:

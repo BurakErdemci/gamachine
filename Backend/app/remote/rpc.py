@@ -117,6 +117,8 @@ class Dispatcher:
         try:
             if not isinstance(obj, dict) or rid is None:
                 raise RpcError("bad_request")
+            if isinstance(obj.get("type"), str) and obj["type"].startswith("team_"):
+                raise RpcError("not_allowed")
             handler = self.handlers.get(obj.get("type"))
             if handler is None:
                 raise RpcError("unknown_type")

@@ -54,8 +54,7 @@ class Device:
     created: float
     last_seen: Optional[float]
     push_subscription: Optional[dict]
-    # "phone" | "web" | None. A display label the pairing client claimed; it is
-    # not authenticated and no decision may depend on it.
+    # Only a team offer assigns peer. Unknown stored kinds cannot log in.
     kind: Optional[str] = None
 
     def public(self) -> dict:
@@ -117,6 +116,10 @@ class RemoteStore:
             # Tables created before the device kind existed lack the column.
             if not any(r[1] == "kind" for r in conn.execute("PRAGMA table_info(remote_devices)")):
                 conn.execute("ALTER TABLE remote_devices ADD COLUMN kind TEXT")
+            # Before team pairing, clients could omit their device kind.
+            conn.execute("UPDATE remote_devices SET kind = 'phone' WHERE kind IS NULL")
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS remote_one_peer "
+                         "ON remote_devices(kind) WHERE kind = 'peer'")
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.db.db_path)
@@ -214,6 +217,11 @@ class RemoteStore:
             rows = conn.execute(f"SELECT {self._COLS} FROM remote_devices ORDER BY created").fetchall()
         return [self._row(r) for r in rows]
 
+    def peer(self) -> Optional[Device]:
+        with closing(self._connect()) as conn:
+            row = conn.execute(f"SELECT {self._COLS} FROM remote_devices WHERE kind = 'peer'").fetchone()
+        return self._row(row) if row else None
+
     def expired_device_ids(self, now: float) -> List[str]:
         with closing(self._connect()) as conn:
             rows = conn.execute("SELECT device_id FROM remote_devices "
@@ -253,7 +261,7 @@ class RemoteStore:
                          (value, device_id))
 
     def push_targets(self) -> List[Device]:
-        return [d for d in self.list_devices() if d.push_subscription is not None]
+        return [d for d in self.list_devices() if d.kind in ("phone", "web") and d.push_subscription is not None]
 
     def drop_push_endpoint(self, endpoint: str) -> int:
         """A 404/410 from the push service: every device on that endpoint loses it."""

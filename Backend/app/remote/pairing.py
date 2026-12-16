@@ -38,6 +38,7 @@ class Offer:
     created: float
     expires: float
     used: bool = False
+    project: Optional[str] = None
 
     @property
     def secret_b64u(self) -> str:
@@ -54,9 +55,9 @@ class PendingPair:
     source: str
     created: float
     expires: float
-    # "phone" | "web" | None: what the client says it is. A display label
-    # only; it is outside the MAC and no decision may depend on it.
+    # Only the offer grants peer access. Phone/web are equivalent labels.
     kind: Optional[str] = None
+    project: Optional[str] = None
     timer: Any = field(default=None, repr=False)
     # The PC's relay socket dropped; the next welcome says whether the
     # pairing socket is still there.
@@ -92,12 +93,12 @@ class PairingManager:
         self._ip_hits: Dict[str, Deque[float]] = {}
 
     # ── offers ─────────────────────────────────────────────────────────
-    def create_offer(self, source: str = "qr") -> Offer:
+    def create_offer(self, source: str = "qr", project: Optional[str] = None) -> Offer:
         """A new pair_secret; the previous offer and any pending approval end."""
         now = self._clock()
         self._drop_pending("expired")
         self.offer = Offer(secret=secrets.token_bytes(16), source=source, created=now,
-                           expires=now + OFFER_TTL_S)
+                           expires=now + OFFER_TTL_S, project=project)
         return self.offer
 
     def live_offer(self) -> Optional[Offer]:
@@ -174,7 +175,9 @@ class PairingManager:
         pending = PendingPair(conn=conn, device_name=name, phone_pub=phone_pub, sas=code,
                               k_pair=C.pair_key(k_static, offer.secret), source=offer.source,
                               created=now, expires=now + APPROVAL_TTL_S,
-                              kind=kind if kind in DEVICE_KINDS else None)
+                              project=offer.project,
+                              kind="peer" if offer.source == "team" else (
+                                  kind if kind in DEVICE_KINDS else None))
         pending.timer = asyncio.get_running_loop().call_later(
             APPROVAL_TTL_S, lambda: asyncio.ensure_future(self._expire(pending)))
         self.pending = pending

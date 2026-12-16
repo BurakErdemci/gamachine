@@ -44,7 +44,7 @@ def handle_hello(msg: dict, conn_token_hash: Optional[str], store: RemoteStore,
     device = store.get_device(device_id)
     # The relay admitted this socket for one token; the hello must name the
     # device that token belongs to.
-    if device is None or conn_token_hash is None or not C.equal(
+    if device is None or device.kind not in ("phone", "web", "peer") or conn_token_hash is None or not C.equal(
             device.token_hash.encode(), conn_token_hash.encode()):
         return {"type": "hello_reject", "reason": "unknown_device"}, None
     # Rejected before the periodic sweep removes the row.

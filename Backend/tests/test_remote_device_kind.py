@@ -83,7 +83,7 @@ def test_old_table_without_the_column_is_migrated_and_keeps_its_rows(db):
         conn.execute("INSERT INTO remote_devices VALUES ('old', 'Eski', ?, 'hh', 1.0, NULL, NULL)",
                      (C.b64u(b"p" * 65),))
     store = RemoteStore(db)
-    assert [(d.device_id, d.kind) for d in store.list_devices()] == [("old", None)]
+    assert [(d.device_id, d.kind) for d in store.list_devices()] == [("old", "phone")]
     store.add_device("new", "Yeni", b"q" * 65, "h2", "web")
     assert store.get_device("new").kind == "web"
     RemoteStore(db)  # a second start must not try to add the column again
