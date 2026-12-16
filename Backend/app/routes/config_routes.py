@@ -59,7 +59,7 @@ _WINDOWS_INSTALL_CMDS = {
     "cursor":   ("irm 'https://cursor.com/install?win32=true' | iex", False),
     "copilot":  ("npm install -g @github/copilot", True),
     "opencode": ("npm install -g opencode-ai", True),
-    "claude":   ("npm install -g @anthropic-ai/claude-code", True),
+    "claude":   ("irm https://claude.ai/install.ps1 | iex", False),
     "codex":    ("npm install -g @openai/codex", True),
     # npm'deki 'agy'/'antigravity-cli' paketleri Google'ın değil (squatter).
     "agy":      ("irm 'https://antigravity.google/cli/install.ps1' | iex", False),
@@ -68,14 +68,13 @@ _WINDOWS_INSTALL_CMDS = {
     "kimi":     ("irm https://code.kimi.com/kimi-code/install.ps1 | iex", False),
 }
 
-# macOS'ta mümkün olan yerlerde sağlayıcının resmi native installer'ını kullan.
-# Böylece Finder'dan açılan GUI uygulamasının kısıtlı PATH'i veya Node/npm sürümü
-# kurulumun önüne geçmez. Claude/Codex'in resmi standart kurulumu hâlâ npm'dir.
+# Use official native installers where available so Finder's limited PATH or
+# the installed Node/npm version does not block installation.
 _MAC_INSTALL_CMDS = {
     "cursor":   ("curl https://cursor.com/install -fsS | bash", False),
     "copilot":  ("curl -fsSL https://gh.io/copilot-install | bash", False),
     "opencode": ("curl -fsSL https://opencode.ai/install | bash", False),
-    "claude":   ("npm install -g @anthropic-ai/claude-code", True),
+    "claude":   ("curl -fsSL https://claude.ai/install.sh | bash", False),
     "codex":    ("npm install -g @openai/codex", True),
     "agy":      ("curl -fsSL https://antigravity.google/cli/install.sh | bash", False),
 }
@@ -218,6 +217,18 @@ def _open_visible_terminal(shell_command: str, platform: str | None = None) -> N
 def _install_terminal_command(cli: str, install_cmd: str, needs_npm: bool, platform: str) -> str:
     """Platform kabuğuna uygun kurulum + başarılıysa giriş komutunu üret."""
     if platform == "win32":
+        if needs_npm:
+            install_cmd = (
+                "if ((-not (Get-Command npm -ErrorAction SilentlyContinue)) -and "
+                "(Get-Command winget -ErrorAction SilentlyContinue)) { "
+                "winget install -e --id OpenJS.NodeJS.LTS --accept-source-agreements --accept-package-agreements; "
+                "$env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + "
+                "[Environment]::GetEnvironmentVariable('Path', 'User'); }; "
+                "if (Get-Command npm -ErrorAction SilentlyContinue) { "
+                f"{install_cmd}; "
+                "} else { Write-Host 'Node.js/npm bulunamadi. https://nodejs.org adresinden Node.js kurun.' "
+                "-ForegroundColor Yellow; }"
+            )
         return (
             f"Write-Host '=== {cli} kurulumu basliyor ===' -ForegroundColor Cyan; {install_cmd}; "
             f"Write-Host ''; Write-Host '=== Bitti. Bu pencereyi kapatip uygulamada Yenile''ye basabilirsiniz. ===' "
@@ -860,17 +871,13 @@ def create_config_router(db):
     async def cli_install(cli: str, x_session_token: str = Header(alias="X-Session-Token", default=""),
                           x_ui_lang: str | None = Header(default=None, alias="X-UI-Lang")):
         _check_token(x_session_token)
-        import shutil
         install_map = _MAC_INSTALL_CMDS if sys.platform == "darwin" else _WINDOWS_INSTALL_CMDS
         entry = install_map.get(cli)
         if not entry:
             raise HTTPException(404, f"'{cli}' için otomatik kurulum desteklenmiyor.")
         cmd, needs_npm = entry
-        # Windows GUI süreci terminalle aynı PATH'i görür. macOS'ta npm nvm/fnm
-        # üzerinden yalnız interaktif shell'de bulunabilir; kontrol terminal
-        # scriptinin içinde yapılır.
-        if sys.platform == "win32" and needs_npm and not shutil.which("npm"):
-            raise HTTPException(412, "Bu CLI'ın kurulumu için Node.js gerekiyor. Önce nodejs.org'dan Node.js kurun (npm ile birlikte gelir).")
+        # Check for npm in the terminal so Windows can bootstrap it and macOS
+        # can find it through interactive shell setup such as nvm or fnm.
         _open_visible_terminal(_install_terminal_command(cli, cmd, needs_npm, sys.platform))
         _doctor_cache.clear()
         return {"status": "started", "message": translate_detail("Kurulum penceresi açıldı.", x_ui_lang)}
