@@ -117,6 +117,7 @@ def test_gpt_6_sol_and_luna_are_offered_on_the_codex_side():
     assert subscription["gpt-6-astra"]["name"] == "Codex (GPT-6 Astra)"
     assert subscription["gpt-6.2-astra"]["name"] == "Codex (GPT-6.2 Astra)"
     assert subscription["gpt-6.2-sol"]["name"] == "Codex (GPT-6.2 Sol)"
+    assert subscription["gpt-6.3-astra"]["name"] == "Codex (GPT-6.3 Astra)"
 
 
 @patch("providers.api_providers.anthropic.Anthropic")

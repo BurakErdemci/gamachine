@@ -514,7 +514,9 @@ def create_config_router(db):
         # fetched 24 Sep 2026 by codex-cli 0.156.1: gpt-6-astra/sol/luna visible;
         # ids as listed by codex-cli 0.159.3 on 1 Oct 2026, gpt-6.1-sol added;
         # gpt-6.1-terra seen in `codex debug models` on 27 Oct 2026;
-        # gpt-6.2-astra/sol listed by codex-cli 0.171.0 on 21 Nov 2026).
+        # gpt-6.2-astra/sol listed by codex-cli 0.171.0 on 21 Nov 2026;
+        # gpt-6.3-astra in the catalog fetched by codex-cli 0.178.0 on 16 Dec 2026).
+        {"id": "gpt-6.3-astra", "name": "GPT-6.3 Astra",  "provider": "subscription"},
         {"id": "gpt-6.2-astra", "name": "GPT-6.2 Astra",  "provider": "subscription"},
         {"id": "gpt-6.2-sol",   "name": "GPT-6.2 Sol",    "provider": "subscription"},
         {"id": "gpt-6-astra",   "name": "GPT-6 Astra",    "provider": "subscription"},
