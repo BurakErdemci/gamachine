@@ -16,6 +16,7 @@ from agent_guide import (ADDENDUM_MAX_CHARS, ADDENDUM_SETTING_KEY, bind_settings
 
 from agentic import chat_model
 from auth_utils import _check_token, get_current_user, require_conversation_owner, require_user
+from cli_path import refresh_path_from_registry
 from providers import model_catalog
 from providers.families import subscription_family
 from providers.oneshot_cli import installed_clis, resolve_general_cli as _resolve_general_cli
@@ -796,6 +797,7 @@ def create_config_router(db):
         if not refresh and _doctor_cache.get("t", 0) > time.time() - 60:
             return _doctor_cache["data"]
         if refresh:
+            refresh_path_from_registry()
             # Kullanıcı yenilemesi = "durumu baştan öğren": Cursor/Copilot plan
             # yetenekleri de sıfırlanır ve probe ile yeniden öğrenilir.
             from providers.oneshot_cli import clear_plan_caps
@@ -879,6 +881,7 @@ def create_config_router(db):
         # Check for npm in the terminal so Windows can bootstrap it and macOS
         # can find it through interactive shell setup such as nvm or fnm.
         _open_visible_terminal(_install_terminal_command(cli, cmd, needs_npm, sys.platform))
+        refresh_path_from_registry()
         _doctor_cache.clear()
         return {"status": "started", "message": translate_detail("Kurulum penceresi açıldı.", x_ui_lang)}
 

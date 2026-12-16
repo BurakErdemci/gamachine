@@ -15,33 +15,9 @@ if sys.platform == "win32":
         except Exception:
             pass
 
-# ── PATH augmentasyonu (GUI-launched app fix) ─────────────────────────────
-# GUI'den (Finder/dmg, Explorer/NSIS) açılan uygulamalar minimal PATH alır —
-# kullanıcının CLI'ları (claude/codex/gemini/agy npm-global veya ~/.local/bin'de)
-# bu PATH'te olmadığı için bulunamaz ve spawn patlar (terminalden açınca çalışıyordu).
-# Yaygın kurulum dizinlerini PATH'e ekle ki hem shutil.which (cli-availability)
-# hem de CLI subprocess spawn'ları çalışsın.
-if sys.platform == "win32":
-    _appdata = os.environ.get("APPDATA", os.path.expanduser("~\\AppData\\Roaming"))
-    _localappdata = os.environ.get("LOCALAPPDATA", os.path.expanduser("~\\AppData\\Local"))
-    _extra_paths = [
-        os.path.join(_appdata, "npm"),                              # npm -g (claude/codex/gemini)
-        os.path.join(os.path.expanduser("~"), ".local", "bin"),     # uv/pipx (agy, uvx)
-        os.path.join(_localappdata, "Microsoft", "WindowsApps"),    # winget shims
-        os.path.join(_localappdata, "Programs"),
-    ]
-else:
-    _extra_paths = [
-        os.path.expanduser("~/.local/bin"),
-        "/opt/homebrew/bin", "/opt/homebrew/sbin",
-        "/usr/local/bin", "/usr/local/sbin",
-        os.path.expanduser("~/.npm-global/bin"),
-        os.path.expanduser("~/bin"),
-    ]
-_cur_path = os.environ.get("PATH", "").split(os.pathsep)
-os.environ["PATH"] = os.pathsep.join(
-    [p for p in _extra_paths if p and p not in _cur_path] + _cur_path
-)
+from cli_path import add_startup_paths
+
+add_startup_paths()
 
 # ── Frozen binary subcommand dispatch ─────────────────────────────────────
 # Paketlenmiş app'te venv/python yok; launcher scriptleri donmuş 'backend'

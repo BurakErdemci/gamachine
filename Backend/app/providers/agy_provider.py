@@ -6,6 +6,7 @@ import time
 import shutil
 import logging
 from typing import Optional
+from cli_path import agy_windows_bin_dirs
 from .cli_base import BaseCLIProvider
 from agy_step_gate import (ALL_TOOLS_MATCHER, BALANCED_MODE, CLOSED_MODE, GATED_TOOLS,
                            MAIN_HOOK_MATCHERS, NATIVE_WRITERS, PS_UTF8_PREFIX, RUN_TOOL,
@@ -301,11 +302,15 @@ class AgyProvider(BaseCLIProvider):
         found = shutil.which("agy")
         if found:
             return found
-        for cand in (
+        candidates = [
             os.path.expanduser("~/.local/bin/agy"),
             "/opt/homebrew/bin/agy",
             "/usr/local/bin/agy",
-        ):
+        ]
+        if sys.platform == "win32":
+            # The official installer uses LOCALAPPDATA on Windows.
+            candidates.extend(os.path.join(path, "agy.exe") for path in agy_windows_bin_dirs())
+        for cand in candidates:
             if os.path.exists(cand):
                 return cand
         return "agy"  # PATH'e güven (subprocess başlatılınca çözülür)
