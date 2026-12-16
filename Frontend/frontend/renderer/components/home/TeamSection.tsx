@@ -262,6 +262,7 @@ export function TeamSection({
           extra={wakeError && <div className="set-msg-err" role="alert">{t(teamErrorKey(wakeError))}</div>}
           control={<SetSwitch checked={enabled ?? true} label={t('team.autoWake')} disabled={enabled === null || !!busy}
             busy={busy === 'wake'} onToggle={() => run(() => team.setAutoWake(!enabled), next => { setEnabled(next.enabled); onSaved?.(); }, 'wake')} />} />
+        <SetRow name={t('team.notesAuto')} hint={t('team.notesAutoHint')} />
       </SetCard>
     </SetGroup>
   );
