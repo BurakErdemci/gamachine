@@ -168,6 +168,8 @@ from routes import (
     create_usage_router,
 )
 from routes.scene_editor_routes import create_scene_editor_router
+from routes.team_routes import create_team_router
+from routes.team_mail_routes import create_team_mail_router
 from routes.connector_routes import create_connector_router
 from routes.chat_files_routes import create_chat_files_router
 from routes.claude_session_routes import create_claude_session_router
@@ -492,6 +494,8 @@ remote_bridge = RemoteBridge(db, stop_chat=_conversation_router.stop_chat,
                              app=app)
 app.include_router(create_remote_router(remote_bridge))
 app.include_router(create_agent_bridge_router(db, remote_bridge))
+app.include_router(create_team_router(remote_bridge))
+app.include_router(create_team_mail_router(db))
 # A desktop renderer's /wake-stream-all asks it to re-attach the event
 # channels browsers still listen to (its listeners died with a reload).
 _conversation_router.remote_subscriptions = remote_bridge.rpc.ui.subscribed_channels
