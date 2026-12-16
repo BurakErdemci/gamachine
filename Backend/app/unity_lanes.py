@@ -787,7 +787,7 @@ def _plain_path(root: str, path: str) -> None:
                 current = os.path.join(current, part)
             try:
                 info = os.lstat(_long_path(current))
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):
                 break
             if stat.S_ISLNK(info.st_mode) or (
                     getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):

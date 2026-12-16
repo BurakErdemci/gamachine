@@ -637,7 +637,7 @@ def remove_folders(db_path: str, conversation_ids: Iterable[int]) -> None:
             if not _plain_directory(root):
                 return
             info = os.lstat(folder)
-            if getattr(info, "st_reparse_tag", None) == stat.IO_REPARSE_TAG_MOUNT_POINT:
+            if os.name == "nt" and getattr(info, "st_reparse_tag", None) == stat.IO_REPARSE_TAG_MOUNT_POINT:
                 os.rmdir(folder)  # Windows removes a junction entry with rmdir.
             elif stat.S_ISLNK(info.st_mode):
                 os.unlink(folder)
