@@ -19,6 +19,7 @@ const PENDING = { device_name: 'Deniz', sas: '0123', source: 'team', expires_at:
 
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status })
 const request = vi.fn<(url: string, init: RequestInit) => Promise<Response>>()
+const invoke = vi.fn()
 let status: TeamStatus
 let pending: typeof PENDING | null
 let inviteError: string | null
@@ -36,25 +37,32 @@ beforeEach(() => {
     switch (`${init.method} ${path}`) {
       case 'GET /team/status': return json(status)
       case 'GET /team/auto-wake': return json({ enabled: autoWake })
-      case 'PUT /team/auto-wake':
-        autoWake = JSON.parse(init.body as string).enabled
-        return json({ enabled: autoWake })
-      case 'POST /team/invite': return inviteError ? json({ detail: { code: inviteError } }, 409) : json({ link: LINK })
       case 'GET /team/pending': return json({ pending })
-      case 'POST /team/approve':
-        pending = null
-        status = ONLINE
-        return json({ device: { name: 'Deniz' } })
-      case 'POST /team/reject':
-        pending = null
-        return json({ rejected: true })
-      case 'POST /team/join': return json({ sas: '0123' })
-      case 'DELETE /team':
-        status = OFF
-        return new Response(null, { status: 204 })
       default: throw new Error(`Unexpected team call: ${init.method} ${path}`)
     }
   })
+  invoke.mockReset().mockImplementation(async (channel, action, arg) => {
+    if (channel !== 'team-link') throw new Error(channel)
+    switch (action) {
+      case 'set-auto-wake':
+        autoWake = arg
+        return { ok: true, data: { enabled: autoWake } }
+      case 'invite': return inviteError ? { ok: false, status: 409, code: inviteError } : { ok: true, data: { link: LINK } }
+      case 'approve':
+        pending = null
+        status = ONLINE
+        return { ok: true, data: { device: { name: 'Deniz' } } }
+      case 'reject':
+        pending = null
+        return { ok: true, data: { rejected: true } }
+      case 'join': return { ok: true, data: { sas: '0123' } }
+      case 'unlink':
+        status = OFF
+        return { ok: true, data: undefined }
+      default: throw new Error(action)
+    }
+  })
+  vi.stubGlobal('ipc', { invoke })
   vi.stubGlobal('fetch', request)
 })
 
@@ -96,6 +104,7 @@ describe('team settings', () => {
     expect(button('Invite').disabled).toBe(true)
     expect(button('Join').disabled).toBe(false)
     expect(called('/team/invite', 'POST')).toBeUndefined()
+    expect(invoke).not.toHaveBeenCalled()
   })
 
   it('explains remote_off when remote control is turned off before submission', async () => {
@@ -113,7 +122,8 @@ describe('team settings', () => {
     await startInvite()
     expect(await screen.findByRole('img', { name: 'Team invite QR code' })).toBeTruthy()
     expect(screen.getByText(LINK)).toBeTruthy()
-    expect(JSON.parse(called('/team/invite', 'POST')?.body as string)).toEqual({ project_path: PROJECT.backendPath })
+    expect(invoke).toHaveBeenCalledWith('team-link', 'invite', PROJECT.backendPath)
+    expect(called('/team/invite', 'POST')).toBeUndefined()
     fireEvent.click(button('Copy link'))
     await screen.findByText('Copied')
     expect(writeText).toHaveBeenCalledWith(LINK)
@@ -121,7 +131,7 @@ describe('team settings', () => {
     expect(await screen.findByText('0123')).toBeTruthy()
     fireEvent.click(button('Approve'))
     await screen.findByText('Deniz')
-    expect(called('/team/approve', 'POST')).toBeDefined()
+    expect(invoke).toHaveBeenCalledWith('team-link', 'approve', undefined)
     expect(screen.queryByText('0123')).toBeNull()
   })
 
@@ -131,7 +141,7 @@ describe('team settings', () => {
     pending = PENDING
     fireEvent.click(await screen.findByRole('button', { name: 'Reject' }))
     await screen.findByRole('button', { name: 'Invite' })
-    expect(called('/team/reject', 'POST')).toBeDefined()
+    expect(invoke).toHaveBeenCalledWith('team-link', 'reject', undefined)
     expect(screen.queryByText('0123')).toBeNull()
   })
 
@@ -144,7 +154,7 @@ describe('team settings', () => {
     fireEvent.click(button('Join a team'))
     expect(await screen.findByText('0123')).toBeTruthy()
     expect(screen.getByText('Waiting for your teammate to approve')).toBeTruthy()
-    expect(JSON.parse(called('/team/join', 'POST')?.body as string)).toEqual({ link: LINK, project_path: PROJECT.backendPath, name: 'Ada' })
+    expect(invoke).toHaveBeenCalledWith('team-link', 'join', { link: LINK, project_path: PROJECT.backendPath, name: 'Ada' })
     status = { ...ONLINE, role: 'peer', state: 'connecting' }
     await waitFor(() => expect(request.mock.calls.filter(([url]) => url.endsWith('/status')).length).toBeGreaterThan(2))
     expect(screen.getByText('0123')).toBeTruthy()
@@ -173,9 +183,10 @@ describe('team settings', () => {
     fireEvent.click(disconnect)
     expect(confirm).toHaveBeenCalledWith('Disconnect from your teammate?', 'Disconnect')
     expect(called('/team', 'DELETE')).toBeUndefined()
+    expect(invoke).not.toHaveBeenCalled()
     fireEvent.click(disconnect)
     await screen.findByRole('button', { name: 'Invite' })
-    expect(called('/team', 'DELETE')).toBeDefined()
+    expect(invoke).toHaveBeenCalledWith('team-link', 'unlink', undefined)
   })
 
   it('loads and saves auto-wake with the risk sentence visible', async () => {
@@ -187,7 +198,7 @@ describe('team settings', () => {
     expect(screen.getByText('When this is on, a note from your teammate can start an idle chat while you’re away.')).toBeTruthy()
     fireEvent.click(toggle)
     await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'))
-    expect(JSON.parse(called('/team/auto-wake', 'PUT')?.body as string)).toEqual({ enabled: true })
+    expect(invoke).toHaveBeenCalledWith('team-link', 'set-auto-wake', true)
     expect(onSaved).toHaveBeenCalledOnce()
   })
 

@@ -10,6 +10,7 @@ from pydantic import BaseModel, StrictBool
 from agentic import mailbox, team_inbox
 from agentic.approval_policy import conversation_turn_in_flight
 from auth_utils import _check_token, get_current_user
+from routes.team_routes import _ui
 
 _OFFLINE = "Takım arkadaşın çevrimdışı; mesaj gitmedi."
 _TRANSPORT_MESSAGES = {
@@ -230,10 +231,14 @@ def create_team_mail_router(db) -> APIRouter:
         return await service.claim(body.get("conversation_id"), body.get("paths"), body.get("doing"), user_id)
 
     @router.post("/release")
-    async def release(body: dict, x_session_token: str = Header(alias="X-Session-Token", default="")):
+    async def release(body: dict, x_session_token: str = Header(alias="X-Session-Token", default=""),
+                      x_ui_secret: str = Header(alias="X-Gamachine-UI-Secret", default="")):
         user_id, _ = get_current_user(db, x_session_token)
+        from_ui = body.get("from_ui") is True
+        if from_ui:
+            _ui(x_ui_secret)
         return await service.release(body.get("conversation_id"), body.get("paths"), user_id,
-                                     from_ui=body.get("from_ui") is True)
+                                     from_ui=from_ui)
 
     @router.get("/auto-wake")
     async def get_auto_wake(x_session_token: str = Header(alias="X-Session-Token", default="")):
@@ -242,8 +247,10 @@ def create_team_mail_router(db) -> APIRouter:
 
     @router.put("/auto-wake")
     async def put_auto_wake(body: _AutoWake,
-                            x_session_token: str = Header(alias="X-Session-Token", default="")):
+                            x_session_token: str = Header(alias="X-Session-Token", default=""),
+                            x_ui_secret: str = Header(alias="X-Gamachine-UI-Secret", default="")):
         _check_token(x_session_token)
+        _ui(x_ui_secret)
         db.set_setting(team_inbox.AUTO_WAKE_SETTING, "1" if body.enabled else "0")
         return {"enabled": body.enabled}
 

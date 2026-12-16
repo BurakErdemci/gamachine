@@ -61,10 +61,18 @@ export function teamErrorKey(code: string): TKey {
 }
 
 export function createTeamLink(api: string, token: string) {
-  async function call<T>(path: string, method = 'GET', body?: object, signal?: AbortSignal): Promise<RemoteResult<T>> {
+  async function invoke<T>(action: string, arg?: unknown): Promise<RemoteResult<T>> {
+    try {
+      return await window.ipc.invoke('team-link', action, arg);
+    } catch {
+      return { ok: false, code: 'unreachable' };
+    }
+  }
+
+  async function call<T>(path: string, signal?: AbortSignal, body?: object): Promise<RemoteResult<T>> {
     try {
       const response = await fetch(`${api}/team${path}`, {
-        method, signal,
+        method: body ? 'POST' : 'GET', signal,
         headers: {
           'X-Session-Token': token,
           ...(body ? { 'Content-Type': 'application/json' } : {}),
@@ -77,7 +85,7 @@ export function createTeamLink(api: string, token: string) {
         const code = detail?.code ?? detail?.error ?? detail;
         return { ok: false, status: response.status, code: typeof code === 'string' ? code : 'unknown' };
       }
-      if (method !== 'DELETE' && data === undefined) return { ok: false, code: 'unknown' };
+      if (data === undefined) return { ok: false, code: 'unknown' };
       return { ok: true, data };
     } catch {
       return { ok: false, code: 'unreachable' };
@@ -85,23 +93,23 @@ export function createTeamLink(api: string, token: string) {
   }
 
   return {
-    status: (signal?: AbortSignal) => call<TeamStatus>('/status', 'GET', undefined, signal),
-    invite: (projectPath: string) => call<TeamInvite>('/invite', 'POST', { project_path: projectPath }),
-    pending: (signal?: AbortSignal) => call<{ pending: PendingPair | null }>('/pending', 'GET', undefined, signal),
-    approve: () => call<{ device: RemoteDevice }>('/approve', 'POST'),
-    reject: () => call<{ rejected: boolean }>('/reject', 'POST'),
+    status: (signal?: AbortSignal) => call<TeamStatus>('/status', signal),
+    invite: (projectPath: string) => invoke<TeamInvite>('invite', projectPath),
+    pending: (signal?: AbortSignal) => call<{ pending: PendingPair | null }>('/pending', signal),
+    approve: () => invoke<{ device: RemoteDevice }>('approve'),
+    reject: () => invoke<{ rejected: boolean }>('reject'),
     join: (link: string, projectPath: string, name: string) =>
-      call<{ sas: string }>('/join', 'POST', { link, project_path: projectPath, name }),
-    disconnect: () => call<void>('', 'DELETE'),
-    getAutoWake: (signal?: AbortSignal) => call<{ enabled: boolean }>('/auto-wake', 'GET', undefined, signal),
-    setAutoWake: (enabled: boolean) => call<{ enabled: boolean }>('/auto-wake', 'PUT', { enabled }),
-    getBoard: (signal?: AbortSignal) => call<TeamBoardSnapshot>('/board', 'GET', undefined, signal),
+      invoke<{ sas: string }>('join', { link, project_path: projectPath, name }),
+    disconnect: () => invoke<void>('unlink'),
+    getAutoWake: (signal?: AbortSignal) => call<{ enabled: boolean }>('/auto-wake', signal),
+    setAutoWake: (enabled: boolean) => invoke<{ enabled: boolean }>('set-auto-wake', enabled),
+    getBoard: (signal?: AbortSignal) => call<TeamBoardSnapshot>('/board', signal),
     releaseBoardEntry: (conversationId: number, paths?: string[]) =>
-      call<{ status: 'released'; entry: TeamBoardEntry | null }>('/release', 'POST', {
-        conversation_id: conversationId, paths, from_ui: true,
+      invoke<{ status: 'released'; entry: TeamBoardEntry | null }>('release', {
+        conversation_id: conversationId, paths,
       }),
     chats: (conversationId: number) => call<{ chats: TeamChat[] }>(`/chats?conversation_id=${conversationId}`),
     send: (conversationId: number, to: number, body: string) =>
-      call<{ status: 'accepted' }>('/send', 'POST', { conversation_id: conversationId, to, body }),
+      call<{ status: 'accepted' }>('/send', undefined, { conversation_id: conversationId, to, body }),
   };
 }

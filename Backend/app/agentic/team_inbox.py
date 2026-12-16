@@ -105,7 +105,7 @@ def deliver(db, project_path: str, peer_id: str, note: dict) -> dict:
     body = note.get("body")
     accepted = {"status": "accepted"}
     with closing(sqlite3.connect(db.db_path)) as conn, conn:
-        # Serialize target validation, deduplication and pair quota checks with
+        # Serialize target validation, deduplication and quota checks with
         # concurrent deliveries and chat deletion.
         conn.execute('BEGIN IMMEDIATE')
         if conn.execute('SELECT 1 FROM mailbox WHERE remote_uuid = ?', (uuid,)).fetchone():
@@ -128,11 +128,12 @@ def deliver(db, project_path: str, peer_id: str, note: dict) -> dict:
 
         now = datetime.now()
         since = now - timedelta(seconds=mailbox.PAIR_WINDOW_S)
-        count = conn.execute(
-            'SELECT COUNT(*) FROM mailbox WHERE remote_peer_id = ? AND remote_from_chat_id = ? '
-            'AND to_conv = ? AND created_at >= ?',
-            (peer_id, sender["id"], to, since.strftime("%Y-%m-%d %H:%M:%S"))).fetchone()[0]
-        if count >= mailbox.PAIR_LIMIT:
+        # The peer supplies the sender ID, so also count all its notes to this chat.
+        pair_count, peer_count = conn.execute(
+            'SELECT COUNT(CASE WHEN remote_from_chat_id = ? THEN 1 END), COUNT(*) '
+            'FROM mailbox WHERE remote_peer_id = ? AND to_conv = ? AND created_at >= ?',
+            (sender["id"], peer_id, to, since.strftime("%Y-%m-%d %H:%M:%S"))).fetchone()
+        if pair_count >= mailbox.PAIR_LIMIT or peer_count >= 2 * mailbox.PAIR_LIMIT:
             return error("rate_limited")
         # Zero is reserved for remote senders. Their IDs are in a separate
         # namespace and must never match a local deletion or automatic reply.

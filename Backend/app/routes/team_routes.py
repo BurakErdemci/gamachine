@@ -60,7 +60,7 @@ def create_team_router(bridge: RemoteBridge) -> APIRouter:
         except BridgeError as exc:
             raise HTTPException(status_code=exc.status, detail={"code": exc.code})
 
-    @router.post("/reject")
+    @router.post("/reject", dependencies=[Depends(_ui)])
     async def reject():
         return {"rejected": team_pending() is not None and await bridge.reject_pairing()}
 
@@ -76,7 +76,7 @@ def create_team_router(bridge: RemoteBridge) -> APIRouter:
             raise HTTPException(status_code=400, detail={"code": "bad_invite"})
         return {"sas": sas}
 
-    @router.delete("")
+    @router.delete("", dependencies=[Depends(_ui)])
     async def remove():
         await bridge.remove_team()
         return {"state": "off"}

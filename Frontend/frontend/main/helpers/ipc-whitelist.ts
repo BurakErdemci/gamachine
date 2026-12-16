@@ -28,6 +28,7 @@ export const ALLOWED_INVOKE_CHANNELS = new Set([
   'terminal-resize',
   'notify',
   'remote-control',
+  'team-link',
   'computer-use',
   'computer-use-live',
   'profile-reset',

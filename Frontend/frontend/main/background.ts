@@ -56,6 +56,7 @@ import {
 } from './helpers/workspace-fingerprint'
 import { createNotifier } from './helpers/notify'
 import { createRemoteControl } from './helpers/remote-control'
+import { createTeamLink } from './helpers/team-link'
 import { ComputerUseHost } from './helpers/computer-use'
 import { ComputerLive, LIVE_OPEN_EVENT } from './helpers/computer-use-live'
 import { hideOrMinimize } from './helpers/hide-while-live'
@@ -973,6 +974,9 @@ const remoteControl = createRemoteControl({
   log: (...args) => console.log(...args),
 })
 handleSecure('remote-control', (_event, action: unknown, arg: unknown) => remoteControl.invoke(action, arg))
+
+const teamLink = createTeamLink({ baseUrl: getBackendBaseUrl, appToken: localAppToken, uiSecret, http: axios })
+handleSecure('team-link', (_event, action: unknown, arg: unknown) => teamLink.invoke(action, arg))
 
 const computerUse = new ComputerUseHost({
   platform: process.platform, spawn, connect: (socket, connected) => net.createConnection(socket, connected),

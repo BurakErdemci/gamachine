@@ -103,8 +103,9 @@ describe('IPC Whitelist — Set doğruluğu', () => {
   // 42 -> 43: ui-language-set announces only the renderer's tr/en choice.
   // 43 -> 47: hub-install-catalog/plan/start/cancel install a Unity editor through the Unity CLI.
   // 47 -> 48: 'connectors' reaches the backend's /connectors routes (Settings > Bağlayıcılar) and keeps the UI secret in main.
-  it('contains exactly 48 channels', () => {
-    expect(ALLOWED_INVOKE_CHANNELS.size).toBe(48)
+  // 48 -> 49: 'team-link' sends the team link's setup and security calls from main with the UI secret.
+  it('contains exactly 49 channels', () => {
+    expect(ALLOWED_INVOKE_CHANNELS.size).toBe(49)
     expect(ALLOWED_INVOKE_CHANNELS.has('ui-language-set')).toBe(true)
     expect(() => assertAllowedInvokeChannel('ui-language-set')).not.toThrow()
     expect(ALLOWED_INVOKE_CHANNELS.has('computer-use')).toBe(true)
@@ -132,6 +133,7 @@ describe('IPC Whitelist — Set doğruluğu', () => {
 
   it("remote-control kanalı whitelist'te", () => {
     expect(ALLOWED_INVOKE_CHANNELS.has('remote-control')).toBe(true)
+    expect(ALLOWED_INVOKE_CHANNELS.has('team-link')).toBe(true)
   })
 
   it("notify kanalı whitelist'te", () => {

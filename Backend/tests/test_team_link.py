@@ -244,7 +244,7 @@ async def test_team_router_pair_and_delete(env, other, auth):
             status = (await api.get("/team/status", headers=TOKEN)).json()
             assert status["state"] == "online"
             assert status["project"] == db.get_setting("team.project") == os.path.normcase(os.path.realpath(path))
-        assert (await hub.delete("/team", headers=TOKEN)).json() == {"state": "off"}
+        assert (await hub.delete("/team", headers=UI)).json() == {"state": "off"}
         assert not env.bridge.store.peer()
         await until(lambda: other.team_link is None)
 
@@ -257,7 +257,7 @@ async def test_team_endpoints_cannot_consume_a_phone_approval(env, other, auth):
     async with client(env.bridge) as api:
         assert (await api.get("/team/pending", headers=TOKEN)).json() == {"pending": None}
         assert (await api.post("/team/approve", headers=UI)).status_code == 404
-        assert (await api.post("/team/reject", headers=TOKEN)).json() == {"rejected": False}
+        assert (await api.post("/team/reject", headers=UI)).json() == {"rejected": False}
         assert env.bridge.pending_pairing()["source"] == "qr"
     assert await env.bridge.reject_pairing()
     await until(lambda: other.team_link is None)

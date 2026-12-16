@@ -17,7 +17,7 @@ from tests.test_mail_tool_routing import _client, _request
 from tests.test_peer_client import other, pair  # noqa: F401
 from tests.test_remote_bridge import env, pair_phone, until  # noqa: F401
 from tests.test_team_authority import set_kind
-from tests.test_team_link import TOKEN, auth, client  # noqa: F401
+from tests.test_team_link import TOKEN, UI, auth, client  # noqa: F401
 from tools import tool_registry
 from unity_ai_mcp import chat_tools, mail_server, server
 from unity_ai_mcp.tools import team_tools
@@ -157,7 +157,7 @@ async def test_removal_clears_both_sides(env, other, auth, remove):
     assert len((await hub.board_get())["entries"]) == 2
     if remove == "delete":
         async with client(env.bridge) as api:
-            assert (await api.delete("/team", headers=TOKEN)).json() == {"state": "off"}
+            assert (await api.delete("/team", headers=UI)).json() == {"state": "off"}
     elif remove == "device":
         assert await env.bridge.remove_device(hub.peer_id)
     else:
@@ -280,7 +280,7 @@ async def test_ui_release_only_own_entry_even_for_same_chat_number(local):
     api, hub, cid, _ = local
     remote = team_board.claim(hub.db, "peer", "Ada", {"id": cid, "title": "Level"}, ["Assets"], "Sky")
     body = {"conversation_id": cid, "from_ui": True}
-    assert (await api.post("/team/release", headers=TOKEN, json=body)).status_code == 403
+    assert (await api.post("/team/release", headers=UI, json=body)).status_code == 403
     with ambient_turn(".", "auto", cid):
         response = await api.post("/team/claim", headers=TOKEN,
                                   json={**body, "paths": ["Assets/A"], "doing": "Lights"})
@@ -290,9 +290,9 @@ async def test_ui_release_only_own_entry_even_for_same_chat_number(local):
         assert detail["message"] == 'Çakışma: Assets/A şu an Ada · "Level" sohbetinde (Sky). Önce team_send ile konuş.'
         ok = await api.post("/team/claim", headers=TOKEN, json={**body, "paths": ["A", "B"], "doing": "Lights"})
         assert ok.json()["entry"]["side"] == "hub"
-    partial = await api.post("/team/release", headers=TOKEN, json={**body, "paths": ["A"]})
+    partial = await api.post("/team/release", headers=UI, json={**body, "paths": ["A"]})
     assert partial.json()["entry"]["paths"] == ["B"]
-    assert (await api.post("/team/release", headers=TOKEN, json=body)).json()["entry"] is None
+    assert (await api.post("/team/release", headers=UI, json=body)).json()["entry"] is None
     assert (await api.get("/team/board", headers=TOKEN)).json() == {
         "state": hub.state, "entries": [remote["entry"]], "rev": 4}
 
@@ -317,8 +317,8 @@ async def test_peer_routes_use_remote_owner_and_only_release_peer_paths(env, oth
             assert (entry["owner_name"], entry["side"], entry["chat_title"]) == ("Ada", "peer", "Art")
         assert (await api.get("/team/board")).json()["entries"] == [held["entry"], entry]
         release = {"conversation_id": cid, "from_ui": True, "side": "hub"}
-        assert (await api.post("/team/release", json=release)).status_code == 200
-        assert (await api.post("/team/release", json=release)).status_code == 403
+        assert (await api.post("/team/release", headers=UI, json=release)).status_code == 200
+        assert (await api.post("/team/release", headers=UI, json=release)).status_code == 403
         assert (await hub.board_get())["entries"] == [held["entry"]]
 
 

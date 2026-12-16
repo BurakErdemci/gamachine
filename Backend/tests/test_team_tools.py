@@ -131,10 +131,12 @@ def test_chats_reports_state_teammate_titles_and_busy(linked):
     assert '#24 "Prefabs" (boşta)' in result["text"]
 
 
-def test_auto_wake_setting_round_trip(linked):
+def test_auto_wake_setting_round_trip(linked, monkeypatch):
+    monkeypatch.setattr(approval_mode, "_ui_secret", b"desktop")
+    ui = {**linked.headers, "X-Gamachine-UI-Secret": "desktop"}
     path = "/team/auto-wake"
     assert linked.client.get(path, headers=linked.headers).json() == {"enabled": True}
-    response = linked.client.put(path, headers=linked.headers, json={"enabled": False})
+    response = linked.client.put(path, headers=ui, json={"enabled": False})
     assert response.json() == {"enabled": False}
     assert team_inbox.auto_wake_enabled(linked.db) is False
 

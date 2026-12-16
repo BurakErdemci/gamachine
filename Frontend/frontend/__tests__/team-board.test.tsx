@@ -20,6 +20,7 @@ const PEER_ENTRY: TeamBoardEntry = {
 
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status })
 const request = vi.fn<(url: string, init: RequestInit) => Promise<Response>>()
+const invoke = vi.fn()
 const calls = (path: string, method: string) => request.mock.calls
   .filter(([url, init]) => url === `${API}${path}` && init.method === method)
   .map(([, init]) => init)
@@ -42,15 +43,16 @@ beforeEach(() => {
       case 'GET /team/auto-wake': return json({ enabled: true })
       case 'GET /team/board':
         return boardFailed ? json({ detail: { code: 'offline' } }, 503) : json({ state: status.state, entries, rev: 1 })
-      case 'POST /team/release': {
-        if (releaseFailed) return json({ detail: { code: 'not_allowed' } }, 403)
-        const body = JSON.parse(init.body as string)
-        entries = entries.filter(entry => entry.side !== status.role || entry.chat_id !== body.conversation_id)
-        return json({ status: 'released', entry: null })
-      }
       default: throw new Error(`Unexpected team call: ${init.method} ${url}`)
     }
   })
+  invoke.mockReset().mockImplementation(async (channel, action, body) => {
+    if (channel !== 'team-link' || action !== 'release') throw new Error(action)
+    if (releaseFailed) return { ok: false, status: 403, code: 'not_allowed' }
+    entries = entries.filter(entry => entry.side !== status.role || entry.chat_id !== body.conversation_id)
+    return { ok: true, data: { status: 'released', entry: null } }
+  })
+  vi.stubGlobal('ipc', { invoke })
   vi.stubGlobal('fetch', request)
 })
 
@@ -88,8 +90,8 @@ describe('team board in settings', () => {
     show()
     fireEvent.click(await screen.findByRole('button', { name: 'Release' }))
     await waitFor(() => expect(screen.queryByText('Main scene')).toBeNull())
-    expect(JSON.parse(calls('/team/release', 'POST')[0]?.body as string)).toEqual({
-      conversation_id: HUB_ENTRY.chat_id, from_ui: true,
+    expect(invoke).toHaveBeenCalledWith('team-link', 'release', {
+      conversation_id: HUB_ENTRY.chat_id, paths: undefined,
     })
     expect(calls('/team/board', 'GET')).toHaveLength(2)
     expect(screen.getByText('UI prefabs')).toBeTruthy()
@@ -98,8 +100,8 @@ describe('team board in settings', () => {
   it('passes optional paths when releasing part of an entry', async () => {
     const paths = ['Assets/Main.unity']
     await createTeamLink(API, TOKEN).releaseBoardEntry(HUB_ENTRY.chat_id, paths)
-    expect(JSON.parse(calls('/team/release', 'POST')[0]?.body as string)).toEqual({
-      conversation_id: HUB_ENTRY.chat_id, paths, from_ui: true,
+    expect(invoke).toHaveBeenCalledWith('team-link', 'release', {
+      conversation_id: HUB_ENTRY.chat_id, paths,
     })
   })
 
