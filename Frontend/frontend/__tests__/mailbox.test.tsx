@@ -193,6 +193,32 @@ describe('the mail card', () => {
     // Not drawn as a shell command.
     expect(screen.queryByText('$')).toBeNull()
   })
+
+  it.each([
+    { tool: 'team_chats', params: {}, title: 'teamApproval.chatsTitle', warning: 'teamApproval.chatsWarning' },
+    { tool: 'team_send', params: { to: 9, message: 'Derleme hazır' }, title: 'teamApproval.sendTitle', warning: 'teamApproval.sendWarning' },
+  ] as const)('labels the $tool approval and shows the send target and body', async ({ tool, params, title, warning }) => {
+    mockedAxios.get.mockReset().mockResolvedValue({ data: { pending: {
+      team: { tool, params, workspace_path: '', conversation_id: 3 },
+    } } })
+    const setPendingCommand = vi.fn()
+    const { result } = renderHook(() => useMCPApproval({
+      API, enabled: false, workspacePath: '/ws',
+      setPendingGenFiles: vi.fn(), setPendingDelete: vi.fn(), setPendingCommand, setPendingFix: vi.fn(),
+      screenConvId: 3,
+    }))
+    await act(async () => { await result.current.poll() })
+    const [card] = setPendingCommand.mock.calls[0]
+    expect(card).toMatchObject({ gateId: 'team', messageId: MCP_MSG_ID, kind: 'mail' })
+    render(<CommandApproval {...card} onConfirm={vi.fn()} onCancel={vi.fn()} />)
+    expect(screen.getByText(cevir(title))).toBeTruthy()
+    expect(screen.getByText(cevir(warning))).toBeTruthy()
+    if (tool === 'team_send') {
+      expect(screen.getByTestId('mail-route').textContent).toBe('#9')
+      expect(screen.getByTestId('mail-body').textContent).toBe('Derleme hazır')
+    }
+    expect(screen.queryByText('$')).toBeNull()
+  })
 })
 
 describe('the note bubble', () => {
@@ -218,6 +244,24 @@ describe('the note bubble', () => {
     expect(container.querySelector('[data-role="user"]')).toBeNull()
     expect(screen.queryByText(cevir('chat.wakeRow'))).toBeNull()
     expect(screen.queryByTestId('mail-note-auto')).toBeNull()
+  })
+
+  it('uses the team sender metadata and omits local chat navigation', () => {
+    panel([{ id: 6, role: 'system', content: NOTE, smells: [], timestamp: 't',
+      metadata: { remote_from_name: 'Ada', remote_from_title: 'Dünya: Sahne' } }])
+    const note = screen.getByTestId('team-note')
+    expect(note.querySelector('.msg-note-tag')?.textContent).toBe(cevir('team.title'))
+    expect(note.textContent).toContain('Ada · Dünya: Sahne')
+    expect(note.querySelector('.msg-note-body')?.textContent).toBe('build temiz')
+    expect(note.querySelector('a, button')).toBeNull()
+  })
+
+  it.each(['📨 ', ''])('recognizes the stored team header with prefix %j', prefix => {
+    panel([{ id: 7, role: 'system', content: `${prefix}Takım arkadaşı Deniz · Derleme: Hazır\nTest edildi.`, smells: [], timestamp: 't' }])
+    const note = screen.getByTestId('team-note')
+    expect(note.textContent).toContain('Deniz · Derleme')
+    expect(note.querySelector('.msg-note-body')?.textContent).toBe('Hazır\nTest edildi.')
+    expect(note.querySelector('a, button')).toBeNull()
   })
 
   it('marks a reply the other chat never sent itself (Burak, 27 Sep 2026)', () => {

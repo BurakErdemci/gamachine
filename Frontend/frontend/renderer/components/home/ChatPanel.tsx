@@ -113,6 +113,35 @@ const BgTasksRow: React.FC<{ tasks: BgTask[] }> = ({ tasks }) => {
 export const MAIL_MARKER = '📨';
 export const isMailNote = (msg: Pick<Message, 'role' | 'content'>) =>
   msg.role === 'system' && typeof msg.content === 'string' && msg.content.startsWith(MAIL_MARKER);
+
+type TeamSender = { remote_from_name?: string | null; remote_from_title?: string | null };
+const TEAM_NOTE_PREFIX = /^Takım arkadaşı(?:[ \t]*:[ \t]*|[ \t]+|$)/u;
+
+function teamNoteParts(msg: Message & TeamSender & { metadata?: TeamSender | null }) {
+  if (msg.role !== 'system' || typeof msg.content !== 'string') return null;
+  const name = msg.metadata?.remote_from_name ?? msg.remote_from_name;
+  const title = msg.metadata?.remote_from_title ?? msg.remote_from_title;
+  const text = msg.content.startsWith(MAIL_MARKER) ? msg.content.slice(MAIL_MARKER.length).trimStart() : msg.content;
+  const hasSender = typeof name === 'string' || typeof title === 'string';
+  if (!TEAM_NOTE_PREFIX.test(text)) {
+    if (!hasSender) return null;
+    return { sender: [name, title].filter(Boolean).join(' · '), body: text.replace(/^#\d+ ".*?":\s*/u, '') };
+  }
+
+  const note = text.replace(TEAM_NOTE_PREFIX, '');
+  const knownSender = [name, title].filter(Boolean).join(' · ');
+  if (name && title && note.startsWith(knownSender)) {
+    return { sender: knownSender, body: note.slice(knownSender.length).replace(/^:?\s*/u, '') };
+  }
+  const header = /^[^\r\n]+?(?=:[ \t]|:\r?\n|\r?\n|$)/u.exec(note)?.[0] ?? '';
+  const separator = header.indexOf(' · ');
+  const fallbackName = separator < 0 ? header : header.slice(0, separator);
+  const fallbackTitle = separator < 0 ? '' : header.slice(separator + 3);
+  return {
+    sender: [name || fallbackName, title || fallbackTitle].filter(Boolean).join(' · '),
+    body: note.slice(header.length).replace(/^:?\s*/u, ''),
+  };
+}
 /** A note the startup sweep could not deliver because the app restarted
  *  (backend `mailbox.UNDELIVERED_MARKER`, owner decision, 28 Sep 2026). A
  *  distinct marker from MAIL_MARKER on both sides of this line, on purpose:
@@ -421,6 +450,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           // The message's own agent, never the current selection (Burak,
           // 27 Sep 2026): an answer from before a switch keeps its writer.
           const agent = msg.role === 'assistant' ? messageAgent(msg.provider, msg.model) : null;
+          const teamNote = teamNoteParts(msg);
           return (
           <React.Fragment key={msg.id}>
             {isHelperResult(msg) ? (
@@ -436,6 +466,15 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               <div className="msg-event is-wake" data-role="system" data-testid="helper-fuse-event">
                 <RefreshCw size={13} className="shrink-0" aria-hidden="true" />
                 <span className="msg-event-v">{t('helper.fuseEvent')}</span>
+              </div>
+            ) : teamNote ? (
+              <div data-testid="team-note" className="msg-note" data-role="system">
+                <div className="msg-note-head">
+                  <Mail size={13} className="shrink-0" aria-hidden="true" />
+                  <span className="msg-note-tag">{t('team.title')}</span>
+                  <span>{stripBidi(teamNote.sender) || t('team.teammate')}</span>
+                </div>
+                <p className="msg-note-body">{stripBidi(teamNote.body)}</p>
               </div>
             ) : isMailNote(msg) ? (() => {
               /* A note another chat's AI left here (backend agentic/mailbox.py).

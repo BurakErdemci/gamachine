@@ -4,6 +4,9 @@ import { stripBidi } from '../../lib/modelText';
 import { RiskReasonLine } from './RiskReasonLine';
 import { ApprovalCard, ApprovalWhy, CheckIcon } from './ApprovalCard';
 
+export const TEAM_CHATS_TOOL = 'team_chats';
+export const TEAM_SEND_TOOL = 'team_send';
+
 interface CommandApprovalProps {
   command: string;
   onConfirm: () => void;
@@ -50,16 +53,34 @@ const METIN = {
     warning: 'mailApproval.warning',
     name: 'card.nameMail',
   },
+  [TEAM_CHATS_TOOL]: {
+    title: 'teamApproval.chatsTitle',
+    confirm: 'teamApproval.chatsConfirm',
+    run: 'teamApproval.chatsRun',
+    warning: 'teamApproval.chatsWarning',
+    name: 'teamApproval.chatsName',
+  },
+  [TEAM_SEND_TOOL]: {
+    title: 'teamApproval.sendTitle',
+    confirm: 'teamApproval.sendConfirm',
+    run: 'teamApproval.sendRun',
+    warning: 'teamApproval.sendWarning',
+    name: 'teamApproval.sendName',
+  },
 } as const;
 
 export const CommandApproval: React.FC<CommandApprovalProps> = ({ command, onConfirm, onCancel, kind = 'shell', riskReason, riskDetail, phonePaired }) => {
   const { t } = useLang();
   const unity = kind === 'unity';
   const mail = kind === 'mail';
-  const m = METIN[kind] ?? METIN.shell;
-  const breakAt = command.indexOf('\n');
-  const mailRoute = mail ? (breakAt < 0 ? command : command.slice(0, breakAt)) : '';
-  const mailBody = mail && breakAt >= 0 ? command.slice(breakAt + 1).replace(/^\n+/, '') : '';
+  // The first line distinguishes team tools within the shared mail card payload.
+  const teamTool = mail && command.startsWith(`${TEAM_SEND_TOOL}\n`) ? TEAM_SEND_TOOL
+    : mail && command === TEAM_CHATS_TOOL ? TEAM_CHATS_TOOL : null;
+  const m = METIN[teamTool ?? kind] ?? METIN.shell;
+  const note = teamTool === TEAM_SEND_TOOL ? command.slice(TEAM_SEND_TOOL.length + 1) : command;
+  const breakAt = note.indexOf('\n');
+  const mailRoute = mail ? (breakAt < 0 ? note : note.slice(0, breakAt)) : '';
+  const mailBody = mail && breakAt >= 0 ? note.slice(breakAt + 1).replace(/^\n+/, '') : '';
   return (
     <ApprovalCard
       kind={kind}
@@ -79,7 +100,7 @@ export const CommandApproval: React.FC<CommandApprovalProps> = ({ command, onCon
       // that shows something other than what it approves is no gate (see the bidi note below).
       // The body scrolls inside itself and keeps line breaks (K9: the card also shows a file's
       // content to be written); without `max-height` a long body pushed the buttons off screen.
-      body={mail ? (
+      body={teamTool === TEAM_CHATS_TOOL ? undefined : mail ? (
         <div data-testid="mail-card" className="approval-cmd approval-mail custom-scrollbar">
           <p data-testid="mail-route" className="approval-mail-route">{stripBidi(mailRoute)}</p>
           <p data-testid="mail-body" className="approval-mail-body">{stripBidi(mailBody)}</p>

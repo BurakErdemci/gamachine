@@ -30,6 +30,7 @@ import { PendingFile } from '../../components/home/FileCreationApproval';
 import { computerCardInfo, type ComputerCardInfo } from '../../components/home/ComputerUseApproval';
 import { browserCardInfo, type BrowserCardInfo } from '../../components/home/BrowserApproval';
 import { BLENDER_CARD_TOOL, blenderCardInfo, type BlenderCardInfo } from '../../components/home/BlenderApproval';
+import { TEAM_CHATS_TOOL, TEAM_SEND_TOOL } from '../../components/home/CommandApproval';
 import { cevir } from '../../lib/i18n';
 import { backendWorkspacePath } from '../../lib/backendWorkspacePath';
 import { onCardClosed } from '../../lib/remoteControl';
@@ -601,6 +602,12 @@ export const useMCPApproval = ({
         // to which chat, saying what" rather than a tool dump.
         clearActiveCardRef.current = () => setPendingCommand(null);
         setPendingCommand({ command: mailOzeti(yuk), gateId, messageId: MCP_MSG_ID, kind: 'mail' });
+      } else if (tool === TEAM_CHATS_TOOL || tool === TEAM_SEND_TOOL) {
+        const to = yuk.to ?? yuk.to_id ?? yuk.to_chat_id;
+        const command = tool === TEAM_CHATS_TOOL ? tool
+          : `${tool}\n#${typeof to === 'number' ? to : '?'}\n${String(yuk.body ?? yuk.message ?? '')}`;
+        clearActiveCardRef.current = () => setPendingCommand(null);
+        setPendingCommand({ command, gateId, messageId: MCP_MSG_ID, kind: 'mail' });
       } else {
         // Unity araçları ve tanınmayan her şey: TEK bir genel kart.
         //

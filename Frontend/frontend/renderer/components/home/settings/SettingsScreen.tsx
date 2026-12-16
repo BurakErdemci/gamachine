@@ -2,11 +2,14 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 import { useLang, type Lang, type TKey } from '../../../lib/i18n';
 import { displayName } from '../../../lib/displayName';
+import { isRemotePage } from '../../../lib/remote/transport';
 import type { RemoteStatus } from '../../../lib/remoteControl';
 import type { UsageLimits } from '../../../lib/usageLimits';
 import type { AvailableModelsState, UnityMCPStatus } from '../../../hooks/home/useAIConfig';
+import { useRecentWorkspaces } from '../../../hooks/home/useRecentWorkspaces';
 import type { AIConfig, GenerationMode, UserData } from '../types';
 import { RemoteControlSection } from '../RemoteControlSection';
+import { TeamSection } from '../TeamSection';
 import { ModelsPage } from './ModelsPage';
 import { AgentGuidePage } from './AgentGuidePage';
 import { ComputerUsePage } from './ComputerUsePage';
@@ -94,7 +97,7 @@ const SEARCH_KEYS: Record<SettingsPage, TKey[]> = {
   tarayici: ['set.nav.tarayici', 'bp.set.master'],
   baglayicilar: ['set.nav.baglayicilar', 'conn.lede', 'conn.caps'],
   ajan: ['set.nav.ajan', 'set.ajan.tools', 'set.ajan.scriptTool', 'set.ajan.base', 'set.ajan.addendum'],
-  uzak: ['set.nav.uzak', 'set.uzak.phones', 'set.uzak.pairNew', 'remote.relay', 'remote.keepAwake', 'remote.forget'],
+  uzak: ['set.nav.uzak', 'set.uzak.phones', 'set.uzak.pairNew', 'remote.relay', 'remote.keepAwake', 'remote.forget', 'team.title', 'team.invite', 'team.join', 'team.autoWake'],
   hesap: ['set.nav.hesap', 'set.hesap.logout', 'set.hesap.version', 'set.hesap.profile', 'set.hesap.reset'],
 };
 const EXTRA_TERMS: Partial<Record<SettingsPage, string[]>> = {
@@ -104,6 +107,15 @@ const EXTRA_TERMS: Partial<Record<SettingsPage, string[]>> = {
   baglayicilar: ['blender', 'mcp', 'connector', 'bağlayıcı', 'baglayici', 'integration', 'entegrasyon'],
   unity: ['unity', 'mcp'], modeller: ['api', 'claude', 'codex', 'antigravity', 'ollama', 'openrouter'], uzak: ['qr', 'relay'],
 };
+
+function TeamSettings({ api, user, name, remoteEnabled, onSaved }: {
+  api: string; user: UserData; name: string; remoteEnabled?: boolean; onSaved: () => void;
+}) {
+  const { items, load } = useRecentWorkspaces(api, user);
+  return <TeamSection api={api} token={user.sessionToken} displayName={name} remoteEnabled={remoteEnabled}
+    projects={items.filter(item => item.status === 'ok')} projectsLoading={load === 'loading'}
+    projectsFailed={load === 'failed'} onSaved={onSaved} />;
+}
 
 /**
  * The settings screen (mockup round 11, `?screen=ayarlar&set=<page>`): a category rail on the
@@ -116,6 +128,7 @@ export const SettingsScreen = (props: SettingsScreenProps) => {
     open, page: pageProp, onPageChange, onClose, lang, user, usage = null,
   } = props;
   const { t } = useLang();
+  const [remoteEnabled, setRemoteEnabled] = useState<boolean>();
   const [ownPage, setOwnPage] = useState<SettingsPage>('genel');
   const page = pageProp ?? ownPage;
   const go = (p: SettingsPage) => { setOwnPage(p); onPageChange?.(p); };
@@ -257,7 +270,13 @@ export const SettingsScreen = (props: SettingsScreenProps) => {
           {page === 'uzak' && (
             <>
               <SetPageHead title={t('set.nav.uzak')} lede={t('remote.hint')} />
-              <RemoteControlSection onStatus={props.onRemoteStatus} onSaved={saved} />
+              <RemoteControlSection onStatus={status => {
+                setRemoteEnabled(status.enabled);
+                props.onRemoteStatus?.(status);
+              }} onSaved={saved} />
+              {props.API && user?.sessionToken && !isRemotePage() && (
+                <TeamSettings api={props.API} user={user} name={displayName(props.userName ?? user.name)} remoteEnabled={remoteEnabled} onSaved={saved} />
+              )}
             </>
           )}
           {page === 'hesap' && (
