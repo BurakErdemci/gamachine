@@ -6,6 +6,7 @@ import { createTeamLink, teamErrorKey, type TeamInvite, type TeamStatus } from '
 import type { PendingPair, RemoteResult } from '../../lib/remoteControl';
 import { confirmDialog } from '../ui/ConfirmDialog';
 import { qrPath } from './RemoteControlSection';
+import { TeamBoard } from './TeamBoard';
 import { Chev, Lamp, SetCard, SetGroup, SetRow, SetSwitch } from './settings/controls';
 
 interface Props {
@@ -255,6 +256,7 @@ export function TeamSection({
             extra={<div className="set-field">{t('remote.pairCode')} <code className="set-sas">{sas}</code></div>} />
         )}
       </SetCard>
+      {linked && <TeamBoard team={team} side={status.role} />}
       <SetCard>
         <SetRow name={t('team.autoWake')} hint={t('team.autoWakeRisk')}
           extra={wakeError && <div className="set-msg-err" role="alert">{t(teamErrorKey(wakeError))}</div>}

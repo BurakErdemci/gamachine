@@ -1,9 +1,11 @@
 import type { TKey } from './i18n';
 import type { PendingPair, RemoteDevice, RemoteResult } from './remoteControl';
 
+export type TeamSide = 'hub' | 'peer';
+
 export interface TeamStatus {
   state: 'off' | 'connecting' | 'online' | 'teammate_offline' | 'version_mismatch';
-  role?: 'hub' | 'peer';
+  role?: TeamSide;
   teammate?: string | null;
   project?: string | null;
 }
@@ -15,6 +17,23 @@ export interface TeamInvite {
 }
 
 export interface TeamChat { id: number; title: string; busy: boolean }
+
+export interface TeamBoardEntry {
+  id: number;
+  side: TeamSide;
+  owner_name: string;
+  chat_id: number;
+  chat_title: string;
+  paths: string[];
+  doing: string;
+  updated_at: string;
+}
+
+interface TeamBoardSnapshot {
+  state: string;
+  entries: TeamBoardEntry[];
+  rev?: number;
+}
 
 const ERROR_KEYS: Record<string, TKey> = {
   offline: 'team.err.offline',
@@ -76,6 +95,11 @@ export function createTeamLink(api: string, token: string) {
     disconnect: () => call<void>('', 'DELETE'),
     getAutoWake: (signal?: AbortSignal) => call<{ enabled: boolean }>('/auto-wake', 'GET', undefined, signal),
     setAutoWake: (enabled: boolean) => call<{ enabled: boolean }>('/auto-wake', 'PUT', { enabled }),
+    getBoard: (signal?: AbortSignal) => call<TeamBoardSnapshot>('/board', 'GET', undefined, signal),
+    releaseBoardEntry: (conversationId: number, paths?: string[]) =>
+      call<{ status: 'released'; entry: TeamBoardEntry | null }>('/release', 'POST', {
+        conversation_id: conversationId, paths, from_ui: true,
+      }),
     chats: (conversationId: number) => call<{ chats: TeamChat[] }>(`/chats?conversation_id=${conversationId}`),
     send: (conversationId: number, to: number, body: string) =>
       call<{ status: 'accepted' }>('/send', 'POST', { conversation_id: conversationId, to, body }),
