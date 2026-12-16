@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import os
+import sqlite3
 from typing import Awaitable, Callable
 
+from agentic import team_board
 from remote import crypto as C
 from remote import team_rpc
 
@@ -18,13 +21,19 @@ def get_link() -> TeamLink | None:
 
 
 class TeamError(Exception):
-    def __init__(self, code: str, message: str = ""):
+    def __init__(self, code: str, message: str = "", details: list[dict] | None = None):
         self.code = code
+        self.details = details
         self.message = message or {
             "offline": "Takım arkadaşın çevrimdışı; mesaj gitmedi.",
             "version": "Takım arkadaşının Gamachine sürümü uyumsuz",
             "timeout": "Takım arkadaşından zamanında yanıt gelmedi.",
             "not_linked": "Takım bağlantısı yok.",
+            "not_bound": "Takım bağlantısı bir projeye bağlı değil.",
+            "bad_request": "Pano isteği geçersiz.",
+            "bad_reply": "Takım arkadaşından geçersiz yanıt geldi.",
+            "too_large": "Takım isteği çok büyük.",
+            "internal": "Takım isteği işlenemedi.",
         }.get(code, code)
         super().__init__(self.message)
 
@@ -70,6 +79,13 @@ class TeamLink:
         self.state = "off"
         if _link is self:
             _link = None
+        if self.role == "hub" and self.db is not None:
+            # Shutdown also closes the link, but retains the paired device.
+            with closing(sqlite3.connect(self.db.db_path)) as conn:
+                paired = conn.execute("SELECT 1 FROM remote_devices WHERE kind='peer' AND device_id=?",
+                                      (self.peer_id,)).fetchone()
+            if not paired:
+                team_board.clear(self.db)
 
     def greeting(self) -> dict:
         return {"team_v": team_rpc.VERSION, "name": self.name,
@@ -106,9 +122,13 @@ class TeamLink:
                 else:
                     pending.set_result(result)
             return
+        before = team_board.revision(self.db)
         reply = team_rpc.dispatch(self, obj)
+        rev = team_board.revision(self.db)
         if reply is not None:
             await self._send(reply)
+        if rev != before:
+            await self._board_changed(rev)
 
     def require_online(self) -> None:
         if self.state == "version_mismatch":
@@ -147,7 +167,8 @@ class TeamLink:
     def _result(reply: dict) -> dict:
         if reply.get("ok") is False and isinstance(reply.get("error"), str):
             message = reply.get("message")
-            raise TeamError(reply["error"], message if isinstance(message, str) else "")
+            raise TeamError(reply["error"], message if isinstance(message, str) else "",
+                            reply.get("conflicts"))
         if reply.get("ok") is not True or not isinstance(reply.get("result"), dict):
             raise TeamError("bad_reply")
         return reply["result"]
@@ -172,3 +193,55 @@ class TeamLink:
         if result.get("status") != "accepted":
             raise TeamError("bad_reply")
         return {"status": "accepted"}
+
+    async def _board_changed(self, rev: int) -> None:
+        if self.role == "hub" and self.state == "online" and self._send:
+            await self._send({"id": C.random_b64u(16), "type": "team_board_changed", "rev": rev})
+
+    async def _board_request(self, method: str, **params) -> dict:
+        if self.state == "off":
+            raise TeamError("not_linked")
+        if self.role == "hub":
+            before = team_board.revision(self.db)
+            try:
+                return team_rpc.board(self, "hub", {"type": method, **params})
+            finally:
+                rev = team_board.revision(self.db)
+                if rev != before:
+                    await self._board_changed(rev)
+        self.require_online()
+        if not self.project:
+            raise TeamError("not_bound")
+        try:
+            if "paths" in params:
+                params["paths"] = team_board.normalize_paths(
+                    params["paths"], release=method == "team_board_release")
+            return await self._request(method, **params)
+        except team_board.BoardError as exc:
+            raise TeamError(exc.code, exc.message) from exc
+        except TeamError as exc:
+            # A v1 hub predating the board rejects unknown methods.
+            if exc.code == "not_allowed":
+                raise TeamError("version") from exc
+            raise
+
+    async def board_get(self) -> dict:
+        result = await self._board_request("team_board_get")
+        if not isinstance(result.get("entries"), list) or type(result.get("rev")) is not int:
+            raise TeamError("bad_reply")
+        return result
+
+    async def board_claim(self, chat, owner_name, paths, doing) -> dict:
+        result = await self._board_request("team_board_claim", chat=chat, owner_name=owner_name,
+                                           paths=paths, doing=doing)
+        if result.get("status") != "claimed" or not isinstance(result.get("entry"), dict):
+            raise TeamError("bad_reply")
+        return result
+
+    async def board_release(self, chat_id, paths=None) -> dict:
+        params = {"paths": paths} if paths is not None else {}
+        result = await self._board_request("team_board_release", chat={"id": chat_id}, **params)
+        if (result.get("status") != "released" or "entry" not in result
+                or (result["entry"] is not None and not isinstance(result["entry"], dict))):
+            raise TeamError("bad_reply")
+        return result

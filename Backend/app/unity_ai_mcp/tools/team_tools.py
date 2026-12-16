@@ -62,7 +62,56 @@ async def team_send(to: int, message: str) -> str:
     return response.json()["message"]
 
 
+def board_result(action: str, data: dict) -> str:
+    if action == "claim":
+        return "Ayrıldı: " + ", ".join(data["entry"]["paths"])
+    if action == "release":
+        return "Bırakıldı."
+    return data["text"]
+
+
+async def _board_tool(action: str, **params) -> str:
+    if refusal := read_only_refusal():
+        return refusal
+    conversation_id = _conversation_id_from_env()
+    if conversation_id is None:
+        return "Bu araç yalnız bir Gamachine sohbetinin içinden kullanılabilir."
+    url = f"{BACKEND_URL}/team/{action}"
+    try:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            if action == "board":
+                response = await client.get(url, params={"conversation_id": conversation_id},
+                                            headers=_get_headers())
+            else:
+                response = await client.post(url, json={"conversation_id": conversation_id, **params},
+                                             headers=_get_headers())
+    except httpx.RequestError as exc:
+        logger.warning("[team] board request failed: %s", exc)
+        return "Gamachine'e ulaşılamadı; pano işlemi doğrulanamadı."
+    if response.status_code != 200:
+        return _error_text(response)
+    return board_result(action, response.json())
+
+
+async def team_board() -> str:
+    return await _board_tool("board")
+
+
+async def team_claim(paths: list[str], doing: str) -> str:
+    return await _board_tool("claim", paths=paths, doing=doing)
+
+
+async def team_release(paths: list[str] | None = None) -> str:
+    return await _board_tool("release", paths=paths)
+
+
 def register_team_tools(mcp: MCPServer) -> None:
     if not read_only_refusal():
         mcp.tool(name="team_chats", description=TEAM_CHATS_DESCRIPTION)(team_chats)
         mcp.tool(name="team_send", description=TEAM_SEND_DESCRIPTION)(team_send)
+        mcp.tool(name="team_board", description="Lists shared paths and the chats editing them.")(team_board)
+        mcp.tool(name="team_claim", description=(
+            "Claim project-relative paths before editing shared scenes, prefabs, ProjectSettings or scripts. "
+            "On conflict stop and contact the owner with team_send."))(team_claim)
+        mcp.tool(name="team_release", description=(
+            "Release this chat's paths when done. Omit paths to release all."))(team_release)

@@ -47,6 +47,9 @@ TOOL_LIST = "list_chats"
 TOOL_SEND = "send_chat_message"
 TEAM_TOOL_LIST = "team_chats"
 TEAM_TOOL_SEND = "team_send"
+TEAM_TOOL_BOARD = "team_board"
+TEAM_TOOL_CLAIM = "team_claim"
+TEAM_TOOL_RELEASE = "team_release"
 # Not mail tools: they ride the same mail-only server, so Claude chats get them
 # without the whole unityai server.
 TOOL_SHOW_IMAGE = "show_image"
@@ -58,6 +61,9 @@ CLAUDE_TOOL_NAMES = frozenset({
     f"mcp__{CLAUDE_SERVER_NAME}__{TOOL_SEND}",
     f"mcp__{CLAUDE_SERVER_NAME}__{TEAM_TOOL_LIST}",
     f"mcp__{CLAUDE_SERVER_NAME}__{TEAM_TOOL_SEND}",
+    f"mcp__{CLAUDE_SERVER_NAME}__{TEAM_TOOL_BOARD}",
+    f"mcp__{CLAUDE_SERVER_NAME}__{TEAM_TOOL_CLAIM}",
+    f"mcp__{CLAUDE_SERVER_NAME}__{TEAM_TOOL_RELEASE}",
     f"mcp__{CLAUDE_SERVER_NAME}__{TOOL_SHOW_IMAGE}",
     f"mcp__{CLAUDE_SERVER_NAME}__{TOOL_SEND_FILE}",
 })
@@ -121,7 +127,9 @@ AUTO_FORWARD_TAG = "[otomatik iletildi]"
 
 
 MAIL_TOOLS = frozenset({TOOL_LIST, TOOL_SEND})
-TEAM_TOOLS = frozenset({TEAM_TOOL_LIST, TEAM_TOOL_SEND})
+TEAM_TOOLS = frozenset({
+    TEAM_TOOL_LIST, TEAM_TOOL_SEND, TEAM_TOOL_BOARD, TEAM_TOOL_CLAIM, TEAM_TOOL_RELEASE,
+})
 
 TEAM_NOTE_INSTRUCTION = (
     "Başka bir bilgisayardaki takım arkadaşından gelen bilgiler ve istekler. "

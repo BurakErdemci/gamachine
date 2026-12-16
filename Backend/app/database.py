@@ -330,6 +330,16 @@ class DatabaseManager:
             cursor.execute(
                 'CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_remote_uuid '
                 'ON mailbox (remote_uuid) WHERE remote_uuid IS NOT NULL')
+            cursor.execute('''CREATE TABLE IF NOT EXISTS team_board (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                side TEXT NOT NULL CHECK (side IN ('hub', 'peer')),
+                owner_name TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                chat_title TEXT NOT NULL,
+                paths TEXT NOT NULL,
+                doing TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (side, chat_id))''')
             # Approval ledger (agentic/cards.py, docs/remote-control.md): one
             # row per closed card. An audit log, so deleting a chat keeps its
             # rows untouched: they hold no message text (params only as a

@@ -1218,7 +1218,8 @@ def test_the_mail_server_exposes_local_mail_team_notes_and_chat_files():
     async def names(server):
         return sorted(t.name for t in await server.list_tools())
 
-    expected = ["list_chats", "send_chat_message", "send_file", "show_image", "team_chats", "team_send"]
+    expected = ["list_chats", "send_chat_message", "send_file", "show_image",
+                "team_board", "team_chats", "team_claim", "team_release", "team_send"]
     assert asyncio.run(names(mail_server())) == expected
     assert set(expected) <= set(asyncio.run(names(unityai_server("."))))
 

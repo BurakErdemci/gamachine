@@ -21,6 +21,8 @@ INSTRUCTIONS = (
     "Bir nota cevap veriyorsan: notu gönderen sohbet bu sohbette yazdıklarını "
     "GÖREMEZ; cevabın ona YALNIZCA send_chat_message ile gönderirsen ulaşır. "
     "Başka bilgisayardaki takım arkadaşın için team_chats ve team_send araçlarını kullan. "
+    "Paylaşılan dosyaları team_board ile kontrol et, düzenlemeden önce team_claim ile ayır "
+    "ve bitince team_release ile bırak. Çakışmada düzenleme yapma, sahibine team_send ile yaz. "
     "Kullanıcıya bir görüntü dosyasını göstermek için show_image'i, başka herhangi "
     "bir dosyayı (HTML, ses, zip, PDF, metin vb.) göndermek için send_file'ı kullan."
 )

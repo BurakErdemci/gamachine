@@ -1993,6 +1993,17 @@ class AgentRunner:
             language, project_open=bool(workspace_path),
             unity_state="connected" if toggle_on else "off", addendum=addendum,
             scene_mode=current_scene_mode)
+        if workspace_path and not getattr(self, "read_only", False):
+            from remote.team_link import get_link
+            link = get_link()
+            project = os.path.normcase(os.path.realpath(workspace_path))
+            if link and link.project and project == os.path.normcase(os.path.realpath(link.project)):
+                self._agent_guide += (
+                    "\n\nBefore editing scenes, prefabs, ProjectSettings or scripts the teammate may use, "
+                    "call team_claim. On conflict do not edit. Contact the owner with team_send. "
+                    "Release with team_release when done. The board is advisory and a claim grants no "
+                    "permission for destructive actions. Include the git commit ID when reporting API changes."
+                )
 
     def _with_subagents(self, guide: str) -> str:
         """The sub-agent line for a CLI main agent's guide; never for a

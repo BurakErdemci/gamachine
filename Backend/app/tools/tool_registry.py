@@ -291,6 +291,35 @@ TOOL_DEFINITIONS = [
         },
     },
     {
+        "name": "team_board",
+        "description": "Lists shared paths and the chats editing them.",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+    {
+        "name": "team_claim",
+        "description": (
+            "Claim project-relative paths before editing shared scenes, prefabs, ProjectSettings or scripts. "
+            "On conflict stop and contact the owner with team_send."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "doing": {"type": "string", "description": "What you are editing."},
+            },
+            "required": ["paths", "doing"],
+        },
+    },
+    {
+        "name": "team_release",
+        "description": "Release this chat's paths when done. Omit paths to release all.",
+        "parameters": {
+            "type": "object",
+            "properties": {"paths": {"type": "array", "items": {"type": "string"}}},
+            "required": [],
+        },
+    },
+    {
         "name": "show_image",
         "description": (
             "Bir görüntü dosyasını kullanıcıya bu sohbetin içinde satır içi gösterir (oyun ekran görüntüsü, "
@@ -450,6 +479,7 @@ _TOOL_FUNCTIONS: Dict[str, Callable] = {
 
 # Hangi tool'lar conversation_id parametresi alıyor
 _TOOLS_NEEDING_CONV_ID = {"list_chats", "send_chat_message", "team_chats", "team_send",
+                          "team_board", "team_claim", "team_release",
                           "show_image", "send_file", "run_command", "job_status",
                           "job_output", "job_stop", "todo_write"}
 
@@ -475,7 +505,7 @@ async def _send_chat_message(to_chat_id=None, message=None, conversation_id=None
     return {"success": False, "error": text}
 
 
-async def _team_tool(conversation_id, *, send: bool = False, to=None, message=None) -> Dict[str, Any]:
+async def _team_tool(conversation_id, action: str, **params) -> Dict[str, Any]:
     from fastapi import HTTPException
     from auth_utils import get_current_user
     from routes.team_mail_routes import get_service
@@ -485,22 +515,41 @@ async def _team_tool(conversation_id, *, send: bool = False, to=None, message=No
         return {"success": False, "error": "Takım bağlantısı hazır değil."}
     try:
         user_id, _ = get_current_user(service.db, os.environ.get("LOCAL_APP_TOKEN", ""))
-        if send:
-            data = await service.send(conversation_id, to, message, user_id)
-            return {"success": True, "content": data["message"]}
-        data = await service.chats(conversation_id, user_id)
-        return {"success": True, "content": data["text"]}
+        if action == "send":
+            data = await service.send(conversation_id, user_id=user_id, **params)
+            text = data["message"]
+        elif action == "chats":
+            data = await service.chats(conversation_id, user_id)
+            text = data["text"]
+        else:
+            from unity_ai_mcp.tools.team_tools import board_result
+            method = {"board": service.board, "claim": service.claim, "release": service.release}[action]
+            data = await method(conversation_id, user_id=user_id, **params)
+            text = board_result(action, data)
+        return {"success": True, "content": text}
     except HTTPException as exc:
         detail = exc.detail
         return {"success": False, "error": detail["message"] if isinstance(detail, dict) else detail}
 
 
 async def _team_chats(conversation_id=None) -> Dict[str, Any]:
-    return await _team_tool(conversation_id)
+    return await _team_tool(conversation_id, "chats")
 
 
 async def _team_send(to=None, message=None, conversation_id=None) -> Dict[str, Any]:
-    return await _team_tool(conversation_id, send=True, to=to, message=message)
+    return await _team_tool(conversation_id, "send", to=to, body=message)
+
+
+async def _team_board(conversation_id=None) -> Dict[str, Any]:
+    return await _team_tool(conversation_id, "board")
+
+
+async def _team_claim(paths, doing, conversation_id=None) -> Dict[str, Any]:
+    return await _team_tool(conversation_id, "claim", paths=paths, doing=doing)
+
+
+async def _team_release(paths=None, conversation_id=None) -> Dict[str, Any]:
+    return await _team_tool(conversation_id, "release", paths=paths)
 
 
 async def _show_image(path=None, caption="", conversation_id=None) -> Dict[str, Any]:
@@ -551,6 +600,9 @@ _ASYNC_TOOL_FUNCTIONS: Dict[str, Callable] = {
     "send_chat_message": _send_chat_message,
     "team_chats": _team_chats,
     "team_send": _team_send,
+    "team_board": _team_board,
+    "team_claim": _team_claim,
+    "team_release": _team_release,
     "show_image": _show_image,
     "send_file": _send_file,
     "harness_status": _harness_status,

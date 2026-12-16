@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import logging
 
+from agentic import team_board
 from remote import team_link
 
 VERSION = 1
+BOARD_METHODS = ("team_board_get", "team_board_claim", "team_board_release")
 logger = logging.getLogger(__name__)
 
 
@@ -15,11 +17,33 @@ def check_depth(note: dict) -> None:
         raise team_link.TeamError("chain_limit")
 
 
+def board(link: team_link.TeamLink, side: str, req: dict) -> dict:
+    if link.role != "hub":
+        raise team_link.TeamError("not_allowed")
+    if not link.project:
+        raise team_link.TeamError("not_bound")
+    try:
+        if req["type"] == "team_board_get":
+            return team_board.get(link.db)
+        chat = req.get("chat")
+        if req["type"] == "team_board_claim":
+            return team_board.claim(link.db, side, req.get("owner_name"), chat,
+                                    req.get("paths"), req.get("doing"))
+        if req["type"] == "team_board_release" and isinstance(chat, dict):
+            return team_board.release(link.db, side, chat.get("id"), req.get("paths"))
+        raise team_link.TeamError("bad_request")
+    except team_board.BoardError as exc:
+        raise team_link.TeamError(exc.code, exc.message, exc.conflicts) from exc
+
+
 def _handle(link: team_link.TeamLink, req: dict) -> dict:
     method = req.get("type")
     if method == "team_hello":
         link.accept_greeting(req)
         return link.greeting()
+    if method in BOARD_METHODS:
+        link.require_online()
+        return board(link, "peer", req)
     if method not in ("team_list_chats", "team_note"):
         raise team_link.TeamError("not_allowed")
     link.require_online()
@@ -41,7 +65,8 @@ def _handle(link: team_link.TeamLink, req: dict) -> dict:
 
 def dispatch(link: team_link.TeamLink, req: dict) -> dict | None:
     rid = req.get("id")
-    if req.get("type") == "team_presence":
+    if req.get("type") == "team_presence" or (
+            req.get("type") == "team_board_changed" and link.role == "peer"):
         return None
     try:
         if not isinstance(rid, str) or not rid:
@@ -51,6 +76,8 @@ def dispatch(link: team_link.TeamLink, req: dict) -> dict | None:
         reply = {"re": rid, "ok": False, "error": exc.code}
         if exc.message != exc.code:
             reply["message"] = exc.message
+        if exc.code == "conflict":
+            reply["conflicts"] = exc.details
         return reply
     except Exception:
         logger.exception("[team] inbox request failed")

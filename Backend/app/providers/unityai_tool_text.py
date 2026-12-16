@@ -10,7 +10,7 @@ providers cannot drift apart.
 from typing import Callable
 
 MAIL_TOOLS = ("list_chats", "send_chat_message")
-TEAM_TOOLS = ("team_chats", "team_send")
+TEAM_TOOLS = ("team_chats", "team_send", "team_board", "team_claim", "team_release")
 SHOW_TOOL = "show_image"
 SEND_FILE_TOOL = "send_file"
 
