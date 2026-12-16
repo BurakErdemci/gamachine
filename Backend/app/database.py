@@ -319,11 +319,17 @@ class DatabaseManager:
             # sending one its last message is forwarded (Burak, 27 Sep 2026);
             # auto_forwarded marks that forwarded note for the renderer.
             for col_def in ("expects_reply INTEGER NOT NULL DEFAULT 0",
-                            "auto_forwarded INTEGER NOT NULL DEFAULT 0"):
+                            "auto_forwarded INTEGER NOT NULL DEFAULT 0",
+                            "remote_uuid TEXT", "remote_from_name TEXT",
+                            "remote_from_chat_id INTEGER", "remote_from_title TEXT",
+                            "remote_depth INTEGER", "remote_peer_id TEXT"):
                 try:
                     cursor.execute(f"ALTER TABLE mailbox ADD COLUMN {col_def}")
                 except sqlite3.OperationalError:
                     pass
+            cursor.execute(
+                'CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_remote_uuid '
+                'ON mailbox (remote_uuid) WHERE remote_uuid IS NOT NULL')
             # Approval ledger (agentic/cards.py, docs/remote-control.md): one
             # row per closed card. An audit log, so deleting a chat keeps its
             # rows untouched: they hold no message text (params only as a
@@ -1411,14 +1417,19 @@ class DatabaseManager:
 
     # ===================== CHAT MAILBOX =====================
     _MAIL_COLS = ('id, from_conv, to_conv, body, status, gate_id, depth, created_at, delivered_at, '
-                  'expects_reply, auto_forwarded')
-    _MAIL_NCOLS = 11
+                  'expects_reply, auto_forwarded, remote_uuid, remote_from_name, remote_from_chat_id, '
+                  'remote_from_title, remote_depth')
+    _MAIL_NCOLS = len(_MAIL_COLS.split(','))
 
     @staticmethod
     def _mail_row(r) -> Dict[str, Any]:
-        return {"id": r[0], "from_conv": r[1], "to_conv": r[2], "body": r[3], "status": r[4],
+        item = {"id": r[0], "from_conv": r[1], "to_conv": r[2], "body": r[3], "status": r[4],
                 "gate_id": r[5], "depth": r[6], "created_at": r[7], "delivered_at": r[8],
                 "expects_reply": bool(r[9]), "auto_forwarded": bool(r[10])}
+        if r[11] is not None:
+            item.update(remote_uuid=r[11], remote_from_name=r[12], remote_from_chat_id=r[13],
+                        remote_from_title=r[14], remote_depth=r[15])
+        return item
 
     def get_conversation_title(self, conv_id: int) -> Optional[str]:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
@@ -1496,7 +1507,8 @@ class DatabaseManager:
 
     def claim_queued_mail(self, to_conv: int,
                           note_of: Optional[Callable[[List[Dict[str, Any]]], str]] = None,
-                          after_id: int = 0) -> List[Dict[str, Any]]:
+                          after_id: int = 0, *, team_only: bool = False,
+                          include_team: bool = True) -> List[Dict[str, Any]]:
         """Mark every queued note of `to_conv` delivered and return them, oldest
         first, with the sender's title; one transaction, so a note is handed
         out once. With `note_of`, the recipient's message is written in the
@@ -1510,8 +1522,10 @@ class DatabaseManager:
             rows = conn.execute(
                 f'SELECT {", ".join("m." + c.strip() for c in self._MAIL_COLS.split(","))}, c.title '
                 'FROM mailbox m LEFT JOIN conversations c ON c.id = m.from_conv '
-                'WHERE m.to_conv = ? AND m.status = ? AND m.id > ? ORDER BY m.id ASC',
-                (to_conv, "queued", after_id)).fetchall()
+                'WHERE m.to_conv = ? AND m.status = ? AND m.id > ? '
+                'AND (? OR m.remote_uuid IS NULL) AND (? OR m.remote_uuid IS NOT NULL) '
+                'ORDER BY m.id ASC',
+                (to_conv, "queued", after_id, include_team, not team_only)).fetchall()
             out = []
             for r in rows:
                 item = self._mail_row(r)
@@ -1533,12 +1547,13 @@ class DatabaseManager:
             conn.commit()
             return out
 
-    def queued_mail_targets(self, after_id: int = 0) -> List[int]:
+    def queued_mail_targets(self, after_id: int = 0, *, include_team: bool = True) -> List[int]:
         """Chats holding queued notes with an id above `after_id`."""
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             return [r[0] for r in conn.execute(
-                'SELECT DISTINCT to_conv FROM mailbox WHERE status = ? AND id > ? ORDER BY to_conv',
-                ("queued", after_id))]
+                'SELECT DISTINCT to_conv FROM mailbox WHERE status = ? AND id > ? '
+                'AND (? OR remote_uuid IS NULL) ORDER BY to_conv',
+                ("queued", after_id, include_team))]
 
     def reject_pending_mail(self, up_to_id: Optional[int] = None) -> int:
         """Startup: a card that waited in the previous process can no longer be
@@ -1556,7 +1571,7 @@ class DatabaseManager:
 
     def sweep_undelivered_mail(self, recipient_note: Callable[[List[Dict[str, Any]]], str],
                                sender_note: Callable[[List[Dict[str, Any]]], str],
-                               up_to_id: Optional[int] = None) -> int:
+                               up_to_id: Optional[int] = None, *, include_team: bool = True) -> int:
         """Startup: a note still `queued` from the previous run cannot self-
         deliver (owner decision, 28 Sep 2026 - a restart used to re-arm its own
         wake and two old chats replied to each other until the depth limit
@@ -1567,7 +1582,8 @@ class DatabaseManager:
         rows `queued` for the next attempt instead of half-swept. With
         `up_to_id`, only ids at or below it are swept: a retry after a failed
         startup sweep must leave the notes this process queued since alone
-        (Codex queueaudit, 28 Sep 2026). Returns the number of notes moved.
+        (Codex queueaudit, 28 Sep 2026). When team auto-wake is off, team
+        notes stay queued for a human turn. Returns the number of notes moved.
         """
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
@@ -1577,8 +1593,9 @@ class DatabaseManager:
                 'fc.title, tc.title '
                 'FROM mailbox m LEFT JOIN conversations fc ON fc.id = m.from_conv '
                 'LEFT JOIN conversations tc ON tc.id = m.to_conv '
-                "WHERE m.status = 'queued' AND (? IS NULL OR m.id <= ?) ORDER BY m.id ASC",
-                (up_to_id, up_to_id)).fetchall()
+                "WHERE m.status = 'queued' AND (? IS NULL OR m.id <= ?) "
+                "AND (? OR m.remote_uuid IS NULL) ORDER BY m.id ASC",
+                (up_to_id, up_to_id, include_team)).fetchall()
             if not rows:
                 conn.commit()
                 return 0
@@ -1591,7 +1608,8 @@ class DatabaseManager:
                 item["to_title"] = r[self._MAIL_NCOLS + 1] or ""
                 items.append(item)
                 by_recipient.setdefault(item["to_conv"], []).append(item)
-                by_sender.setdefault(item["from_conv"], []).append(item)
+                if not item.get("remote_uuid"):
+                    by_sender.setdefault(item["from_conv"], []).append(item)
             marks = ','.join('?' * len(items))
             conn.execute(f"UPDATE mailbox SET status = 'undelivered' WHERE id IN ({marks})",
                         [it["id"] for it in items])

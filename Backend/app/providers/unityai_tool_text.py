@@ -10,6 +10,7 @@ providers cannot drift apart.
 from typing import Callable
 
 MAIL_TOOLS = ("list_chats", "send_chat_message")
+TEAM_TOOLS = ("team_chats", "team_send")
 SHOW_TOOL = "show_image"
 SEND_FILE_TOOL = "send_file"
 
@@ -33,6 +34,8 @@ def mail_and_fallback(name: Callable[[str], str]) -> str:
     """The mail line plus the missing-tools sentence, in the CLI's naming."""
     return ("- Notes to other Gamachine chats: "
             + ", ".join(name(t) for t in MAIL_TOOLS) + "\n"
+            + "- Coordinate with the teammate on another computer: "
+            + ", ".join(name(t) for t in TEAM_TOOLS) + "\n"
             + "- Show the user an image file in this chat (not a path in your text): "
             + name(SHOW_TOOL) + "\n"
             + "- Hand the user any other file (HTML, audio, zip, PDF, txt, up to 30 MB) as a downloadable card in this chat: "

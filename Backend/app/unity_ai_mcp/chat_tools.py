@@ -84,6 +84,7 @@ def create_claude_server(families: str):
     from unity_ai_mcp import agent_tools_server, harness_server, mail_server
     from unity_ai_mcp.tools.agent_tools import register_agent_tools
     from unity_ai_mcp.tools.mailbox_tools import register_mailbox_tools
+    from unity_ai_mcp.tools.team_tools import register_team_tools
     from unity_ai_mcp.tools.show_tools import register_show_tools
 
     selected = set(families.split(","))
@@ -91,7 +92,8 @@ def create_claude_server(families: str):
         raise ValueError("Invalid chat MCP tool selection")
     groups = (
         ("gamachineHarness", harness_server.INSTRUCTIONS, (harness_server.register_tools,)),
-        ("gamachineMail", mail_server.INSTRUCTIONS, (register_mailbox_tools, register_show_tools)),
+        ("gamachineMail", mail_server.INSTRUCTIONS,
+         (register_mailbox_tools, register_team_tools, register_show_tools)),
         ("gamachineAgents", agent_tools_server.INSTRUCTIONS, (register_agent_tools,)),
     )
     instructions = "\n\n".join(note for key, note, _ in groups if key in selected)

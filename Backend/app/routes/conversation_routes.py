@@ -30,7 +30,7 @@ from agentic import approval_mode
 from agentic import cards as _cards
 from agentic import chat_model
 from agentic import chat_titles
-from agentic import mailbox
+from agentic import mailbox, team_inbox
 from agentic import subagents
 from agentic import turn_events
 from agentic import turn_replies
@@ -1283,6 +1283,8 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
             # process queued after startup.
             bound = {} if _sweep["cutoff"] is None else {"up_to_id": _sweep["cutoff"]}
             try:
+                if not team_inbox.auto_wake_enabled(db):
+                    bound["include_team"] = False
                 moved = db.sweep_undelivered_mail(
                     mailbox.format_undelivered_recipient_note,
                     mailbox.format_undelivered_sender_note, **bound)
@@ -1311,7 +1313,8 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
                            "unknown; no queued note is woken or claimed")
         return _sweep["cutoff"]
 
-    def _claim_mail(conv_id: int) -> Optional[List[dict]]:
+    def _claim_mail(conv_id: int, *, team_only: bool = False,
+                    include_team: bool = True) -> Optional[List[dict]]:
         """The queued notes of `conv_id`, now marked delivered and stored as one
         system message in it; [] when there are none, None when the claim
         failed (the notes then stay queued). Callers must tell the two apart:
@@ -1321,10 +1324,12 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         if held is None:
             return None
         try:
-            if held:
-                rows = db.claim_queued_mail(conv_id, note_of=mailbox.stored_text, after_id=held)
-            else:
-                rows = db.claim_queued_mail(conv_id, note_of=mailbox.stored_text)
+            filters = {"after_id": held} if held else {}
+            if team_only:
+                filters["team_only"] = True
+            if not include_team:
+                filters["include_team"] = False
+            rows = db.claim_queued_mail(conv_id, note_of=mailbox.stored_text, **filters)
         except Exception:
             logger.exception("[mailbox] notes of %s not claimed", conv_id)
             return None
@@ -1354,7 +1359,10 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         if held is None:
             return []
         try:
-            targets = db.queued_mail_targets(after_id=held) if held else db.queued_mail_targets()
+            filters = {"after_id": held} if held else {}
+            if not team_inbox.auto_wake_enabled(db):
+                filters["include_team"] = False
+            targets = db.queued_mail_targets(**filters)
         except Exception:
             logger.exception("[mailbox] queued notes not read")
             return []
@@ -1380,7 +1388,8 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
     _reply_owed: Dict[int, dict] = {}
 
     def _owe_reply(conv_id: int, rows: List[dict], user_id: int, agent: str) -> Optional[dict]:
-        senders = list(dict.fromkeys(int(r["from_conv"]) for r in rows if r.get("expects_reply")))
+        senders = list(dict.fromkeys(int(r["from_conv"]) for r in rows
+                                    if r.get("expects_reply") and not r.get("remote_uuid")))
         if not senders:
             return None
         entry = {"senders": senders, "start_id": db.max_mail_id(), "user_id": user_id,
@@ -1612,6 +1621,8 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
                         await asyncio.sleep(2.0)
                         continue
                     notices = wake_queue.drain(conv_id)
+                    if mailbox.TEAM_NOTICE in notices and not team_inbox.auto_wake_enabled(db):
+                        notices = [n for n in notices if n != mailbox.TEAM_NOTICE]
                     if not notices:
                         continue
                     wake_queue.issue_ticket(conv_id, notices)
@@ -1768,6 +1779,8 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
                         if wake_queue.ticket_outstanding(conv_id):
                             continue
                         notices = wake_queue.drain(conv_id)
+                        if mailbox.TEAM_NOTICE in notices and not team_inbox.auto_wake_enabled(db):
+                            notices = [n for n in notices if n != mailbox.TEAM_NOTICE]
                         wake_queue.release(conv_id)
                         if not notices:
                             continue
@@ -2655,7 +2668,11 @@ Max 300 kelime. Türkçe yaz.
                 for _n in wake_notices:
                     wake_queue.enqueue(turn.conversation_id, _n)
                 return _Accepted(early=_single_frame(f"data: {json.dumps({'type': 'done', 'stop_reason': 'wake_chain_exhausted'})}\n\n"))
-            mail_rows = _claim_mail(turn.conversation_id)
+            include_team = team_inbox.auto_wake_enabled(db)
+            mail_rows = _claim_mail(turn.conversation_id, include_team=include_team)
+            if (not include_team and mail_rows == [] and wake_notices
+                    and all(mailbox.is_mail_notice(n) for n in wake_notices)):
+                return _Accepted(early=_single_frame(f"data: {json.dumps({'type': 'done', 'stop_reason': 'wake_stale'})}\n\n"))
             # A wake that only carries notes from turns the user started
             # (depth 1) has a human active in the sender chat, so it is not
             # counted; replies (depth 2), task notices and a failed claim are.
@@ -2665,7 +2682,8 @@ Max 300 kelime. Türkçe yaz.
             # depth-1 notes. #111's counter was full of #113's reminders, so
             # the next one never ran (27 Sep 2026).
             _human_driven = (bool(mail_rows)
-                             and all(int(r.get("depth") or 0) <= 1 for r in mail_rows)
+                             and all(not r.get("remote_uuid") and int(r.get("depth") or 0) <= 1
+                                     for r in mail_rows)
                              and not any(n and not mailbox.is_mail_notice(n)
                                          for n in wake_notices))
             if not _human_driven:
@@ -2809,6 +2827,12 @@ Max 300 kelime. Türkçe yaz.
 
         # A turn that fails before its stream starts still ends its record.
         try:
+            if (not ticketed_wake and _turn_user_row is not None
+                    and not _is_slash_command(turn_message)):
+                team_rows = _claim_mail(conv, team_only=True)
+                if team_rows:
+                    mail_note = mailbox.stored_text(team_rows)
+                    turn_message = f"{mail_note}\n\n{turn_message}"
             # Eğer varsa kod düzenleyicisinden gelen kodu ekle
             if turn.editor_code:
                 combined_msg = f"{turn_message}\n\n```csharp\n{turn.editor_code}\n```"
@@ -2846,7 +2870,7 @@ Max 300 kelime. Türkçe yaz.
                                     + [{"id": None, "role": "user", "content": ""}])
             context_summary = _build_handoff_context(
                 memory, history_messages,
-                history_header=mailbox.MAIL_WAKE_HISTORY_HEADER if mail_note else None)
+                history_header=mailbox.MAIL_WAKE_HISTORY_HEADER if ticketed_wake and mail_note else None)
 
             # Kaldığın yerden devam: CLI kendi tam transcript'ini diskte tutuyor, biz
             # yalnız kimliği saklıyoruz. Workspace değişmişse `None` döner (yanlış
@@ -2876,6 +2900,7 @@ Max 300 kelime. Türkçe yaz.
                 ultracode=turn.ultracode,
                 resume_id=_resume_id,
                 mail_depth=mail_depth,
+                team_depth=max((r.get("remote_depth") or 0 for r in mail_rows or ()), default=0),
                 task_wake=bool(ticketed_wake and not mail_rows),
                 api_history=api_compaction.history_turns(history_messages),
                 api_memory=memory if isinstance(memory, str) else "",
@@ -3596,7 +3621,7 @@ Max 300 kelime. Türkçe yaz.
         # mail tool name here came from the Unity MCP server: the model called
         # it on the wrong server. No card in any mode (approving would still
         # fail inside Unity); the reason reaches the model as the tool result.
-        if body.get("tool") in mailbox.MAIL_TOOLS:
+        if body.get("tool") in mailbox.MAIL_TOOLS | mailbox.TEAM_TOOLS:
             return {
                 "status": "resolved",
                 "approved": False,

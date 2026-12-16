@@ -1890,6 +1890,7 @@ class AgentRunner:
         task_wake: bool = False,
         api_history: Optional[List[dict]] = None,
         api_memory: str = "",
+        team_depth: int = 0,
     ):
         # A wake turn for finished background tasks: a busy Claude session
         # defers it instead of being reset (the reset kills the CLI's tasks).
@@ -1910,6 +1911,7 @@ class AgentRunner:
         # the route from the claimed DB rows and registered with the turn in
         # `run`, so a mail send reads the depth of the turn it comes from.
         self.mail_depth = mail_depth
+        self.team_depth = team_depth
         # CLI'ın kendi diskindeki oturumu geri çağıran kimlik. Route yükleyip
         # veriyor (DB orada); burada yalnız taşınıyor. None ise davranış eski:
         # DB transcript'i enjekte edilir.
@@ -2497,10 +2499,13 @@ class AgentRunner:
         oto-onay veren bir pencere demekti.
         """
         from agentic.approval_policy import ambient_turn
-        with ambient_turn(self.workspace_path or ".",
-                          getattr(self, "generation_mode", "auto"),
-                          getattr(self, "conversation_id", None),
-                          getattr(self, "mail_depth", 0)):
+        from agentic.team_inbox import team_turn
+        conversation_id = getattr(self, "conversation_id", None)
+        with (
+            team_turn(conversation_id, getattr(self, "team_depth", 0)),
+            ambient_turn(self.workspace_path or ".", getattr(self, "generation_mode", "auto"),
+                         conversation_id, getattr(self, "mail_depth", 0)),
+        ):
             await self._prepare_agent_guide()
             _harness_token = harness_notes.set_run_context(
                 provider_type=self.provider_type, model_name=self.model_name,

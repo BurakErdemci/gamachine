@@ -2,13 +2,14 @@
 
 Claude chats load no unityai server (`strict_mcp_config`), and must not: its
 shell and file tools would bypass the SDK's own approval. This server exposes
-only `list_chats`, `send_chat_message`, `show_image` and `send_file`. It is
+local and team notes, plus `show_image` and `send_file`. It is
 started per chat with GAMACHINE_CONVERSATION_ID in its env (see
 `agentic.mailbox.claude_server_entry`).
 """
 from mcp.server.mcpserver import MCPServer
 
 from unity_ai_mcp.tools.mailbox_tools import register_mailbox_tools
+from unity_ai_mcp.tools.team_tools import register_team_tools
 from unity_ai_mcp.tools.show_tools import register_show_tools
 
 
@@ -19,6 +20,7 @@ INSTRUCTIONS = (
     "arasında tahmin etme, kullanıcıdan `@` ile seçmesini iste. "
     "Bir nota cevap veriyorsan: notu gönderen sohbet bu sohbette yazdıklarını "
     "GÖREMEZ; cevabın ona YALNIZCA send_chat_message ile gönderirsen ulaşır. "
+    "Başka bilgisayardaki takım arkadaşın için team_chats ve team_send araçlarını kullan. "
     "Kullanıcıya bir görüntü dosyasını göstermek için show_image'i, başka herhangi "
     "bir dosyayı (HTML, ses, zip, PDF, metin vb.) göndermek için send_file'ı kullan."
 )
@@ -27,6 +29,7 @@ INSTRUCTIONS = (
 def create_server() -> MCPServer:
     mcp = MCPServer(name="gamachineMail", instructions=INSTRUCTIONS)
     register_mailbox_tools(mcp)
+    register_team_tools(mcp)
     register_show_tools(mcp)
     return mcp
 

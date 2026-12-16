@@ -5,6 +5,8 @@ covers:
 ---
 A read-only run is a side question asked in a panel beside a main chat. It cannot write anything, whatever the approval mode.
 
+Team tools `team_chats` and `team_send` are available only in writable runs. See `team-link-tools`.
+
 - Offered built-in tools: read_file, search_in_project, find_files, list_directory, capture_unity_screenshot, list_chats, harness_search, harness_read and harness_status.
 - Refused with "Yan sohbet salt okunur; bu araç reddedildi.": write_file, delete_file, run_command and send_chat_message.
 - Unity tools stay declared, but each call is allowed only when the Unity policy proves it read-only; unknown means refused.

@@ -5,6 +5,8 @@ covers: list_chats, send_chat_message, show_image, send_file
 ---
 list_chats and send_chat_message let one chat's agent leave a note for another chat or branch of the same user.
 
+For the teammate on another computer, see `team-link-tools`.
+
 - list_chats(): lists the user's other chats (number, title, branch or not, running or not). Branches are valid targets too. Allowed in read-only runs.
 - send_chat_message(to_chat_id, message): leaves a note, at most 4000 characters. An idle chat wakes with the note; a running chat reads it when its turn ends. Not allowed in read-only runs.
 - Use the number the user gave with @<number>. If several chats have similar titles, do not guess; ask the user to pick with @.

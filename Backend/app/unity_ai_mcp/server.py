@@ -41,6 +41,7 @@ from unity_ai_mcp.approval_bridge import BACKEND_URL, _get_headers
 from unity_ai_mcp.tools.file_tools import register_file_tools
 from unity_ai_mcp.tools.bash_tool import register_bash_tool
 from unity_ai_mcp.tools.mailbox_tools import register_mailbox_tools
+from unity_ai_mcp.tools.team_tools import register_team_tools
 from unity_ai_mcp.tools.agent_tools import register_agent_tools
 from unity_ai_mcp.tools.show_tools import register_show_tools
 from unity_ai_mcp.tools.script_tools import register_script_tool
@@ -134,6 +135,7 @@ def create_server(workspace: str = "") -> MCPServer:
     register_bash_tool(mcp, get_workspace)
     # Scripts reach the file, shell and chat-mail tools (whatever their names are today).
     register_mailbox_tools(mcp)
+    register_team_tools(mcp)
     script_tool_names = [tool.name for tool in mcp._tool_manager.list_tools() if tool.name not in desktop_names]
     # Sub-agent tools stay out of scripts: a loop must not start helpers.
     register_agent_tools(mcp)
