@@ -7,7 +7,7 @@ Bu dosya kullanıcıya görünen değişiklikleri taşır. Tam geçmiş için `g
 > kullanıcının indirme anında gördüğü sayfa. Eski girdiler olduğu gibi bırakıldı —
 > geçmişi yarım çevirmek, tek dilde bırakmaktan da iki dilde bırakmaktan da kötü.
 
-## v4.2.0 — 16 December 2026
+## v4.2.0 — 19 December 2026
 
 Link two Gamachine apps to coordinate work in a shared project, and run Unity helper lanes with one editor by default. This release adds GPT-6.3 Astra for Codex, file attachments in chat, and the fixes from 4.1.1.
 
@@ -49,6 +49,12 @@ Version 4.1.1 was never published as a release. Its changes ship in 4.2.0.
 - **Unity compile replies show up to five warnings by default.** `compile_status` and `refresh_unity` still report the total warning count. Pass `include_warnings=true` to see all warnings.
 - **Unity editor screenshots start at 768 px.** Agents can ask for a larger capture using `full=true` with `capture_unity_screenshot` or `max_size` with `unity_window_capture`.
 - **Play runs return a short summary and a final preview.** Batch summaries keep the final capture paths as runs finish. Ask for `full=true` on the same job to get timelines and available images, including the contact sheet and last frame on API models. Use `play_bench` to time a run without camera or capture work.
+
+### Setup and CLIs
+- **Install Claude Code without Node.js.** The Claude Code install button now runs Anthropic's native installer on Windows and macOS, so Node.js is no longer needed for it.
+- **Windows sets up Node.js for npm-based CLIs.** When npm is missing, the install first adds Node.js LTS through winget. Without winget, Gamachine asks you to install Node.js from nodejs.org.
+- **The CLI list sees new installs without a restart.** Refresh and every install reread PATH from Windows, and Gamachine also looks for agy in its default install folders.
+- **Antigravity usage checks no longer open a Google sign-in tab on Windows.** When agy keeps its sign-in in a file instead of the Windows credential store, usage checks, chat titles and chat profiles now receive that sign-in, so the usage meter works without a new tab every few minutes.
 
 ## v4.1.1 — 2 December 2026
 
