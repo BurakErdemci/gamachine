@@ -489,8 +489,8 @@ async def test_agy_command_env_and_cleanup(monkeypatch, tmp_path, mode, platform
             assert "GEMINI_CONFIG_DIR" not in env
             gemini = Path(env["HOME"]) / ".gemini"
             assert not list(gemini.rglob("mcp_config.json"))
-            if platform != "win32":
-                assert (gemini / credentials.name).read_text(encoding="utf-8") == "synthetic login"
+            # Windows too: a file-backed agy login saw a bare empty home as signed out.
+            assert (gemini / credentials.name).read_text(encoding="utf-8") == "synthetic login"
         homes.append(env["HOME"])
         return proc
 

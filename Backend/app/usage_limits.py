@@ -400,14 +400,13 @@ async def fetch_agy_usage():
     # 15 min (measured again 7 Nov 2026: windows at 23:17:58 and 23:33:03).
     env.update(_updater_env())
     try:
-        # Windows can use an empty home. macOS/Linux need their file-backed
-        # login (an empty home opened browser sign-in on macOS).
+        # The empty home keeps agy's global MCP servers out; the sign-in files
+        # are linked in on every OS (a bare empty home opened a sign-in tab).
         if sys.platform == "win32" or os.environ.get("GAMACHINE_AGY_GLOBAL_MCP") != "1":
             home = tempfile.mkdtemp(prefix="gamachine-agy-usage-")
             gemini_dir = env.pop("GEMINI_CONFIG_DIR", None)
-            if sys.platform != "win32":
-                real_home = env.get("HOME") or os.path.expanduser("~")
-                link_agy_login_files(home, gemini_dir or os.path.join(real_home, ".gemini"))
+            real_home = env.get("HOME") or os.path.expanduser("~")
+            link_agy_login_files(home, gemini_dir or os.path.join(real_home, ".gemini"))
             env.update(HOME=home, USERPROFILE=home)
         async with asyncio.timeout(FETCH_TIMEOUT_S):
             proc = await asyncio.create_subprocess_exec(

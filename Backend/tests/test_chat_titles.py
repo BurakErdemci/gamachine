@@ -1251,3 +1251,31 @@ def test_stream_start_replays_only_the_last_minute(monkeypatch):
     monkeypatch.setattr(ct, "REPLAY_S", -1.0)
     seq, items = ct.updates_after(ct.stream_start_seq(), 1)
     assert items == []
+
+
+def test_agy_title_home_gets_the_sign_in_files(fake_agy, monkeypatch, tmp_path):
+    """A file-backed agy login (no keyring) must reach the empty title home."""
+    config = tmp_path / "gemini"
+    config.mkdir()
+    (config / "oauth_creds.json").write_text("synthetic login", encoding="utf-8")
+    (config / "settings.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("GEMINI_CONFIG_DIR", str(config))
+    seen = {}
+
+    def on_spawn(argv, kw):
+        gemini = os.path.join(kw["env"]["HOME"], ".gemini")
+        seen["listing"] = sorted(os.listdir(gemini))
+        with open(os.path.join(gemini, "oauth_creds.json"), encoding="utf-8") as f:
+            seen["creds"] = f.read()
+
+    spawner = _Spawner(_FakeProc(_agy_answer()), on_spawn=on_spawn)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawner)
+    choice = ct.title_model_for("subscription", "gemini-3.8-flash")
+    if choice.runner != "agy":
+        pytest.skip("agy titles run on Windows only")
+    assert _run(ct._run_agy(choice, PROMPT, ct.RunContext("subscription", ""))) == "Zıplama Mekaniği Ayarı"
+    assert seen == {"listing": ["oauth_creds.json"], "creds": "synthetic login"}
+    assert "GEMINI_CONFIG_DIR" not in spawner.calls[0][1]["env"]
+    assert not any(os.path.exists(d) for d in fake_agy)
+    assert (config / "oauth_creds.json").read_text(encoding="utf-8") == "synthetic login"
+

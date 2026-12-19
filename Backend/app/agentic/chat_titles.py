@@ -609,6 +609,7 @@ def parse_agy_json(out: str) -> str:
 
 
 async def _run_agy(choice: TitleModel, prompt: str, ctx: RunContext) -> str:
+    from providers.agy_provider import link_agy_login_files
     from providers.agy_session import _updater_env
     from providers.cli_base import _CREATE_NO_WINDOW
     from spawn_env import build_spawn_env
@@ -626,7 +627,8 @@ async def _run_agy(choice: TitleModel, prompt: str, ctx: RunContext) -> str:
         env = build_spawn_env(family="agy", overrides={
             "NO_COLOR": "1", **_updater_env(), "HOME": home, "USERPROFILE": home})
         # Would point agy back at the real config and undo the empty home.
-        env.pop("GEMINI_CONFIG_DIR", None)
+        gemini_dir = env.pop("GEMINI_CONFIG_DIR", None)
+        link_agy_login_files(home, gemini_dir or os.path.join(os.path.expanduser("~"), ".gemini"))
         proc = await asyncio.create_subprocess_exec(
             *spawn, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, env=env, cwd=work,

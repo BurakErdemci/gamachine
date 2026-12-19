@@ -124,14 +124,28 @@ def chat_profile_home(workspace: str) -> Optional[str]:
 
 
 def link_agy_login_files(home: str, gemini_dir: str) -> None:
-    """Share only POSIX sign-in files with an isolated agy profile."""
+    """Share only the sign-in files with an isolated agy profile.
+
+    agy tries the OS keyring first and then ~/.gemini/oauth_creds.json. A
+    Windows install whose login lives only in that file saw an empty home as
+    signed out and opened a Google sign-in tab on every usage probe (Dec 2026);
+    one signed in through the keyring did not, so it hid on our machine.
+    """
     for relative in ("oauth_creds.json", "google_accounts.json", "installation_id",
                      "antigravity-cli/installation_id"):
         source = os.path.abspath(os.path.join(gemini_dir, relative))
         dest = os.path.join(home, ".gemini", relative)
         if os.path.isfile(source) and not os.path.lexists(dest):
             os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
-            os.symlink(source, dest)
+            if os.name == "posix":
+                os.symlink(source, dest)
+                continue
+            # Windows symlinks need Developer Mode or admin; a hard link does
+            # not, and removing the home later drops only the link.
+            try:
+                os.link(source, dest)
+            except OSError:
+                shutil.copy2(source, dest)
 
 
 class AgyStepGateError(RuntimeError):
@@ -809,8 +823,7 @@ class AgyProvider(BaseCLIProvider):
         home = os.path.expanduser("~")
         for entry in servers.values():
             entry["env"].update(HOME=home, USERPROFILE=home)
-        if os.name == "posix":
-            link_agy_login_files(self._chat_home, os.path.join(home, ".gemini"))
+        link_agy_login_files(self._chat_home, os.path.join(home, ".gemini"))
         for directory in ("antigravity-cli", "config"):
             path = self._gemini_path(os.path.join(directory, "mcp_config.json"))
             if not _write_json_config(path, {"mcpServers": servers}):
