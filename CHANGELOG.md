@@ -9,7 +9,7 @@ Bu dosya kullanıcıya görünen değişiklikleri taşır. Tam geçmiş için `g
 
 ## v4.2.0 — 19 December 2026
 
-Link two Gamachine apps to coordinate work in a shared project, and run Unity helper lanes with one editor by default. This release adds GPT-6.3 Astra for Codex, file attachments in chat, and the fixes from 4.1.1.
+Link two Gamachine apps to coordinate work in a shared project, and run Unity helper lanes with one editor by default. This release adds GPT-6.3 Astra for Codex, Gemini Helium for Antigravity, file attachments in chat, and the fixes from 4.1.1.
 
 Version 4.1.1 was never published as a release. Its changes ship in 4.2.0.
 
@@ -29,6 +29,8 @@ Version 4.1.1 was never published as a release. Its changes ship in 4.2.0.
 
 ### Models
 - **GPT-6.3 Astra is in the Codex model list.** It is available as a Codex subscription model.
+- **Gemini Helium is in the Antigravity model list.** It offers Low, Medium, High and Extra High effort and is the recommended Antigravity model.
+- **Gemini 4 Argon and Gemini 3.8 Flash are gone from the Antigravity list.** Antigravity no longer offers them. Chats saved with Argon continue on Gemini 4 Carbon, and chats saved with 3.8 Flash continue on Gemini Helium. Antigravity chat titles are now written with Gemini Helium.
 
 ### Chat and attachments
 - **Attach documents and other files to a chat.** Pick, drop or paste files on desktop or on the phone remote. A message accepts up to ten files, with up to 30 MB per file on desktop and 20 MB of files per message on the phone. The phone also checks the size of the whole message, including images and video, and keeps your draft if it is too large.
