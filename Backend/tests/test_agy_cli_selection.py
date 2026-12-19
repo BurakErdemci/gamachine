@@ -14,32 +14,28 @@ from providers.cli_base import BaseCLIProvider
 
 # Literal slugs from inputs/agy-models-1.4.0.txt (agy 1.4.0, 17 Oct 2026).
 AGY_SLUGS = {
-    "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low",
-    "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low",
     "claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high",
     "claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high",
     "gpt-oss-120b-medium",
     # Measured on agy 1.5.9 (14 Nov 2026).
     "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high",
-    "gemini-4-hydrogen-xhigh", "gemini-pro-orchestrator-g1-pro",
+    "gemini-4-hydrogen-xhigh",
     # Measured on agy 1.5.14 (21 Nov 2026).
     "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high",
     "gemini-4-neon-xhigh", "gemini-pro-orchestrator-neon",
-    # Carbon is not on the measured account; slugs come from the agy 1.5.5/1.5.8 changelog.
+    # Listed by `agy models` on 19 Dec 2026.
+    "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high", "gemini-helium-xhigh",
     "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high",
-    # Not on the measured account; --model also takes a display name (measured
-    # with "Orchestrator (Argon)", agy 1.5.9), so the announced name is the slug.
+    # The app uses the listed Carbon orchestrator display name as its CLI argument.
     "Orchestrator (Carbon)",
 }
 APP_SLUGS = {
     "gemini-4-neon": "gemini-4-neon-high",
     "gemini-4-orchestrator-neon": "gemini-pro-orchestrator-neon",
-    "gemini-4-argon": "gemini-4-argon-high",
     "gemini-4-carbon": "gemini-4-carbon-high",
     "gemini-4-hydrogen": "gemini-4-hydrogen-high",
-    "gemini-4-orchestrator-argon": "gemini-pro-orchestrator-g1-pro",
+    "gemini-helium": "gemini-helium-high",
     "gemini-4-orchestrator-carbon": "Orchestrator (Carbon)",
-    "gemini-3.8-flash": "gemini-3.8-flash-high",
     "agy-claude-opus-5-5": "claude-opus-5-5-high",
     "agy-claude-sonnet-5-5": "claude-sonnet-5-5-high",
     "agy-gpt-oss-120b": "gpt-oss-120b-medium",
@@ -234,9 +230,8 @@ def test_one_shot_spawn_passes_both_flags_and_closes(monkeypatch, fake_spawns):
 GEMINI_EFFORTS = {
     "gemini-4-neon": ("low", "medium", "high", "xhigh"),
     "gemini-4-carbon": ("low", "medium", "high"),
-    "gemini-4-argon": ("low", "medium", "high"),
     "gemini-4-hydrogen": ("low", "medium", "high", "xhigh"),
-    "gemini-3.8-flash": ("low", "medium", "high"),
+    "gemini-helium": ("low", "medium", "high", "xhigh"),
 }
 
 
@@ -252,8 +247,7 @@ def test_gemini_base_id_effort_picks_the_tier_suffix(model, levels):
 
 
 @pytest.mark.parametrize("model", [
-    "gemini-4-orchestrator-argon", "gemini-4-orchestrator-carbon",
-    "gemini-4-orchestrator-neon", "agy-gpt-oss-120b",
+    "gemini-4-orchestrator-carbon", "gemini-4-orchestrator-neon", "agy-gpt-oss-120b",
 ])
 @pytest.mark.parametrize("level", ["low", "high", "xhigh", "auto", None])
 def test_fixed_slug_ids_ignore_the_effort_level(model, level):

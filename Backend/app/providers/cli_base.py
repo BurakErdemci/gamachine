@@ -9,7 +9,7 @@ import json
 import process_tree
 from typing import Dict, Any, Optional, List, AsyncGenerator
 
-from providers.agy_model_ids import AGY_MODEL_REPLACEMENTS
+from providers.agy_model_ids import normalize_model
 from .base import AIProvider, ThinkingResult, _strip_ansi
 
 logger = logging.getLogger(__name__)
@@ -169,21 +169,15 @@ class BaseCLIProvider(AIProvider):
     # Model ID -> agy CLI slug (agy 1.5.9, 14 Nov 2026).
     _AGY_MODEL_MAP = {
         # Base ids take their tier from the effort picker (_AGY_EFFORT_LEVELS);
-        # saved tiered ids migrate to the base id on read (AGY_MODEL_REPLACEMENTS).
-        # Carbon slugs come from the agy changelog (not on the measured account).
+        # Saved tiered IDs migrate to the base ID on read.
         # Neon slugs listed by `agy models` on agy 1.5.14 (21 Nov 2026).
         "gemini-4-neon":                 "gemini-4-neon-high",
         "gemini-4-orchestrator-neon":    "gemini-pro-orchestrator-neon",
         "gemini-4-carbon":               "gemini-4-carbon-high",
-        "gemini-4-argon":                "gemini-4-argon-high",
         "gemini-4-hydrogen":             "gemini-4-hydrogen-high",
-        "gemini-4-orchestrator-argon":   "gemini-pro-orchestrator-g1-pro",
-        # Its slug is served per account and was not on the measured one; agy
-        # also takes a display name for --model (measured with
-        # "Orchestrator (Argon)", 14 Nov 2026), so the announced name is used.
+        "gemini-helium":                 "gemini-helium-high",
+        # Use the display name because the CLI ID can vary by account.
         "gemini-4-orchestrator-carbon":  "Orchestrator (Carbon)",
-        # 3.8 needs agy >=1.1.25; installed 1.1.27 (measured 2026-09-05).
-        "gemini-3.8-flash":              "gemini-3.8-flash-high",
         # Claude defaults to High; the effort picker can select Low or Medium.
         "agy-claude-sonnet-5-5":         "claude-sonnet-5-5-high",
         "agy-claude-opus-5-5":           "claude-opus-5-5-high",
@@ -194,15 +188,14 @@ class BaseCLIProvider(AIProvider):
     _AGY_EFFORT_LEVELS = {
         "gemini-4-neon": ("low", "medium", "high", "xhigh"),
         "gemini-4-carbon": ("low", "medium", "high"),
-        "gemini-4-argon": ("low", "medium", "high"),
         "gemini-4-hydrogen": ("low", "medium", "high", "xhigh"),
-        "gemini-3.8-flash": ("low", "medium", "high"),
+        "gemini-helium": ("low", "medium", "high", "xhigh"),
     }
 
     @classmethod
     def _resolve_agy_model(cls, model: str, thinking_level: Optional[str] = None) -> str:
         """Resolve the CLI slug without encoding Claude effort in saved IDs."""
-        model = AGY_MODEL_REPLACEMENTS.get(model, model)
+        _, model = normalize_model("subscription", model)
         if model not in cls._AGY_MODEL_MAP:
             raise ValueError(f"Unknown agy model ID: {model!r}")
         slug = cls._AGY_MODEL_MAP[model]

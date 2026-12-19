@@ -86,8 +86,8 @@ CLAUDE_TITLE_MODEL = "claude-haiku-4-5"
 # Codex: the Luna tier of `_CODEX_MODELS` in config_routes, one per generation.
 CODEX_TITLE_MODEL_GPT6 = "gpt-6-luna"
 CODEX_TITLE_MODEL = "gpt-5.6-luna"
-# agy: the lightest model `agy models` listed (agy 1.2.11, 27 Sep 2026).
-AGY_TITLE_MODEL = "gemini-3.8-flash-low"
+# agy: Gemini 3.8 Flash left Antigravity on 30 Nov 2026. Use Helium Low for titles.
+AGY_TITLE_MODEL = "gemini-helium-low"
 # Copilot: cheapest per GitHub's price table (Haiku 4.5 costs ~5x as much).
 COPILOT_TITLE_MODEL = "copilot-gpt-5.6-luna"
 
@@ -112,7 +112,7 @@ def title_model_for(provider_type: str, model_name: str) -> TitleModel:
                               "agy: not run off Windows (an empty home signs agy out; the real "
                               "home loads the user's MCP servers and hooks; measured 12 Nov 2026)")
         return TitleModel("agy", AGY_TITLE_MODEL, "low",
-                          "agy: Gemini 3.8 Flash Low, tool-less agent, empty home")
+                          "agy: Gemini Helium Low, tool-less agent, empty home")
     if low.startswith("opencode:"):
         # No cheapest id holds across installs (Zen free, Go, API-key and
         # OpenAI models), so the chat's own model runs at its low variant.

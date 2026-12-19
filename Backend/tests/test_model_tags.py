@@ -31,8 +31,8 @@ def test_no_model_name_carries_turkish_label_words():
 
 def test_recommended_models_are_tagged_as_data():
     by_id = {m["id"]: m for m in _available()["subscription"]}
-    assert by_id["gemini-3.8-flash"]["name"] == "Gemini 3.8 Flash"
-    assert by_id["gemini-3.8-flash"]["tag"] == "recommended"
+    assert by_id["gemini-helium"]["name"] == "Gemini Helium"
+    assert by_id["gemini-helium"]["tag"] == "recommended"
     assert by_id["copilot-auto"]["name"] == "Copilot Auto"
     assert by_id["copilot-auto"]["tag"] == "recommended"
 

@@ -21,21 +21,24 @@ CLAUDE_MODELS = {
 REPLACEMENTS = {
     "agy-claude-sonnet-4-6": "agy-claude-sonnet-5-5",
     "agy-claude-opus-4-6": "agy-claude-opus-5-5",
-    "gemini-3.5-flash": "gemini-3.8-flash",
-    "gemini-3.5-flash-medium": "gemini-3.8-flash",
-    "gemini-3.5-flash-low": "gemini-3.8-flash",
-    "gemini-3.7-flash": "gemini-3.8-flash",
-    "gemini-3.7-flash-medium": "gemini-3.8-flash",
-    "gemini-3.7-flash-low": "gemini-3.8-flash",
-    "gemini-3.6-flash": "gemini-3.8-flash",
-    "gemini-3.6-flash-medium": "gemini-3.8-flash",
-    "gemini-3.6-flash-low": "gemini-3.8-flash",
-    "gemini-3.1-pro-preview": "gemini-4-argon",
-    "gemini-3.1-pro-low": "gemini-4-argon",
-    "gemini-4-argon-medium": "gemini-4-argon",
-    "gemini-4-argon-low": "gemini-4-argon",
-    "gemini-3.8-flash-medium": "gemini-3.8-flash",
-    "gemini-3.8-flash-low": "gemini-3.8-flash",
+    **{
+        f"gemini-{version}-flash{suffix}": "gemini-helium"
+        for version in ("3.5", "3.6", "3.7", "3.8")
+        for suffix in ("", "-low", "-medium", "-high", "-preview")
+    },
+    "gemini-3.1-pro-preview": "gemini-4-carbon",
+    "gemini-3.1-pro-low": "gemini-4-carbon",
+    "gemini-3.1-pro-high": "gemini-4-carbon",
+    "gemini-4-argon": "gemini-4-carbon",
+    "gemini-4-argon-low": "gemini-4-carbon",
+    "gemini-4-argon-medium": "gemini-4-carbon",
+    "gemini-4-argon-high": "gemini-4-carbon",
+    "gemini-4-orchestrator-argon": "gemini-4-orchestrator-carbon",
+    "gemini-pro-orchestrator-g1-pro": "gemini-4-orchestrator-carbon",
+    "gemini-helium-low": "gemini-helium",
+    "gemini-helium-medium": "gemini-helium",
+    "gemini-helium-high": "gemini-helium",
+    "gemini-helium-xhigh": "gemini-helium",
 }
 
 
@@ -93,10 +96,15 @@ def test_picker_and_map_match_the_measured_catalog(monkeypatch):
     router = config_routes.create_config_router(Mock())
     models = asyncio.run(router.list_models(None))["subscription"]
     agy_models = [m for m in models if m["id"].startswith(("gemini-", "agy-"))]
+    hydrogen_index = [m["id"] for m in models].index("gemini-4-hydrogen")
+    assert models[hydrogen_index + 1] == {
+        "id": "gemini-helium", "name": "Gemini Helium", "provider": "subscription", "tag": "recommended",
+    }
     claude = {m["id"]: m["name"] for m in agy_models if m["id"].startswith("agy-claude-")}
     assert claude == CLAUDE_MODELS
     assert not set(REPLACEMENTS) & {m["id"] for m in models}
     assert not set(REPLACEMENTS) & BaseCLIProvider._AGY_MODEL_MAP.keys()
+    assert not set(REPLACEMENTS) & BaseCLIProvider._AGY_EFFORT_LEVELS.keys()
     assert set(BaseCLIProvider._AGY_MODEL_MAP.values()) <= AGY_SLUGS
     for model in agy_models:
         assert BaseCLIProvider._resolve_agy_model(model["id"]) in AGY_SLUGS
@@ -129,10 +137,8 @@ def test_claude_caps_and_unselected_effort(model):
     ("gemini-4-neon", ["auto", "low", "medium", "high", "xhigh"]),
     ("gemini-4-orchestrator-neon", ["auto"]),
     ("gemini-4-hydrogen", ["auto", "low", "medium", "high", "xhigh"]),
+    ("gemini-helium", ["auto", "low", "medium", "high", "xhigh"]),
     ("gemini-4-carbon", ["auto", "low", "medium", "high"]),
-    ("gemini-4-argon", ["auto", "low", "medium", "high"]),
-    ("gemini-3.8-flash", ["auto", "low", "medium", "high"]),
-    ("gemini-4-orchestrator-argon", ["auto"]),
     ("gemini-4-orchestrator-carbon", ["auto"]),
     # gpt-oss keeps a fixed level.
     ("agy-gpt-oss-120b", ["auto"]),
@@ -158,6 +164,10 @@ def test_saved_subscription_models_are_resolved_before_a_turn(old, new, source):
     db.set_conversation_model.return_value = True
     assert chat_model(db, 1, 7) == {"provider_type": "subscription", "model_name": new}
     assert turn_model(db, 1, 7) == ("subscription", new)
+    slug = BaseCLIProvider._resolve_agy_model(old, "low")
+    assert slug == BaseCLIProvider._resolve_agy_model(new, "low")
+    assert slug in AGY_SLUGS
+    assert get_effort_caps("subscription", old) == get_effort_caps("subscription", new)
     if source != "conversation":
         db.set_conversation_model.assert_called_once_with(7, "subscription", new, only_if_unset=True)
 
@@ -235,7 +245,7 @@ def test_one_shot_passes_effort_and_closes(monkeypatch):
     ("agy-claude-opus-5-5", ["low", "medium", "high", "auto", None, "unknown"],
      ["claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high"], 3),
     # A saved tiered id migrates to its base id, so the effort picks the slug again.
-    ("gemini-3.8-flash-medium", ["low", "high"], ["gemini-3.8-flash-low", "gemini-3.8-flash-high"], 2),
+    ("gemini-3.8-flash-medium", ["low", "high"], ["gemini-helium-low", "gemini-helium-high"], 2),
 ])
 def test_session_restarts_only_when_the_effective_slug_changes(monkeypatch, model, levels, slugs, spawn_count):
     from providers import agy_provider, agy_session

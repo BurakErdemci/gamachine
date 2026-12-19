@@ -293,7 +293,7 @@ class TestAgyStreamSession(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.model, "gemini-3.8-flash")
         argv = self.spawns[1][0]
         self.assertEqual(argv[argv.index("--conversation") + 1], SESSION_ID)
-        self.assertEqual(argv[argv.index("--model") + 1], "gemini-3.8-flash-high")
+        self.assertEqual(argv[argv.index("--model") + 1], "gemini-helium-high")
 
     async def test_approval_mode_change_keeps_the_process_and_rewrites_its_state(self):
         # Every process has the hook, so a flip needs no respawn: the next turn

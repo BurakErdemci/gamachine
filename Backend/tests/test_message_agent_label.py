@@ -108,7 +108,7 @@ def test_branch_copy_keeps_each_messages_label(db):
 @pytest.mark.parametrize("provider,model,agent", [
     ("subscription", "claude-sonnet-5", "claude"),
     ("subscription", CODEX, "codex"),
-    ("subscription", "gemini-3.8-flash", "agy"),
+    ("subscription", "gemini-helium", "agy"),
     ("subscription", "agy-gpt-oss-120b", "agy"),
     ("subscription", OPENCODE, "opencode"),
     ("subscription", "copilot-gpt-5.5", "copilot"),
@@ -150,7 +150,7 @@ def test_chat_stream_labels_each_answer_with_its_own_agent(db, client):
 
 def test_wake_turn_answer_is_labelled(db, client):
     cid = db.create_conversation(1, "Yeni Sohbet")
-    db.save_ai_config(1, "subscription", "gemini-3.8-flash", "")
+    db.save_ai_config(1, "subscription", "gemini-helium", "")
     wake_queue.issue_ticket(cid)
     try:
         r = client.post("/chat-stream", json={"conversation_id": cid, "message": "tasks_done|x",
@@ -160,7 +160,7 @@ def test_wake_turn_answer_is_labelled(db, client):
     assert r.status_code == 200
     roles = [m["role"] for m in db.get_conversation_messages(cid)]
     assert roles == ["system", "assistant"]
-    assert _assistant_labels(db, cid) == [("agy", "gemini-3.8-flash")]
+    assert _assistant_labels(db, cid) == [("agy", "gemini-helium")]
 
 
 def test_side_chat_answer_is_labelled(db, client):

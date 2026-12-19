@@ -129,10 +129,23 @@ def test_stored_model_wins_over_messages_and_global(db):
     assert cm.chat_model(db, 1, cid) == {"provider_type": "openai", "model_name": "gpt-5.5"}
 
 
+@pytest.mark.parametrize("old,new", [
+    ("gemini-4-argon", "gemini-4-carbon"),
+    ("gemini-3.8-flash", "gemini-helium"),
+])
+def test_chat_with_a_retired_agy_model_uses_its_replacement(db, old, new):
+    cid = db.create_conversation(1, "A")
+    db.set_conversation_model(cid, "subscription", old)
+
+    assert cm.chat_model(db, 1, cid) == {"provider_type": "subscription", "model_name": new}
+    assert cm.turn_model(db, 1, cid) == ("subscription", new)
+    assert db.get_conversation_model(cid) == ("subscription", old)
+
+
 @pytest.mark.parametrize("agent,model,expected", [
     ("opencode", OPENCODE, ("subscription", OPENCODE)),
     ("codex", CODEX, ("subscription", CODEX)),
-    ("agy", "gemini-3.8-flash", ("subscription", "gemini-3.8-flash")),
+    ("agy", "gemini-3.8-flash", ("subscription", "gemini-helium")),
     ("claude", "claude-sonnet-5", ("subscription", "claude-sonnet-5")),
     ("api-openai", "gpt-5.5", ("openai", "gpt-5.5")),
     ("api-ollama", "qwen2.5-coder:7b", ("ollama", "qwen2.5-coder:7b")),

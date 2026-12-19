@@ -288,7 +288,7 @@ def env(tmp_path, monkeypatch):
 @pytest.mark.parametrize("provider,model,method,agent", [
     ("subscription", "claude-sonnet-5", "_run_claude_session", "claude"),
     ("subscription", "gpt-6-luna", "_run_codex_session", "codex"),
-    ("subscription", "gemini-3.8-flash", "_run_agy_session", "agy"),
+    ("subscription", "gemini-helium", "_run_agy_session", "agy"),
     ("subscription", "opencode:opencode/big-pickle", "_run_oneshot_cli_session", "opencode"),
     ("subscription", "copilot-gpt-5.5", "_run_oneshot_cli_session", "copilot"),
     ("subscription", "cursor-auto", "_run_oneshot_cli_session", "cursor"),

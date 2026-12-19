@@ -22,6 +22,7 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+from providers.agy_model_ids import normalize_model
 from providers.cli_base import BaseCLIProvider
 from providers.families import kimi_thinks_with_effort
 
@@ -128,6 +129,7 @@ def get_effort_caps(provider_type: str, model_name: str) -> dict:
                 return _caps(["auto", "low", "high", "max"],
                              "Kimi K3: KIMI_MODEL_THINKING_EFFORT ile uygulanır.")
             return _caps(["auto"], "Bu Kimi modeli ayrı bir düşünme seviyesi sunmuyor.")
+        _, m = normalize_model(p, m)
         if m in BaseCLIProvider._AGY_EFFORT_LEVELS:
             return _caps(["auto", *BaseCLIProvider._AGY_EFFORT_LEVELS[m]])
         if m.startswith("gemini-4-orchestrator-"):

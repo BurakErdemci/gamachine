@@ -584,11 +584,9 @@ def create_config_router(db):
                 {"id": "gemini-4-neon",                "name": "Gemini 4 Neon",               "provider": "subscription"},
                 {"id": "gemini-4-orchestrator-neon",   "name": "Orchestrator (Neon)",         "provider": "subscription"},
                 {"id": "gemini-4-carbon",              "name": "Gemini 4 Carbon",             "provider": "subscription"},
-                {"id": "gemini-4-argon",               "name": "Gemini 4 Argon",              "provider": "subscription"},
                 {"id": "gemini-4-hydrogen",            "name": "Gemini 4 Hydrogen",           "provider": "subscription"},
+                {"id": "gemini-helium",                "name": "Gemini Helium",               "provider": "subscription", "tag": "recommended"},
                 {"id": "gemini-4-orchestrator-carbon", "name": "Orchestrator (Carbon)",       "provider": "subscription"},
-                {"id": "gemini-4-orchestrator-argon",  "name": "Orchestrator (Argon)",        "provider": "subscription"},
-                {"id": "gemini-3.8-flash",             "name": "Gemini 3.8 Flash", "provider": "subscription", "tag": "recommended"},
                 # Gemini and Claude effort is picked in the effort selector, not here.
                 {"id": "agy-claude-opus-5-5",          "name": "Claude Opus 5.5",            "provider": "subscription"},
                 {"id": "agy-claude-sonnet-5-5",        "name": "Claude Sonnet 5.5",          "provider": "subscription"},

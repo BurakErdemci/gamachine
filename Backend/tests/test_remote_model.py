@@ -40,21 +40,23 @@ async def test_get_config_without_a_chat_is_unchanged(env):
     assert (await phone.request("get_config", chat_id=None))["result"] == unchanged
 
 
-@pytest.mark.parametrize("stored, family", [
-    (("subscription", "claude-opus-5"), "claude"),
-    (("subscription", "gpt-6-luna"), "codex"),
-    (("subscription", "gemini-3.8-flash"), "agy"),
-    (("subscription", "opencode:opencode/big-pickle"), "opencode"),
-    (("openai", "gpt-5.5"), None),
-    (("ollama", "llama3"), None),
+@pytest.mark.parametrize("stored, family, replacement", [
+    (("subscription", "claude-opus-5"), "claude", None),
+    (("subscription", "gpt-6-luna"), "codex", None),
+    (("subscription", "gemini-3.8-flash"), "agy", "gemini-helium"),
+    (("subscription", "opencode:opencode/big-pickle"), "opencode", None),
+    (("openai", "gpt-5.5"), None, None),
+    (("ollama", "llama3"), None, None),
 ])
-async def test_get_config_with_a_chat_reports_its_model_and_effort_levels(env, stored, family):
+async def test_get_config_with_a_chat_reports_its_model_and_effort_levels(env, stored, family, replacement):
     phone = await pair_phone(env)
     conv = make_chat(env.db, stored=stored)
     r = await phone.request("get_config", chat_id=str(conv))
     assert r["ok"] is True
-    assert r["result"] == {"approval_mode": "balanced", "desktop_effort": None, "desktop_ui": None, "provider_type": stored[0],
-                           "model_name": stored[1], "family": family, "effort_levels": levels(*stored)}
+    provider, model = stored
+    model = replacement or model
+    assert r["result"] == {"approval_mode": "balanced", "desktop_effort": None, "desktop_ui": None, "provider_type": provider,
+                           "model_name": model, "family": family, "effort_levels": levels(provider, model)}
 
 
 async def test_get_config_follows_the_chats_own_model_not_the_default(env):

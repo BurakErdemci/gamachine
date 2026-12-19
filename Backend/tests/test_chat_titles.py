@@ -125,10 +125,10 @@ def test_clis_without_a_measured_tool_less_call_generate_nothing(model):
 
 @pytest.mark.parametrize("model", ["gemini-3.8-flash", "gemini-3.1-pro-preview", "agy-gpt-oss-120b",
                                    "agy-claude-opus-5-5"])
-def test_agy_titles_with_flash_low_at_low_effort(model, monkeypatch):
+def test_agy_titles_with_helium_low_at_low_effort(model, monkeypatch):
     monkeypatch.setattr(ct, "sys", SimpleNamespace(platform="win32"))
     choice = ct.title_model_for("subscription", model)
-    assert (choice.runner, choice.model, choice.effort) == ("agy", "gemini-3.8-flash-low", "low")
+    assert (choice.runner, choice.model, choice.effort) == ("agy", "gemini-helium-low", "low")
 
 
 @pytest.mark.parametrize("model", ["gemini-3.8-flash", "agy-x"])
@@ -136,7 +136,7 @@ def test_agy_titles_with_flash_low_at_low_effort(model, monkeypatch):
 def test_agy_chat_runs_no_title_off_windows(db, fake_agy, monkeypatch, model, platform):
     monkeypatch.setattr(ct, "sys", SimpleNamespace(platform=platform))
     choice = ct.title_model_for("subscription", model)
-    assert choice.runner == "" and choice.model == "gemini-3.8-flash-low"
+    assert choice.runner == "" and choice.model == "gemini-helium-low"
     spawner = _Spawner(_FakeProc(_agy_answer("Kamera Takip Sistemi")))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawner)
     _use(monkeypatch, ct._run_agy, "agy")
@@ -171,7 +171,7 @@ def test_copilot_candidate_is_luna_but_it_is_not_run():
 def test_agy_title_model_is_one_gamachine_knows():
     from providers.cli_base import BaseCLIProvider
     # The title slug is a raw agy slug (with a separate --effort low), not an app id.
-    assert ct.AGY_TITLE_MODEL == BaseCLIProvider._resolve_agy_model("gemini-3.8-flash", "low")
+    assert ct.AGY_TITLE_MODEL == BaseCLIProvider._resolve_agy_model("gemini-helium", "low")
 
 
 # ── Trigger ─────────────────────────────────────────────────────────────────
@@ -821,7 +821,7 @@ def test_agy_runner_argv_env_agent_file_and_cleanup(fake_agy, monkeypatch):
     assert out == "Zıplama Mekaniği Ayarı"
 
     argv, kw = spawner.calls[0]
-    assert list(argv) == ["agy.exe", "--agent", "titler", "--model", "gemini-3.8-flash-low",
+    assert list(argv) == ["agy.exe", "--agent", "titler", "--model", "gemini-helium-low",
                           "--effort", "low", "--sandbox", "--disable-slash-commands",
                           "--output-format", "json", f"--print={PROMPT}"]
     # The whole prompt is one element; no shell sits in front of agy.
