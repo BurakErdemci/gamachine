@@ -80,7 +80,13 @@ def test_default_config_preserves_current_and_non_subscription_models(saved_conf
     db, _ = saved_config_db
     db.save_ai_config(1, provider, model, "saved-key")
 
-    assert db.get_ai_config(1) == (provider, model, "saved-key", True)
+    google_replacements = {
+        "gemini-3.5-flash": "gemini-3.6-flash",
+        "gemini-3.7-flash": "gemini-3.8-flash",
+        "gemini-4-argon": "gemini-4-carbon",
+    }
+    expected = google_replacements.get(model, model) if provider == "google" else model
+    assert db.get_ai_config(1) == (provider, expected, "saved-key", True)
 
 
 def test_missing_default_config_is_preserved(saved_config_db):
@@ -172,18 +178,20 @@ def test_saved_subscription_models_are_resolved_before_a_turn(old, new, source):
         db.set_conversation_model.assert_called_once_with(7, "subscription", new, only_if_unset=True)
 
 
-@pytest.mark.parametrize("provider,model", [
-    ("google", "gemini-3.5-flash"), ("google", "gemini-3.5-flash-medium"),
-    ("anthropic", "claude-sonnet-4-6"), ("subscription", "claude-sonnet-4-6"),
+@pytest.mark.parametrize("provider,model,expected", [
+    ("google", "gemini-3.5-flash", "gemini-3.6-flash"),
+    ("google", "gemini-3.5-flash-medium", "gemini-3.5-flash-medium"),
+    ("anthropic", "claude-sonnet-4-6", "claude-sonnet-4-6"),
+    ("subscription", "claude-sonnet-4-6", "claude-sonnet-4-6"),
 ])
 @pytest.mark.parametrize("source", ["conversation", "message", "config"])
-def test_other_provider_models_are_preserved(provider, model, source):
+def test_other_provider_models_keep_their_provider(provider, model, expected, source):
     db = Mock()
     db.get_conversation_model.return_value = (provider, model) if source == "conversation" else None
     agent = "claude" if provider == "subscription" else f"api-{provider}"
     db.get_latest_message_agent.return_value = (agent, model) if source == "message" else None
     db.get_ai_config.return_value = (provider, model, "", None)
-    assert turn_model(db, 1, 7) == (provider, model)
+    assert turn_model(db, 1, 7) == (provider, expected)
 
 
 def test_a_concurrent_saved_model_winner_is_also_normalized():

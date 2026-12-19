@@ -518,7 +518,7 @@ async def test_list_chats_and_pending_cards(env):
     register_gate("gate-1", conv, tool="git", summary="git commit -m x")
     r = await phone.request("list_chats")
     chat = next(c for c in r["result"]["chats"] if c["chat_id"] == str(conv))
-    assert chat["title"] == "Arena" and chat["provider"] == "codex" and chat["model"] == "gpt-5.5"
+    assert chat["title"] == "Arena" and chat["provider"] == "codex" and chat["model"] == "gpt-6.1-sol"
     assert chat["status"] == "awaiting_card" and isinstance(chat["last_activity"], int)
     r = await phone.request("pending_cards")
     card = r["result"]["cards"][0]

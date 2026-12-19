@@ -84,7 +84,7 @@ def _caps(levels: list[str], note: str = "") -> dict:
 def get_effort_caps(provider_type: str, model_name: str) -> dict:
     """UI'nin göstereceği seviye listesi. 'auto' HER ZAMAN ilk seçenek."""
     p = (provider_type or "").lower()
-    m = (model_name or "").lower()
+    _, m = normalize_model(p, (model_name or "").lower())
 
     if p == "subscription":
         if m.startswith("agy-claude-"):
@@ -129,18 +129,17 @@ def get_effort_caps(provider_type: str, model_name: str) -> dict:
                 return _caps(["auto", "low", "high", "max"],
                              "Kimi K3: KIMI_MODEL_THINKING_EFFORT ile uygulanır.")
             return _caps(["auto"], "Bu Kimi modeli ayrı bir düşünme seviyesi sunmuyor.")
-        _, m = normalize_model(p, m)
         if m in BaseCLIProvider._AGY_EFFORT_LEVELS:
             return _caps(["auto", *BaseCLIProvider._AGY_EFFORT_LEVELS[m]])
         if m.startswith("gemini-4-orchestrator-"):
             return _caps(["auto"], "Orchestrator planlama ve yürütme modelini kendisi seçer.")
         return _caps(["auto"], "Bu modelin düşünme seviyesi sabittir.")
 
-    if p == "google":
+    if p == "google" or (p == "api" and m.startswith("gemini-")):
         if "gemini-3" in m:
             if "3-pro" in m:
                 levels = ["auto", "low", "high"]
-            elif "3.7" in m or "3.8" in m:
+            elif "3.8" in m:
                 # thinking_level enum is low|medium|high; no `minimal` in this family.
                 levels = ["auto", "low", "medium", "high"]
             else:
@@ -192,7 +191,7 @@ def get_effort_caps(provider_type: str, model_name: str) -> dict:
 def map_effort(provider_type: str, model_name: str, level: str) -> dict:
     """Seçilen seviyeyi ham parametreye çevir. auto/desteklenmeyen → {} (hiçbir şey gönderme)."""
     p = (provider_type or "").lower()
-    m = (model_name or "").lower()
+    _, m = normalize_model(p, (model_name or "").lower())
     lvl = (level or "auto").lower()
 
     if lvl == "auto" or lvl not in get_effort_caps(provider_type, model_name)["levels"]:
@@ -211,7 +210,7 @@ def map_effort(provider_type: str, model_name: str, level: str) -> dict:
             return {"cli_env": {"KIMI_MODEL_THINKING_EFFORT": lvl}}
         return {}
 
-    if p == "google":
+    if p == "google" or (p == "api" and m.startswith("gemini-")):
         if "gemini-3" in m:
             return {"gemini_thinking_level": lvl}
         budgets = {"off": 0, "low": 1024, "medium": 4096, "high": -1}  # -1 = dinamik/maks

@@ -18,6 +18,7 @@ from agentic import chat_model
 from auth_utils import _check_token, get_current_user, require_conversation_owner, require_user
 from cli_path import refresh_path_from_registry
 from providers import model_catalog
+from providers.agy_model_ids import api_model_replacement
 from providers.families import subscription_family
 from providers.oneshot_cli import installed_clis, resolve_general_cli as _resolve_general_cli
 from schemas import AIConfigRequest, APIKeySaveRequest
@@ -476,6 +477,8 @@ def create_config_router(db):
                 for mid in sorted(canli):
                     if not model_catalog.is_chat_model(mid):
                         continue
+                    if api_model_replacement(saglayici, mid) != mid:
+                        continue
                     model = {"id": mid, "name": canli[mid], "provider": saglayici,
                              "available": True, "verified": True, "source": "live"}
                     model.update(_kunye(saglayici, mid))
@@ -494,6 +497,8 @@ def create_config_router(db):
                     saglayici, or_id.split("/", 1)[1])
                 if not yerel:
                     continue
+                if api_model_replacement(saglayici, yerel) != yerel:
+                    continue
                 model = {"id": yerel, "name": kayit["name"], "provider": saglayici,
                          "verified": False, "source": "openrouter",
                          "openrouter_id": or_id}
@@ -507,16 +512,13 @@ def create_config_router(db):
     # Also feeds /available-models: the same ids used to be typed out in both
     # endpoints, and two hand-kept copies drift (hygiene audit, 5 Sep 2026).
     _COPILOT_MODELS = [
-        {"id": "copilot-auto",                   "name": "Copilot Auto", "provider": "subscription", "tag": "recommended"},
-        {"id": "copilot-claude-sonnet-5",        "name": "Claude Sonnet 5",         "provider": "subscription"},
-        {"id": "copilot-claude-fable-5",         "name": "Claude Fable 5",          "provider": "subscription"},
-        {"id": "copilot-claude-opus-4.8",        "name": "Claude Opus 4.8",         "provider": "subscription"},
-        {"id": "copilot-claude-haiku-4.5",       "name": "Claude Haiku 4.5",         "provider": "subscription"},
-        {"id": "copilot-gpt-5.6-sol",            "name": "GPT-5.6 Sol",             "provider": "subscription"},
-        {"id": "copilot-gpt-5.6-luna",           "name": "GPT-5.6 Luna",            "provider": "subscription"},
-        {"id": "copilot-gpt-5.5",                "name": "GPT-5.5",                 "provider": "subscription"},
-        {"id": "copilot-gpt-5.4-mini",           "name": "GPT-5.4 Mini",            "provider": "subscription"},
-        {"id": "copilot-gemini-3.1-pro-preview", "name": "Gemini 3.1 Pro",          "provider": "subscription"},
+        {"id": "copilot-auto",              "name": "Copilot Auto",      "provider": "subscription", "tag": "recommended"},
+        {"id": "copilot-claude-sonnet-5.5", "name": "Claude Sonnet 5.5", "provider": "subscription"},
+        {"id": "copilot-claude-sonnet-5",   "name": "Claude Sonnet 5",   "provider": "subscription"},
+        {"id": "copilot-gpt-6.3-astra",     "name": "GPT-6.3 Astra",     "provider": "subscription"},
+        {"id": "copilot-gpt-5.6-sol",       "name": "GPT-5.6 Sol",       "provider": "subscription"},
+        {"id": "copilot-gpt-5.6-luna",      "name": "GPT-5.6 Luna",      "provider": "subscription"},
+        {"id": "copilot-gemini-4-hydrogen", "name": "Gemini 4 Hydrogen", "provider": "subscription"},
     ]
 
     # Codex modelleri: statik liste. Hesap/plan cevabı tutarsız olabildiği için
@@ -536,12 +538,7 @@ def create_config_router(db):
         {"id": "gpt-6.1-terra", "name": "GPT-6.1 Terra",  "provider": "subscription"},
         {"id": "gpt-6-sol",     "name": "GPT-6 Sol",      "provider": "subscription"},
         {"id": "gpt-6-luna",    "name": "GPT-6 Luna",     "provider": "subscription"},
-        {"id": "gpt-5.6-terra", "name": "GPT-5.6 Terra",  "provider": "subscription"},
-        {"id": "gpt-5.6-sol",   "name": "GPT-5.6 Sol",    "provider": "subscription"},
         {"id": "gpt-5.6-luna",  "name": "GPT-5.6 Luna",   "provider": "subscription"},
-        {"id": "gpt-5.5",       "name": "GPT-5.5",        "provider": "subscription"},
-        {"id": "gpt-5.4",       "name": "GPT-5.4",        "provider": "subscription"},
-        {"id": "gpt-5.4-mini",  "name": "GPT-5.4 Mini",   "provider": "subscription"},
     ]
 
     async def build_available_models(user_id: int | None, refresh: bool = False) -> dict:

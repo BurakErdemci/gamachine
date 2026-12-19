@@ -1,5 +1,6 @@
 from typing import Dict, Any
 from .api_providers import GeminiProvider, OllamaProvider, OpenAICompatibleProvider, AnthropicProvider, DEFAULT_GROQ_MODEL
+from .agy_model_ids import normalize_model
 from .claude_provider import ClaudeCodeProvider
 from .codex_provider import CodexProvider
 from .agy_provider import AgyProvider
@@ -39,9 +40,11 @@ class AIProviderManager:
         elif p_type == "openai" and api_key:
             return OpenAICompatibleProvider(api_key=api_key, base_url="https://api.openai.com/v1", model_name=m_name or "gpt-5.5")
         elif p_type == "deepseek" and api_key:
+            _, m_name = normalize_model(p_type, m_name)
             return OpenAICompatibleProvider(api_key=api_key, base_url="https://api.deepseek.com", model_name=m_name or "deepseek-v4-pro")
         elif p_type == "groq" and api_key:
-            return OpenAICompatibleProvider(api_key=api_key, base_url="https://api.groq.com/openai/v1", model_name=m_name or "llama-3.3-70b-versatile")
+            _, m_name = normalize_model(p_type, m_name)
+            return OpenAICompatibleProvider(api_key=api_key, base_url="https://api.groq.com/openai/v1", model_name=m_name or DEFAULT_GROQ_MODEL)
         elif p_type == "openrouter" and api_key:
             return OpenAICompatibleProvider(api_key=api_key, base_url="https://openrouter.ai/api/v1", model_name=m_name or "openai/gpt-5.5")
         elif p_type == "moonshot" and api_key:

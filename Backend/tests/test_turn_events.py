@@ -309,7 +309,8 @@ def test_every_provider_path_writes_turn_start_and_turn_end(env, provider, model
     events = client.get(f"/conversations/{cid}/turn-events?since=0", headers=H).json()["events"]
     kinds = [e["kind"] for e in events]
     assert kinds == ["turn_start", "text", "tool_call", "turn_end"]
-    assert (events[0]["provider"], events[0]["model"], events[0]["origin"]) == (agent, model, "user")
+    effective_model = "copilot-gpt-5.6-sol" if model == "copilot-gpt-5.5" else model
+    assert (events[0]["provider"], events[0]["model"], events[0]["origin"]) == (agent, effective_model, "user")
     assert events[1]["content"] == "Merhaba"
     assert events[2]["name"] == "Read" and "a.cs" in events[2]["summary"]
     assert events[3]["status"] == "done"

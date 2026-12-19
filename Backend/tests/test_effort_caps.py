@@ -30,9 +30,11 @@ def test_claude_model_gating():
     assert map_effort("subscription", "claude-haiku-4-5", "max") == {}
 
 
-def test_codex_max_only_on_56():
-    assert "max" in get_effort_caps("subscription", "gpt-5.6-sol")["levels"]
-    assert "max" not in get_effort_caps("subscription", "gpt-5.5")["levels"]
+def test_codex_effort_follows_the_replacement():
+    assert get_effort_caps("subscription", "gpt-5.6-sol") == get_effort_caps("subscription", "gpt-6.2-sol")
+    assert get_effort_caps("subscription", "gpt-5.5") == get_effort_caps("subscription", "gpt-6.1-sol")
+    assert map_effort("subscription", "gpt-5.5", "max") == {
+        "cli_config": {"model_reasoning_effort": "max"}}
     assert map_effort("subscription", "gpt-5.6-terra", "xhigh") == {
         "cli_config": {"model_reasoning_effort": "xhigh"}}
 
@@ -40,9 +42,16 @@ def test_codex_max_only_on_56():
 def test_gemini_level_vs_budget_mutually_exclusive():
     r3 = map_effort("google", "gemini-3.5-flash", "high")
     assert r3 == {"gemini_thinking_level": "high"}
-    r25 = map_effort("google", "gemini-2.5-flash", "high")
+    r25 = map_effort("google", "gemini-2.5-flash-lite", "high")
     assert r25 == {"gemini_thinking_budget": -1}
     assert "gemini_thinking_level" not in r25 and "gemini_thinking_budget" not in r3
+
+
+def test_retired_gemini_effort_follows_the_api_replacement():
+    for provider in ("google", "api"):
+        assert get_effort_caps(provider, "gemini-2.5-flash") == get_effort_caps(provider, "gemini-3.5-flash-lite")
+        assert map_effort(provider, "gemini-2.5-flash", "high") == {"gemini_thinking_level": "high"}
+        assert map_effort(provider, "gemini-2.5-flash", "off") == {}
 
 
 def test_nvidia_glm_toggle_and_nemotron_low():

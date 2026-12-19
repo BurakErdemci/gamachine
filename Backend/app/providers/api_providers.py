@@ -6,31 +6,31 @@ from google import genai
 from google.genai import types as gtypes
 import anthropic
 from typing import Optional, List
+from .agy_model_ids import DEFAULT_GROQ_MODEL, api_model_replacement
 from .base import AIProvider, ThinkingResult
 from .effort_caps import claude_version as _claude_version
 
 import logging
 logger = logging.getLogger(__name__)
 
-DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
-
-
 class GeminiProvider(AIProvider):
-    def __init__(self, api_key: str, model_name: str = "gemini-2.5-flash"):
+    def __init__(self, api_key: str, model_name: str = "gemini-3.5-flash-lite"):
         self.client = genai.Client(api_key=api_key)
 
-        raw_name = model_name.lower() if model_name else ""
-        # Google AI Studio / google-genai SDK - Temmuz 2026 (Minimum desteklenen: v2.0)
-        if "3.8-flash" in raw_name:
+        raw_name = (model_name or "").lower().removeprefix("models/")
+        replacement = api_model_replacement("google", raw_name)
+        if replacement != raw_name:
+            self.model_id = replacement
+        elif "3.8-flash" in raw_name:
             self.model_id = "gemini-3.8-flash"
         elif "3.7-flash" in raw_name:
-            self.model_id = "gemini-3.7-flash"
+            self.model_id = "gemini-3.8-flash"
         elif "3.6-flash" in raw_name:
             self.model_id = "gemini-3.6-flash"
         elif "3.5-flash-lite" in raw_name:
             self.model_id = "gemini-3.5-flash-lite"
         elif "3.5-flash" in raw_name:
-            self.model_id = "gemini-3.5-flash"
+            self.model_id = "gemini-3.6-flash"
         elif "3.1-pro" in raw_name:
             self.model_id = "gemini-3.1-pro"
         elif "3.1-flash-lite" in raw_name:
@@ -38,19 +38,19 @@ class GeminiProvider(AIProvider):
         elif "3-flash" in raw_name or "3.0-flash" in raw_name:
             self.model_id = "gemini-3-flash"
         elif "2.5-pro" in raw_name:
-            self.model_id = "gemini-2.5-pro"
+            self.model_id = "gemini-3.8-flash"
         elif "2.0-flash" in raw_name:
-            self.model_id = "gemini-2.0-flash"
+            self.model_id = "gemini-3.6-flash"
         elif "pro" in raw_name:
             self.model_id = "gemini-3.1-pro"
         else:
             self.model_id = model_name if model_name else "gemini-3.6-flash"
 
-    # gemini-3.x (3.8/3.7/3.6/3.5/3.1/3.0) and 2.5 support thinking
+    # Gemini 3.x and remaining Gemini 2.5 variants support thinking.
     _THINKING_MODELS = ("gemini-3", "gemini-2.5")
     # Numeric thinking_budget was REMOVED for this family; only the
     # thinking_level enum (low|medium|high) is accepted, a budget returns 400.
-    _THINKING_LEVEL_ONLY = ("gemini-3.7", "gemini-3.8")
+    _THINKING_LEVEL_ONLY = ("gemini-3.8",)
 
     def _supports_thinking(self) -> bool:
         return any(self.model_id.startswith(m) for m in self._THINKING_MODELS)

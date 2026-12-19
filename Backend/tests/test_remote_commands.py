@@ -78,7 +78,7 @@ async def test_a_chats_stored_model_wins_over_its_latest_answer(env):
     assert r["result"] == WITH_COMPACT and asked == ["codex"]
     chat = next(c for c in (await phone.request("list_chats"))["result"]["chats"]
                 if c["chat_id"] == str(conv))
-    assert (chat["provider"], chat["model"]) == ("codex", "gpt-5.5")
+    assert (chat["provider"], chat["model"]) == ("codex", "gpt-6.1-sol")
 
 
 async def test_an_old_chat_falls_back_to_its_latest_answer_then_the_global_default(env):
@@ -87,7 +87,7 @@ async def test_an_old_chat_falls_back_to_its_latest_answer_then_the_global_defau
     fresh = env.db.create_conversation(1, "Yeni")
     env.db.save_ai_config(1, "subscription", "claude-opus-4-1", "")
     rows = {c["chat_id"]: c for c in (await phone.request("list_chats"))["result"]["chats"]}
-    assert (rows[str(answered)]["provider"], rows[str(answered)]["model"]) == ("codex", "gpt-5.5")
+    assert (rows[str(answered)]["provider"], rows[str(answered)]["model"]) == ("codex", "gpt-6.1-sol")
     assert (rows[str(fresh)]["provider"], rows[str(fresh)]["model"]) == ("claude", "claude-opus-4-1")
 
 

@@ -88,7 +88,9 @@ class TestCliModelPlanCaps(unittest.TestCase):
              patch("providers.oneshot_cli.get_named_models_cap", return_value=False):
             result = asyncio.run(endpoint(cli="codex", x_session_token=""))
 
-        sol = next(model for model in result["models"] if model["id"] == "gpt-5.6-sol")
+        models = {model["id"]: model for model in result["models"]}
+        self.assertNotIn("gpt-5.6-sol", models)
+        sol = models["gpt-6.2-sol"]
         self.assertNotIn("disabled", sol)
         self.assertNotIn("disabled_reason", sol)
 
