@@ -31,6 +31,7 @@ Version 4.1.1 was never published as a release. Its changes ship in 4.2.0.
 - **GPT-6.3 Astra is in the Codex model list.** It is available as a Codex subscription model.
 - **Gemini Helium is in the Antigravity model list.** It offers Low, Medium, High and Extra High effort and is the recommended Antigravity model.
 - **Gemini 4 Argon and Gemini 3.8 Flash are gone from the Antigravity list.** Antigravity no longer offers them. Chats saved with Argon continue on Gemini 4 Carbon, and chats saved with 3.8 Flash continue on Gemini Helium. Antigravity chat titles are now written with Gemini Helium.
+- **Model lists drop models their providers retired.** Codex no longer lists GPT-5.5, GPT-5.4, GPT-5.4 Mini, GPT-5.6 Sol or GPT-5.6 Terra. Copilot no longer lists Claude Fable 5, Claude Opus 4.8, Claude Haiku 4.5, GPT-5.5, GPT-5.4 Mini or Gemini 3.1 Pro, and it adds Claude Sonnet 5.5, GPT-6.3 Astra and Gemini 4 Hydrogen. Chats saved with a retired model continue on the replacement the provider names, and retired Gemini API, Groq and DeepSeek model IDs are sent as their current replacements.
 
 ### Chat and attachments
 - **Attach documents and other files to a chat.** Pick, drop or paste files on desktop or on the phone remote. A message accepts up to ten files, with up to 30 MB per file on desktop and 20 MB of files per message on the phone. The phone also checks the size of the whole message, including images and video, and keeps your draft if it is too large.
