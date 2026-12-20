@@ -168,6 +168,17 @@ describe('agent popup downloads', () => {
     expect((await f.host.handle(scroll)).popup_blocked).toBeUndefined()
   })
 
+  it('reports an unread refusal once after a commit in the same agent tab', async () => {
+    const f = await fixture()
+    const opener = f.contents[0]
+    expect(opener.open({ url, disposition: 'new-window', postBody: { data: [] } })).toEqual({ action: 'deny' })
+    const next = 'https://music.example/next'
+    opener.getURL = () => next
+    opener.emit('did-navigate', {}, next)
+    expect(await f.host.handle(scroll)).toMatchObject({ ok: true, url: next, popup_blocked: url })
+    expect((await f.host.handle(scroll)).popup_blocked).toBeUndefined()
+  })
+
   it('drops old refusals when a former agent tab commits a new document', async () => {
     const f = await fixture()
     const probe = await f.start()

@@ -2126,7 +2126,8 @@ export class BrowserHost {
       if (this.tabs.get(tab.id) !== tab) return
       // Only a committed document replaces the old one. Hash changes and cancelled loads keep its notice.
       tab.fileBlock = undefined
-      tab.popupBlocked = []
+      // Carry unread refusals forward for this agent, leaving late callbacks on the old document's queue.
+      tab.popupBlocked = tab.agent ? [...tab.popupBlocked] : []
       tab.favicon = ''
       tab.faviconSeq++
       // The host's own load committed: its page gets the roots it was opened with (none for a web page).
