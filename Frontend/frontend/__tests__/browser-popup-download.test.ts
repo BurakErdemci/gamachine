@@ -94,6 +94,49 @@ describe('agent popup downloads', () => {
     }
   })
 
+  it('starts a fresh popup export on the user click that takes control', async () => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    await f.host.invoke({ op: 'visible', conversationId: 4, visible: true })
+    const opener = f.contents[0]
+    f.open()
+    await vi.advanceTimersByTimeAsync(0)
+    const old = f.contents[1]
+    opener.emit('input-event', {}, { type: 'mouseDown' })
+    expect(f.host.livePayload(4).userControl).toBe(true)
+    expect(old.close).toHaveBeenCalledOnce()
+    expect(f.download(old).cancel).toHaveBeenCalledOnce()
+    const click = { url, disposition: 'foreground-tab' }
+    expect(opener.open(click)).toEqual({ action: 'deny' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.contents).toHaveLength(3)
+    const popup = f.contents[2]
+    expect(popup.loadURL.mock.calls[0][0]).toBe(url)
+    const item = f.download(popup)
+    expect(item.cancel).not.toHaveBeenCalled()
+    expect(f.host.livePayload(4).downloads).toMatchObject([{ state: 'progressing' }])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('still rejects held-tab exports without recent input or with a forbidden request', async () => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    await f.host.invoke({ op: 'visible', conversationId: 4, visible: true })
+    await f.host.invoke({ op: 'take-over', conversationId: 4 })
+    const opener = f.contents[0]
+    f.open()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.contents).toHaveLength(1)
+    opener.emit('input-event', {}, { type: 'mouseDown' })
+    opener.open({ url, disposition: 'foreground-tab', postBody: { data: [] } })
+    f.open('https://private.example/file.wav')
+    await vi.advanceTimersByTimeAsync(1001)
+    f.open()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.contents).toHaveLength(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('keeps both overlapping refusals in completion order', async () => {
     const f = await fixture()
     const probe = await f.start()

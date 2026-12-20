@@ -1484,8 +1484,11 @@ export class BrowserHost {
       if (refused.length === 8) refused.shift()
       refused.push(url)
     }
+    // Taking control retires the old popup, but the same click can start a new export.
+    const heldWithoutGesture = tab.userControl &&
+      (!this.isShown(tab) || tab.lastGesture === null || this.now() - tab.lastGesture > GESTURE_MS)
     // Never replay a form submission to find out whether its response would have been a download.
-    if (postBody || !this.deps.downloadsDir || this.stopped || this.clearing || tab.userControl || this.downloadPopups.has(tab)) {
+    if (postBody || !this.deps.downloadsDir || this.stopped || this.clearing || heldWithoutGesture || this.downloadPopups.has(tab)) {
       report()
       return
     }
