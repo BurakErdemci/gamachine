@@ -305,6 +305,8 @@ export interface BrowserTabInfo {
 export interface BrowserLivePayload {
   active: boolean
   conversationId: number
+  /** Network origins refused for the selected file document. */
+  blockedOrigins?: string
   /** The selected tab's page. */
   url: string
   title: string
@@ -1043,6 +1045,7 @@ interface Tab {
   snapshotId: string
   loadWaiter: ((result: LoadResult) => void) | null
   popupBlocked: string | null
+  fileBlock?: { origins: string[]; reported: boolean }
   userControl: boolean
   /** When the user last pressed a key or mouse button in this page (not the host's own `press`); null if never. */
   lastGesture: number | null
@@ -1608,13 +1611,26 @@ export class BrowserHost {
     const hopGen = tab?.hopGen
     let allowed: boolean
     if (parsed.protocol === 'file:') allowed = isAllowedRequest(url, origin, ctx)
-    else if (['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol)) allowed = isAllowedRequest(url, origin, ctx) && !(await this.hostBlocked(parsed.hostname))
+    else if (['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol)) {
+      allowed = isAllowedRequest(url, origin, ctx) && !(await this.hostBlocked(parsed.hostname))
+      if (!allowed && tab && origin === 'file' && resourceType !== 'mainFrame') this.noteFileBlock(tab, parsed)
+    }
     // Inline sub-resources the page made itself (images from data:, blob: workers) carry no host.
     else return navigation || !['data:', 'blob:'].includes(parsed.protocol)
     // A host load that began during the lookup owns the main frame's hops now; this older main-frame request does
     // not overwrite them. A subframe's hop is its own and is always recorded (blind audit C-1, 4 Nov 2026).
     if (allowed && navigation && tab && (resourceType !== 'mainFrame' || tab.hopGen === hopGen)) allowed = this.passHop(tab, resourceType === 'mainFrame', typeof frame === 'string' ? undefined : frame, url)
     return !allowed
+  }
+
+  /** One bounded notice per document. Never copy credentials, paths or queries from the request. */
+  private noteFileBlock(tab: Tab, target: URL): void {
+    const block = tab.fileBlock ??= { origins: [], reported: false }
+    const origin = target.origin.length > 256 ? target.origin.slice(0, 256) + '…' : target.origin
+    const limit = 3
+    if (block.origins.length > limit || block.origins.includes(origin)) return
+    block.origins.push(block.origins.length === limit ? '…' : origin)
+    if (tab === this.selectedTab(tab.conversationId)) this.emitLive(tab.conversationId)
   }
 
   private async hostBlocked(hostname: string): Promise<boolean> {
@@ -1762,6 +1778,10 @@ export class BrowserHost {
       event.preventDefault()
       // A refused main-frame navigation ends as ERR_ABORTED, which waitForLoad ignores.
       if (main) this.settleLoad(tab, { ok: false, error: 'url_not_allowed' })
+      else if (origin === 'file' && /^https?:\/\//i.test(event.url) && URL.canParse(event.url)) {
+        // A frame navigation can be refused before onBeforeRequest sees it.
+        this.noteFileBlock(tab, new URL(event.url))
+      }
     }
     wc.on('will-navigate', refuse(true))
     wc.on('will-redirect', refuse(false))
@@ -1804,7 +1824,7 @@ export class BrowserHost {
       this.emitLive(tab.conversationId)
     })
     wc.on('render-process-gone', () => this.settleLoad(tab, { ok: false, error: 'page_crashed' }))
-    for (const name of ['did-start-loading', 'page-title-updated', 'did-navigate', 'did-navigate-in-page'] as const) {
+    for (const name of ['did-start-loading', 'page-title-updated', 'did-navigate-in-page'] as const) {
       wc.on(name as 'did-start-loading', () => this.emitLive(tab.conversationId))
     }
     // Annotate mode outlives a navigation: frames read before it are dropped, and the loaded page is read at once.
@@ -1813,6 +1833,8 @@ export class BrowserHost {
     wc.on('did-navigate', (_event, url) => {
       tab.target = null
       if (this.tabs.get(tab.id) !== tab) return
+      // Only a committed document replaces the old one. Hash changes and cancelled loads keep its notice.
+      tab.fileBlock = undefined
       tab.favicon = ''
       tab.faviconSeq++
       // The host's own load committed: its page gets the roots it was opened with (none for a web page).
@@ -1821,6 +1843,7 @@ export class BrowserHost {
         this.endHostNav(tab)
       }
       this.rememberFileRoots(tab, url)
+      this.emitLive(tab.conversationId)
       this.deps.history?.visit(url, wc.getTitle())
     })
     wc.on('page-title-updated', (_event, title) => this.deps.history?.update(wc.getURL(), { title }))
@@ -2808,6 +2831,7 @@ export class BrowserHost {
       tabs: tabs.map((tab) => ({ id: tab.id, url: tab.view.webContents.getURL(), title: tab.view.webContents.getTitle(),
         loading: tab.view.webContents.isLoading(), favicon: tab.favicon, agent: tab.agent })),
       activeTabId: shown ? shown.id : null,
+      ...(shown?.fileBlock ? { blockedOrigins: shown.fileBlock.origins.join(', ') } : {}),
       ...(shown?.annotating ? { annotating: true as const } : {}),
       ...(downloads.length ? { downloads } : {}),
     }
@@ -3472,6 +3496,11 @@ export class BrowserHost {
     if (tab.popupBlocked) {
       reply.popup_blocked = tab.popupBlocked
       tab.popupBlocked = null
+    }
+    const block = tab.fileBlock
+    if (reply.ok && block && !block.reported && ['navigate', 'back', 'forward', 'reload', 'snapshot'].includes(cmd.op)) {
+      reply.notice = `Local file pages cannot load resources from the internet. Blocked: ${block.origins.join(', ')}`
+      block.reported = true
     }
     this.emitLive(id)
     return reply

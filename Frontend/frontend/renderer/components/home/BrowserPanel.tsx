@@ -20,6 +20,7 @@ export interface BrowserState {
   url: string;
   title: string;
   loading: boolean;
+  blockedOrigins?: string;
   /** The chat's agent tab is taken over by the user. */
   userControl: boolean;
   tabs: BrowserTab[];
@@ -77,6 +78,7 @@ function toState(raw: any): BrowserState {
     url: typeof raw.url === 'string' ? raw.url : '',
     title: typeof raw.title === 'string' ? raw.title : '',
     loading: raw.loading === true,
+    blockedOrigins: typeof raw.blockedOrigins === 'string' ? raw.blockedOrigins : undefined,
     userControl: raw.userControl === true,
     tabs: toTabs(raw.tabs),
     activeTabId: Number.isInteger(raw.activeTabId) ? raw.activeTabId : null,
@@ -498,6 +500,11 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
         </header>
       )}
       {stopFailed && <p className="bp-stop-failed" role="alert">{t('bp.stopFailed')}</p>}
+      {state.blockedOrigins && (
+        <p role="status" style={{ margin: 0, fontSize: 12, overflowWrap: 'anywhere', maxHeight: '5em', overflowY: 'auto' }}>
+          {t('bp.blockedOrigins', { origins: stripBidi(state.blockedOrigins) })}
+        </p>
+      )}
       {!remote && state.downloads.length > 0 && (
         // Inline layout: the panel's stylesheet is not part of this change.
         <div className="bp-downloads" data-testid="bp-downloads" role="status" aria-label={t('bp.dl.label')}
