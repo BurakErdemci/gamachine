@@ -281,7 +281,8 @@ def test_windows_managed_codex_mcp_registration_without_shim(install_layout, mon
 @pytest.mark.parametrize("installer,success", [
     (". { exit 0 }", True),
     (". { exit 3 }", False),
-    (". { Write-Error 'Installer failed'; Write-Output 'Continued' }", False),
+    ("function Get-FixtureInstaller { \"Write-Error 'Installer warning'; Write-Output 'Continued'\" }; Get-FixtureInstaller | iex", True),
+    ("function Get-FixtureInstaller { \"Write-Output 'Started'; Write-Error 'Installer failed'\" }; Get-FixtureInstaller | iex", False),
     ("function Get-FixtureInstaller { Write-Error 'Download failed' }; Get-FixtureInstaller | iex", False),
 ])
 def test_windows_native_installer_reports_its_result(installer, success):
@@ -296,6 +297,8 @@ def test_windows_native_installer_reports_its_result(installer, success):
     )
     assert ("Kurulum basarisiz" in result.stdout) != success, (result.stdout, result.stderr)
     assert ("=== Bitti." in result.stdout) == success
+    if "Continued" in installer:
+        assert "Continued" in result.stdout
 
 
 @pytest.mark.parametrize("download_status, installer_status", [(0, 0), (22, 0), (0, 3)])
@@ -380,3 +383,182 @@ def test_bundled_runtime_notices(name, license_text):
     sections = path.read_text(encoding="utf-8").split("\n### ")
     section = next(part for part in sections if part.startswith(f"{name} — **[bundled]**"))
     assert license_text in section
+
+
+def test_mac_install_keeps_runtime_last_even_with_a_path_alias(install_layout, monkeypatch, tmp_path):
+    shell = _posix_shell()
+    if not shell:
+        pytest.skip("No shell for macOS command")
+    node, _, _, cli_bin = install_layout("darwin")
+    system = tmp_path / "system-node"
+    system.mkdir()
+
+    def shell_path(path):
+        if path.drive:
+            return PurePosixPath("/" + path.drive[0].lower(), *path.parts[1:]).as_posix()
+        return path.as_posix()
+
+    runtime, prefix, system_path = map(shell_path, (node.parent, cli_bin, system))
+    monkeypatch.setattr(config_routes, "_MAC_CLI_PATH", 'export PATH="$PATH"')
+    monkeypatch.setattr(managed_node, "path_dirs", lambda _: (prefix, runtime))
+    monkeypatch.setattr(managed_node, "managed_npm_install_cmd", lambda *_: ["capture_install"])
+    monkeypatch.setitem(config_routes._MAC_LOGIN_CMDS, "codex", "printf 'LOGIN_PATH=%s\\n' \"$PATH\"")
+    command = config_routes._install_terminal_command("codex", *config_routes._MAC_INSTALL_CMDS["codex"], "darwin")
+    # Git sh may add its own directories to PATH at startup.
+    initial_path = shlex.quote(f"{runtime}/.:{system_path}:{prefix}/")
+    stubs = (
+        f"export PATH={initial_path}; "
+        "capture_install() { printf 'INSTALL_PATH=%s\\n' \"$PATH\"; }; "
+    )
+    result = subprocess.run([shell, "-c", stubs + command], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    expected_path = f"{prefix}:{system_path}:{runtime}"
+    output = result.stdout.splitlines()
+    assert f"INSTALL_PATH={expected_path}" in output
+    assert f"LOGIN_PATH={expected_path}" in output
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_codex_availability_and_doctor_find_managed_entry_without_shim(platform, install_layout, monkeypatch):
+    import asyncio
+    from unittest.mock import Mock
+
+    from providers.agy_provider import AgyProvider
+
+    node, _, prefix, _ = install_layout(platform)
+    modules = prefix if platform == "win32" else prefix / "lib"
+    entry = _file(modules / "node_modules/@openai/codex/bin/codex.js")
+    simulated = type("Platform", (), {"platform": platform})
+    monkeypatch.setattr(codex_session, "sys", simulated)
+    monkeypatch.setattr(oneshot_cli, "sys", simulated)
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    monkeypatch.setattr(oneshot_cli, "resolve_posix_cli", lambda *_, **__: None)
+    monkeypatch.setattr(AgyProvider, "_agy_binary", lambda: "agy")
+    monkeypatch.setattr(config_routes, "bind_settings_store", Mock())
+    monkeypatch.setattr(config_routes, "_check_token", Mock())
+    router = config_routes.create_config_router(Mock())
+    endpoints = {route.path: route.endpoint for route in router.routes}
+
+    assert codex_session._resolve_codex_appserver_cmd() == [str(node), str(entry), "app-server"]
+    assert oneshot_cli.installed_clis()["codex"]
+    assert asyncio.run(endpoints["/cli-availability"](x_session_token=""))["codex"]
+    assert asyncio.run(endpoints["/cli-doctor"](x_session_token=""))["codex"]["installed"]
+
+
+@pytest.mark.parametrize("missing", ["node", "entry"])
+def test_broken_codex_managed_shim_cannot_hide_user_install(missing, install_layout, monkeypatch, tmp_path):
+    node, _, prefix, _ = install_layout("win32")
+    simulated = type("Platform", (), {"platform": "win32"})
+    monkeypatch.setattr(codex_session, "sys", simulated)
+    monkeypatch.setattr(oneshot_cli, "sys", simulated)
+    if missing == "node":
+        node.rename(node.with_name("missing-node.exe"))
+        _file(prefix / "node_modules/@openai/codex/bin/codex.js")
+    managed_shim = _file(prefix / "codex.cmd")
+    system = tmp_path / "system"
+    user_shim = _file(system / "codex.exe")
+    system_node = _file(system / "node.exe")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(prefix), str(system)]))
+
+    def which(name, path=None):
+        if name == "node":
+            return str(system_node)
+        if name == "codex":
+            return str(managed_shim if path is None or str(prefix) in path.split(os.pathsep) else user_shim)
+        return None
+
+    monkeypatch.setattr(shutil, "which", which)
+    assert codex_session._resolve_codex_appserver_cmd() == [str(user_shim), "app-server"]
+
+
+@pytest.mark.parametrize("cli, entry", [
+    ("copilot", "node_modules/@github/copilot/npm-loader.js"),
+    ("opencode", "node_modules/opencode-ai/bin/opencode"),
+])
+def test_managed_javascript_cli_without_bundled_node_uses_user_install(
+    cli, entry, install_layout, monkeypatch, tmp_path,
+):
+    node, _, prefix, _ = install_layout("win32")
+    node.rename(node.with_name("missing-node.exe"))
+    _file(prefix / f"{cli}.cmd")
+    _file(prefix / entry)
+    if cli == "opencode":
+        (prefix / "node_modules/opencode-ai/package.json").write_text('{"bin": "./bin/opencode"}', encoding="utf-8")
+    system = tmp_path / "Roaming"
+    monkeypatch.setenv("APPDATA", str(system))
+    monkeypatch.setattr(oneshot_cli, "sys", type("Platform", (), {"platform": "win32"}))
+    system_node = str(_file(tmp_path / "system" / "node.exe"))
+    monkeypatch.setattr(shutil, "which", {"node": system_node}.get)
+    if cli == "copilot":
+        expected = [system_node, str(_file(system / "npm" / entry))]
+    else:
+        expected = [str(_file(system / "npm/node_modules/opencode-ai/bin/opencode.exe"))]
+    assert oneshot_cli.resolve_cli_cmd(cli) == expected
+
+
+def test_windows_opencode_manifest_resolves_a_native_entry_without_node(install_layout, monkeypatch, tmp_path):
+    node, _, prefix, _ = install_layout("win32")
+    node.rename(node.with_name("missing-node.exe"))
+    monkeypatch.setattr(oneshot_cli, "sys", type("Platform", (), {"platform": "win32"}))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    _file(prefix / "opencode.cmd")
+    package = prefix / "node_modules/opencode-ai"
+    entry = _file(package / "bin/opencode-native.EXE")
+    (package / "package.json").write_text('{"bin": "./bin/opencode-native.EXE"}', encoding="utf-8")
+
+    assert oneshot_cli.resolve_opencode_cmd() == [str(entry)]
+
+
+@pytest.mark.parametrize("command_is_executable", [True, False])
+def test_posix_opencode_prefers_only_a_runnable_managed_shim(
+    command_is_executable, install_layout, monkeypatch, tmp_path,
+):
+    _, _, _, cli_bin = install_layout("darwin")
+    monkeypatch.setattr(oneshot_cli, "sys", type("Platform", (), {"platform": "darwin"}))
+    system = tmp_path / "user-bin"
+    user = _file(system / "opencode")
+    shim = _file(cli_bin / "opencode")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(cli_bin), str(system)]))
+    monkeypatch.setattr(os, "access", lambda path, _: path == shim and command_is_executable)
+
+    def which(name, path=None):
+        if name == "opencode":
+            return str(shim if path is None or str(cli_bin) in path.split(os.pathsep) else user)
+        return None
+
+    monkeypatch.setattr(shutil, "which", which)
+    assert oneshot_cli.resolve_opencode_cmd() == [str(shim if command_is_executable else user)]
+
+
+def test_winget_fallback_restores_managed_paths_before_running_npm(install_layout):
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    if not shell:
+        pytest.skip("PowerShell is required")
+    node, npm, _, cli_bin = install_layout("win32")
+    npm.parent.rename(npm.parent.with_name("missing-bin"))
+    command = config_routes._install_terminal_command(
+        "codex", *config_routes._WINDOWS_INSTALL_CMDS["codex"], "win32",
+    )
+    # Substitute only the registry reads in the generated shell command.
+    machine_path = f'"{cli_bin}\\";system-node'
+    user_path = f'{node.parent}\\;user-tools'
+    command = command.replace(
+        "[Environment]::GetEnvironmentVariable('Path', 'Machine')", config_routes._ps_literal(machine_path),
+    ).replace(
+        "[Environment]::GetEnvironmentVariable('Path', 'User')", config_routes._ps_literal(user_path),
+    )
+    stubs = (
+        "$installed = $false; "
+        "function Get-Command { param($Name, $ErrorAction) if ($Name -eq 'winget' -or $installed) { $true } }; "
+        "function winget { $script:installed = $true }; "
+        "function npm { Write-Output ('NPM_PATH=' + $env:Path) }; "
+    )
+    result = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-Command", stubs + command],
+        capture_output=True, text=True, timeout=15,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"NPM_PATH={cli_bin};system-node;user-tools;{node.parent}" in result.stdout
+    assert "=== Bitti." in result.stdout

@@ -188,8 +188,9 @@ class TestKapiGercektenIsKosuyor:
 def test_release_fetches_node_before_packaging(release_wf, runner, platform, arch):
     steps = _jobs(release_wf)["build"]["steps"]
     runner_steps = [step for step in steps if step.get("if") == f"runner.os == '{runner}'"]
+    command = f"python scripts/fetch_node.py --platform {platform} --arch {arch}"
     fetch = [i for i, step in enumerate(runner_steps)
-             if f"python scripts/fetch_node.py --platform {platform} --arch {arch}" in step.get("run", "")]
+             if command in {line.strip() for line in step.get("run", "").splitlines()}]
     package = [i for i, step in enumerate(runner_steps) if "npm run build" in step.get("run", "")]
     assert len(fetch) == len(package) == 1
     assert fetch[0] < package[0]
@@ -201,3 +202,21 @@ def test_package_copies_the_bundled_node_runtime():
     with open(path, encoding="utf-8") as handle:
         config = yaml.safe_load(handle)
     assert {"from": "../../Backend/vendor/node", "to": "node", "filter": ["**/*"]} in config["extraResources"]
+
+
+@pytest.mark.parametrize("runner, platform, arch", [
+    ("Windows", "win32", "x64"),
+    ("macOS", "darwin", "arm64"),
+])
+def test_release_node_gate_rejects_a_fetch_commented_out_inside_run(
+    release_wf, runner, platform, arch, monkeypatch,
+):
+    steps = _jobs(release_wf)["build"]["steps"]
+    command = f"python scripts/fetch_node.py --platform {platform} --arch {arch}"
+    fetch = next(step for step in steps if step.get("run") == command)
+    monkeypatch.setitem(fetch, "run", "# " + command + "\necho skipped")
+    with pytest.raises(AssertionError):
+        test_release_fetches_node_before_packaging(release_wf, runner, platform, arch)
+    monkeypatch.setitem(_jobs(release_wf)["build"], "steps", [step for step in steps if step is not fetch])
+    with pytest.raises(AssertionError):
+        test_release_fetches_node_before_packaging(release_wf, runner, platform, arch)

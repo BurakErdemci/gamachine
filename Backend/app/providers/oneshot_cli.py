@@ -130,9 +130,17 @@ def _latest_cursor_version_dir() -> Optional[str]:
     return max(dirs, key=os.path.basename)
 
 
-def resolve_posix_cli(name: str) -> Optional[str]:
+def resolve_posix_cli(name: str, *, skip_managed: bool = False) -> Optional[str]:
     """GUI uygulamasının PATH'inde görünmeyen yaygın kullanıcı CLI yollarını çöz."""
     found = shutil.which(name)
+    managed_bin = managed_node.cli_bin_dir(sys.platform) if skip_managed else None
+    path_key = managed_node.windows_path_key if sys.platform == "win32" else os.path.realpath
+    managed_key = path_key(str(managed_bin)) if managed_bin is not None else None
+    if found and managed_key is not None and path_key(os.path.dirname(found)) == managed_key:
+        search = os.pathsep.join(
+            entry for entry in os.get_exec_path() if path_key(entry) != managed_key
+        )
+        found = shutil.which(name, path=search)
     if found and not found.lower().endswith(".ps1"):
         return found
     if sys.platform == "win32":
@@ -169,7 +177,7 @@ def resolve_posix_cli(name: str) -> Optional[str]:
         reverse=True,
     ))
     for candidate in candidates:
-        if os.path.isfile(candidate):
+        if os.path.isfile(candidate) and (managed_key is None or path_key(os.path.dirname(candidate)) != managed_key):
             return candidate
     return None
 
@@ -198,16 +206,14 @@ def resolve_copilot_cmd() -> Optional[List[str]]:
         managed_bin = managed_node.cli_bin_dir(sys.platform)
         if managed_bin is not None:
             loader = managed_bin.joinpath(*loader_path)
-            if loader.is_file():
-                managed_exe = managed_node.node_executable(sys.platform)
-                node = str(managed_exe) if managed_exe and managed_exe.is_file() else shutil.which("node")
-                if node:
-                    return [node, str(loader)]
+            node = managed_node.node_executable(sys.platform)
+            if node is not None and node.is_file() and loader.is_file():
+                return [str(node), str(loader)]
         loader = os.path.join(_npm_global_root(), *loader_path)
         node = shutil.which("node")
         if node and os.path.exists(loader):
             return [node, loader]
-    p = resolve_posix_cli("copilot")
+    p = resolve_posix_cli("copilot", skip_managed=sys.platform == "win32")
     if p:
         return [p]
     return None
@@ -233,7 +239,7 @@ def resolve_opencode_cmd() -> Optional[List[str]]:
         shim = managed_bin / "opencode"
         if shim.is_file() and os.access(shim, os.X_OK):
             return [str(shim)]
-    p = resolve_posix_cli("opencode")
+    p = resolve_posix_cli("opencode", skip_managed=True)
     if p:
         return [p]
     return None
@@ -256,11 +262,17 @@ def _managed_opencode_launcher(bin_dir: Path) -> Optional[List[str]]:
     node = managed_node.node_executable("win32")
     if node is not None and node.is_file():
         return [str(node), str(entry)]
-    system_node = shutil.which("node")
-    return [system_node, str(entry)] if system_node else None
+    return None
+
+
+def _resolve_codex_cmd() -> Optional[List[str]]:
+    from .codex_session import resolve_codex_cmd
+
+    return resolve_codex_cmd()
 
 
 _RESOLVERS = {
+    "codex": _resolve_codex_cmd,
     "cursor": resolve_cursor_cmd,
     "copilot": resolve_copilot_cmd,
     "opencode": resolve_opencode_cmd,
@@ -290,7 +302,7 @@ def installed_clis(resolve=None) -> Dict[str, bool]:
     """Which subscription CLIs are installed, keyed by CLI family.
 
     The one table behind /cli-availability, /cli-doctor and the per-chat
-    model readiness check. `resolve` finds claude/codex/agy/kimi; the route
+    model readiness check. `resolve` finds claude/agy/kimi; the route
     passes its own name so tests that patch it keep working.
     """
     from .agy_provider import AgyProvider
@@ -300,7 +312,7 @@ def installed_clis(resolve=None) -> Dict[str, bool]:
     agy_ok = AgyProvider._agy_binary() != "agy" or bool(resolve("agy"))
     return {
         "claude": bool(resolve("claude")),
-        "codex": bool(resolve("codex")),
+        "codex": cli_installed("codex"),
         "agy": agy_ok,
         "kimi": bool(resolve("kimi")),
         "cursor": cli_installed("cursor"),

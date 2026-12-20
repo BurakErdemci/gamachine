@@ -96,9 +96,13 @@ def resolve_codex_cmd() -> List[str] | None:
     if managed:
         return managed
 
+    from providers.oneshot_cli import resolve_posix_cli
+
+    codex_bin = resolve_posix_cli("codex", skip_managed=True)
+    if not codex_bin:
+        return None
     node = shutil.which("node")
-    codex_bin = shutil.which("codex")
-    if node and codex_bin:
+    if node:
         base = os.path.dirname(codex_bin)  # ...\npm  (codex.cmd burada)
         candidates = [
             os.path.join(base, "node_modules", "@openai", "codex", "bin", "codex.js"),
@@ -109,8 +113,7 @@ def resolve_codex_cmd() -> List[str] | None:
                 return [node, js]
     # Fallback: .cmd shim'i cmd.exe ile sar (Windows WinError 2 fix)
     from providers.cli_base import BaseCLIProvider
-    resolved = BaseCLIProvider._resolve_exec(["codex"])
-    return resolved if codex_bin or resolved != ["codex"] else None
+    return BaseCLIProvider._resolve_exec([codex_bin])
 
 
 def _resolve_codex_appserver_cmd() -> List[str]:

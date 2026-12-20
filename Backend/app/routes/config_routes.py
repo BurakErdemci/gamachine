@@ -121,7 +121,8 @@ def _mac_cli_path() -> str:
         'remaining="$PATH:"; PATH="$managed_cli"; '
         'while [ -n "$remaining" ]; do '
         'entry=${remaining%%:*}; remaining=${remaining#*:}; '
-        'if [ -n "$entry" ] && [ "$entry" != "$managed_cli" ] && [ "$entry" != "$managed_node" ]; then '
+        'if [ -n "$entry" ] && [ "$entry" != "$managed_cli" ] && [ "$entry" != "$managed_node" ] '
+        '&& [ ! "$entry" -ef "$managed_cli" ] && [ ! "$entry" -ef "$managed_node" ]; then '
         'PATH="${PATH:+$PATH:}$entry"; fi; done; '
         'if [ -n "$managed_node" ] && [ "$managed_node" != "$managed_cli" ]; then '
         'PATH="${PATH:+$PATH:}$managed_node"; fi; export PATH'
@@ -263,10 +264,19 @@ def _install_terminal_command(cli: str, install_cmd: str, needs_npm: bool, platf
         if not needs_npm:
             # An installer can call exit itself. Keep the visible terminal alive
             # so it can report that exit code, including download errors.
-            script = (
-                "$ErrorActionPreference = 'Stop'; $LASTEXITCODE = 0; "
-                f"{install_cmd}; if ($? -and ($LASTEXITCODE -eq 0)) {{ exit 0 }}; exit 1"
-            )
+            finish = "if ($? -and ($LASTEXITCODE -eq 0)) { exit 0 }; exit 1"
+            script = f"$LASTEXITCODE = 0; {install_cmd}; {finish}"
+            if install_cmd.endswith(" | iex"):
+                # Check the fetch separately: Invoke-Expression with no pipeline
+                # input can succeed. Read $? inside the downloaded script's scope.
+                script = (
+                    f"$pipeline = {_ps_literal(install_cmd)}; "
+                    "try { $source = Invoke-Expression ($pipeline -replace ' \\| iex$', '') } "
+                    "catch { Write-Error $_; exit 1 }; "
+                    "if ([string]::IsNullOrWhiteSpace($source)) { exit 1 }; "
+                    "$LASTEXITCODE = 0; "
+                    f"Invoke-Expression ($source + [Environment]::NewLine + {_ps_literal(finish)}); {finish}"
+                )
             install_cmd = (
                 f"$script = {_ps_literal(script)}; "
                 "$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script)); "
@@ -279,8 +289,11 @@ def _install_terminal_command(cli: str, install_cmd: str, needs_npm: bool, platf
             if prefix or runtime:
                 restore_managed_path = (
                     f"$managedCli = {_ps_literal(prefix)}; $managedNode = {_ps_literal(runtime)}; "
-                    "$paths = $env:Path -split ';' | Where-Object { $_ -and "
-                    "$_ -ne $managedCli -and $_ -ne $managedNode }; "
+                    "$separators = [char[]]'\\/'; "
+                    "$cliKey = $managedCli.TrimEnd($separators); $nodeKey = $managedNode.TrimEnd($separators); "
+                    "$paths = $env:Path -split ';' | Where-Object { "
+                    "$key = $_.Trim().Trim([char]34).Replace('/', '\\').TrimEnd($separators); "
+                    "$key -and $key -ne $cliKey -and $key -ne $nodeKey }; "
                     "$env:Path = (@($managedCli) + @($paths) + @($managedNode) | Where-Object { $_ }) -join ';'; "
                 )
             install_step = (

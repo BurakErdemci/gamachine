@@ -150,3 +150,35 @@ def test_publish_failure_preserves_previous_runtime(
         assert len(backups) == 1
         assert (backups[0] / node).read_text(encoding="utf-8") == "previous executable"
         assert str(backups[0]) in error
+
+
+def test_macos_replacement_exchanges_existing_runtime_atomically(fake_archive, fetch_node, monkeypatch, tmp_path):
+    import ctypes
+    from types import SimpleNamespace
+
+    archive, node, _ = fake_archive("darwin", "arm64")
+    out = tmp_path / "out"
+    dest = out / "node"
+    (dest / node).parent.mkdir(parents=True)
+    (dest / node).write_text("previous executable", encoding="utf-8")
+    exchanges = []
+
+    def exchange(source, target, flags):
+        staged, live = Path(os.fsdecode(source)), Path(os.fsdecode(target))
+        assert live == dest
+        assert (live / node).read_text(encoding="utf-8") == "previous executable"
+        assert flags == 2
+        backup = staged.with_name("swapping")
+        live.rename(backup)
+        staged.rename(live)
+        backup.rename(staged)
+        exchanges.append(True)
+        return 0
+
+    monkeypatch.setattr(fetch_node, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(ctypes, "CDLL", lambda *_, **__: SimpleNamespace(renamex_np=exchange))
+
+    assert fetch_node.fetch("darwin", "arm64", out, archive) == dest
+    assert exchanges == [True]
+    assert (dest / node).read_text(encoding="utf-8") != "previous executable"
+    assert list(out.iterdir()) == [dest]

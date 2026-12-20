@@ -1,6 +1,9 @@
 """Install the pinned Node distribution into the build's vendor directory."""
 import argparse
+import ctypes
+import errno
 import io
+import os
 import shutil
 import sys
 import tarfile
@@ -50,6 +53,22 @@ def _is_current(dest: Path, stamp: str, windows: bool) -> bool:
         return False
 
 
+def _swap_runtime(runtime: Path, dest: Path) -> bool:
+    """Exchange two directories in a single rename on supported macOS filesystems."""
+    if sys.platform != "darwin" or not dest.is_dir():
+        return False
+    rename = ctypes.CDLL(None, use_errno=True).renamex_np
+    rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    rename_swap = 0x00000002  # RENAME_SWAP from Darwin's stdio.h
+    if rename(os.fsencode(runtime), os.fsencode(dest), rename_swap) == 0:
+        return True
+    error = ctypes.get_errno()
+    if error in (errno.ENOTSUP, errno.ENOSYS, errno.EINVAL, errno.ENOENT):
+        return False
+    raise OSError(error, os.strerror(error), str(dest))
+
+
 def fetch(platform: str, arch: str, out: Path, archive: Path | None = None) -> Path:
     key = f"node/{PLATFORMS[platform]}-{arch}"
     entry = pinned_assets.asset(key)
@@ -79,10 +98,21 @@ def fetch(platform: str, arch: str, out: Path, archive: Path | None = None) -> P
             raise ValueError(f"{filename} does not contain Node, npm-cli.js and LICENSE")
         (runtime / ".version").write_text(stamp + "\n", encoding="utf-8")
 
-        # Publish only a complete runtime, and keep the previous tree until
-        # the rename succeeds. Staging lives beside the destination.
         if _is_current(dest, stamp, windows):
             return dest
+        if _swap_runtime(runtime, dest):
+            # The previous tree is now in staging and can be cleaned up.
+            return dest
+        if not dest.exists():
+            try:
+                return runtime.rename(dest)
+            except FileExistsError:
+                # Another publisher created a destination during extraction.
+                if _is_current(dest, stamp, windows):
+                    return dest
+
+        # Windows cannot exchange two nonempty directories. Keep the old tree
+        # beside the destination until publication succeeds or rollback restores it.
         backup = Path(tempfile.mkdtemp(prefix=".node-previous-", dir=out))
         previous = backup / "node"
         published = False

@@ -338,7 +338,8 @@ handleSecure('terminal-spawn', (event, { id, cwd }) => {
           TERM:      'xterm-256color',
           COLORTERM: 'truecolor',
         };
-    const ptyProcess = pty.spawn(shell, [], {
+    const shellArgs = isWin ? ['-ExecutionPolicy', 'Bypass'] : [];
+    const ptyProcess = pty.spawn(shell, shellArgs, {
       name: 'xterm-256color',
       cols: 80,
       rows: 24,

@@ -60,8 +60,31 @@ describe('embedded Node launch environment', () => {
     expect(mkdirSync).toHaveBeenCalledWith(cliBin, { recursive: true })
   })
 
-  it('passes the same environment to the PTY and backend processes', () => {
-    expect(/pty\.spawn\(shell, \[\], \{[^}]*env: withManagedNodeEnv\(ptyEnv\)/.test(source)).toBe(true)
+  it.each(['win32', 'darwin'])('spawns the %s terminal with its shell arguments', platform => {
+    const start = source.indexOf("handleSecure('terminal-spawn'")
+    const end = source.indexOf("handleSecure('terminal-write'", start)
+    const terminalSource = source.slice(start, end)
+    const spawn = vi.fn(() => ({ onData: vi.fn(), onExit: vi.fn() }))
+    const withManagedNodeEnv = vi.fn(env => ({ ...env, GAMACHINE_CLI_PREFIX: 'test-prefix' }))
+    const handleSecure = (_name: string, handler: (event: object, args: object) => unknown) =>
+      handler({}, { id: 'test', cwd: '/work' })
+
+    vm.runInNewContext(ts.transpileModule(terminalSource, {}).outputText, {
+      handleSecure, process: { platform, env: { PATH: 'user-tools', HOME: '/home' } },
+      fs: { existsSync: () => true }, isTrustedRoot: () => true, console: { log: vi.fn(), error: console.error },
+      os: { userInfo: () => ({ username: 'test' }) },
+      pty: { spawn }, ptyProcesses: new Map(), withManagedNodeEnv,
+    })
+
+    const shell = platform === 'win32' ? 'powershell.exe' : '/bin/zsh'
+    const args = platform === 'win32' ? ['-ExecutionPolicy', 'Bypass'] : []
+    expect(spawn).toHaveBeenCalledWith(shell, args, expect.objectContaining({
+      env: expect.objectContaining({ PATH: 'user-tools', GAMACHINE_CLI_PREFIX: 'test-prefix' }),
+    }))
+    expect(withManagedNodeEnv).toHaveBeenCalledOnce()
+  })
+
+  it('passes the managed environment to the backend process', () => {
     expect(/pyBackendProcess = spawn\([^]*?env: withManagedNodeEnv\(\{/.test(source)).toBe(true)
   })
 })
@@ -95,6 +118,11 @@ interface WorkflowStep {
   'continue-on-error'?: boolean
 }
 
+function findNodeFetch(steps: WorkflowStep[], platform: string, arch: string) {
+  const command = 'python scripts/fetch_node.py --platform ' + platform + ' --arch ' + arch
+  return steps.findIndex(step => step.run?.split('\n').some(line => line.trim() === command))
+}
+
 describe('release runtime inputs', () => {
   it.each([
     ['Windows', 'win32', 'x64'],
@@ -102,12 +130,17 @@ describe('release runtime inputs', () => {
   ])('requires the pinned Node fetch before the %s build', (runner, platform, arch) => {
     const steps: WorkflowStep[] = release.jobs.build.steps
     const runnerSteps = steps.filter(step => step.if === `runner.os == '${runner}'`)
-    const fetch = runnerSteps.findIndex(step =>
-      step.run?.includes(`python scripts/fetch_node.py --platform ${platform} --arch ${arch}`))
+    const fetch = findNodeFetch(runnerSteps, platform, arch)
     const build = runnerSteps.findIndex(step => step.run?.includes('npm run build'))
     expect(fetch).toBeGreaterThanOrEqual(0)
     expect(build).toBeGreaterThan(fetch)
     expect(runnerSteps[fetch]['continue-on-error']).not.toBe(true)
+
+    const removed = runnerSteps.filter((_, index) => index !== fetch)
+    expect(findNodeFetch(removed, platform, arch)).toBe(-1)
+    const commented = runnerSteps.map((step, index) =>
+      index === fetch ? { ...step, run: '# ' + step.run + '\necho skipped' } : step)
+    expect(findNodeFetch(commented, platform, arch)).toBe(-1)
   })
 
   it('copies the Node distribution into resources on both platforms', () => {
