@@ -180,6 +180,31 @@ describe('agent popup downloads', () => {
     expect((await f.host.handle(scroll)).popup_blocked).toBeUndefined()
   })
 
+  it.each([
+    { interrupted: true, deleted: false },
+    { interrupted: true, deleted: true },
+    { interrupted: false, deleted: true },
+  ])('reserves the destination until done (interrupted=$interrupted, deleted=$deleted)', async ({ interrupted, deleted }) => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    const first = f.download(f.contents[0], 'same.wav')
+    const { download } = await f.host.handle(scroll)
+    const args = { id: (download as any).id }
+    expect(await f.host.handle({ op: 'download_resume', conversation_id: 4, args })).toMatchObject({ ok: true })
+    expect(first.setSavePath).toHaveBeenCalledWith(path.join(dir, 'same.wav'))
+    if (interrupted) first.emit('updated', {}, 'interrupted')
+    if (deleted) await f.host.invoke({ op: 'close', conversationId: 4 })
+    await f.host.invoke({ op: 'open', conversationId: 5 })
+    const other = f.contents[1]
+    const second = f.download(other, 'same.wav')
+    expect(first.cancel).not.toHaveBeenCalled()
+    expect(second.setSavePath).toHaveBeenCalledWith(path.join(dir, 'same (1).wav'))
+    first.emit('updated', {}, 'progressing')
+    first.emit('done', {}, 'interrupted')
+    const third = f.download(other, 'same.wav')
+    expect(third.setSavePath).toHaveBeenCalledWith(path.join(dir, 'same.wav'))
+  })
+
   it('deletes pending approvals, timers and notices before chat id reuse', async () => {
     vi.useFakeTimers()
     const f = await fixture()

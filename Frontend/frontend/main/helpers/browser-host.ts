@@ -1231,8 +1231,8 @@ export class BrowserHost {
   private readonly downloadPopups = new Map<Tab, DownloadPopup>()
   /** Every download of this run, by id; an entry names its chat. */
   private readonly downloads = new Map<string, DownloadEntry>()
-  /** Already running transfers keep their destination reserved after their chat is deleted. */
-  private readonly detachedPaths = new Map<string, string>()
+  /** A transfer owns its path until done, even across interrupted updates or chat deletion. */
+  private readonly reservedPaths = new Set<string>()
   /** Per chat: the agent downloads its next agent reply reports, oldest first. */
   private readonly downloadNotices = new Map<number, string[]>()
   private clock = 0
@@ -1575,6 +1575,8 @@ export class BrowserHost {
       }
     }
     if (entry.state === 'progressing') {
+      const destination = entry.savePath.toLowerCase()
+      this.reservedPaths.add(destination)
       if (origin === 'agent') {
         entry.state = 'awaiting_approval'
         entry.timer = this.later(() => {
@@ -1604,11 +1606,9 @@ export class BrowserHost {
         entry.state = state
         if (changed || this.now() - entry.lastEmit >= DOWNLOAD_EMIT_MS) this.emitDownloads(entry)
       })
-      item.on('done', (_event, state) => {
-        if (this.downloads.get(entry.id) !== entry) {
-          this.detachedPaths.delete(entry.id)
-          return
-        }
+      item.once('done', (_event, state) => {
+        this.reservedPaths.delete(destination)
+        if (this.downloads.get(entry.id) !== entry) return
         if (entry.timer) this.clear(entry.timer)
         entry.timer = null
         if (entry.state !== 'cancelled') entry.state = state
@@ -1640,12 +1640,7 @@ export class BrowserHost {
 
   /** A file on disk, or the save path of a download still being written (its file may not exist yet). */
   private pathTaken(file: string): boolean {
-    const key = file.toLowerCase()
-    for (const reserved of this.detachedPaths.values()) if (reserved === key) return true
-    for (const entry of this.downloads.values()) {
-      if (entry.savePath.toLowerCase() === key && (entry.state === 'awaiting_approval' || entry.state === 'progressing')) return true
-    }
-    return (this.deps.fileExists ?? existsSync)(file)
+    return this.reservedPaths.has(file.toLowerCase()) || (this.deps.fileExists ?? existsSync)(file)
   }
 
   private resumeDownload(entry: DownloadEntry): void {
@@ -3577,7 +3572,6 @@ export class BrowserHost {
         for (const entry of this.chatDownloads(conversationId)) {
           this.downloads.delete(entry.id)
           if (entry.state === 'awaiting_approval') this.cancelDownload(entry, 'chat deleted')
-          else if (entry.state === 'progressing') this.detachedPaths.set(entry.id, entry.savePath.toLowerCase())
         }
         this.pageOpens.delete(conversationId)
         this.forgetClosed((_tab, chat) => chat === conversationId)
