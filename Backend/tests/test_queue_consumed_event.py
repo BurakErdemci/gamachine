@@ -425,6 +425,36 @@ def test_refused_opening_is_a_single_draft_outside_provider_history(db, client, 
     assert all("private draft" not in repr(history) for _, history in seen)
 
 
+def test_live_retry_of_returned_opening_spends_the_draft_once(db, client, monkeypatch):
+    cid = db.create_conversation(1, "retry")
+    db.save_ai_config(1, "subscription", "claude-opus-5", "")
+
+    class Refusal:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self, message):
+            yield AgentEvent("error", {"message": "refused"})
+
+    class Session:
+        async def inject(self, text, attempt, receipt):
+            receipt.settle(True)
+            db.add_message(cid, "user", text)
+            return True
+
+    monkeypatch.setattr(routes, "AgentRunner", Refusal)
+    request = {"conversation_id": cid, "user_id": 1, "message": "same", "queue_id": "first"}
+    client.post("/chat-stream", headers=H, json={**request, "client_id": "opening"})
+    assert replay(client, cid)[0]["type"] == "queued_returned"
+    monkeypatch.setattr(claude, "peek_session", lambda _: Session())
+    retry = {"queue_id": "first", "client_id": "live", "message": "same"}
+    assert client.post(f"/chat-inject/{cid}", headers=H, json=retry).json()["status"] == "injected"
+    assert client.post(f"/chat-inject/{cid}", headers=H, json=retry).status_code == 409
+    assert client.post("/chat-stream", headers=H, json={**request, "client_id": "again"}).status_code == 409
+    assert [m["content"] for m in db.get_conversation_messages(cid) if m["role"] == "user"] == ["same"]
+    assert [event["type"] for event in replay(client, cid)] == ["queued_returned", "queued_consumed"]
+
+
 def test_unclaimed_opening_returns_on_done_instead_of_becoming_a_read(db, client, monkeypatch):
     cid = db.create_conversation(1, "idle")
     db.save_ai_config(1, "subscription", "claude-opus-5", "")

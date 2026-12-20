@@ -877,12 +877,24 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
             return messages
         return [m for m in messages if m.get("id") not in hidden]
 
+    def check_queue_attempt(conv_id, key):
+        if any(item.queue_id == key and item.frame is None for item in pending_receipts.get(conv_id, ())):
+            raise HTTPException(status_code=409, detail="The queued message is still pending.")
+        if any(item["queue_id"] == key and item["type"] == "queued_consumed"
+               for item in queue_history.get(conv_id, ())):
+            raise HTTPException(status_code=409, detail="The queued message was already consumed.")
+
     def publish_queue(conv_id, frame):
         queue_history[conv_id].append(dict(frame))
         if frame["type"] == "queued_consumed":
             row = draft_rows.get(conv_id, {}).pop(frame["queue_id"], None)
             if row is not None:
                 with closing(sqlite3.connect(db.db_path)) as conn, conn:
+                    # A retry injected into a live turn has its own transcript
+                    # split. Only an opening consumes the stored row in place.
+                    conn.execute("DELETE FROM messages WHERE id = ? AND conversation_id = ? "
+                                 "AND EXISTS (SELECT 1 FROM queued_openings WHERE message_id = ? AND client_id <> ?)",
+                                 (row, conv_id, row, frame["client_id"]))
                     conn.execute("DELETE FROM queued_openings WHERE message_id = ?", (row,))
         for listener in tuple(queue_listeners):
             listener(conv_id, frame)
@@ -2554,9 +2566,8 @@ Max 300 kelime. Türkçe yaz.
         # wake ticket, mail claim; their errors stay HTTP errors). The turn
         # opens (history, runner) only once it holds the chat's gate.
         queued = bool(getattr(request, "queue_id", None) and request.client_id and turn.origin == "user")
-        if queued and any(item.queue_id == request.queue_id and item.frame is None
-                          for item in pending_receipts.get(conv, ())):
-            raise HTTPException(status_code=409, detail="The queued message is still pending.")
+        if queued:
+            check_queue_attempt(conv, request.queue_id)
         accepted = _accept_turn(turn, request if queued else None)
         if queued:
             accepted.receipt = new_receipt(conv, request)
@@ -3424,6 +3435,8 @@ Max 300 kelime. Türkçe yaz.
         _check_chat_rate_limit(user_id)
         from providers.claude_sdk_session import peek_session as _peek_claude
         from providers.codex_session import peek_session as _peek_codex
+        if body.queue_id:
+            check_queue_attempt(conversation_id, body.queue_id)
         receipt = new_receipt(conversation_id, body) if body.queue_id else None
         sess = _peek_claude(conversation_id)
         # Codex: turn/steer into the running turn, never turn/interrupt.
