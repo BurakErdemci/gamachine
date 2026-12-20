@@ -1528,34 +1528,41 @@ def _recreated_files(project: str, deleted: set) -> set:
     return {p for p in deleted if os.path.lexists(os.path.join(project, p))}
 
 
-def _isolate_generated(project, private, path, stamp):
-    if not path.startswith("Assets/") or not path.endswith(".meta") or ".." in path.split("/"):
-        raise LaneError(f"Invalid generated metadata path: {path}")
+def _file_digest(path):
+    if not os.path.isfile(path):
+        return None
+    with open(path, "rb") as stream:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+        return digest.digest()
+
+
+def _isolate_file(project, private, path, stamp, observe):
     full = os.path.join(project, path)
     held = os.path.join(private, path)
     _plain_path(project, full)
     _plain_path(private, held)
-    if _generated_meta_stamp(full) != stamp:
-        return
+    if not stamp or observe(full) != stamp:
+        return False
     # Moving first keeps new saves at the live name out of Git's restore.
     # Recheck the moved file in case a save raced the rename itself.
     os.makedirs(os.path.dirname(held), exist_ok=True)
     os.rename(full, held)
-    if _generated_meta_stamp(held) != stamp:
+    if observe(held) != stamp:
         try:
             os.link(held, full)
         except OSError as exc:
             raise LaneError(f"Concurrent save at {path}. Review the preserved copy at {held}.") from exc
         os.unlink(held)
+        return False
+    return True
 
 
 def _restore_generated(project, base, tree, generated, committed, indexed):
     """Remove only observed imports. A later save must never be a Git restore target."""
     with _locked_index(project, write=indexed) as lock:
-        staged = _git_names(project, "diff", "--cached", "--name-only", "--no-renames", tree)
-        if staged is None:
-            raise LaneError("Cannot check staged metadata.")
-        owned = sorted(generated.keys() - set(staged) - set(committed))
+        owned = sorted(generated.keys() - _staged_since(project, tree) - set(committed))
         if not owned:
             return
         root = os.path.dirname(_apply_marker(project))
@@ -1563,7 +1570,9 @@ def _restore_generated(project, base, tree, generated, committed, indexed):
         # It can hold the only copy of a save that raced the move.
         private = tempfile.mkdtemp(prefix="gamachine-rollback-", dir=root)
         for path in owned:
-            _isolate_generated(project, private, path, generated[path])
+            if not path.startswith("Assets/") or not path.endswith(".meta") or ".." in path.split("/"):
+                raise LaneError(f"Invalid generated metadata path: {path}")
+            _isolate_file(project, private, path, generated[path], _generated_meta_stamp)
         try:
             if indexed:
                 for i in range(0, len(owned), _PENDING_ADD_CHUNK):
@@ -1576,72 +1585,112 @@ def _restore_generated(project, base, tree, generated, committed, indexed):
             shutil.rmtree(private)
 
 
-def _restore_apply(project: str, base: str, tree: str, generated=None, indexed=False) -> List[str]:
-    current = _git_out(project, "rev-parse", "HEAD")
-    if not current:
-        raise LaneError("Cannot determine the current main revision.")
-    committed = [] if current == base else _git_names(
-        project, "diff", "--name-only", "--no-renames", base, current)
-    paths, deleted, _ = _apply_paths(project, base, tree)
-    for path in paths:
-        _plain_path(project, os.path.join(project, path))
+def _restore_paths(project, index, source, names, worktree=None):
+    names = sorted(names)
+    flags = ["--worktree"] if worktree else []
+    for i in range(0, len(names), _PENDING_ADD_CHUNK):
+        result = _git(project, "--literal-pathspecs", "restore", f"--source={source}",
+                      "--staged", *flags, "--", *names[i:i + _PENDING_ADD_CHUNK],
+                      index_file=index, work_tree=worktree)
+        if result.returncode:
+            raise LaneError(f"Cannot prepare provisional files: {result.stderr.strip()}")
+
+
+def _staged_since(project, tree):
     staged = _git_names(project, "diff", "--cached", "--name-only", "--no-renames", tree)
-    edited = _git_names(project, "diff", "--name-only", "--no-renames")
-    if staged is None or edited is None or committed is None:
-        raise LaneError("Cannot distinguish provisional files from user edits.")
-    if generated:
-        _restore_generated(project, base, tree, generated, committed, indexed)
-        paths = [p for p in paths if p not in generated]
-    # Git restores a file/directory replacement recursively by its root.
-    # Naming its children too can fail because they do not exist in the source.
+    if staged is None:
+        raise LaneError("Cannot distinguish provisional files from user staging.")
+    return set(staged)
+
+
+def _path_groups(paths):
+    """A replacement must restore its file parent together with its descendants."""
     changed = set(paths)
-    def restore_root(path):
+    groups = {}
+    for path in paths:
+        root = path
         parent = path.rpartition("/")[0]
         while parent:
             if parent in changed:
-                return parent
+                root = parent
             parent = parent.rpartition("/")[0]
-        return path
+        groups.setdefault(root, set()).add(path)
+    return groups
 
-    def restore(group, *flags):
-        names = sorted(group)
-        for i in range(0, len(names), _PENDING_ADD_CHUNK):
-            restored = _git(project, "--literal-pathspecs", "restore", f"--source={base}",
-                            "--staged", *flags, "--", *names[i:i + _PENDING_ADD_CHUNK])
-            if restored.returncode:
-                raise LaneError(f"Cannot restore provisional files: {restored.stderr.strip()}")
 
-    # A staged edit owns its exact path, not every sibling in a replacement
-    # directory. Remove untouched helper leaves before restoring a parent.
-    keep = {restore_root(p) for p in edited} | _recreated_files(project, deleted)
-    protected = set(staged + committed)
-    owned = {restore_root(p) for p in paths} - {restore_root(p) for p in protected}
-    retained = []
-    replacements = {}
-    for path in changed - deleted:
-        root = restore_root(path)
-        if root != path:
-            replacements.setdefault(root, set()).add(path)
-    for root, leaves in replacements.items():
-        if not os.path.isdir(os.path.join(project, root)):
-            continue
-        others = _git_names(project, "ls-files", "--others", "--", f":(literal){root}")
-        if others is None:
-            raise LaneError(f"Cannot check local files under {root}.")
-        if root in owned and root not in keep and not others:
-            continue
-        prefix = root + "/"
-        restore((leaves & set(edited)) - protected)
-        restore(leaves - protected - set(edited), "--worktree")
-        # The old file cannot coexist with descendants. Put it back in the
-        # index only when doing so cannot discard a separately staged version.
-        owned.discard(root)
-        if not any(p == root or p.startswith(prefix) for p in committed + staged):
-            restore({root})
-        retained.append(root)
-    restore(owned & keep)
-    restore(owned - keep, "--worktree")
-    return retained
+def _restore_apply(project: str, base: str, tree: str, generated=None, indexed=False) -> List[str]:
+    paths, _, _ = _apply_paths(project, base, tree)
+    for path in paths:
+        _plain_path(project, os.path.join(project, path))
+    if generated:
+        current = _git_out(project, "rev-parse", "HEAD")
+        committed = _git_names(project, "diff", "--name-only", "--no-renames", base, current) if current else None
+        if committed is None:
+            raise LaneError("Cannot determine the current main revision.")
+        _restore_generated(project, base, tree, generated, committed, indexed)
+        paths = [p for p in paths if p not in generated]
+
+    # Reconstruct the exact checkout bytes, including Git's newline conversion.
+    # Neither Git restore below has permission to write into the live worktree.
+    root = os.path.dirname(_apply_marker(project))
+    with tempfile.TemporaryDirectory(dir=root) as private:
+        expected = os.path.join(private, "expected")
+        original = os.path.join(private, "original")
+        os.mkdir(expected)
+        os.mkdir(original)
+        scratch = os.path.join(private, "index")
+        if _git(project, "read-tree", base, index_file=scratch).returncode:
+            raise LaneError("Cannot reconstruct the provisional checkout.")
+        groups = _path_groups(paths)
+        _restore_paths(project, scratch, tree, groups, expected)
+        _restore_paths(project, scratch, base, groups, original)
+        with _locked_index(project, write=True) as index:
+            protected = _staged_since(project, tree)
+            committed = _git_names(project, "diff", "--name-only", "--no-renames", base, "HEAD")
+            if committed is None:
+                raise LaneError("Cannot check main for concurrent commits.")
+            protected.update(committed)
+            retained = set()
+            restore = set()
+            held = tempfile.mkdtemp(prefix="gamachine-held-", dir=root)
+            for name, group in groups.items():
+                prefix = name + "/"
+                blocked = any(p == name or p.startswith(prefix) for p in protected)
+                if blocked:
+                    retained.add(name)
+                else:
+                    restore.add(name)
+                for path in sorted(group, reverse=True):
+                    if path in protected:
+                        continue
+                    proposed = os.path.join(expected, path)
+                    if not os.path.isfile(proposed):
+                        continue
+                    if blocked:
+                        if path == name:
+                            continue
+                        # A staged child prevents restoring its file parent.
+                        restore.add(path)
+                    if not _isolate_file(project, held, path, _file_digest(proposed), _file_digest):
+                        retained.add(name)
+                if name in retained:
+                    continue
+                for path in sorted(group):
+                    src = os.path.join(original, path)
+                    if not os.path.isfile(src):
+                        continue
+                    dst = os.path.join(project, path)
+                    _plain_path(project, dst)
+                    try:
+                        if os.path.isdir(dst):
+                            os.rmdir(dst)  # Never remove untracked descendants.
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        os.link(src, dst)  # A concurrent save wins.
+                    except OSError:
+                        retained.add(name)
+            _restore_paths(project, index, base, restore)
+            shutil.rmtree(held)
+            return sorted(retained)
 
 
 def _recover_pending(project: str, observed=None) -> List[str]:
@@ -1785,8 +1834,8 @@ def _apply_editorless(project, record, ctx, base, head, timeout_s):
         if os.path.lexists(marker):
             retained = _recover_pending(project, ctx.get("generated"))
     if retained:
-        refusal["message"] += (" Local files require a directory where HEAD has a file. "
-                               "Review these paths before retrying: " + ", ".join(retained))
+        refusal["message"] += (" Local changes were preserved. Review these paths before retrying: "
+                               + ", ".join(retained))
     ctx["rollback_unity"] = _refresh_verdict(ctx)
     return refusal
 

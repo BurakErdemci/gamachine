@@ -135,6 +135,35 @@ ul.merge_lane(project, rec, operation_id="lock", refresh=refresh)
         assert checks == [True]
 
 
+@pytest.mark.parametrize("stage", [False, True])
+@pytest.mark.parametrize("tracked", [False, True])
+def test_last_second_script_save_during_restore(project, monkeypatch, stage, tracked):
+    rec = new_lane(project)
+    path = "Assets/a.txt" if tracked else SCRIPT
+    if tracked:
+        Path(rec.dir, path).write_text("helper")
+        _run(rec.dir, "commit", "-qam", "Edit tracked file")
+    target = Path(project, path)
+    original = subprocess.run
+    hits = []
+
+    def save(cmd, *args, **kwargs):
+        if "restore" in cmd and path in cmd and not hits:
+            hits.append(True)
+            target.write_text("mine")
+            if stage:
+                _run(project, "add", path)
+                target.write_text("later")
+        return original(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", save)
+    result = ul.merge_lane(project, rec, operation_id="save", refresh=lambda: {"verdict": "errors"})
+    assert hits and result["result"] == "refused"
+    assert target.read_text() == ("later" if stage else "mine")
+    assert ul._git_out(project, "show", ":" + path) == ("mine" if stage else "x" if tracked else None)
+    assert path in result["message"]
+
+
 def test_initial_marker_short_write_allows_clean_retry(project, monkeypatch):
     rec = new_lane(project)
     marker = Path(ul._apply_marker(project))
