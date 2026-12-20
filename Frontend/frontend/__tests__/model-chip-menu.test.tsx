@@ -140,7 +140,7 @@ describe('the two-pane menu', () => {
     expect(screen.getByTestId('mm-prov-cloud:openai').textContent).toContain(cevir('mm.sub.apiKey'))
     expect(screen.getByTestId('mm-prov-local').textContent).toContain(cevir('use.unlimited'))
     const cursor = screen.getByTestId('mm-prov-cursor')
-    expect(cursor.textContent).toContain(cevir('mm.sub.needsLogin'))
+    expect(cursor.textContent).toContain(cevir('set.cli.notLoggedIn'))
     expect(cursor.classList.contains('is-off')).toBe(true)
   })
 

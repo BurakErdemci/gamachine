@@ -3314,7 +3314,10 @@ class AgentRunner:
                                         "limit nedeniyle olur; birkaç dakika sonra tekrar dene. "
                                         "Oturum bağlamı korundu.\n\n" + _msg[:200]
                                     )
-                                yield AgentEvent("error", {"message": _msg})
+                                yield AgentEvent("error", {
+                                    "message": _msg,
+                                    **{key: event[key] for key in ("code", "provider") if key in event},
+                                })
 
                     if not _plan_error:
                         # Adlı model başarıyla çalıştıysa planın desteklediğini öğren

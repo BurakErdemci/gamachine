@@ -715,7 +715,7 @@ class KimiProvider(BaseCLIProvider):
                         "terminal; if you have, your subscription may not offer this model, so "
                         "pick another Kimi model in the model selector.")}
         if any(marker in low for marker in self._KIMI_LOGIN_MARKERS):
-            return {"type": "error", "code": "kimi_not_logged_in",
+            return {"type": "error", "code": "cli_auth_failed", "provider": "kimi",
                     "reason": "provider_access", "retryable": False,
                     "content": _say(
                         self.language,

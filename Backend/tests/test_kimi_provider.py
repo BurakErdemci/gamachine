@@ -304,7 +304,7 @@ def test_a_missing_login_says_how_to_log_in(run_kimi):
     ], rc=1)
 
     errors = [e for e in events if e["type"] == "error"]
-    assert [e["code"] for e in errors] == ["kimi_not_logged_in"], events
+    assert [(e["code"], e["provider"]) for e in errors] == [("cli_auth_failed", "kimi")], events
     assert "kimi login" in errors[0]["content"]
 
 
@@ -435,7 +435,8 @@ def test_an_unrelated_login_url_in_an_error_is_not_a_missing_login(run_kimi):
 ])
 def test_kimis_own_login_messages_say_how_to_log_in(run_kimi, message):
     events = run_kimi(['{"role":"meta","type":"system.version","version":"2.5.3"}'], [message], rc=1)
-    assert [e["code"] for e in events if e["type"] == "error"] == ["kimi_not_logged_in"], events
+    errors = [e for e in events if e["type"] == "error"]
+    assert [(e["code"], e["provider"]) for e in errors] == [("cli_auth_failed", "kimi")], events
 
 
 @pytest.mark.parametrize("rc, resets", [(1, False), (2, True), (4, True), (137, True)])
@@ -468,7 +469,8 @@ _META = ['{"role":"meta","type":"system.version","version":"2.5.3"}']
 def test_the_login_error_follows_the_chat_language(run_kimi, language, expected):
     events = run_kimi(_META, _LOGIN_STDERR, rc=1, language=language)
     (error,) = [e for e in events if e["type"] == "error"]
-    assert error["code"] == "kimi_not_logged_in" and expected in error["content"]
+    assert (error["code"], error["provider"]) == ("cli_auth_failed", "kimi")
+    assert expected in error["content"]
 
 
 @pytest.mark.parametrize("language, expected", [

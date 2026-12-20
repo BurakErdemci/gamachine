@@ -380,13 +380,16 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
       const fam = familyFor(usage, GROUP_USAGE_FAMILY[g.key]);
       const installed = isGroupInstalled(g);
       const needsLogin = groupNeedsLogin(g);
+      const loggedIn = cli.isLoggedIn(g);
+      const subscription = fam?.plan ? t('mm.sub.subscriptionPlan', { plan: planName(fam.plan) }) : t('mm.sub.subscription');
       const sub = !installed ? t('mm.sub.notInstalled')
-        : needsLogin ? t('mm.sub.needsLogin')
-          : fam?.plan ? t('mm.sub.subscriptionPlan', { plan: planName(fam.plan) }) : t('mm.sub.subscription');
+        : loggedIn === false ? t('set.cli.notLoggedIn')
+          : needsLogin ? t('set.cli.loginUnknown')
+            : loggedIn === true && g.key !== 'opencode' ? `${t('set.cli.loggedIn')} · ${subscription}` : subscription;
       const right = installed && !needsLogin
         ? <UsePair fam={fam} modelId={g.key === activeKey ? aiConfig.model_name : null} />
         : null;
-      return { key: g.key, name: g.label, brand: g.brand, sub, off: !installed || needsLogin, right };
+      return { key: g.key, name: g.label, brand: g.brand, sub, off: !installed || loggedIn === false, right };
     }),
     ...cloudGroups.map(({ provider, meta }) => {
       const hasKey = providersWithKeys.includes(provider);
@@ -424,6 +427,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
       const models = groupModels(g);
       const installed = isGroupInstalled(g);
       const needsLogin = groupNeedsLogin(g);
+      const loggedIn = cli.isLoggedIn(g) === true;
       const loading = g.dynamic ? dynLoading[g.dynamic] : false;
       const fam = familyFor(usage, GROUP_USAGE_FAMILY[g.key]);
       return (
@@ -440,15 +444,13 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
               </button>
             </>
           )}
-          {needsLogin && (
-            <>
-              <p className="mm-note">{t('mm.note.login', { ad: g.label })}</p>
-              <button type="button" className="btn btn-ghost btn-sm mm-act" data-testid="mm-login"
-                title={t('models.loginHint', { cli: g.cliLabel })}
-                onClick={() => { if (busyCli !== g.key) loginCli(g); }}>
-                {busyCli === g.key ? <Loader2 size={14} className="animate-spin" /> : <LogIn size={14} />} {t('models.login')}
-              </button>
-            </>
+          {installed && g.key !== 'opencode' && (needsLogin || loggedIn) && (
+            <button type="button" className={loggedIn ? 'btn btn-ghost btn-sm mm-act' : 'btn btn-primary btn-sm mm-act'}
+              data-testid="mm-login" title={t('models.loginHint', { cli: g.cliLabel })}
+              disabled={busyCli === g.key} onClick={() => loginCli(g.availKey)}>
+              {busyCli === g.key ? <Loader2 size={14} className="animate-spin" /> : <LogIn size={14} />}
+              {t(loggedIn ? 'set.cli.loginAgain' : 'set.cli.login')}
+            </button>
           )}
           {loading && <p className="mm-note"><Loader2 size={13} className="animate-spin" /> {t('models.loading')}</p>}
           {!loading && models.length === 0 && installed && !needsLogin && <p className="mm-note">{t('models.emptyGroup')}</p>}

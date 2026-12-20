@@ -120,7 +120,6 @@ export const ModelsPage = ({
   const subRow = (g: CliGroupDef) => {
     const loggedIn = cli.isLoggedIn(g);
     const installed = cli.isInstalled(g);
-    const needsLogin = cli.needsLogin(g);
     const limits = pageUsage.data ?? usage;
     const fam = familyFor(limits, GROUP_USAGE_FAMILY[g.key]);
     const count = groupModels(g).length;
@@ -128,8 +127,9 @@ export const ModelsPage = ({
     let tone: 'ok' | 'warn' | undefined;
     if (!cli.doctor) parts.push(t('set.cli.checking'));
     else if (!installed) parts.push(t('set.cli.notInstalled'));
-    else if (needsLogin) { parts.push(t('set.cli.notLoggedIn')); tone = 'warn'; }
-    else if (loggedIn) {
+    else if (loggedIn === false) { parts.push(t('set.cli.notLoggedIn')); tone = 'warn'; }
+    else if (loggedIn === null) parts.push(t('set.cli.loginUnknown'));
+    else {
       tone = 'ok';
       parts.push(t('set.cli.loggedIn'));
       if (fam?.plan) parts.push(t('set.cli.plan', { plan: planName(fam.plan) }));
@@ -142,13 +142,19 @@ export const ModelsPage = ({
           onClick={() => cli.installCli(g)}>
           {cli.busyCli === g.key && <Loader2 size={13} className="animate-spin" />}{t('set.cli.install')}
         </button>
-      ) : needsLogin ? (
-        <button type="button" className="btn btn-ghost btn-sm" data-testid={`cli-login-${g.key}`}
-          title={t('models.loginHint', { cli: g.cliLabel })} disabled={cli.busyCli === g.key}
-          onClick={() => cli.loginCli(g)}>
-          {cli.busyCli === g.key && <Loader2 size={13} className="animate-spin" />}{t('set.cli.login')}
-        </button>
-      ) : <UseBlock fam={fam} nowIso={limits?.now} />;
+      ) : (
+        <>
+          {loggedIn === true && <UseBlock fam={fam} nowIso={limits?.now} />}
+          {g.key !== 'opencode' && (
+            <button type="button" className={loggedIn ? 'btn btn-ghost btn-sm' : 'btn btn-primary btn-sm'}
+              data-testid={`cli-login-${g.key}`} title={t('models.loginHint', { cli: g.cliLabel })}
+              disabled={cli.busyCli === g.key} onClick={() => cli.loginCli(g.availKey)}>
+              {cli.busyCli === g.key && <Loader2 size={13} className="animate-spin" />}
+              {t(loggedIn ? 'set.cli.loginAgain' : 'set.cli.login')}
+            </button>
+          )}
+        </>
+      );
     return (
       <SetRow
         key={g.key}

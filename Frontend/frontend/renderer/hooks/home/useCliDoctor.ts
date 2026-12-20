@@ -1,10 +1,12 @@
-import { useCallback, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 
 import { apiHataMesaji } from '../../lib/apiError';
 import type { TKey, TValues } from '../../lib/i18n';
-import type { CliDoctor, CliGroupDef } from '../../components/home/providerGroups';
+import { CLI_GROUPS, type CliDoctor, type CliGroupDef } from '../../components/home/providerGroups';
 
 type Toast = (msg: string, type: 'success' | 'error' | 'warning' | 'info') => void;
+
+const LOGIN_FOCUS_MS = 10 * 60_000;
 
 interface Options {
   API: string;
@@ -13,6 +15,7 @@ interface Options {
   token?: string | null;
   showToast: Toast;
   t: (key: TKey, values?: TValues) => string;
+  onSignedIn?: (family: string) => void;
 }
 
 /**
@@ -20,26 +23,63 @@ interface Options {
  * it (`/cli-install/{cli}`, `/cli-login/{cli}`). The model menu and the settings screen's
  * "Modeller ve hesaplar" page both read it, so they cannot disagree about a CLI.
  */
-export function useCliDoctor({ API, http, token, showToast, t }: Options) {
+function useLocalCliDoctor({ API, http, token, showToast, t, onSignedIn }: Options) {
   const [doctor, setDoctor] = useState<CliDoctor | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [busyCli, setBusyCli] = useState<string | null>(null);
   const headers = { 'X-Session-Token': token ?? '' };
+  const pending = useRef(new Map<string, number>());
+  const starting = useRef(new Set<string>());
+  const focusRefresh = useRef(false);
+  const requestSeq = useRef(0);
 
-  const fetchDoctor = useCallback(async (refresh = false) => {
+  useEffect(() => () => {
+    pending.current.clear();
+    ++requestSeq.current;
+  }, [API, token]);
+
+  const fetchDoctor = useCallback(async (refresh = false, notify = true) => {
     if (!API) return;
-    if (refresh) setRefreshing(true);
+    const seq = ++requestSeq.current;
+    if (refresh && notify) setRefreshing(true);
     try {
       const res = await http.get(`${API}/cli-doctor${refresh ? '?refresh=true' : ''}`, { headers });
-      setDoctor(res?.data || {});
-      if (refresh) showToast(t('models.doctorRefreshed'), 'success');
+      if (seq !== requestSeq.current) return;
+      const measured: CliDoctor = res?.data || {};
+      setDoctor(measured);
+      if (refresh && notify) showToast(t('models.doctorRefreshed'), 'success');
+      return measured;
     } catch {
-      if (refresh) showToast(t('models.doctorFailed'), 'error');
+      if (seq === requestSeq.current && refresh && notify) showToast(t('models.doctorFailed'), 'error');
     } finally {
-      if (refresh) setRefreshing(false);
+      if (refresh && notify) setRefreshing(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [API, http, token, showToast, t]);
+
+  useEffect(() => {
+    if (!API) return;
+    const onFocus = async () => {
+      for (const [family, deadline] of pending.current) {
+        if (deadline <= Date.now()) pending.current.delete(family);
+      }
+      if (focusRefresh.current || pending.current.size === 0) return;
+      const checks = [...pending.current];
+      focusRefresh.current = true;
+      try {
+        const measured = await fetchDoctor(true, false);
+        for (const [family, deadline] of checks) {
+          if (pending.current.get(family) !== deadline || measured?.[family]?.loggedIn !== true) continue;
+          pending.current.delete(family);
+          onSignedIn?.(family);
+        }
+      } finally {
+        focusRefresh.current = false;
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [API, fetchDoctor, onSignedIn]);
 
   const installCli = async (g: CliGroupDef) => {
     setBusyCli(g.key);
@@ -51,22 +91,40 @@ export function useCliDoctor({ API, http, token, showToast, t }: Options) {
     } finally { setBusyCli(null); }
   };
 
-  const loginCli = async (g: CliGroupDef) => {
+  const loginCli = async (family: string) => {
+    const g = CLI_GROUPS.find(group => group.availKey === family);
+    if (!API || !g || starting.current.has(family)) return;
+    const deadline = Date.now() + LOGIN_FOCUS_MS;
+    starting.current.add(family);
     setBusyCli(g.key);
     try {
       await http.post(`${API}/cli-login/${g.availKey}`, null, { headers });
+      pending.current.set(family, deadline);
       showToast(t('models.loginStarted'), 'info');
     } catch (e: any) {
       showToast(apiHataMesaji(e, t('models.loginFailed')), 'error');
-    } finally { setBusyCli(null); }
+    } finally {
+      starting.current.delete(family);
+      setBusyCli(null);
+    }
   };
 
   /** Unknown until the doctor answered: no warning is shown before that. */
   const isInstalled = (g: CliGroupDef): boolean => !doctor || doctor[g.availKey]?.installed !== false;
   const needsLogin = (g: CliGroupDef): boolean =>
-    !!doctor && doctor[g.availKey]?.installed === true && doctor[g.availKey]?.loggedIn === false;
-  const isLoggedIn = (g: CliGroupDef): boolean | null =>
-    !doctor ? null : doctor[g.availKey]?.installed === true && doctor[g.availKey]?.loggedIn !== false ? true : false;
+    !!doctor && doctor[g.availKey]?.installed === true && doctor[g.availKey]?.loggedIn !== true;
+  const isLoggedIn = (g: CliGroupDef): boolean | null => {
+    const state = doctor?.[g.availKey];
+    return state?.installed === false ? false : state?.loggedIn ?? null;
+  };
 
   return { doctor, fetchDoctor, refreshing, busyCli, installCli, loginCli, isInstalled, needsLogin, isLoggedIn };
+}
+
+export const CliDoctorContext = createContext<ReturnType<typeof useLocalCliDoctor> | null>(null);
+
+export function useCliDoctor(options: Options) {
+  const shared = useContext(CliDoctorContext);
+  const local = useLocalCliDoctor(shared ? { ...options, API: '' } : options);
+  return shared ?? local;
 }

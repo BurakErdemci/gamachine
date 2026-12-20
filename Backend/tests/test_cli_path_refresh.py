@@ -3,7 +3,7 @@ import os
 import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
@@ -126,6 +126,7 @@ def test_cli_doctor_refreshes_path_before_checking_installation(monkeypatch):
     monkeypatch.setattr(oneshot_cli, "clear_plan_caps", Mock())
     refresh_path = Mock()
     monkeypatch.setattr(config_routes, "refresh_path_from_registry", refresh_path)
+    monkeypatch.setattr(config_routes, "cli_auth_status", AsyncMock(return_value=None))
     installed = dict.fromkeys(("agy", "cursor", "copilot", "opencode"), False)
 
     def installed_clis(_resolve):

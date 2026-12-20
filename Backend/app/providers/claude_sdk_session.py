@@ -2099,6 +2099,7 @@ class ClaudeSDKSession:
             else:
                 self._drain_state = "after_turn"
         self._turn_active = True
+        self._auth_failed = False
         self._final_text = ""
         self._last_result_text = ""
         self.last_reply_text = ""
@@ -2139,6 +2140,9 @@ class ClaudeSDKSession:
         if not self._turn_active:
             return
         self._turn_active = False
+        auth_failed = getattr(self, "_auth_failed", False) and not self._cancel_requested
+        if auth_failed:
+            error = "Claude Code authentication failed. Sign in again."
         self._cancel_grace()
         await self._flush_deltas()
         if getattr(self, "_opening_receipt", None):
@@ -2179,7 +2183,10 @@ class ClaudeSDKSession:
                 # on `None`.
                 if final:
                     await q.put({"type": "response", "content": final})
-                await q.put({"type": "error", "message": _redact(str(error))})
+                event = {"type": "error", "message": _redact(str(error))}
+                if auth_failed:
+                    event.update(code="cli_auth_failed", provider="claude")
+                await q.put(event)
             else:
                 await q.put({"type": "response", "content": final})
                 if self.session_id:
@@ -2459,6 +2466,8 @@ class ClaudeSDKSession:
             if getattr(msg, "parent_tool_use_id", None):
                 return  # subagent iç trafiği ana transcript'e karışmasın
             _api_err = getattr(msg, "error", None)
+            # Let the CLI finish retrying before emitting the turn's terminal error.
+            self._auth_failed = _api_err == "authentication_failed"
             if _api_err:
                 _err_tr = {
                     "rate_limit": "kullanım limiti", "server_error": "sunucu hatası (Anthropic)",

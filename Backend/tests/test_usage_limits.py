@@ -6,6 +6,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
@@ -430,7 +431,9 @@ async def test_codex_protocol_and_cleanup(monkeypatch, mode):
                                                 ("linux", False), ("darwin", True)])
 @pytest.mark.parametrize("mode", ["ok", "exit", "invalid_json", "timeout"])
 async def test_agy_command_env_and_cleanup(monkeypatch, tmp_path, mode, platform, global_mcp):
-    from providers import agy_session, cli_base
+    from providers import agy_session, cli_auth, cli_base
+    status = AsyncMock(return_value=None)
+    monkeypatch.setattr(cli_auth, "cli_auth_status", status)
     monkeypatch.setattr(ul, "sys", SimpleNamespace(platform=platform))
     monkeypatch.setattr(agy_session, "_updater_env", lambda: {"UPDATER_SENTINEL": "1"})
     monkeypatch.setenv("GAMACHINE_AGY_GLOBAL_MCP", "1" if global_mcp else "0")
@@ -507,6 +510,8 @@ async def test_agy_command_env_and_cleanup(monkeypatch, tmp_path, mode, platform
             await ul.fetch_agy_usage()
     assert killed == [proc]
     assert len(homes) == 1
+    assert status.await_args.args == ("agy",)
+    assert status.await_args.kwargs["env"]["HOME"] == homes[0]
     if global_mcp:
         assert made == []
     else:

@@ -608,9 +608,17 @@ def parse_agy_json(out: str) -> str:
     return ""
 
 
+_AGY_SIGNED_OUT_TTL_S = 600
+_agy_signed_out_until = 0.0
+
+
 async def _run_agy(choice: TitleModel, prompt: str, ctx: RunContext) -> str:
+    global _agy_signed_out_until
+    if time.monotonic() < _agy_signed_out_until:
+        return ""
     from providers.agy_provider import link_agy_login_files
     from providers.agy_session import _updater_env
+    from providers.cli_auth import cli_auth_status
     from providers.cli_base import _CREATE_NO_WINDOW
     from spawn_env import build_spawn_env
 
@@ -629,6 +637,9 @@ async def _run_agy(choice: TitleModel, prompt: str, ctx: RunContext) -> str:
         # Would point agy back at the real config and undo the empty home.
         gemini_dir = env.pop("GEMINI_CONFIG_DIR", None)
         link_agy_login_files(home, gemini_dir or os.path.join(os.path.expanduser("~"), ".gemini"))
+        if await cli_auth_status("agy", env=env) is False:
+            _agy_signed_out_until = time.monotonic() + _AGY_SIGNED_OUT_TTL_S
+            return ""
         proc = await asyncio.create_subprocess_exec(
             *spawn, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, env=env, cwd=work,

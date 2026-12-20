@@ -788,8 +788,11 @@ def _made_dirs(monkeypatch):
 
 @pytest.fixture
 def fake_agy(monkeypatch):
+    from unittest.mock import AsyncMock
+    from providers import cli_auth
     from providers.agy_provider import AgyProvider
     from providers.cli_base import BaseCLIProvider
+    monkeypatch.setattr(cli_auth, "cli_auth_status", AsyncMock(return_value=None))
     monkeypatch.setattr(AgyProvider, "_agy_binary", staticmethod(lambda: "agy.exe"))
     monkeypatch.setattr(BaseCLIProvider, "_cli_installed", staticmethod(lambda n: True))
     monkeypatch.setattr(BaseCLIProvider, "_resolve_exec", staticmethod(lambda c: list(c)))

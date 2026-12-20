@@ -20,6 +20,7 @@ from cli_path import refresh_path_from_registry
 from providers import model_catalog
 from providers.agy_model_ids import api_model_replacement
 from providers.families import subscription_family
+from providers.cli_auth import cli_auth_status
 from providers.oneshot_cli import installed_clis, resolve_general_cli as _resolve_general_cli
 from schemas import AIConfigRequest, APIKeySaveRequest
 from error_i18n import translate_detail
@@ -86,8 +87,8 @@ _WINDOWS_LOGIN_CMDS = {
     "copilot":  "copilot login",
     "codex":    "codex login",
     "opencode": "opencode auth login",
-    "claude":   "claude",
-    "agy":      "agy",
+    "claude":   "claude auth login",
+    "agy":      "agy login",
     "kimi":     "kimi",
 }
 
@@ -96,8 +97,8 @@ _MAC_LOGIN_CMDS = {
     "copilot":  "copilot login",
     "codex":    "codex login",
     "opencode": "opencode auth login",
-    "claude":   "claude",
-    "agy":      "agy",
+    "claude":   "claude auth login",
+    "agy":      "agy login",
     "kimi":     "kimi",
 }
 
@@ -848,11 +849,17 @@ def create_config_router(db):
                 for cli, installed in installed_clis(_resolve_general_cli).items()}
         # OpenCode's auth is optional (free models).
         data["opencode"]["loggedIn"] = True
+        checks = {
+            family: cli_auth_status(family)
+            for family in ("claude", "codex", "agy")
+            if data.get(family, {}).get("installed")
+        }
         if data["cursor"]["installed"]:
-            try:
-                data["cursor"]["loggedIn"] = await cursor_login()
-            except Exception:
-                pass
+            checks["cursor"] = cursor_login()
+        results = await asyncio.gather(*checks.values(), return_exceptions=True)
+        for family, status in zip(checks, results):
+            if isinstance(status, bool):
+                data[family]["loggedIn"] = status
         if data["copilot"]["installed"]:
             data["copilot"]["loggedIn"] = copilot_login()
         if not data["opencode"]["installed"]:

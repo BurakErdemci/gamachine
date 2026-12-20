@@ -3,7 +3,7 @@ import Head from 'next/head';
 import dynamic from 'next/dynamic';
 import axios from 'axios';
 import { ArrowDown, ChevronDown, ChevronUp } from 'lucide-react';
-import { LangContext, aktifDilAyarla, ceviriUygula, type Lang, type TValues } from '../lib/i18n';
+import { LangContext, aktifDilAyarla, ceviriUygula, useLang, type Lang, type TValues } from '../lib/i18n';
 import { sohbetKilitliMi } from '../lib/providerGate';
 import { getUnsavedEditorContext } from '../lib/editor-context';
 import { contentPane } from '../lib/contentPane';
@@ -15,6 +15,7 @@ import { EditorPanel, hostOpenTarget } from '../components/home/EditorPanel';
 import { CsharpProjectHint } from '../components/home/CsharpProjectHint';
 import { TerminalPanel, type DrawerTab } from '../components/home/TerminalPanel';
 import { ChatPanel } from '../components/home/ChatPanel';
+import type { ProviderReady } from '../components/home/types';
 import { SettingsScreen } from '../components/home/settings/SettingsScreen';
 import { APP_VERSION } from '../components/home/settings/SettingsPages';
 import type { SettingsPage } from '../components/home/settings/pages';
@@ -48,6 +49,7 @@ import { useChat, type UserFileAttachment } from '../hooks/home/useChat';
 import { useAutoChatTitles } from '../hooks/home/useAutoChatTitles';
 import { useDictationSettings } from '../hooks/home/useDictationSettings';
 import { useUsageLimits } from '../hooks/home/useUsageLimits';
+import { CliDoctorContext, useCliDoctor } from '../hooks/home/useCliDoctor';
 import { GROUP_USAGE_FAMILY } from '../lib/usageLimits';
 import { CLI_GROUPS, activeProviderKey } from '../components/home/providerGroups';
 import { useSideChat, sideQuote } from '../hooks/home/useSideChat';
@@ -129,6 +131,22 @@ const globalStyles = `
   .custom-scrollbar::-webkit-scrollbar-thumb:hover { background: #475569; }
   .no-scrollbar::-webkit-scrollbar { display: none; }
 `;
+
+export function ProviderLoginGate({ ready, busyCli, onLogin }: {
+  ready: ProviderReady | null; busyCli: string | null; onLogin: (family: string) => void;
+}) {
+  const { t } = useLang();
+  if (ready?.needs !== 'login') return null;
+  const group = CLI_GROUPS.find(g => g.availKey === ready.provider);
+  if (!group) return null;
+  return (
+    <div className="msg-actions">
+      <span>{t('gate.needs.login')}</span>
+      <button type="button" className="btn btn-primary btn-sm" disabled={busyCli === group.key}
+        onClick={() => onLogin(group.availKey)}>{t('set.cli.login')}</button>
+    </div>
+  );
+}
 
 export default function Home() {
   // `toasts` ve `dismissToast` bilerek alınıyor: hook ikisini de döndürüyordu,
@@ -342,7 +360,11 @@ export default function Home() {
     // A denied storage must not break the language switch itself.
     try { localStorage.setItem('app-lang', l); } catch { /* keep the in-memory choice */ }
   };
-  const t = (key: string, degerler?: TValues) => ceviriUygula(lang, key, degerler);
+  const t = useCallback((key: string, degerler?: TValues) => ceviriUygula(lang, key, degerler), [lang]);
+  const onCliSignedIn = useCallback((family: string) => {
+    if (auth.user && ai.providerReady?.provider === family) void ai.fetchProviderReady(auth.user.id);
+  }, [auth.user, ai.providerReady?.provider, ai.fetchProviderReady]);
+  const cli = useCliDoctor({ API, http: axios, token: auth.user?.sessionToken, showToast, t, onSignedIn: onCliSignedIn });
   // Same toasts as the project card's launch (useHub.launch); a remote browser cannot spawn Unity on the host.
   // A missing editor's toast offers its install: the mini Hub's install flow, which lives on the project screen,
   // so the toast's own workspace closes (after the same unsaved-file check as the sidebar's switch) and the Hub opens
@@ -968,6 +990,7 @@ export default function Home() {
   if (!fs.workspacePath) {
     return (
       <LangContext.Provider value={langCtxValue}>
+      <CliDoctorContext.Provider value={cli}>
         {/* `auth.user` NULL OLABİLİR ve bu dosyanın geri kalanı bunu zaten
             biliyor: 20 satır aşağıda `auth.user?.sessionToken ?? ''`, başlıkta
             `auth.user?.name || 'Giriş'`. Korumasız kalan tek okuma buydu ve
@@ -1039,6 +1062,7 @@ export default function Home() {
             </div>
           </div>
         )}
+      </CliDoctorContext.Provider>
       </LangContext.Provider>
     );
   }
@@ -1108,6 +1132,7 @@ export default function Home() {
     thinkingLevel, workspacePath: fs.workspacePath, handleExportToUnity: fs.handleExportToUnity,
     pendingGenFiles: fs.pendingGenFiles, setPendingGenFiles: fs.setPendingGenFiles, pendingFix: chat.pendingFix, setPendingFix: chat.setPendingFix, openedFilePath: fs.openedFilePath,
     setCode: fs.setCode, setOriginalCode: fs.setOriginalCode, refreshFileTree: fs.refreshFileTree, openFile: openInPanel, sendMessage: handleSendMessage,
+    onCliLogin: cli.loginCli,
     messagesEndRef: chatEndRef, ipc, showToast: showToast as any, diffFile, setDiffFile,
     pendingDelete: fs.pendingDelete, setPendingDelete: fs.setPendingDelete, pendingCommand: chat.pendingCommand, setPendingCommand: chat.setPendingCommand, onApproveCommand: chat.approveCommand, pendingQuestion: chat.pendingQuestion, setPendingQuestion: chat.setPendingQuestion, onAnswerQuestion: chat.answerQuestion, deleteFile: fs.deleteFile, setIsTerminalOpen,
     activity: chat.activity,
@@ -1187,34 +1212,38 @@ export default function Home() {
     </div>
   );
   const composer = (
-    <AnimatedChatInput
-      value={chat.chatInput} setValue={chat.setChatInput} onSendMessage={handleSendMessage} isLoading={chat.loading}
-      api={API}
-      placeholder={t('chat.placeholder')}
-      shortPlaceholder={t('chat.placeholderShort')}
-      disabled={sohbetKilitli}
-      disabledPlaceholder={t('gate.placeholder')}
-      slashCommands={slashCommands}
-      skills={skills}
-      commandMeta={commandMeta}
-      galleryProvider={slashProvider}
-      chats={chat.conversations}
-      currentChatId={chat.activeConvId}
-      pickersRef={composerPickers}
-      onStop={chat.stopMessage}
-      onCommand={(cmd) => {
-        if (cmd === '/compact') { chat.compactConversation(); return true; }
-        // "/rehber telefon": the guide opens searching "telefon"; nothing is sent.
-        const guideQuery = parseGuideCommand(cmd);
-        if (guideQuery != null) { guide.openGuide(guideQuery); return true; }
-        return false;
-      }}
-    />
+    <>
+      {sohbetKilitli && <ProviderLoginGate ready={ai.providerReady} busyCli={cli.busyCli} onLogin={cli.loginCli} />}
+      <AnimatedChatInput
+        value={chat.chatInput} setValue={chat.setChatInput} onSendMessage={handleSendMessage} isLoading={chat.loading}
+        api={API}
+        placeholder={t('chat.placeholder')}
+        shortPlaceholder={t('chat.placeholderShort')}
+        disabled={sohbetKilitli}
+        disabledPlaceholder={t('gate.placeholder')}
+        slashCommands={slashCommands}
+        skills={skills}
+        commandMeta={commandMeta}
+        galleryProvider={slashProvider}
+        chats={chat.conversations}
+        currentChatId={chat.activeConvId}
+        pickersRef={composerPickers}
+        onStop={chat.stopMessage}
+        onCommand={(cmd) => {
+          if (cmd === '/compact') { chat.compactConversation(); return true; }
+          // "/rehber telefon": the guide opens searching "telefon"; nothing is sent.
+          const guideQuery = parseGuideCommand(cmd);
+          if (guideQuery != null) { guide.openGuide(guideQuery); return true; }
+          return false;
+        }}
+      />
+    </>
   );
 
   if (phone) {
     return (
       <LangContext.Provider value={langCtxValue}>
+      <CliDoctorContext.Provider value={cli}>
       <div className="app" data-phone="" data-model={modelFamily(ai.aiConfig?.model_name, ai.effectiveProvider)}
         // Settings, the profile and the guide stay reachable (the list's gear, Settings) and take the
         // whole screen, as on the desktop.
@@ -1286,12 +1315,14 @@ export default function Home() {
         )}
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </div>
+      </CliDoctorContext.Provider>
       </LangContext.Provider>
     );
   }
 
   return (
     <LangContext.Provider value={langCtxValue}>
+      <CliDoctorContext.Provider value={cli}>
     {/* The v4 frame (shell.css `.app`): sidebar | main | right panel under one top bar.
         data-model drives the model colour (--model) the picker's dot reads. */}
     <div
@@ -1664,6 +1695,7 @@ export default function Home() {
           state güncellemesinden ibaret: mesaj üretiliyor, kimse görmüyor. */}
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </div>
-    </LangContext.Provider>
+    </CliDoctorContext.Provider>
+      </LangContext.Provider>
   );
 }

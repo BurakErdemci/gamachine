@@ -200,6 +200,7 @@ interface ChatPanelProps {
   refreshFileTree: () => void;
   openFile: (path: string) => void;
   sendMessage: (msg: string) => void;
+  onCliLogin?: (family: string) => void;
   messagesEndRef: React.RefObject<HTMLDivElement>;
   ipc: any;
   showToast: (msg: string, type: 'success' | 'error' | 'warning' | 'info') => void;
@@ -266,6 +267,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   refreshFileTree,
   openFile,
   sendMessage,
+  onCliLogin,
   messagesEndRef,
   ipc,
   showToast,
@@ -609,6 +611,13 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                   <MessageNotices notices={msg.notices} />
 
                   {/* Tur istatistiği artık mesajın ÜSTÜNDEKİ meta satırında */}
+
+                  {msg.authProvider && onCliLogin && (
+                    <div className="msg-actions">
+                      <button type="button" className="btn btn-ghost btn-sm"
+                        onClick={() => onCliLogin(msg.authProvider!)}>{t('set.cli.loginAgain')}</button>
+                    </div>
+                  )}
 
                   {/* Scope Warning Buttons */}
                   {msg.content.includes('SCOPE_WARNING_ACTIVE') && msgIdx === messages.length - 1 && !loading && (

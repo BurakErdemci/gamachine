@@ -1384,7 +1384,7 @@ export const useChat = (
                   else if (data.type === 'thinking') updated.thinking = (updated.thinking || '') + (data.text || '');
                   else if (data.type === 'text') updated.content += data.content;
                   else if (data.type === 'response') updated.content = data.content || updated.content;
-                  else if (data.type === 'error' && data.message) {
+                  else if (data.type === 'error' && (data.message || data.code === 'cli_auth_failed')) {
                     // Hata artık chat'te GÖRÜNÜR (eskiden sessizce yutuluyordu → "boş baloncuk")
                     //
                     // Kodu TANIYORSAK kendi dilimizde yazıyoruz, tanımıyorsak
@@ -1394,6 +1394,7 @@ export const useChat = (
                     // `warning` sözleşmesinin uyardığı tuzak tam olarak o.
                     // Düşüş kuralı ikisini birden kapatıyor.
                     const kodlu: Record<string, string> = {
+                      cli_auth_failed: 'error.cliAuthFailed',
                       provider_quota: 'error.providerQuota',
                       provider_unavailable: 'error.providerUnavailable',
                       provider_unreachable: 'error.providerUnreachable',
@@ -1405,6 +1406,9 @@ export const useChat = (
                       ? cevir(anahtar as any, { model: data.model || '', pids: data.pids || '?' })
                       : String(data.message);
                     updated.content += (updated.content ? '\n\n' : '') + `❌ ${metin}`;
+                    if (data.code === 'cli_auth_failed' && typeof data.provider === 'string') {
+                      updated.authProvider = data.provider;
+                    }
                     lossy = true;
                   }
                   // Side-pipeline failure (video download/extract today). The run

@@ -391,6 +391,7 @@ async def fetch_codex_usage():
 async def fetch_agy_usage():
     from providers.agy_provider import link_agy_login_files
     from providers.agy_session import _updater_env
+    from providers.cli_auth import cli_auth_status
     from providers.cli_base import BaseCLIProvider, build_spawn_env
     binary = _agy_binary()
     proc = None
@@ -408,6 +409,8 @@ async def fetch_agy_usage():
             real_home = env.get("HOME") or os.path.expanduser("~")
             link_agy_login_files(home, gemini_dir or os.path.join(real_home, ".gemini"))
             env.update(HOME=home, USERPROFILE=home)
+        if await cli_auth_status("agy", env=env) is False:
+            return {"status": "signed_out", "plan": None, "windows": []}
         async with asyncio.timeout(FETCH_TIMEOUT_S):
             proc = await asyncio.create_subprocess_exec(
                 *BaseCLIProvider._resolve_exec([binary, "-p", "/usage", "--output-format", "json"]),
@@ -447,6 +450,9 @@ class UsageService:
             return None
         task = self._tasks.get(family)
         if task is None or task.done():
+            if (self._cache[family]["status"] == "signed_out"
+                    and self._clock() - self._attempted[family] < self._ttl):
+                return None
             task = asyncio.create_task(self._perform_refresh(family))
             self._tasks[family] = task
         return task
@@ -462,8 +468,9 @@ class UsageService:
         for entry in entries:
             family = entry["family"]
             measured = self._measured.get(family)
-            entry["stale"] = entry["status"] == "error" or (measured is not None and (
-                now - measured >= self._ttl or family in self._tasks))
+            entry["stale"] = entry["status"] == "error" or (
+                entry["status"] != "signed_out" and measured is not None
+                and (now - measured >= self._ttl or family in self._tasks))
         return {"families": entries, "now": _utc_now()}
 
     async def _perform_refresh(self, family):
@@ -472,7 +479,8 @@ class UsageService:
             # Bound injected fetchers as well as the three production probes.
             async with asyncio.timeout(FETCH_TIMEOUT_S):
                 parsed = await self._fetchers[family]()
-            entry.update(status="ok", plan=parsed.get("plan"), windows=copy.deepcopy(parsed["windows"]),
+            entry.update(status=parsed.get("status", "ok"), plan=parsed.get("plan"),
+                         windows=copy.deepcopy(parsed["windows"]),
                          measured_at=_utc_now(), error=None)
             self._measured[family] = self._clock()
             self._retry_delay.pop(family, None)

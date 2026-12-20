@@ -58,11 +58,17 @@ def cli_durumu(monkeypatch):
     from routes import config_routes as cr
     from providers import oneshot_cli
 
-    kutu = {"installed": True}
+    kutu = {"installed": True, "claude_login": True}
+
+    async def auth_status(family):
+        return kutu["claude_login"] if family == "claude" else None
+
     monkeypatch.setattr(
         cr, "_resolve_general_cli", lambda ad: "/bin/x" if kutu["installed"] else None
     )
-    monkeypatch.setattr(oneshot_cli, "cli_installed", lambda ad: kutu["installed"])
+    monkeypatch.setattr(oneshot_cli, "cli_installed", lambda ad: ad == "cursor" and kutu["installed"])
+    monkeypatch.setattr(oneshot_cli, "resolve_cli_cmd", lambda ad: None)
+    monkeypatch.setattr(cr, "cli_auth_status", auth_status)
     return kutu
 
 
@@ -121,12 +127,13 @@ def test_giris_yapilmadigi_OLCULDUYSE_sohbet_ACILMIYOR(cli_durumu, monkeypatch):
 def test_giris_durumu_OLCULEMEYEN_CLI_kilitlenmiyor(cli_durumu):
     """⭐ ASİMETRİ — bilmemek yokluk değildir.
 
-    `claude`, `codex`, `agy`, `kimi` için `loggedIn` ÖLÇÜLMÜYOR (sabit None).
+    Claude'un durum komutu kesin cevap vermezse `loggedIn` None kalır.
     None'ı "giriş yapılmamış" saymak, çalışan bir kurulumu olan kullanıcının
     sohbetini kilitlerdi — yani kapı, çözmek istediği problemin aynısını üretirdi.
     Bu test o yönü sabitliyor.
     """
     cli_durumu["installed"] = True
+    cli_durumu["claude_login"] = None
     d = _sor(_db("subscription", "claude-sonnet-4-6"))
     assert d["ready"] is True, "loggedIn=None kilitlemeye yol açmamalı"
 
