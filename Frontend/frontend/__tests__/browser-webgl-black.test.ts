@@ -61,6 +61,19 @@ afterEach(() => {
 })
 
 describe('file page with a CDN module', () => {
+  it('reports each late origin once while the panel retains the first three', async () => {
+    const f = fixture()
+    await f.load()
+    for (const name of ['one', 'two', 'three']) {
+      expect(await f.request(`https://user:secret@${name}.example/path?q=1`)).toBe(true)
+      expect((await f.command('snapshot')).notice).toBe(
+        'Local file pages cannot load resources from the internet. Blocked: https://' + name + '.example')
+      expect(await f.request(`https://${name}.example/duplicate`)).toBe(true)
+      expect(await f.command('snapshot')).not.toHaveProperty('notice')
+    }
+    expect(f.host.livePayload(4).blockedOrigins).toBe('https://one.example, https://two.example, https://three.example')
+  })
+
   it('cancels the Three.js import before DNS and explains the rule once in the load result', async () => {
     const f = fixture()
     const result = await f.load(async () => {

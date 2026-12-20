@@ -34,6 +34,7 @@ const HOST_CACHE_MS = 60_000
 const HOST_CACHE_MAX = 1000
 /** Most file: addresses of one tab whose roots are remembered for back/forward. */
 const FILE_ROOTS_MAX = 200
+const FILE_ORIGIN_LIMIT = 3
 
 /** A frame as webRequest and navigation events give it (Electron's WebFrameMain; its properties throw once it is gone). */
 type FrameLike = { url?: string; parent?: unknown; frameTreeNodeId?: number } | null | undefined
@@ -1076,7 +1077,7 @@ interface Tab {
   snapshotId: string
   loadWaiter: ((result: LoadResult) => void) | null
   popupBlocked: string[]
-  fileBlock?: { origins: string[]; reported: boolean }
+  fileBlock?: { origins: string[]; reported: number }
   dialogs?: {
     pending: PageMessage[]
     notice?: PageMessage
@@ -1789,9 +1790,9 @@ export class BrowserHost {
 
   /** One bounded notice per document. Never copy credentials, paths or queries from the request. */
   private noteFileBlock(tab: Tab, target: URL): void {
-    const block = tab.fileBlock ??= { origins: [], reported: false }
+    const block = tab.fileBlock ??= { origins: [], reported: 0 }
     const origin = target.origin.length > 256 ? target.origin.slice(0, 256) + '…' : target.origin
-    const limit = 3
+    const limit = FILE_ORIGIN_LIMIT
     if (block.origins.length > limit || block.origins.includes(origin)) return
     block.origins.push(block.origins.length === limit ? '…' : origin)
     if (tab === this.selectedTab(tab.conversationId)) this.emitLive(tab.conversationId)
@@ -3774,9 +3775,9 @@ export class BrowserHost {
       reply.page_messages = tab.dialogs.pending.splice(0)
     }
     const block = tab.fileBlock
-    if (reply.ok && block && !block.reported && ['navigate', 'back', 'forward', 'reload', 'snapshot'].includes(cmd.op)) {
-      reply.notice = `Local file pages cannot load resources from the internet. Blocked: ${block.origins.join(', ')}`
-      block.reported = true
+    if (reply.ok && block && block.reported < Math.min(FILE_ORIGIN_LIMIT, block.origins.length) && ['navigate', 'back', 'forward', 'reload', 'snapshot'].includes(cmd.op)) {
+      reply.notice = `Local file pages cannot load resources from the internet. Blocked: ${block.origins.slice(block.reported).join(', ')}`
+      block.reported = block.origins.length
     }
     this.emitLive(id)
     return reply
