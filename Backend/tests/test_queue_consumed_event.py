@@ -94,6 +94,28 @@ async def test_claude_queued_opening_needs_its_own_uuid_even_for_a_rewritten_ech
         await asyncio.gather(task, return_exceptions=True)
 
 
+async def test_previous_claude_result_cannot_return_the_next_opening():
+    session = _session(7)
+    log = []
+    token = cli_base.queued_turn.set(receipt(log))
+    try:
+        task, events = await _open_stream(session, "next")
+    finally:
+        cli_base.queued_turn.reset(token)
+    try:
+        envelope = await anext(session._client.queries[0])
+        await session._on_message(_result("previous answer"))
+        assert not log and session._turn_active and session._absorbed_result_at > 0
+        await session._on_message(UserMessage(content="next", uuid=envelope["uuid"]))
+        await session._on_message(_result("new answer"))
+        await asyncio.wait_for(task, 2)
+        assert log == [(7, frame())]
+        assert not any("previous answer" in str(event) for event in events)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_claude_busy_handoff_failure_leaves_the_attempt_for_the_runner_retry():
     session = _session(7)
     session._turn_active = True

@@ -2551,6 +2551,13 @@ class ClaudeSDKSession:
                 self._compact_result_owed = False
                 return
             early, self._early_result_ok = self._early_result_ok, False
+            if (getattr(self, "_opening_receipt", None) and self._turn_active
+                    and self._out_q is not None and not self._cancel_requested
+                    and self._owed_results <= 1):
+                # Until the opening UUID replays, even a nonempty result may
+                # belong to the previous turn. Keep the idle fallback armed.
+                self._absorbed_result_at = time.time()
+                return
             if (early and self._opening_echo is not None and self._out_q is not None
                     and self._turn_active and not self._cancel_requested
                     and self._owed_results <= 1
