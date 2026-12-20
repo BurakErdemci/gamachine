@@ -1,4 +1,5 @@
 """Exercise the provisional checkout and the real two-parent merge with fake Unity."""
+import json
 import subprocess
 from pathlib import Path
 
@@ -305,3 +306,119 @@ def test_generated_sidecar_does_not_replace_unrelated_staging(project):
     assert result["result"] == "merged" and set(result["files"]) == {SCRIPT, META}
     assert ul._git_out(project, "show", ":" + note.name) == "staged"
     assert note.read_text() == "working"
+
+
+@pytest.mark.parametrize("failure", ["errors", "exception", "private_index", "promotion"])
+def test_failed_import_discards_only_generated_files(project, monkeypatch, failure):
+    rec = new_lane(project)
+    original = ul._git
+    before = ul._git_out(project, "rev-parse", "HEAD")
+
+    def fail(cwd, *args, **kwargs):
+        if ((failure == "private_index" and kwargs.get("index_file") and "add" in args)
+                or (failure == "promotion" and args[0] == "read-tree" and "-m" in args and "-u" not in args)):
+            return subprocess.CompletedProcess(args, 1, "", "interrupted")
+        return original(cwd, *args, **kwargs)
+
+    def refresh():
+        if not Path(project, SCRIPT).exists():
+            return {"verdict": "unknown"}
+        import_script(project)
+        if failure == "exception":
+            raise RuntimeError("refresh failed")
+        return {"verdict": "errors" if failure == "errors" else "clean"}
+
+    monkeypatch.setattr(ul, "_git", fail)
+    result = ul.merge_lane(project, rec, refresh=refresh, operation_id="failed")
+    assert result["result"] == "refused"
+    assert not Path(project, META).exists() and not Path(project, SCRIPT).exists()
+    assert ul._git_out(project, "rev-parse", "HEAD") == before
+    assert ul._git_out(project, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("stage", [False, True])
+@pytest.mark.parametrize("restart", [False, True])
+def test_interruption_before_live_index_update(project, monkeypatch, stage, restart):
+    rec = new_lane(project)
+    original = ul._git
+    marker = Path(ul._apply_marker(project))
+    before = ul._git_out(project, "rev-parse", "HEAD")
+
+    def interrupt(cwd, *args, **kwargs):
+        if cwd == project and args[0] == "read-tree" and "-m" in args and "-u" not in args:
+            assert json.loads(marker.read_text())["tree"] == args[-1]
+            assert ul._git_out(project, "show", ":" + META) is None
+            if stage:
+                _run(project, "add", "--", META)
+            raise KeyboardInterrupt
+        return original(cwd, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ul, "_git", interrupt)
+        if restart:
+            patch.setattr(ul, "_recover_pending", lambda *a, **kw: [])
+        with pytest.raises(KeyboardInterrupt):
+            ul.merge_lane(project, rec, refresh=lambda: import_script(project), operation_id="gap")
+    if restart:
+        assert marker.exists()
+        ul._recover_pending(project)
+    assert not marker.exists() and not Path(project, SCRIPT).exists()
+    assert ul._git_out(project, "rev-parse", "HEAD") == before
+    if stage:
+        assert Path(project, META).read_text() == GUID
+        assert ul._git_out(project, "show", ":" + META) == GUID.strip()
+    else:
+        assert not Path(project, META).exists()
+        assert ul._git_out(project, "status", "--porcelain") == ""
+        retry = ul.merge_lane(project, rec, refresh=lambda: import_script(project), operation_id="gap")
+        assert retry["result"] == "merged"
+
+
+def test_identical_user_stage_just_before_promotion_refuses_apply(project, monkeypatch):
+    rec = new_lane(project)
+    original = ul._git
+    before = ul._git_out(project, "rev-parse", "HEAD")
+
+    def stage(cwd, *args, **kwargs):
+        if cwd == project and args[0] == "read-tree" and "-m" in args and "-u" not in args:
+            _run(project, "add", "--", META)
+        return original(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(ul, "_git", stage)
+    result = ul.merge_lane(project, rec, refresh=lambda: import_script(project), operation_id="stage")
+    assert result["result"] == "refused"
+    assert ul._git_out(project, "rev-parse", "HEAD") == before
+    assert Path(project, META).read_text() == GUID
+    assert ul._git_out(project, "show", ":" + META) == GUID.strip()
+
+
+@pytest.mark.parametrize("moment", ["move", "restore"])
+def test_save_at_rollback_survives_restore(project, monkeypatch, moment):
+    rec = new_lane(project)
+    original = ul._git
+    rename = ul.os.rename
+    meta = Path(project, META)
+    saved = []
+
+    def save():
+        meta.write_text("saved while rolling back")
+        saved.append(meta.read_text())
+
+    def move(src, dest, *args, **kwargs):
+        if moment == "move" and Path(src) == meta:
+            save()
+        return rename(src, dest, *args, **kwargs)
+
+    def interrupt(cwd, *args, **kwargs):
+        if cwd == project and args[0] == "commit-tree":
+            raise KeyboardInterrupt
+        if moment == "restore" and cwd == project and "restore" in args and META in args:
+            save()
+        return original(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(ul.os, "rename", move)
+    monkeypatch.setattr(ul, "_git", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        ul.merge_lane(project, rec, refresh=lambda: import_script(project), operation_id="save")
+    assert saved == ["saved while rolling back"] and meta.read_text() == saved[0]
+    assert ul._git_out(project, "diff", "--cached", "--name-only") == ""

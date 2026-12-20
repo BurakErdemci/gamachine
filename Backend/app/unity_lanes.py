@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
@@ -86,18 +87,60 @@ def lane_dir(project: str, name: str) -> str:
     return os.path.join(lanes_root(project), name)
 
 
+@contextmanager
+def _locked_index(project, *, write):
+    """Keep the check and the update under the same Git index lock."""
+    index = _git_out(project, "rev-parse", "--path-format=absolute", "--git-path", "index")
+    if not index:
+        raise LaneError("Cannot locate the main index.")
+    lock = index + ".lock"
+    with open(lock, "xb"):
+        pass
+    try:
+        if write:
+            shutil.copyfile(index, lock)
+        yield lock
+        if write:
+            os.replace(lock, index)
+            lock = None
+    finally:
+        if lock:
+            os.unlink(lock)
+
+
 def _git(project: str, *args: str, timeout: int = _GIT_TIMEOUT_S,
          utf8: bool = False, index_file: Optional[str] = None,
-         expected_branch: Optional[str] = None) -> "subprocess.CompletedProcess":
+         expected_branch: Optional[str] = None, work_tree: Optional[str] = None) -> "subprocess.CompletedProcess":
     """`git`; `utf8`: its output decoded as UTF-8 whatever the console's code page is."""
     if expected_branch and _git_out(project, "symbolic-ref", "--quiet", "HEAD") != expected_branch:
         raise LaneError(f"The active branch changed before publication to {expected_branch}.")
-    return subprocess.run(
-        ["git", "-C", project, *args],
-        capture_output=True, text=True, timeout=timeout,
-        encoding="utf-8" if utf8 else None, errors="replace" if utf8 else None,
-        env=build_spawn_env(overrides={"GIT_INDEX_FILE": index_file} if index_file else None),
-    )
+
+    def run(index):
+        overrides = {}
+        if index:
+            overrides["GIT_INDEX_FILE"] = index
+        if work_tree:
+            overrides["GIT_WORK_TREE"] = work_tree
+        return subprocess.run(
+            ["git", "-C", project, *args],
+            capture_output=True, text=True, timeout=timeout,
+            encoding="utf-8" if utf8 else None, errors="replace" if utf8 else None,
+            env=build_spawn_env(overrides=overrides),
+        )
+
+    # An index-only two-tree merge accepts an identical user stage. Once
+    # accepted it would be indistinguishable from our own entry on rollback.
+    if not index_file and args[:2] == ("read-tree", "-m") and len(args) == 4:
+        with _locked_index(project, write=True) as lock:
+            staged = _git_names(project, "diff", "--cached", "--name-only", "--no-renames", args[2])
+            incoming = _git_names(project, "diff", "--name-only", "--no-renames", *args[2:])
+            if staged is None or incoming is None or claim_overlap(incoming, staged):
+                raise LaneError("Cannot safely add metadata over concurrent staging.")
+            result = run(lock)
+            if result.returncode:
+                raise LaneError(result.stderr.strip())
+            return result
+    return run(index_file)
 
 
 def _git_out(project: str, *args: str) -> Optional[str]:
@@ -1443,7 +1486,55 @@ def _recreated_files(project: str, deleted: set) -> set:
     return {p for p in deleted if os.path.lexists(os.path.join(project, p))}
 
 
-def _restore_apply(project: str, base: str, tree: str) -> List[str]:
+def _isolate_generated(project, private, path, stamp):
+    if not path.startswith("Assets/") or not path.endswith(".meta") or ".." in path.split("/"):
+        raise LaneError(f"Invalid generated metadata path: {path}")
+    full = os.path.join(project, path)
+    held = os.path.join(private, path)
+    _plain_path(project, full)
+    _plain_path(private, held)
+    if _generated_meta_stamp(full) != stamp:
+        return
+    # Moving first keeps new saves at the live name out of Git's restore.
+    # Recheck the moved file in case a save raced the rename itself.
+    os.makedirs(os.path.dirname(held), exist_ok=True)
+    os.rename(full, held)
+    if _generated_meta_stamp(held) != stamp:
+        try:
+            os.link(held, full)
+        except OSError as exc:
+            raise LaneError(f"Concurrent save at {path}. Review the preserved copy at {held}.") from exc
+        os.unlink(held)
+
+
+def _restore_generated(project, base, tree, generated, committed, indexed):
+    """Remove only observed imports. A later save must never be a Git restore target."""
+    with _locked_index(project, write=indexed) as lock:
+        staged = _git_names(project, "diff", "--cached", "--name-only", "--no-renames", tree)
+        if staged is None:
+            raise LaneError("Cannot check staged metadata.")
+        owned = sorted(generated.keys() - set(staged) - set(committed))
+        if not owned:
+            return
+        root = os.path.dirname(_apply_marker(project))
+        # Do not automatically delete this directory on an isolation error.
+        # It can hold the only copy of a save that raced the move.
+        private = tempfile.mkdtemp(prefix="gamachine-rollback-", dir=root)
+        for path in owned:
+            _isolate_generated(project, private, path, generated[path])
+        try:
+            if indexed:
+                for i in range(0, len(owned), _PENDING_ADD_CHUNK):
+                    result = _git(project, "--literal-pathspecs", "restore", f"--source={base}",
+                                  "--staged", "--worktree", "--", *owned[i:i + _PENDING_ADD_CHUNK],
+                                  index_file=lock, work_tree=private)
+                    if result.returncode:
+                        raise LaneError(f"Cannot restore generated metadata: {result.stderr.strip()}")
+        finally:
+            shutil.rmtree(private)
+
+
+def _restore_apply(project: str, base: str, tree: str, generated=None, indexed=False) -> List[str]:
     current = _git_out(project, "rev-parse", "HEAD")
     if not current:
         raise LaneError("Cannot determine the current main revision.")
@@ -1456,6 +1547,9 @@ def _restore_apply(project: str, base: str, tree: str) -> List[str]:
     edited = _git_names(project, "diff", "--name-only", "--no-renames")
     if staged is None or edited is None or committed is None:
         raise LaneError("Cannot distinguish provisional files from user edits.")
+    if generated:
+        _restore_generated(project, base, tree, generated, committed, indexed)
+        paths = [p for p in paths if p not in generated]
     # Git restores a file/directory replacement recursively by its root.
     # Naming its children too can fail because they do not exist in the source.
     changed = set(paths)
@@ -1508,19 +1602,20 @@ def _restore_apply(project: str, base: str, tree: str) -> List[str]:
     return retained
 
 
-def _recover_pending(project: str) -> List[str]:
+def _recover_pending(project: str, observed=None) -> List[str]:
     marker = _apply_marker(project)
     if not os.path.lexists(marker):
         return []
     with open(marker, encoding="utf-8") as fh:
         pending = json.load(fh)
-    base, tree = pending["base"], pending["tree"]
+    base, tree = pending["base"], pending.get("checkout", pending["tree"])
     if not all(re.fullmatch(r"[0-9a-f]{40,64}", oid) for oid in (base, tree)):
         raise LaneError("Invalid pending lane revisions.")
     # The ref update may have succeeded just before the process died.
     retained = []
     if not recover_apply(project, pending["lane"], pending["operation_id"]):
-        retained = _restore_apply(project, base, tree)
+        generated = pending.get("generated", observed)
+        retained = _restore_apply(project, base, tree, generated, pending.get("indexed", False))
     os.unlink(marker)
     return retained
 
@@ -1638,7 +1733,7 @@ def _apply_editorless(project, record, ctx, base, head, timeout_s):
             return None
     finally:
         if os.path.lexists(marker):
-            retained = _recover_pending(project)
+            retained = _recover_pending(project, ctx.get("generated"))
     if retained:
         refusal["message"] += (" Local files require a directory where HEAD has a file. "
                                "Review these paths before retrying: " + ", ".join(retained))
@@ -1664,7 +1759,7 @@ def _verify_apply(project, record, ctx, base, head, tree, files, deleted, missin
         return (path in incoming or path.casefold().startswith(("assets/", "packages/", "projectsettings/"))
                 or path.casefold().endswith((".cs", ".meta", ".asmdef", ".asmref", ".rsp", ".dll")))
 
-    generated = {}
+    generated = ctx["generated"] = {}
     uncertain = set()
 
     def unchanged(expected, *, importing=False):
@@ -1723,10 +1818,13 @@ def _verify_apply(project, record, ctx, base, head, tree, files, deleted, missin
                 # Publish the new rollback coordinates before touching the index.
                 # Without -u the two-tree merge never writes working files.
                 marker = _apply_marker(project)
-                _write_apply_marker(marker, record, ctx, base, verified, replace=True)
+                _write_apply_marker(marker, record, ctx, base, verified, replace=True,
+                                    checkout=tree, generated=generated)
                 if _git(project, "read-tree", "-m", tree, verified).returncode:
                     return interrupted()
                 tree = verified
+                _write_apply_marker(marker, record, ctx, base, tree, replace=True,
+                                    generated=generated, indexed=True)
             # A porcelain commit can run a formatter and re-read a different
             # index. Construct the two-parent commit from the verified object.
             commit = _git(project, "commit-tree", tree, "-p", base, "-p", head, "-m", message,
