@@ -72,11 +72,23 @@ async def test_status_command_and_private_output(probe, tmp_path, caplog, capsys
     assert env == {"HOME": str(tmp_path)}
 
 
-@pytest.mark.parametrize(("code", "expected"), [(0, True), (1, False), (2, None)])
-@pytest.mark.parametrize("streams", [(b"Unknown command 'status'", b""), (b"", b"unrecognized option")])
-async def test_exit_status_takes_precedence_over_diagnostic_text(probe, code, expected, streams):
+@pytest.mark.parametrize(("code", "stdout", "stderr", "expected"), [
+    (0, b"Unknown command 'status'", b"", True),
+    (0, b"", b"unrecognized option", True),
+    (1, b"Not signed in", b"", False),
+    (1, b"", b"unrecognized option", False),
+    (1, b"", b"error: Unknown command 'auth'", None),
+    (1, b"error: unknown option '--status'", b"", None),
+    (1, b"", b"error: unrecognized subcommand 'status'", None),
+    (1, b"", b"error: unrecognized argument 'status'", None),
+    (1, b"", b"error: unexpected argument 'status'", None),
+    (1, b"", b"error: invalid choice: 'status'", None),
+    (2, b"Unknown command 'status'", b"", None),
+    (2, b"", b"unrecognized option", None),
+])
+async def test_exit_status_and_unsupported_command_diagnostic(probe, code, stdout, stderr, expected):
     spawn, _ = probe
-    spawn.return_value = SimpleNamespace(returncode=code, communicate=AsyncMock(return_value=streams))
+    spawn.return_value = SimpleNamespace(returncode=code, communicate=AsyncMock(return_value=(stdout, stderr)))
     assert await cli_auth.cli_auth_status("codex") is expected
 
 

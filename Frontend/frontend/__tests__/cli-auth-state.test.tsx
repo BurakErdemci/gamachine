@@ -178,7 +178,7 @@ it.each(['cursor', 'copilot'])('shows %s default-model choices while login is un
 it('shows a sign-in action and the measured state in each installed ModelsPage row', async () => {
   const http = fakeHttp()
   render(<ModelsPage
-    aiConfig={{ provider_type: 'subscription', model_name: 'claude-opus-5-5', api_key: '' }}
+    aiConfig={{ provider_type: 'subscription', model_name: 'claude-opus-5-5', api_key: '', thinking_level: 'medium' }}
     providersWithKeys={[]} onDeleteKey={vi.fn()} saved={vi.fn()}
     API={API} http={http} token={token}
   />)
@@ -191,7 +191,7 @@ it('shows a sign-in action and the measured state in each installed ModelsPage r
   for (const [key, state, action, tone] of states) {
     const row = within(screen.getByTestId(`sub-row-${key}`))
     expect(row.getByText(state)).toBeTruthy()
-    const button = row.getByRole('button', { name: action, exact: true })
+    const button = row.getByRole('button', { name: action })
     expect(button.classList.contains(tone)).toBe(true)
   }
 })
@@ -224,11 +224,11 @@ it('the login gate offers the same sign-in action for the blocked family', () =>
     onLogin={onLogin} busyCli={null}
   />)
   expect(screen.getByText(cevir('gate.needs.login'))).toBeTruthy()
-  fireEvent.click(screen.getByRole('button', { name: 'Sign in', exact: true }))
+  fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
   expect(onLogin).toHaveBeenCalledExactlyOnceWith('agy')
   rerender(<ProviderLoginGate
     ready={{ ready: false, kind: 'cli', needs: 'install', provider: 'agy' }}
     onLogin={onLogin} busyCli={null}
   />)
-  expect(screen.queryByRole('button', { name: 'Sign in', exact: true })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull()
 })

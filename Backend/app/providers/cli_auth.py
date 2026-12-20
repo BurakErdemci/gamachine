@@ -13,6 +13,14 @@ _STATUS_ARGS = {
     "codex": ("login", "status"),
     "agy": ("login", "--status"),
 }
+_UNSUPPORTED_STATUS_MARKERS = (
+    b"unknown command",
+    b"unknown option",
+    b"unrecognized subcommand",
+    b"unrecognized argument",
+    b"unexpected argument",
+    b"invalid choice",
+)
 
 
 async def cli_auth_status(family: str, env: dict | None = None, timeout: float = 15.0) -> bool | None:
@@ -52,11 +60,18 @@ async def cli_auth_status(family: str, env: dict | None = None, timeout: float =
                 creationflags=_CREATIONFLAGS, start_new_session=_NEW_SESSION,
             )
             job = cli_job(proc)
-            await proc.communicate()
+            stdout, stderr = await proc.communicate()
             finished = True
-        # Exit 0 and 1 are authoritative. Other exits (including unsupported
-        # commands) are inconclusive without reading account-bearing output.
-        return {0: True, 1: False}.get(proc.returncode)
+        if proc.returncode == 0:
+            return True
+        if proc.returncode != 1:
+            return None
+
+        # Older CLIs can also exit 1 when they do not support the status probe.
+        output = (stdout + b"\n" + stderr).lower()
+        if any(marker in output for marker in _UNSUPPORTED_STATUS_MARKERS):
+            return None
+        return False
     except (TimeoutError, OSError):
         return None
     finally:
