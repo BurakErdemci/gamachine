@@ -7,6 +7,32 @@ Bu dosya kullanıcıya görünen değişiklikleri taşır. Tam geçmiş için `g
 > kullanıcının indirme anında gördüğü sayfa. Eski girdiler olduğu gibi bırakıldı —
 > geçmişi yarım çevirmek, tek dilde bırakmaktan da iki dilde bırakmaktan da kötü.
 
+## v4.2.1 — 20 December 2026
+
+Sign in to every CLI from inside Gamachine, install Codex and the other npm-based CLIs without installing Node.js yourself, and get steadier agent browsing, Unity lane merges and message queues.
+
+### Sign in from the app
+- **Gamachine shows whether each CLI is signed in.** Claude Code, Codex and Antigravity report signed in, signed out or unknown in the model menu and in Settings → Models. Every installed CLI that is not confirmed signed in offers **Sign in**.
+- **Sign in without opening a terminal.** Sign in opens a panel with a built-in terminal that runs the CLI's own sign-in command. Finish in the browser window it opens, or paste a code when asked. The panel checks the result, closes itself after a confirmed sign-in, and offers Retry or Open in external terminal otherwise.
+- **Recover from an expired sign-in in the chat.** When Claude Code or Kimi reports that its sign-in expired, the failed message shows **Sign in again**. The chat unlocks as soon as the CLI is signed in.
+- **Antigravity no longer opens sign-in tabs in the background.** While Antigravity is signed out, Gamachine skips its usage check and chat titles instead of starting it, and Settings shows it as signed out.
+
+### Install CLIs without Node.js
+- **Gamachine now ships its own Node.js (v24 LTS).** Installing Codex, and on Windows Copilot and OpenCode, works on a computer without Node.js, WinGet or administrator rights. CLIs installed this way live in Gamachine's own folder and are found by the app and its terminal. A Node.js you installed yourself keeps priority.
+- **Install results are honest.** The install window reports success only when the install succeeded, on Windows and macOS.
+
+### Agent browser
+- **Pages and popups behave at any window zoom.** The browser view keeps its bounds when the app is zoomed, popup-started downloads finish without native dialogs, and paused popup downloads are cancelled when their opener closes.
+- **Refused local pages say why.** The agent and the panel see which origins a local page was refused, once per document.
+
+### Unity lanes
+- **Lane merges accept new assets that Unity gives meta files**, survive interruptions without losing your concurrent saves, and keep customized script importer settings.
+- **A separate lane editor needs a stated reason.** Helpers share your editor by default; opening their own editor now requires saying why.
+
+### Sessions and queues
+- **Idle CLI sessions are released for every provider**, without touching background work, and a released Codex helper resumes its saved thread.
+- **Queued messages are marked sent only when the provider takes them.** Queue identities survive a restart, and an abandoned queued opening comes back with its attachments.
+
 ## v4.2.0 — 19 December 2026
 
 Link two Gamachine apps to coordinate work in a shared project, and run Unity helper lanes with one editor by default. This release adds GPT-6.3 Astra for Codex, Gemini Helium for Antigravity, file attachments in chat, and the fixes from 4.1.1.
