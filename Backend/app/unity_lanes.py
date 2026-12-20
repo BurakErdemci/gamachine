@@ -87,27 +87,66 @@ def lane_dir(project: str, name: str) -> str:
     return os.path.join(lanes_root(project), name)
 
 
-@contextmanager
-def _locked_index(project, *, write, before_install=None):
-    """Keep the check and the update under the same Git index lock."""
+def _index_path(project):
     index = _git_out(project, "rev-parse", "--path-format=absolute", "--git-path", "index")
     if not index:
         raise LaneError("Cannot locate the main index.")
+    return index
+
+
+def _recover_index_lock(index, operation_id):
+    """Only reclaim our own abandoned hard link, never an ordinary Git lock."""
     lock = index + ".lock"
-    with open(lock, "xb"):
-        pass
-    try:
-        if write:
-            shutil.copyfile(index, lock)
-        yield lock
-        if write:
-            if before_install:
-                before_install(os.stat(lock).st_ino)
-            os.replace(lock, index)
-            lock = None
-    finally:
-        if lock and os.path.exists(lock):
-            os.unlink(lock)
+    if not os.path.lexists(lock):
+        return
+    busy = FileExistsError(f"Another writer holds {lock}")
+    if not stat.S_ISREG(os.lstat(lock).st_mode):
+        raise busy
+    with open(lock, "rb") as stream:
+        match = re.fullmatch(rb"gamachine-index-([a-z0-9_]+) (\d+) ([0-9a-f]{64})", stream.read(256))
+    if not match or match[3].decode() != hashlib.sha256(operation_id.encode()).hexdigest():
+        raise busy
+    private = os.path.join(os.path.dirname(index), "gamachine-index-" + match[1].decode())
+    owner = os.path.join(private, "owner")
+    parents, _ = process_tree.process_table_with_names()
+    if (os.getpid() not in parents or int(match[2]) in parents
+            or not os.path.samefile(owner, lock)):
+        raise busy
+    # Claim this particular abandoned owner once, even with two recoverers.
+    os.unlink(owner)
+    os.unlink(lock)
+    for name in ("index", "index.lock"):
+        path = os.path.join(private, name)
+        if os.path.isfile(path):
+            os.unlink(path)
+    os.rmdir(private)
+
+
+@contextmanager
+def _locked_index(project, *, write, before_install=None):
+    """Keep the check and the update under the same Git index lock."""
+    index = _index_path(project)
+    lock = index + ".lock"
+    with open(_apply_marker(project), encoding="utf-8") as fh:
+        operation = json.load(fh)["operation_id"]
+    digest = hashlib.sha256(operation.encode()).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="gamachine-index-", dir=os.path.dirname(index)) as private:
+        owner = os.path.join(private, "owner")
+        with open(owner, "wb") as stream:
+            stream.write(f"{os.path.basename(private)} {os.getpid()} {digest}".encode())
+        os.link(owner, lock)
+        try:
+            candidate = os.path.join(private, "index")
+            if write:
+                shutil.copyfile(index, candidate)
+            yield candidate
+            if write:
+                if before_install:
+                    before_install(os.stat(candidate).st_ino)
+                os.replace(candidate, index)
+        finally:
+            if os.path.lexists(lock) and os.path.samefile(owner, lock):
+                os.unlink(lock)
 
 
 def _git(project: str, *args: str, timeout: int = _GIT_TIMEOUT_S,
@@ -1617,12 +1656,11 @@ def _recover_pending(project: str, observed=None) -> List[str]:
     # The ref update may have succeeded just before the process died.
     retained = []
     if not recover_apply(project, pending["lane"], pending["operation_id"]):
+        index = _index_path(project)
+        _recover_index_lock(index, pending["operation_id"])
         generated = pending.get("generated", observed)
         indexed = pending.get("indexed", False)
         if pending.get("install_inode"):
-            index = _git_out(project, "rev-parse", "--path-format=absolute", "--git-path", "index")
-            if not index:
-                raise LaneError("Cannot locate the pending index.")
             # A rename preserves the file identity. Tree equality alone would
             # also match a user who staged the same bytes before installation.
             if os.stat(index).st_ino == pending["install_inode"]:

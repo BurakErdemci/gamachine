@@ -61,6 +61,80 @@ def test_interrupt_immediately_after_index_install(project, monkeypatch, restart
     assert retry["result"] == "merged", retry
 
 
+@pytest.mark.parametrize("owner", ["dead", "live", "external"])
+def test_recovery_respects_index_lock_ownership(project, monkeypatch, owner):
+    rec = new_lane(project)
+    index = Path(project, ".git/index")
+    lock = index.with_suffix(".lock")
+    marker = Path(ul._apply_marker(project))
+    if owner == "dead":
+        # One child exits without running context manager cleanup.
+        worker = Path(project).parent / "crash.py"
+        worker.write_text("""import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import unity_lanes as ul
+project, script, guid = sys.argv[2:]
+rec = ul.LaneRecord("assets", ul.lane_dir(project, "assets"), "gamachine/assets", editorless=True)
+def refresh():
+    Path(project, script + ".meta").write_text(guid)
+    return {"verdict": "clean"}
+replace = os.replace
+def crash(src, dst):
+    if Path(dst) == Path(project, ".git/index"):
+        os._exit(27)
+    replace(src, dst)
+os.replace = crash
+ul.merge_lane(project, rec, operation_id="lock", refresh=refresh)
+""")
+        child = subprocess.run([ul.sys.executable, "-B", worker, Path(ul.__file__).parent,
+                                project, SCRIPT, GUID], timeout=45)
+        assert child.returncode == 27 and marker.exists() and lock.exists()
+        saved = Path(project, "Assets/a.txt")
+        saved.write_text("local change")
+        result = ul.merge_lane(project, rec, operation_id="lock", refresh=lambda: import_script(project))
+        assert result["result"] == "refused" and "local changes" in result["message"], result
+        assert not marker.exists() and not lock.exists()
+        assert saved.read_text() == "local change"
+        assert not Path(project, SCRIPT).exists() and not Path(project, META).exists()
+    elif owner == "external":
+        original = ul._git
+
+        def stop(cwd, *args, **kwargs):
+            if args[:2] == ("read-tree", "-m") and "-u" not in args:
+                raise KeyboardInterrupt
+            return original(cwd, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ul, "_recover_pending", lambda *a, **kw: [])
+            patch.setattr(ul, "_git", stop)
+            with pytest.raises(KeyboardInterrupt):
+                ul.merge_lane(project, rec, operation_id="lock", refresh=lambda: import_script(project))
+        lock.write_bytes(b"external git writer")
+        with pytest.raises(OSError):
+            ul._recover_pending(project)
+        assert marker.exists() and lock.read_bytes() == b"external git writer"
+    else:
+        replace = ul.os.replace
+        checks = []
+
+        def check_lock(src, dst):
+            if Path(dst) == index and not checks:
+                before = lock.read_bytes()
+                with pytest.raises(OSError):
+                    ul._recover_pending(project)
+                assert marker.exists() and lock.read_bytes() == before
+                checks.append(True)
+                raise KeyboardInterrupt
+            replace(src, dst)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ul.os, "replace", check_lock)
+            with pytest.raises(KeyboardInterrupt):
+                ul.merge_lane(project, rec, operation_id="lock", refresh=lambda: import_script(project))
+        assert checks == [True]
+
+
 def test_initial_marker_short_write_allows_clean_retry(project, monkeypatch):
     rec = new_lane(project)
     marker = Path(ul._apply_marker(project))
