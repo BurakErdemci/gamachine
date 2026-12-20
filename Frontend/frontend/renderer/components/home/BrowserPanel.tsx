@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useAppearance } from '../../lib/appearance';
+import { useAppearance, ZOOM_FACTORS } from '../../lib/appearance';
 import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { addressToUrl, displayAddress } from '../../lib/browserAddress';
@@ -229,17 +229,24 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
   // A new chat has its own tab, so its bounds are sent again.
   useEffect(() => { lastBounds.current = ''; measure(); }, [conversationId, measure]);
 
-  // Text size changes zoom the window asynchronously over IPC: drop the cached rect so the next
-  // measure re-sends set-bounds with the new zoom factor even if the CSS box is unchanged.
+  // AppearanceProvider sets zoom without exposing its promise. Repeat the same absolute
+  // setting on a change so we can measure after acknowledgement even with a stable CSS box.
   const textSizeRef = useRef(appearance.textSize);
   useEffect(() => {
     if (textSizeRef.current === appearance.textSize) return;
     textSizeRef.current = appearance.textSize;
+    if (remote) return;
+    let active = true;
     lastBounds.current = '';
     const frame = requestAnimationFrame(() => measure());
-    const timer = window.setTimeout(() => { lastBounds.current = ''; measure(); }, 100);
-    return () => { cancelAnimationFrame(frame); window.clearTimeout(timer); };
-  }, [appearance.textSize, measure]);
+    const resync = () => {
+      if (!active) return;
+      lastBounds.current = '';
+      measure();
+    };
+    void Promise.resolve(ipcOf()?.invoke?.('app-zoom-set', ZOOM_FACTORS[appearance.textSize])).then(resync, resync);
+    return () => { active = false; cancelAnimationFrame(frame); };
+  }, [appearance.textSize, measure, remote]);
 
   useEffect(() => {
     const el = hostRef.current;

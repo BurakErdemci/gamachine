@@ -4,7 +4,7 @@ import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BrowserHost, type BrowserHostDeps } from '../main/helpers/browser-host'
 import { BrowserPanel } from '../renderer/components/home/BrowserPanel'
-import { AppearanceContext, DEFAULTS, type Appearance } from '../renderer/lib/appearance'
+import { AppearanceContext, applyZoom, DEFAULTS, type Appearance } from '../renderer/lib/appearance'
 
 function fakeWebContents() {
   const wc: any = new EventEmitter()
@@ -21,6 +21,7 @@ function fakeWebContents() {
     focus: vi.fn(),
     close: vi.fn(() => { wc.destroyed = true }),
     sendInputEvent: vi.fn(),
+    executeJavaScript: vi.fn(async () => undefined),
     capturePage: vi.fn(),
     navigationHistory: { canGoBack: () => false, canGoForward: () => false, goBack: vi.fn(), goForward: vi.fn() },
     executeJavaScriptInIsolatedWorld: vi.fn(async () => ({})),
@@ -53,9 +54,14 @@ function fixture(getZoomFactor?: () => number) {
   }
   const http = { request: vi.fn(async () => ({ data: {} })) }
   const lookup = vi.fn(async () => [{ address: '93.184.216.34', family: 4 }])
+  const views = [view]
   const deps: BrowserHostDeps = {
     window: () => win,
-    createView: vi.fn(() => view),
+    createView: vi.fn(() => {
+      const next = fakeView(views.length + 1)
+      views.push(next)
+      return next
+    }).mockReturnValueOnce(view),
     fromPartition: vi.fn(() => session),
     http,
     baseUrl: () => 'http://127.0.0.1:9',
@@ -64,7 +70,7 @@ function fixture(getZoomFactor?: () => number) {
     lookup,
   }
   const host = new BrowserHost(deps)
-  return { host, view, wc, win }
+  return { host, view, wc, win, views }
 }
 
 async function openTab(f: ReturnType<typeof fixture>, url = 'https://example.com/', conversationId = 4) {
@@ -162,8 +168,50 @@ describe('BrowserPanel re-sends set-bounds on text size change', () => {
 
   afterEach(() => {
     cleanup()
+    vi.useRealTimers()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
+  })
+
+  it('aligns the overlay and frozen pick after a delayed text size acknowledgement', async () => {
+    vi.useFakeTimers()
+    let zoom = 1
+    const f = fixture(() => zoom)
+    await f.host.handle({ op: 'scroll', conversation_id: 4, args: { direction: 'down' } })
+    f.wc.finish('https://example.com/')
+    const frame = { docId: 'doc', scroll: [0, 0], viewport: { width: 400, height: 300 }, elements: [] }
+    f.wc.executeJavaScriptInIsolatedWorld.mockResolvedValue(frame)
+    f.wc.capturePage.mockResolvedValue({ isEmpty: () => false, getSize: () => frame.viewport, toJPEG: () => Buffer.from('jpeg') })
+    invoke.mockImplementation((channel, input) => {
+      if (channel === 'app-zoom-set') return new Promise(resolve => setTimeout(() => { zoom = input; resolve(true) }, 150))
+      return f.host.invoke(input)
+    })
+    const tree = (textSize: Appearance['textSize']) => React.createElement(AppearanceContext.Provider,
+      { value: { appearance: { ...DEFAULTS, textSize }, setAppearance: () => {} } },
+      React.createElement(BrowserPanel, { visible: true, conversationId: 4, running: false, onStop: async () => {}, onNeedChat: async () => 4 }))
+    const panel = render(tree('normal'))
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    await f.host.invoke({ op: 'visible', conversationId: 4, visible: true })
+    await f.host.invoke({ op: 'annotate', conversationId: 4, on: true })
+    const overlay = f.views[1]
+    expect(overlay.setBounds).toHaveBeenLastCalledWith(CSS_BOUNDS)
+    const rect = { x: 10, y: 40, width: 25, height: 35 }
+    overlay.webContents.emit('page-title-updated', {}, JSON.stringify({ t: 'area', rect }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    const box = f.views[2]
+    const before = box.setBounds.mock.lastCall[0]
+    await act(async () => { applyZoom('large'); panel.rerender(tree('large')) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+    expect(zoom).toBe(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(zoom).toBe(1.1)
+    const scaled = { x: 1564, y: 110, width: 440, height: 330 }
+    expect(f.view.setBounds).toHaveBeenLastCalledWith(scaled)
+    expect(overlay.setBounds).toHaveBeenLastCalledWith(scaled)
+    expect(box.setVisible).toHaveBeenLastCalledWith(true)
+    expect(box.setBounds.mock.lastCall[0]).toMatchObject({ x: before.x + 142, y: before.y + 10 })
+    const freezes = overlay.webContents.executeJavaScript.mock.calls.filter(([code]: string[]) => code.startsWith('window.__freeze('))
+    expect(freezes.at(-1)[0]).toContain(JSON.stringify(rect))
   })
 
   it('sends set-bounds again when appearance.textSize changes even with identical CSS rect', async () => {
