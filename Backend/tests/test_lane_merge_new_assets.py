@@ -164,6 +164,39 @@ def test_last_second_script_save_during_restore(project, monkeypatch, stage, tra
     assert path in result["message"]
 
 
+@pytest.mark.parametrize("verdict", ["clean", "errors"])
+@pytest.mark.parametrize("boundary", ["preflight", "after_check", "install"])
+def test_identical_stage_at_checkout_stays_with_user(project, monkeypatch, verdict, boundary):
+    rec = new_lane(project)
+    before = ul._git_out(project, "rev-parse", "HEAD")
+    source = Path(rec.dir, SCRIPT).read_bytes()
+    target = Path(project, SCRIPT)
+    original = subprocess.run
+    staged = []
+
+    def stage(cmd, *args, **kwargs):
+        checkout = ("apply" in cmd and "--index" in cmd if boundary == "install"
+                    else "read-tree" in cmd and "-u" in cmd)
+        if checkout and not staged:
+            if boundary == "after_check":
+                checked = original(cmd, *args, **kwargs)
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes(source)
+            _run(project, "add", SCRIPT)
+            staged.append(ul._git_out(project, "rev-parse", ":" + SCRIPT))
+            if boundary == "after_check":
+                return checked
+        return original(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", stage)
+    result = ul.merge_lane(project, rec, operation_id="checkout", refresh=lambda: {"verdict": verdict})
+    assert staged and result["result"] == "refused"
+    assert target.read_bytes() == source
+    assert ul._git_out(project, "rev-parse", "HEAD") == before
+    assert ul._git_out(project, "rev-parse", ":" + SCRIPT) == staged[0]
+    assert not Path(ul._apply_marker(project)).exists()
+
+
 def test_initial_marker_short_write_allows_clean_retry(project, monkeypatch):
     rec = new_lane(project)
     marker = Path(ul._apply_marker(project))
@@ -263,7 +296,7 @@ def test_metadata_created_immediately_after_checkout(project, monkeypatch, edit)
 
     def checkout(*args, **kwargs):
         result = original(*args, **kwargs)
-        if args[:2] == (project, "read-tree") and "-u" in args and not result.returncode:
+        if args[:3] == (project, "apply", "--index") and not result.returncode:
             meta.write_text(GUID)
         return result
 

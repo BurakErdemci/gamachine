@@ -174,10 +174,10 @@ def _git(project: str, *args: str, timeout: int = _GIT_TIMEOUT_S,
     # accepted it would be indistinguishable from our own entry on rollback.
     if not index_file and args[:2] == ("read-tree", "-m") and len(args) == 4:
         with _locked_index(project, write=True, before_install=before_install) as lock:
-            staged = _git_names(project, "diff", "--cached", "--name-only", "--no-renames", args[2])
+            staged = _staged_since(project, args[2])
             incoming = _git_names(project, "diff", "--name-only", "--no-renames", *args[2:])
-            if staged is None or incoming is None or claim_overlap(incoming, staged):
-                raise LaneError("Cannot safely add metadata over concurrent staging.")
+            if incoming is None or claim_overlap(incoming, staged):
+                raise LaneError("Cannot safely install the lane over concurrent staging.")
             result = run(lock)
             if result.returncode:
                 raise LaneError(result.stderr.strip())
@@ -1821,11 +1821,26 @@ def _apply_editorless(project, record, ctx, base, head, timeout_s):
         if conflicts:
             return _refused(conflicts, f'Lane "{owner}" owns {", ".join(conflicts)}.', "file_owned")
     marker = _apply_marker(project)
-    _write_apply_marker(marker, record, ctx, base, tree)
-    try:
-        checkout = _git(project, "read-tree", "-m", "-u", base, tree, timeout=timeout_s)
+    # Let read-tree check checkout conflicts without consuming an identical
+    # stage. Apply the exact delta under Git's own index lock. Unlike a
+    # two-tree merge, apply --index requires added paths to be absent.
+    check = _git(project, "read-tree", "-m", "-u", "--dry-run", base, tree, timeout=timeout_s)
+    if check.returncode:
+        return _refused(files, "Cannot check out the lane tree: " + check.stderr.strip())
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(marker)) as directory:
+        delta = os.path.join(directory, "lane.patch")
+        diff = _git(project, "diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff",
+                    "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--output=" + delta,
+                    base, tree, timeout=timeout_s)
+        if diff.returncode or _staged_since(project, base) or _git_out(project, "rev-parse", "HEAD") != base:
+            return _refused(files, "Cannot confirm a clean main index before checkout.", "interrupted")
+        _write_apply_marker(marker, record, ctx, base, tree)
+        checkout = _git(project, "apply", "--index", "--whitespace=nowarn", delta, timeout=timeout_s)
         if checkout.returncode:
+            # Git rejected the patch. There is no installed proposal to undo.
+            os.unlink(marker)
             return _refused(files, "Cannot check out the lane tree: " + checkout.stderr.strip())
+    try:
         refusal = _verify_apply(project, record, ctx, base, head, tree, files, deleted, missing_metas, timeout_s)
         if not refusal:
             os.unlink(marker)
