@@ -59,6 +59,7 @@ class CliDescendants:
     def __init__(self):
         self.stamps = {}
         self.detached_root = None
+        self.root_stamp = None
         self.job = None
         self.shell_work = False
 
@@ -81,14 +82,18 @@ class CliDescendants:
             return False
         if pid not in parents:
             return False
+        root_stamp = process_tree.creation_time(pid)
+        if root_stamp is None or (self.root_stamp is not None and root_stamp != self.root_stamp):
+            return False
+        self.root_stamp = root_stamp
         children = {}
         for child, parent in parents.items():
             children.setdefault(parent, []).append(child)
-        pending = [pid]
+        pending = [(pid, root_stamp)]
         seen = {pid}
         complete = True
         while pending:
-            parent = pending.pop()
+            parent, started = pending.pop()
             for child in children.get(parent, ()):
                 if child in seen:
                     continue
@@ -98,8 +103,12 @@ class CliDescendants:
                     # An unreadable parent cannot vouch for its subtree.
                     complete = False
                     continue
+                # Windows retains stale parent IDs. Its numeric FILETIME
+                # stamps are ordered, unlike the POSIX ps display strings.
+                if isinstance(stamp, int) and isinstance(started, int) and stamp < started:
+                    continue
                 self.stamps[child] = stamp
-                pending.append(child)
+                pending.append((child, stamp))
         return complete or allow_partial
 
     def _remaining(self):

@@ -167,6 +167,14 @@ async def test_retry_never_kills_a_reused_pid(env, tree, monkeypatch):
     assert tree.parents == {13: 20, 20: 1}
 
 
+async def test_stale_parent_id_does_not_claim_an_older_branch(env, tree, monkeypatch):
+    parent, agent, _ = await _finished(env, tree)
+    tree.parents.update({31: 10, 32: 31})
+    monkeypatch.setattr(process_tree, "creation_time", lambda pid: 1 if pid == 31 else pid)
+    assert (await _close(env, parent, agent))["released"]
+    assert tree.parents == {20: 1, 31: 10, 32: 31}
+
+
 @pytest.mark.parametrize("family", ["codex", "agy"])
 async def test_pid_reused_during_first_close_is_never_targeted(env, tree, monkeypatch, family):
     if family == "codex":
