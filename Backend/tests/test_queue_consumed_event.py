@@ -337,6 +337,34 @@ def test_route_records_only_provider_decisions_and_checks_replay_ownership(db, c
     assert client.get(f"/conversations/{other}/turn-events?queue_only=true", headers=H).status_code == 403
 
 
+def test_refused_opening_is_a_single_draft_outside_provider_history(db, client, monkeypatch):
+    cid = db.create_conversation(1, "retry")
+    db.save_ai_config(1, "openai", "gpt-5", "")
+    seen = []
+
+    class Runner:
+        def __init__(self, **kwargs):
+            self.history = (kwargs["context"], kwargs["api_history"])
+
+        async def run(self, message):
+            seen.append((message, self.history))
+            if message == "unrelated":
+                yield AgentEvent("done", {"stop_reason": "complete"})
+            else:
+                yield AgentEvent("error", {"message": "refused"})
+
+    monkeypatch.setattr(routes, "AgentRunner", Runner)
+    request = {"conversation_id": cid, "user_id": 1, "message": "private draft", "queue_id": "first"}
+    for attempt in ("one", "two"):
+        client.post("/chat-stream", headers=H, json={**request, "client_id": attempt})
+    assert [event["type"] for event in replay(client, cid)] == ["queued_returned"] * 2
+    assert [m["content"] for m in db.get_conversation_messages(cid) if m["role"] == "user"] == ["private draft"]
+    assert not client.get(f"/conversations/{cid}/messages", headers=H).json()
+    client.post("/chat-stream", headers=H, json={"conversation_id": cid, "user_id": 1, "message": "unrelated"})
+    assert [message for message, _ in seen] == ["private draft", "private draft", "unrelated"]
+    assert all("private draft" not in repr(history) for _, history in seen)
+
+
 def test_unclaimed_opening_returns_on_done_instead_of_becoming_a_read(db, client, monkeypatch):
     cid = db.create_conversation(1, "idle")
     db.save_ai_config(1, "subscription", "claude-opus-5", "")

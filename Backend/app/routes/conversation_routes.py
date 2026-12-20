@@ -3,6 +3,7 @@ import inspect
 import json
 import os
 import re
+import sqlite3
 import threading
 import types
 import uuid
@@ -10,6 +11,7 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Any, Optional
 import logging
 from collections import defaultdict, deque
+from contextlib import closing
 from time import time
 from weakref import WeakSet
 
@@ -846,9 +848,42 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
     # If an HTTP stream disconnects at the turn gate, its stored row can be
     # claimed by a later or background turn. Follow the row, not the socket.
     waiting_receipts = defaultdict(dict)
+    # A returned opening remains a draft. A later attempt replaces only its
+    # own row, even if two drafts have identical text.
+    draft_rows = defaultdict(dict)
+
+    def store_opening(turn, request):
+        conv = turn.conversation_id
+        key = request.queue_id
+        with closing(sqlite3.connect(db.db_path)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("CREATE TABLE IF NOT EXISTS queued_openings ("
+                         "conversation_id INTEGER, queue_id TEXT, client_id TEXT, message_id INTEGER UNIQUE, "
+                         "PRIMARY KEY (conversation_id, queue_id))")
+            conn.execute("CREATE TRIGGER IF NOT EXISTS remove_queued_opening AFTER DELETE ON messages "
+                         "BEGIN DELETE FROM queued_openings WHERE message_id = OLD.id; END")
+            old = draft_rows[conv].get(key)
+            if old is not None:
+                conn.execute("DELETE FROM messages WHERE conversation_id = ? AND id = ?", (conv, old))
+            row, _ = db.insert_message_in(conn, conv, "user", turn.message)
+            conn.execute("INSERT INTO queued_openings VALUES (?, ?, ?, ?)", (conv, key, request.client_id, row))
+        draft_rows[conv][key] = row
+        return row
+
+    def visible_messages(conv):
+        messages = db.get_conversation_messages(conv)
+        hidden = set(draft_rows.get(conv, {}).values())
+        if not hidden:
+            return messages
+        return [m for m in messages if m.get("id") not in hidden]
 
     def publish_queue(conv_id, frame):
         queue_history[conv_id].append(dict(frame))
+        if frame["type"] == "queued_consumed":
+            row = draft_rows.get(conv_id, {}).pop(frame["queue_id"], None)
+            if row is not None:
+                with closing(sqlite3.connect(db.db_path)) as conn, conn:
+                    conn.execute("DELETE FROM queued_openings WHERE message_id = ?", (row,))
         for listener in tuple(queue_listeners):
             listener(conv_id, frame)
 
@@ -1877,7 +1912,7 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
     @router.get("/conversations/{conv_id}/messages")
     async def get_messages(conv_id: int, x_session_token: str = Header(alias="X-Session-Token")):
         require_conversation_owner(db, x_session_token, conv_id)
-        return db.get_conversation_messages(conv_id)
+        return visible_messages(conv_id)
 
     @router.get("/conversations/{conv_id}/queue")
     async def get_turn_queue(conv_id: int, x_session_token: str = Header(alias="X-Session-Token")):
@@ -1907,6 +1942,7 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         # A terminal agent waiting on this message's reply learns that none comes.
         receipt = waiting_receipts.get(conv_id, {}).pop(input_id, None)
         if receipt:
+            draft_rows.get(conv_id, {}).pop(receipt.queue_id, None)
             receipt.settle(False)
         _end_turn_reply(conv_id, input_id, None, "stopped")
         return {"status": "withdrawn", "id": input_id,
@@ -2090,6 +2126,7 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         queue_history.pop(conv_id, None)
         pending_receipts.pop(conv_id, None)
         waiting_receipts.pop(conv_id, None)
+        draft_rows.pop(conv_id, None)
         turn_runner.forget(conv_id)
         _waiting_rows.pop(conv_id, None)
         subagents.forget_progress(conv_id)
@@ -2229,7 +2266,7 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         # The runner assembles the turn text from these parts on every
         # provider path; it decides which parts a resumed side session needs.
         side_turn = _build_side_turn(
-            req.message, db.get_memory(main_id), db.get_conversation_messages(main_id),
+            req.message, db.get_memory(main_id), visible_messages(main_id),
             conversation_turn_in_flight(main_id), req.live_context,
             db.get_conversation_messages(side_id))
 
@@ -2351,7 +2388,7 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         _refuse_side_chat(conv_id)
 
         async def _run():
-            messages = db.get_conversation_messages(conv_id)
+            messages = visible_messages(conv_id)
             msg_count = len(messages)
             logger.info(f"[Compact] conv_id={conv_id} | {msg_count} mesaj bulundu")
 
@@ -2495,8 +2532,12 @@ Max 300 kelime. Türkçe yaz.
         # Accepting stores this turn's input now, inside the request (its row,
         # wake ticket, mail claim; their errors stay HTTP errors). The turn
         # opens (history, runner) only once it holds the chat's gate.
-        accepted = _accept_turn(turn)
-        if getattr(request, "queue_id", None) and request.client_id and turn.origin == "user":
+        queued = bool(getattr(request, "queue_id", None) and request.client_id and turn.origin == "user")
+        if queued and any(item.queue_id == request.queue_id and item.frame is None
+                          for item in pending_receipts.get(conv, ())):
+            raise HTTPException(status_code=409, detail="The queued message is still pending.")
+        accepted = _accept_turn(turn, request if queued else None)
+        if queued:
             accepted.receipt = new_receipt(conv, request)
         if accepted.early is not None:
             if accepted.receipt:
@@ -2512,14 +2553,13 @@ Max 300 kelime. Türkçe yaz.
                 # The window closed while this message waited: a background
                 # turn answers it instead of it going unanswered (nothing is
                 # marked when the chat was deleted meanwhile).
-                db.queue_turn_input(conv, accepted.user_row, "user")
                 if accepted.receipt and (turn.files or turn.images or turn.videos or turn.editor_code):
                     # The parked row contains only text. Leave the complete
                     # prompt with its sender instead of running a partial copy.
-                    db.withdraw_turn_input(conv, accepted.user_row)
                     accepted.receipt.settle(False)
                     _end_turn_reply(conv, accepted.user_row, None, "stopped")
                     return
+                db.queue_turn_input(conv, accepted.user_row, "user")
                 if accepted.receipt:
                     waiting_receipts[conv][accepted.user_row] = accepted.receipt
                 if turn.files and accepted.user_row in db.pending_turn_input_ids(conv):
@@ -2699,7 +2739,7 @@ Max 300 kelime. Türkçe yaz.
     turn_runner.set_executor(_background_turn, accept=_accept_input,
                              has_pending=_has_pending_inputs)
 
-    def _accept_turn(turn: turn_runner.TurnInput) -> _Accepted:
+    def _accept_turn(turn: turn_runner.TurnInput, queued_request=None) -> _Accepted:
         """The request-time part of an HTTP turn: wake ticket and mail claim,
         the user row and the human-presence bookkeeping."""
         from agentic import wake_queue
@@ -2801,7 +2841,8 @@ Max 300 kelime. Türkçe yaz.
             # The user's next message ends a computer-use Stop; a wake that lost its ticket is not one.
             if turn.origin != "wake":
                 _computer_halted.discard(turn.conversation_id)
-            _turn_user_row = db.add_message(turn.conversation_id, "user", turn.message)
+            _turn_user_row = (store_opening(turn, queued_request) if queued_request else
+                              db.add_message(turn.conversation_id, "user", turn.message))
             _begin_turn_reply(turn.conversation_id, _turn_user_row)
             try:
                 turn_message = _with_mentions(turn.conversation_id, user_id, turn.message)
@@ -2924,7 +2965,7 @@ Max 300 kelime. Türkçe yaz.
             # CLI'lar arası "kaldığı yerden devam": tam transcript (her iki rol). Yeni
             # provider'ın ilk turunda enjekte edilir (agent_runner switch'te session'ı resetler).
             memory = db.get_memory(turn.conversation_id)
-            history_messages = db.get_conversation_messages(turn.conversation_id)
+            history_messages = visible_messages(conv)
             if isinstance(history_messages, list):
                 # Inputs are stored when accepted, so this turn's own rows need
                 # not be last, and rows of later turns (still pending, or of
