@@ -28,6 +28,23 @@ def frame(key="first", consumed=True):
             "queue_id": key, "client_id": "attempt-" + key}
 
 
+async def test_agy_exit_after_drain_without_input_step_does_not_consume(monkeypatch):
+    monkeypatch.setattr(agy_session, "workspace_state", lambda path: None)
+    session = agy_session.AgyStreamSession(7)
+    process = FakeProcess(turns=[[{"event": "init"}]], crash=True)
+    session._active_process = process
+    session._start = AsyncMock(return_value="")
+    log = []
+    token = cli_base.queued_turn.set(receipt(log))
+    try:
+        events = [event async for event in session.stream("queued")]
+    finally:
+        cli_base.queued_turn.reset(token)
+    assert process.stdin.lines and process.returncode == 27
+    assert any(event["type"] == "error" for event in events)
+    assert log == []
+
+
 async def test_claude_replayed_uuid_handles_rewrites_out_of_order_and_an_unread_duplicate():
     session = _session(7)
     task, events = await _open_stream(session)

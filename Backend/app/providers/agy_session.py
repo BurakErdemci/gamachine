@@ -1537,7 +1537,6 @@ class AgyStreamSession(SaglayiciSahipligi):
                 # A child that stops reading its stdin is as silent as one
                 # that stops writing: the same idle limit covers both.
                 await _within_idle(process.stdin.drain(), idle_limit)
-                accept_queued_turn(self.conversation_id)
                 while True:
                     # A turn is cut for silence, not for length: the two
                     # measured 1800 s cuts were turns streaming steps the
@@ -1571,6 +1570,8 @@ class AgyStreamSession(SaglayiciSahipligi):
                                 and step["conversation_id"] != self.session_id):
                             continue
                         self._remember_id(step.get("conversation_id"))
+                        if step.get("step_type") == "user_input" and step.get("state") == "DONE":
+                            accept_queued_turn(self.conversation_id)
                         if step.get("step_type") != "agent_response" and (held := replay.end()):
                             yield text_event(held)
                         if step.get("step_type") == "agent_response":
@@ -1653,6 +1654,8 @@ class AgyStreamSession(SaglayiciSahipligi):
                         if result.get("status") != "SUCCESS":
                             raise RuntimeError(str(result.get("error") or result.get("response")
                                                    or f"agy result status: {result.get('status')}"))
+                        # Some versions omit the user_input step.
+                        accept_queued_turn(self.conversation_id)
                         # A failing result leaves held text to the except path.
                         if held := replay.end():
                             yield text_event(held)
