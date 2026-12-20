@@ -1641,6 +1641,8 @@ class AgyStreamSession(SaglayiciSahipligi):
                             continue
                         self._remember_id(result.get("conversation_id"))
                         self._num_turns = num_turns
+                        # A final result may omit the last tool's DONE step.
+                        self._open_tools.difference_update(tool_calls)
                         raw_usage = result.get("usage") or {}
                         if not self._child_field_ok("usage", raw_usage, Mapping):
                             raw_usage = {}
