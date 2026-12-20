@@ -71,7 +71,7 @@ class CliDescendants:
         elif busy:
             self.shell_work = True
 
-    def capture(self, pid):
+    def capture(self, pid, *, allow_partial=False):
         if not pid:
             return True
         try:
@@ -81,14 +81,26 @@ class CliDescendants:
             return False
         if pid not in parents:
             return False
+        children = {}
+        for child, parent in parents.items():
+            children.setdefault(parent, []).append(child)
+        pending = [pid]
+        seen = {pid}
         complete = True
-        for child in process_tree._closure(parents, [pid]) - {pid}:
-            stamp = process_tree.creation_time(child)
-            if stamp is None:
-                complete = False
-            else:
+        while pending:
+            parent = pending.pop()
+            for child in children.get(parent, ()):
+                if child in seen:
+                    continue
+                seen.add(child)
+                stamp = process_tree.creation_time(child)
+                if stamp is None:
+                    # An unreadable parent cannot vouch for its subtree.
+                    complete = False
+                    continue
                 self.stamps[child] = stamp
-        return complete
+                pending.append(child)
+        return complete or allow_partial
 
     def _remaining(self):
         parents = process_tree.process_table()

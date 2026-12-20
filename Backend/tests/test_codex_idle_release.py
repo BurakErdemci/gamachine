@@ -266,6 +266,15 @@ async def test_claude_without_stdio_servers_leaves_untracked_work(env, tree):
     assert 30 in tree.parents and tree.events == ["kill"]
 
 
+async def test_claude_skips_unreadable_branch_but_releases_known_mcp(env, tree, monkeypatch):
+    parent, agent, _ = _claude_helper(env, tree)
+    tree.parents.update({30: 10, 31: 30})
+    monkeypatch.setattr(process_tree, "creation_time", lambda pid: None if pid == 30 else pid)
+    assert (await _close(env, parent, agent))["released"]
+    assert tree.parents == {20: 1, 30: 10, 31: 30}
+    assert tree.events == ["kill", {11, 12, 13}]
+
+
 @pytest.mark.parametrize("helper", [_claude_helper, _finished, _agy_helper])
 async def test_shell_work_defers_close_for_each_provider(env, tree, monkeypatch, helper):
     result = helper(env, tree)

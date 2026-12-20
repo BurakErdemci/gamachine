@@ -52,11 +52,13 @@ def _snapshot(process, session):
     descendants = cli_base.CliDescendants()
     # Claude runs with strict MCP config. Without a stdio registration,
     # its children are user work, even when no shell is left to report it.
-    if hasattr(session, "mcp_servers") and not any(
+    from . import claude_sdk_session
+    sdk = isinstance(session, claude_sdk_session.ClaudeSDKSession)
+    if sdk and not any(
         isinstance(entry, dict) and entry.get("command") for entry in session.mcp_servers.values()
     ):
         return descendants
-    return descendants if descendants.capture(pid) else None
+    return descendants if descendants.capture(pid, allow_partial=sdk) else None
 
 
 def _busy(session, idle_s):
