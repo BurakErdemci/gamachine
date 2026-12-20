@@ -5,6 +5,7 @@ import path from 'node:path'
 import vm from 'node:vm'
 import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
+import { terminalShell } from '../main/helpers/cli-login'
 
 const require = createRequire(import.meta.url)
 const source = readFileSync(new URL('../main/background.ts', import.meta.url), 'utf8')
@@ -73,7 +74,7 @@ describe('embedded Node launch environment', () => {
       handleSecure, process: { platform, env: { PATH: 'user-tools', HOME: '/home' } },
       fs: { existsSync: () => true }, isTrustedRoot: () => true, console: { log: vi.fn(), error: console.error },
       os: { userInfo: () => ({ username: 'test' }) },
-      pty: { spawn }, ptyProcesses: new Map(), withManagedNodeEnv,
+      pty: { spawn }, ptyProcesses: new Map(), withManagedNodeEnv, terminalShell,
     })
 
     const shell = platform === 'win32' ? 'powershell.exe' : '/bin/zsh'
