@@ -1524,6 +1524,17 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
     except Exception as e:
         logger.warning(f"[conversation_routes] db saver kaydedilemedi: {e}")
 
+    def _pending_gate(conv_id: int) -> Optional[str]:
+        def blocks(gate_id: str) -> bool:
+            # An unowned card may belong to this chat.
+            return _GATE_OWNERS.get(gate_id) in (None, conv_id)
+
+        if any(map(blocks, _APPROVAL_GATES)) or any(map(blocks, _QUESTION_GATES)):
+            return "approval_pending"
+        if any(map(blocks, _mcp_pending)):
+            return "mcp_pending"
+        return None
+
     def _wake_blocked(conv_id: int) -> Optional[str]:
         """Would waking up RIGHT NOW be wrong? Returns the reason if so, else None.
 
@@ -1535,18 +1546,9 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         transient, the caller WAITS AND ASKS AGAIN rather than dropping the
         notice.
         """
-        def _gate_blocks(gate_id: str) -> bool:
-            # Unknown owners must block: the gate may belong to this conversation,
-            # and waking on top of a pending card is the failure this check prevents.
-            owner = _GATE_OWNERS.get(gate_id)
-            return owner is None or owner == conv_id
-
-        if any(_gate_blocks(gate_id) for gate_id in _APPROVAL_GATES):
-            return "approval_pending"
-        if any(_gate_blocks(gate_id) for gate_id in _QUESTION_GATES):
-            return "approval_pending"
-        if any(_gate_blocks(gate_id) for gate_id in _mcp_pending):
-            return "mcp_pending"
+        pending = _pending_gate(conv_id)
+        if pending:
+            return pending
         # The consecutive-wake limit would refuse the claim anyway; hold the
         # offer so the notice waits until a real user message resets the chain.
         from agentic import wake_queue
@@ -3353,11 +3355,21 @@ Max 300 kelime. Türkçe yaz.
         _computer_halted.discard(child_id)
 
     async def _release_subagent_chat(child_id: int, idle_s: float = 0.0) -> subagents.ReleaseAttempt:
-        """Release an idle Claude sub-agent's live CLI session without touching
+        """Release an idle sub-agent's live CLI sessions without touching
         shell jobs, wake_queue, or stored CLI session ids."""
-        from providers import claude_sdk_session
+        from agentic.approval_policy import conversation_turn_in_flight
+        from providers import manager
 
-        return await claude_sdk_session.release_idle_session(child_id, idle_s)
+        def blocked() -> bool:
+            row = db.get_subagent_by_child(child_id)
+            return (row is None or row["status"] == subagents.RUNNING
+                    or turn_runner.busy(child_id) or conversation_turn_in_flight(child_id)
+                    or bool(_waiting_rows.get(child_id)) or db.count_turn_inputs(child_id) > 0
+                    or _pending_gate(child_id) is not None)
+
+        if blocked():
+            return False
+        return await manager.release_idle_session(child_id, idle_s, blocked)
 
     subagents.configure(db, stop_child=_stop_subagent_chat, resume_child=_resume_subagent_chat,
                         release_child=_release_subagent_chat)

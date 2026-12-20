@@ -15,7 +15,7 @@ from typing import AsyncGenerator, Dict, Optional
 
 from agy_step_gate import BALANCED_MODE, SIDE_MODE
 from .agy_provider import AgyProvider, AgyStepGateError, _gate_write_failed, chat_profile_home, gate_state_path
-from .cli_base import BaseCLIProvider, _CREATE_NO_WINDOW, build_spawn_env
+from .cli_base import BaseCLIProvider, _CREATE_NO_WINDOW, build_spawn_env, cli_job
 from .saglayici_sahipligi import SaglayiciSahipligi, oturumu_kapat
 from .text_blocks import block_break
 from secret_redaction import redact_secrets
@@ -924,6 +924,7 @@ class AgyStreamSession(SaglayiciSahipligi):
         self._model_slug = None
         self._switches = (False, False)
         self._active_process = None
+        self._job = None
         self._gate_token = None  # this child's key in _GATED_CHILDREN
         self._auto_approve = False
         self._stderr_task = None
@@ -934,6 +935,7 @@ class AgyStreamSession(SaglayiciSahipligi):
         self._closed_event = asyncio.Event()
         self._side_preempted = False  # set by _preempt_side_turn
         self._last_used = time.monotonic()  # end of the last turn, for stop_idle_children
+        self._open_tools = set()
         self._sahiplik_kur()
 
     def kapandi_isaretle(self) -> None:
@@ -1007,6 +1009,11 @@ class AgyStreamSession(SaglayiciSahipligi):
         return (not self._kapandi and self._active_process is not None
                 and self._active_process.returncode is None)
 
+    def idle_for_release(self, idle_s: float) -> bool:
+        return (self.is_live and not self._open_tools and not self._stop_lock.locked()
+                and _turn_key(self) not in _TURN_LOCKS
+                and time.monotonic() - self._last_used >= idle_s)
+
     @property
     def _resume_key(self) -> tuple:
         return self.conversation_id, self.cwd, self._profile_home
@@ -1076,6 +1083,9 @@ class AgyStreamSession(SaglayiciSahipligi):
         except (ProcessLookupError, BrokenPipeError, ConnectionResetError):
             reaped = process.returncode is not None
         finally:
+            if self._job is not None:
+                self._job.close()
+                self._job = None
             if self._stderr_task is not None:
                 try:
                     await asyncio.wait_for(self._stderr_task, timeout=1)
@@ -1290,6 +1300,10 @@ class AgyStreamSession(SaglayiciSahipligi):
             self._gate_token = token
         # Register before draining stdin, so Stop can reach a blocked writer.
         self._active_process = process
+        from agentic import subagents
+        if subagents.is_child(self.conversation_id):
+            self._job = cli_job(process)
+        self._open_tools.clear()
         self.active_provider = self
         self._stderr_task = asyncio.create_task(self._drain_stderr(process))
         self.model = model
@@ -1574,6 +1588,7 @@ class AgyStreamSession(SaglayiciSahipligi):
                             key = (step_index, tool_name)
                             if key not in tool_calls:
                                 tool_calls.add(key)
+                                self._open_tools.add(key)
                                 tool_counts[tool_name] = tool_counts.get(tool_name, 0) + 1
                                 parameters = info.get("parameters") or {}
                                 if isinstance(parameters, str):
@@ -1589,6 +1604,7 @@ class AgyStreamSession(SaglayiciSahipligi):
                                 or info.get("output") is not None or info.get("error")
                             ):
                                 tool_results.add(key)
+                                self._open_tools.discard(key)
                                 if info.get("error") or step.get("state") == "ERROR":
                                     failed_tools += 1
                                 output = info.get("error") or info.get("output") or ""
@@ -1789,6 +1805,35 @@ def peek_session(conversation_id: int) -> Optional[AgyStreamSession]:
     return _SESSIONS.get(conversation_id)
 
 
+def live_session_ids() -> list:
+    return [cid for cid, session in _SESSIONS.items() if cid >= 0 and session.is_live]
+
+
+async def release_idle_session(conversation_id: int, idle_s: float = 0.0):
+    session = peek_session(conversation_id)
+    if session is None or not session.idle_for_release(idle_s):
+        return False
+    # Reserve the chat before returning. A follow-up waits here and then
+    # _start uses the same profile, workspace and --conversation id.
+    key = _turn_key(session)
+    lock = _hold_turn_lock(key)
+    await lock.acquire()  # new, uncontended lock
+    process = session._active_process
+
+    async def stop():
+        try:
+            await session._stop_process(force=True)
+            if process.returncode is None:
+                session._active_process = process
+                return False
+            return True
+        finally:
+            lock.release()
+            _drop_turn_lock(key)
+
+    return asyncio.create_task(stop())
+
+
 async def stop_idle_children(now: Optional[float] = None) -> list:
     """Stop the process tree of every kept child idle for _AGY_IDLE_STOP_S.
 
@@ -1797,12 +1842,14 @@ async def stop_idle_children(now: Optional[float] = None) -> list:
     turn running or waiting is skipped; for the others the sweep holds that
     chat's turn lock while it checks and stops the child, so no turn of that
     chat starts mid-stop (it waits, then respawns). Other chats' turns run on."""
+    from agentic import subagents
+
     stopped = []
     now = time.monotonic() if now is None else now
     for conversation_id, session in list(_SESSIONS.items()):
         idle = now - session._last_used
         if (conversation_id < 0 or session._kapandi or not session.is_live
-                or idle < _AGY_IDLE_STOP_S):
+                or idle < _AGY_IDLE_STOP_S or subagents.is_child(conversation_id)):
             continue
         key = _turn_key(session)
         if key in _TURN_LOCKS:

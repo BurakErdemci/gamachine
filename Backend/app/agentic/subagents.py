@@ -175,7 +175,7 @@ _GATE_EVENTS = ("command_approval_needed", "question_needed")
 _now: Callable[[], float] = time.time
 # Child chat -> its current (or last, frozen) turn's record.
 _PROGRESS: Dict[int, dict] = {}
-# Single module-wide task sweeping idle Claude helper sessions.
+# Single module-wide task sweeping idle helper sessions.
 _SWEEP_TASK: Optional[asyncio.Task] = None
 # Child conversation ids whose CLI session was released and not started again.
 _RELEASED: Set[int] = set()
@@ -956,7 +956,7 @@ async def release(child: int, idle_s: float = 0.0) -> bool:
 
 
 async def _release_with_reason(child: int, idle_s: float = 0.0) -> tuple[ReleaseAttempt, str]:
-    """Release an idle Claude helper's live CLI session to free memory.
+    """Release an idle helper's live CLI sessions to free memory.
     Never changes the subagent row's status."""
     hook = _RELEASE_CHILD
     if hook is None:
@@ -993,19 +993,19 @@ async def _release_with_reason(child: int, idle_s: float = 0.0) -> tuple[Release
             _RELEASED.add(child)
         return True, ""
 
-    from providers import claude_sdk_session
+    from providers import manager
 
-    if claude_sdk_session.peek_session(child) is not None:
+    if manager.has_live_session(child):
         return False, "has an open CLI session that cannot be released yet."
     return False, "has no open CLI session to release."
 
 
 async def sweep_once() -> None:
-    from providers import claude_sdk_session
+    from providers import manager
 
     free = unity_lanes.free_memory_bytes()
     idle_s = 0 if (free is not None and free < LOW_FREE_RAM_BYTES) else IDLE_RELEASE_S
-    for cid in claude_sdk_session.live_session_ids():
+    for cid in manager.live_session_ids():
         if is_child(cid):
             await release(cid, idle_s)
 
@@ -1526,7 +1526,7 @@ def list_text(parent: int) -> str:
         return "No sub-agents in this chat."
     with _LOCK:
         released = set(_RELEASED)
-    from providers import claude_sdk_session
+    from providers import manager
     lines = []
     for r in rows:
         line = f"#{r['id']} \"{r['name']}\" {r['model_name']} (effort {r['effort']}): {r['status']}"
@@ -1534,7 +1534,7 @@ def list_text(parent: int) -> str:
             cid = r.get("child_conv")
             if cid in released:
                 line += " - released; agent_message continues it"
-            elif claude_sdk_session.peek_session(cid) is not None:
+            elif manager.has_live_session(cid):
                 line += " - session open; agent_close frees it"
         if r.get("last_result"):
             line += f" - {_preview(r['last_result'])}"

@@ -1,4 +1,8 @@
+import asyncio
 from typing import Dict, Any
+
+import process_tree
+from . import cli_base
 from .api_providers import GeminiProvider, OllamaProvider, OpenAICompatibleProvider, AnthropicProvider, DEFAULT_GROQ_MODEL
 from .agy_model_ids import normalize_model
 from .claude_provider import ClaudeCodeProvider
@@ -11,6 +15,100 @@ from .kimi_provider import KimiProvider
 from .cli_base import BaseCLIProvider as CLIProvider
 from .base import AIProvider
 from .families import subscription_family
+
+
+def _persistent_providers():
+    from . import agy_session, claude_sdk_session, codex_session
+    return claude_sdk_session, codex_session, agy_session
+
+
+def live_session_ids():
+    return set(cli_base.UNREAPED).union(*(p.live_session_ids() for p in _persistent_providers()))
+
+
+def _live_sessions(cid):
+    sessions = {}
+    for provider in _persistent_providers():
+        session = provider.peek_session(cid)
+        if session is not None and session.is_live:
+            sessions[provider] = session
+    return sessions
+
+
+def has_live_session(cid):
+    return bool(_live_sessions(cid) or cli_base.UNREAPED.get(cid))
+
+
+def _process(session):
+    transport = getattr(getattr(session, "_client", None), "_transport", None)
+    return (getattr(transport, "_process", None) or getattr(session, "_proc", None)
+            or getattr(session, "_active_process", None))
+
+
+def _snapshot(process, check_shell):
+    pid = getattr(process, "pid", None)
+    if check_shell and process_tree.has_running_shell_work(pid) is not False:
+        return None
+    descendants = cli_base.CliDescendants()
+    return descendants if descendants.capture(pid) else None
+
+
+def _busy(session, idle_s):
+    return (getattr(session, "_active_gate_ids", None)
+            or getattr(session, "unprompted_turn_active", False)
+            or (hasattr(session, "idle_for_release") and not session.idle_for_release(idle_s)))
+
+
+async def release_idle_session(cid, idle_s, blocked):
+    """Check all the chat's providers before detaching any of them. The
+    returned task, shared by sweep and agent_close, confirms tree exit."""
+    from . import agy_session, codex_session
+
+    sessions = _live_sessions(cid)
+    if any(_busy(s, idle_s) for s in sessions.values()):
+        return False
+    processes = {p: _process(s) for p, s in sessions.items()}
+    trees = list(cli_base.UNREAPED.get(cid, ()))
+    for provider, process in processes.items():
+        if process is not None:
+            tree = await asyncio.to_thread(_snapshot, process, provider is agy_session)
+            if tree is None:
+                return False
+            # Claude holds its detached transport for retry. Antigravity
+            # keeps the session. Codex evicts its thread and drops the handle.
+            if provider is codex_session:
+                tree.detached_root = process
+            trees.append(tree)
+
+    # Snapshotting can yield to an incoming turn. Recheck identity, queued
+    # rows, approvals and locks before the providers synchronously retire.
+    if blocked() or sessions != _live_sessions(cid):
+        return False
+    for provider, session in sessions.items():
+        if _process(session) is not processes[provider] or _busy(session, idle_s):
+            return False
+
+    tasks = []
+    for provider in _persistent_providers():
+        attempt = await provider.release_idle_session(cid, idle_s)
+        if not attempt and provider in sessions:
+            return False
+        if isinstance(attempt, asyncio.Task):
+            tasks.append(attempt)
+        elif attempt:
+            return True
+
+    if not tasks and not trees:
+        return False
+
+    async def confirm():
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        exits = await asyncio.gather(*(tree.confirm(cid) for tree in trees))
+        return all(result is True for result in results) and all(exits)
+
+    if not trees and len(tasks) == 1:
+        return tasks[0]
+    return asyncio.create_task(confirm())
 
 
 def subscription_provider_class(model_name: str):

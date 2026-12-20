@@ -42,6 +42,100 @@ from spawn_env import (  # noqa: F401  (yeniden dışa verim — bkz. yukarı)
 )
 
 
+def cli_job(process):
+    """Pin even short-lived launchers' children to a Windows job."""
+    transport = getattr(process, "_transport", None)
+    if sys.platform == "win32" and hasattr(transport, "get_extra_info"):
+        popen = transport.get_extra_info("subprocess")
+        if popen is not None:
+            return process_tree.new_job_object_for(popen)
+    return None
+
+
+class CliDescendants:
+    """Remember descendants before the CLI exits. A later retry must never
+    target an unrelated process that has been assigned the same PID."""
+
+    def __init__(self):
+        self.stamps = {}
+        self.detached_root = None
+
+    def capture(self, pid):
+        if not pid:
+            return True
+        try:
+            parents = process_tree.process_table()
+        except Exception:
+            logger.warning("CLI process table unavailable", exc_info=True)
+            return False
+        if pid not in parents:
+            return False
+        complete = True
+        for child in process_tree._closure(parents, [pid]) - {pid}:
+            stamp = process_tree.creation_time(child)
+            if stamp is None:
+                complete = False
+            else:
+                self.stamps[child] = stamp
+        return complete
+
+    def _remaining(self):
+        parents = process_tree.process_table()
+        remaining = []
+        for pid, stamp in list(self.stamps.items()):
+            if parents and pid not in parents:
+                del self.stamps[pid]
+                continue
+            current = process_tree.creation_time(pid)
+            if current is None:
+                continue  # unknown, neither safe to kill nor confirmed dead
+            if current == stamp:
+                remaining.append(pid)
+            else:
+                del self.stamps[pid]
+        return remaining
+
+    async def _finish(self):
+        if not self.stamps:
+            return True
+        remaining = await asyncio.to_thread(self._remaining)
+        if remaining:
+            await process_tree.kill_pids(remaining)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + process_tree.KILL_WAIT_S
+        while self.stamps:
+            await asyncio.to_thread(self._remaining)
+            if not self.stamps or loop.time() >= deadline:
+                break
+            await asyncio.sleep(0.05)
+        return not self.stamps
+
+    async def confirm(self, cid):
+        """A failed close remains visible to the next sweep and agent_close."""
+        root = self.detached_root
+        try:
+            if self in UNREAPED.get(cid, ()) and root is not None and root.returncode is None:
+                if await asyncio.to_thread(self.capture, root.pid):
+                    root.kill()
+                    await asyncio.wait_for(root.wait(), process_tree.KILL_WAIT_S)
+            exited = await self._finish() and (root is None or root.returncode is not None)
+        except Exception:
+            logger.exception("Could not verify CLI tree exit for chat %s", cid)
+            exited = False
+        if not exited:
+            logger.warning("CLI tree exit unconfirmed for chat %s", cid)
+            if cid is not None:
+                UNREAPED.setdefault(cid, set()).add(self)
+        elif cid in UNREAPED:
+            UNREAPED[cid].discard(self)
+            if not UNREAPED[cid]:
+                del UNREAPED[cid]
+        return exited
+
+
+UNREAPED: Dict[int, set[CliDescendants]] = {}
+
+
 def maskeli_cmd(cmd: list, prompt: str) -> str:
     """argv'yi log'a basılabilir hale getirir: prompt taşıyan her öğeyi maskeler.
 
@@ -495,10 +589,15 @@ class BaseCLIProvider(AIProvider):
                            interactive: bool = False) -> AsyncGenerator[Dict[str, Any], None]:
         process = None
         stderr_task = None
+        descendants = job = None
         _pty_master_fd = None
         self._cancel_requested = False
         try:
             workspace = cwd or os.getcwd()
+            from agentic import subagents
+            from .oneshot_cli import CLI_KEYS
+            cid = getattr(self, "_conversation_id", None)
+            one_shot_helper = env_family(self.binary_name) in CLI_KEYS and subagents.is_child(cid)
             # Güvenlik ağı: seçili workspace klasörü silinmiş/taşınmış olabilir.
             # Bu durumda .mcp.json yazımı FileNotFoundError ile çöküp sohbeti
             # sessizce boş bırakıyordu — kullanıcıya net mesaj ver, çakma.
@@ -611,6 +710,11 @@ class BaseCLIProvider(AIProvider):
             # Atama spawn'ın hemen ardına alınınca pencere kapanıyor: artık
             # süreç var olduğu andan itibaren iptal edilebilir.
             self._active_process = process
+            if one_shot_helper and getattr(process, "pid", None):
+                job = cli_job(process)
+                descendants = CliDescendants()
+                descendants.detached_root = process
+                next_snapshot = 0.0
             if _stdin_prompt is not None:
                 try:
                     process.stdin.write(_stdin_prompt.encode("utf-8"))
@@ -715,6 +819,10 @@ class BaseCLIProvider(AIProvider):
                         break
                     continue
 
+                if (descendants is not None and process.returncode is None
+                        and (not line or _loop.time() >= next_snapshot)):
+                    await asyncio.to_thread(descendants.capture, process.pid)
+                    next_snapshot = _loop.time() + 5
                 if not line:
                     logger.info(f"[CLIProvider:{self.binary_name}] stdout EOF (toplam {line_count} satır)")
                     break
@@ -1020,6 +1128,9 @@ class BaseCLIProvider(AIProvider):
                 yield {"type": "delta", "text": raw + "\n"}
 
             await process.wait()
+            if job is not None:
+                job.close()
+                job = None
             await stderr_task
             # PTY master fd cleanup
             if _pty_master_fd is not None:
@@ -1117,6 +1228,10 @@ class BaseCLIProvider(AIProvider):
                     await asyncio.wait_for(process.wait(), timeout=3.0)
                 except (ProcessLookupError, asyncio.TimeoutError):
                     pass
+            if job is not None:
+                job.close()
+            if descendants is not None:
+                await descendants.confirm(cid)
             if stderr_task is not None and not stderr_task.done():
                 stderr_task.cancel()
                 await asyncio.gather(stderr_task, return_exceptions=True)

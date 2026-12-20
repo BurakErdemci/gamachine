@@ -940,6 +940,7 @@ class CodexSession:
         self.auto_approve = auto_approve
 
         self._proc: Optional[asyncio.subprocess.Process] = None
+        self._job = None
         self._read_task: Optional[asyncio.Task] = None
         self._started = False
         # MCP server name -> last startup status seen ("starting" / "ready" / "failed").
@@ -980,6 +981,10 @@ class CodexSession:
         # items (see `_track_running_work`). The protocol has no background-task
         # list, so this is the only "work still running" signal.
         self._running_work: Set[str] = set()
+        self._open_tools: Set[str] = set()
+        self._open_turns: Set[str] = set()
+        self._server_requests: Set[asyncio.Task] = set()
+        self._last_cli_msg_at = time.time()
         # collabAgentToolCall item id -> turn id it started in (None = unknown);
         # such an item ends with its turn even when no item/completed arrives.
         self._collab_turns: Dict[str, Optional[str]] = {}
@@ -1009,7 +1014,7 @@ class CodexSession:
         # İZİN LİSTESİ: kullanıcının ortamında zaten duran OPENAI_* geçer (env ile
         # giriş yapan kurulumlar kırılmasın), ama Anthropic/Gemini anahtarları ve
         # backend sırları geçmez — ölçüm ve gerekçe cli_base.build_spawn_env'de.
-        from providers.cli_base import build_spawn_env
+        from providers.cli_base import build_spawn_env, cli_job
         from spawn_env import conversation_env
         from agentic import subagents
         owner_env = conversation_env(self.conversation_id)
@@ -1017,6 +1022,9 @@ class CodexSession:
         if lane and not self.read_only:
             owner_env["GAMACHINE_COMPILE_LANE"] = lane
         env = build_spawn_env(family="codex", overrides={"NO_COLOR": "1", **owner_env})
+        if self._job is not None:
+            self._job.close()
+            self._job = None
         self._proc = await asyncio.create_subprocess_exec(
             *spawn,
             stdin=asyncio.subprocess.PIPE,
@@ -1026,6 +1034,10 @@ class CodexSession:
             cwd=(self.cwd if (self.cwd and os.path.isdir(self.cwd)) else None),
             limit=_APP_SERVER_STREAM_LIMIT,
         )
+        if subagents.is_child(self.conversation_id):
+            self._job = cli_job(self._proc)
+        self._open_turns.clear()
+        self._open_tools.clear()
         self._read_task = asyncio.create_task(self._read_loop())
 
         # 1) initialize + initialized (zorunlu)
@@ -1118,6 +1130,9 @@ class CodexSession:
                 self._proc.kill()
             except ProcessLookupError:
                 pass
+            if self._job is not None:
+                self._job.close()
+                self._job = None
             try:
                 await asyncio.wait_for(self._proc.wait(), timeout=5)
             except Exception:
@@ -1136,6 +1151,8 @@ class CodexSession:
         self._pending.clear()
         self._steer_pending.clear()
         self._running_work.clear()
+        self._open_tools.clear()
+        self._open_turns.clear()
         self._collab_turns.clear()
 
     # ── Düşük seviye JSON-RPC (NDJSON) ───────────────────────────────────
@@ -1193,6 +1210,7 @@ class CodexSession:
             })
 
     async def _dispatch(self, msg: dict):
+        self._last_cli_msg_at = time.time()
         has_id = "id" in msg
         has_method = "method" in msg
         if has_id and not has_method:
@@ -1202,7 +1220,9 @@ class CodexSession:
                 fut.set_result(msg)
         elif has_id and has_method:
             # Server→Client request (onay / etkileşim) → arka planda işle (read loop bloklamasın)
-            asyncio.create_task(self._handle_server_request(msg))
+            task = asyncio.create_task(self._handle_server_request(msg))
+            self._server_requests.add(task)
+            task.add_done_callback(self._server_requests.discard)
         elif has_method:
             # notification (stream)
             self._remember_file_change(msg)
@@ -1224,6 +1244,12 @@ class CodexSession:
             return
         thread = params.get("threadId")
         if method in ("turn/started", "turn/completed"):
+            turn_id = _notification_turn_id(params)
+            if turn_id:
+                if method == "turn/started":
+                    self._open_turns.add(turn_id)
+                else:
+                    self._open_turns.discard(turn_id)
             if (self.thread_id and isinstance(thread, str) and thread
                     and thread != self.thread_id):
                 # A subagent's own thread: running work until its turn completes.
@@ -1244,10 +1270,19 @@ class CodexSession:
         if method not in ("item/started", "item/completed"):
             return
         item = params.get("item") or {}
-        if not isinstance(item, dict) or item.get("type") not in _RUNNING_WORK_TYPES:
+        if not isinstance(item, dict):
             return
         item_id = item.get("id")
         if not isinstance(item_id, str):
+            return
+        # These block idle shutdown too, without changing the commands and
+        # subagents reported to the compaction and model-switch paths.
+        if item.get("type") in ("mcpToolCall", "dynamicToolCall", "fileChange", "webSearch"):
+            if method == "item/started":
+                self._open_tools.add(item_id)
+            else:
+                self._open_tools.discard(item_id)
+        if item.get("type") not in _RUNNING_WORK_TYPES:
             return
         if method == "item/started":
             self._running_work.add(item_id)
@@ -1953,6 +1988,33 @@ class CodexSession:
                 self._out_q = None
                 self._cancel_event = None
                 self._active_gate_ids.clear()
+                self._last_cli_msg_at = time.time()
+
+    def idle_for_release(self, idle_s: float) -> bool:
+        return (self.is_live and self._proc is not None and self._proc.returncode is None
+                and not self._turn_lock.locked() and self._out_q is None
+                and not self._running_work and not self._open_tools and not self._open_turns
+                and not self._pending and not self._server_requests and not self._active_gate_ids
+                and (not idle_s or time.time() - self._last_cli_msg_at >= idle_s))
+
+
+def live_session_ids() -> list:
+    return list(_SESSIONS)
+
+
+async def release_idle_session(conversation_id: int, idle_s: float = 0.0):
+    session = peek_session(conversation_id)
+    if session is None or not session.idle_for_release(idle_s):
+        return False
+    # A replacement must get its own reader, thread and first-turn handoff.
+    _SESSIONS.pop(conversation_id)
+    process = session._proc
+
+    async def stop():
+        await session.close()
+        return process.returncode is not None
+
+    return asyncio.create_task(stop())
 
 
 def get_session(conversation_id: int, *, computer_use: bool = False, browser_use: bool = False,
