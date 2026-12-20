@@ -216,6 +216,35 @@ describe('agent popup downloads', () => {
     expect(third.setSavePath).toHaveBeenCalledWith(path.join(dir, 'same.wav'))
   })
 
+  it('retires a downloads wait without taking notices from a reused chat id', async () => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    f.open()
+    await vi.advanceTimersByTimeAsync(0)
+    const list = { op: 'downloads', conversation_id: 4 }
+    const waiting = f.host.handle({ ...list, args: { wait_ms: 1000 } })
+    expect(vi.getTimerCount()).toBe(2)
+    const closing = f.host.invoke({ op: 'close', conversationId: 4 })
+    const timersAfterClose = vi.getTimerCount()
+    // Reuse the id before the original command can decorate its reply.
+    const opening = f.host.invoke({ op: 'open', conversationId: 4 })
+    const releasing = f.host.invoke({ op: 'release', conversationId: 4 })
+    const next = f.contents[2]
+    const fresh = f.download(next, 'fresh.wav')
+    expect(fresh.pause).toHaveBeenCalledOnce()
+    next.open({ url, disposition: 'new-window', postBody: { data: [] } })
+    await Promise.all([closing, opening, releasing])
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(await waiting).toEqual({ ok: false, error: 'halted', url: '', title: '' })
+    expect(timersAfterClose).toBe(0)
+    expect(await f.host.handle(list)).toMatchObject({
+      downloads: [{ filename: 'fresh.wav' }], download: { filename: 'fresh.wav' }, popup_blocked: url,
+    })
+    const later = await f.host.handle(list)
+    expect(later.download).toBeUndefined()
+    expect(later.popup_blocked).toBeUndefined()
+  })
+
   it('deletes pending approvals, timers and notices before chat id reuse', async () => {
     vi.useFakeTimers()
     const f = await fixture()

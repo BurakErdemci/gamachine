@@ -1223,7 +1223,7 @@ export class BrowserHost {
   private clearGen = 0
   /** Bumped when a chat is closed (deleted), for the same reason. */
   private readonly closeGen = new Map<number, number>()
-  /** Commands waiting on a lookup listen here; a halt of their chat (or of every chat) wakes them. */
+  /** A halt of their chat (or of every chat) wakes pending lookups and download polls. */
   private readonly haltListeners = new Set<{ conversationId: number; wake: () => void }>()
   /** When each chat's pages last opened a tab, for the rate limit. */
   private readonly pageOpens = new Map<number, number[]>()
@@ -1710,9 +1710,18 @@ export class BrowserHost {
         if (this.stopped || this.haltEpoch(conversationId) !== epoch) break
         const pending = [...this.downloadPopups.keys()].some(tab => tab.conversationId === conversationId)
         if (!pending && !this.chatDownloads(conversationId).some((entry) => entry.state === 'progressing')) break
-        await new Promise((resolve) => this.later(resolve, DOWNLOAD_POLL_MS))
+        await new Promise<void>(resolve => {
+          const listener = { conversationId, wake: () => {
+            this.clear(timer)
+            this.haltListeners.delete(listener)
+            resolve()
+          } }
+          const timer = this.later(listener.wake, DOWNLOAD_POLL_MS)
+          this.haltListeners.add(listener)
+        })
       }
-      return { ok: true, downloads: this.chatDownloads(conversationId).map((entry) => this.downloadView(entry)), ...page }
+      // handle reads the list and its one-shot notices together after checking the chat's lifetime.
+      return { ok: true, ...page }
     }
     const entry = typeof args.id === 'string' ? this.downloads.get(args.id) : undefined
     if (!entry || entry.conversationId !== conversationId) return { ok: false, error: 'no_download', ...page }
@@ -3754,8 +3763,13 @@ export class BrowserHost {
     this.takeDeniedPorts(cmd)
     // The backend pushes a new list on its own when a Gamachine listener starts or moves (gateway _push_ports).
     if (cmd.op === 'ports') return { ok: true, url: '', title: '' }
-    const reply = await this.command(cmd)
     const id = this.commandConversation(cmd)
+    const epoch = id !== null && cmd.op === 'downloads' ? this.lifecycleEpoch(id) : null
+    const reply = await this.command(cmd)
+    if (id !== null && epoch !== null) {
+      if (this.lifecycleEpoch(id) !== epoch) return { ok: false, error: 'halted', url: '', title: '' }
+      if (reply.ok) reply.downloads = this.chatDownloads(id).map(entry => this.downloadView(entry))
+    }
     if (id !== null && cmd.op !== 'halt' && cmd.op !== 'describe' && reply.error !== 'user_control'
         && (cmd.op === 'downloads' || !DOWNLOAD_OPS.has(cmd.op))) {
       const tab = this.agentTab(id)
