@@ -67,6 +67,8 @@ const BACKGROUND_CHANNELS = [
   'read-file',
   'write-file',
   'file-exists',
+  'cli-login-spawn',
+  'cli-login-kill',
 ] as const
 
 describe('Regresyon — background.ts kanalları whitelist\'te', () => {

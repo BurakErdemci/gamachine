@@ -24,6 +24,8 @@ export const ALLOWED_INVOKE_CHANNELS = new Set([
   'path-exists',
   'delete-file',
   'terminal-spawn',
+  'cli-login-spawn',
+  'cli-login-kill',
   'terminal-write',
   'terminal-resize',
   'notify',

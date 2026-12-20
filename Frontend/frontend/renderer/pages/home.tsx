@@ -14,6 +14,7 @@ import { Sidebar } from '../components/home/Sidebar';
 import { EditorPanel, hostOpenTarget } from '../components/home/EditorPanel';
 import { CsharpProjectHint } from '../components/home/CsharpProjectHint';
 import { TerminalPanel, type DrawerTab } from '../components/home/TerminalPanel';
+import { CliLoginPanel } from '../components/home/CliLoginPanel';
 import { ChatPanel } from '../components/home/ChatPanel';
 import type { ProviderReady } from '../components/home/types';
 import { SettingsScreen } from '../components/home/settings/SettingsScreen';
@@ -365,6 +366,8 @@ export default function Home() {
     if (auth.user && ai.providerReady?.provider === family) void ai.fetchProviderReady(auth.user.id);
   }, [auth.user, ai.providerReady?.provider, ai.fetchProviderReady]);
   const cli = useCliDoctor({ API, http: axios, token: auth.user?.sessionToken, showToast, t, onSignedIn: onCliSignedIn });
+  const { closeLogin } = cli;
+  useEffect(() => closeLogin(), [API, auth.user?.sessionToken, backendError, fs.workspacePath, closeLogin]);
   // Same toasts as the project card's launch (useHub.launch); a remote browser cannot spawn Unity on the host.
   // A missing editor's toast offers its install: the mini Hub's install flow, which lives on the project screen,
   // so the toast's own workspace closes (after the same unsaved-file check as the sidebar's switch) and the Hub opens
@@ -1344,6 +1347,12 @@ export default function Home() {
       </Head>
 
       {settingsScreen}
+      {cli.loginFamily && (
+        <CliLoginPanel
+          key={cli.loginFamily} family={cli.loginFamily} onClose={closeLogin}
+          refreshLogin={cli.refreshLogin} openExternalLogin={cli.openExternalLogin}
+        />
+      )}
 
       {/* Kept mounted with the rest of the frame: the chat column is only hidden (profile.css). */}
       <ProfileView

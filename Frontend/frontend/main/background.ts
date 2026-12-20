@@ -34,6 +34,7 @@ import {
 } from './helpers/ipc-trust'
 import { applyContentSecurityPolicy } from './helpers/csp'
 import { assertRegistrableChannel } from './helpers/ipc-whitelist'
+import { buildLoginSpawn, terminalShell } from './helpers/cli-login'
 import { mt, setUiLanguage } from './helpers/main-i18n'
 import { inspectProject, isUnityProjectDir } from './helpers/unity-project'
 import { findUnityHub, startHub, isHubRunning, isLicensingReady } from './helpers/unity-hub'
@@ -191,19 +192,77 @@ handleSecure('ui-language-set', (_event, language: unknown) => {
 
 // --- TERMINAL YÖNETİMİ ---
 const ptyProcesses: Map<string, pty.IPty> = new Map();
+const loginPtyOwners = new Map<string, Electron.WebContents>();
+
+function killLoginPty(id: string) {
+  const shell = ptyProcesses.get(id);
+  loginPtyOwners.delete(id);
+  ptyProcesses.delete(id);
+  try { shell?.kill(); } catch { /* Already exited. */ }
+}
+
+function killLoginPtys() {
+  for (const id of loginPtyOwners.keys()) killLoginPty(id);
+}
+
+function terminalForSender(id: string, sender: Electron.WebContents) {
+  const owner = loginPtyOwners.get(id);
+  if (owner && owner !== sender) return;
+  return ptyProcesses.get(id);
+}
+
+function ptySize(value: unknown, fallback: number) {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0
+    ? Math.min(value, 500)
+    : fallback;
+}
+
+handleSecure('cli-login-spawn', (event, { id, family, cols, rows } = {}) => {
+  const login = buildLoginSpawn(process.platform, family, process.env);
+  // Dots keep these output channels outside the remote terminal subscription pattern.
+  if (!login || typeof id !== 'string' || !/^cli-login\.[0-9a-f]{32}$/.test(id) || ptyProcesses.has(id)) {
+    return { success: false };
+  }
+
+  const { sender } = event;
+  try {
+    const shell = pty.spawn(login.file, login.args, {
+      name: 'xterm-256color',
+      cols: ptySize(cols, 80),
+      rows: ptySize(rows, 24),
+      cwd: os.homedir(),
+      env: login.env,
+    });
+    ptyProcesses.set(id, shell);
+    loginPtyOwners.set(id, sender);
+
+    shell.onData(data => {
+      if (ptyProcesses.get(id) === shell && !sender.isDestroyed()) sender.send(`terminal-data-${id}`, data);
+    });
+    shell.onExit(({ exitCode, signal }) => {
+      console.log(`[CLI sign-in] ${family}: ${exitCode}`);
+      if (ptyProcesses.get(id) !== shell) return;
+      ptyProcesses.delete(id);
+      loginPtyOwners.delete(id);
+      if (!sender.isDestroyed()) sender.send(`terminal-exit-${id}`, { exitCode, signal });
+    });
+    return { success: true };
+  } catch {
+    if (loginPtyOwners.has(id)) killLoginPty(id);
+    return { success: false };
+  }
+});
+
+handleSecure('cli-login-kill', (event, { id } = {}) => {
+  if (loginPtyOwners.get(id) !== event.sender) return { success: false };
+  killLoginPty(id);
+  return { success: true };
+});
 
 handleSecure('terminal-spawn', (event, { id, cwd }) => {
+  if (typeof id !== 'string' || id.startsWith('cli-login.')) return { success: false };
   const isWin = process.platform === 'win32';
-  
-  // Profesyonel Shell Tespiti
-  let shell = isWin ? 'powershell.exe' : (process.env.SHELL || '/bin/zsh');
-  
-  if (!isWin && !shell.startsWith('/')) {
-    const commonPaths = ['/bin/zsh', '/usr/bin/zsh', '/bin/bash', '/usr/bin/bash', '/bin/sh'];
-    for (const p of commonPaths) {
-      if (fs.existsSync(p)) { shell = p; break; }
-    }
-  }
+  const shell = terminalShell(process.platform, process.env);
 
   // CWD ve Env Hazırlığı — HOME Windows'ta yok, USERPROFILE/os.homedir()'a düş
   const homeDir = process.env.HOME || process.env.USERPROFILE || os.homedir();
@@ -266,8 +325,8 @@ handleSecure('terminal-spawn', (event, { id, cwd }) => {
   }
 });
 
-handleSecure('terminal-write', (_event, { id, data }) => {
-  const ptyProcess = ptyProcesses.get(id);
+handleSecure('terminal-write', (event, { id, data }) => {
+  const ptyProcess = terminalForSender(id, event.sender);
   if (ptyProcess) {
     ptyProcess.write(data);
     return { success: true };
@@ -275,8 +334,8 @@ handleSecure('terminal-write', (_event, { id, data }) => {
   return { success: false, error: mt('terminalMissing') };
 });
 
-handleSecure('terminal-resize', (_event, { id, cols, rows }) => {
-  const ptyProcess = ptyProcesses.get(id);
+handleSecure('terminal-resize', (event, { id, cols, rows }) => {
+  const ptyProcess = terminalForSender(id, event.sender);
   if (ptyProcess) {
     ptyProcess.resize(cols, rows);
     return { success: true };
@@ -1608,7 +1667,7 @@ if (!gotTheLock) {
         mainWindow.on(ev as any, () => computerLive.mainVisibilityChanged())
       }
       // The indicator alone must not keep the app alive once the main window is gone.
-      mainWindow.on('closed', () => { mainWindowRef = null; computerLive.shutdown(); browserHost.destroyView() })
+      mainWindow.on('closed', () => { killLoginPtys(); mainWindowRef = null; computerLive.shutdown(); browserHost.destroyView() })
       void startBrowserHost()
 
       if (isProd) {
@@ -1737,6 +1796,7 @@ if (!gotTheLock) {
           dialog,
           // Run the same teardown before-quit would, so its preventDefault has nothing left to wait for.
           stopBackend: async () => {
+            killLoginPtys()
             remoteControl.shutdown()
             computerLive.shutdown()
             await Promise.all([computerUse.shutdown(), stopBrowserHost()])
@@ -1767,6 +1827,7 @@ if (!gotTheLock) {
   })
 
   app.on('before-quit', (event) => {
+    killLoginPtys()
     updateHandle?.dispose()
     remoteControl.shutdown()
     computerLive.shutdown()
@@ -1780,7 +1841,7 @@ if (!gotTheLock) {
   })
 
   // Beklenmedik çıkışlarda da temizle
-  process.on('exit', () => { remoteControl.shutdown(); computerLive.shutdown(true); void computerUse.shutdown(true); void stopBrowserHost(); void killBackend() })
+  process.on('exit', () => { killLoginPtys(); remoteControl.shutdown(); computerLive.shutdown(true); void computerUse.shutdown(true); void stopBrowserHost(); void killBackend() })
   process.on('SIGTERM', () => {
     remoteControl.shutdown()
     computerLive.shutdown()

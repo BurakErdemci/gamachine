@@ -104,8 +104,9 @@ describe('IPC Whitelist — Set doğruluğu', () => {
   // 43 -> 47: hub-install-catalog/plan/start/cancel install a Unity editor through the Unity CLI.
   // 47 -> 48: 'connectors' reaches the backend's /connectors routes (Settings > Bağlayıcılar) and keeps the UI secret in main.
   // 48 -> 49: 'team-link' sends the team link's setup and security calls from main with the UI secret.
-  it('contains exactly 49 channels', () => {
-    expect(ALLOWED_INVOKE_CHANNELS.size).toBe(49)
+  // 49 -> 51: the desktop sign-in panel starts and stops its dedicated PTY.
+  it('contains exactly 51 channels', () => {
+    expect(ALLOWED_INVOKE_CHANNELS.size).toBe(51)
     expect(ALLOWED_INVOKE_CHANNELS.has('ui-language-set')).toBe(true)
     expect(() => assertAllowedInvokeChannel('ui-language-set')).not.toThrow()
     expect(ALLOWED_INVOKE_CHANNELS.has('computer-use')).toBe(true)
@@ -189,7 +190,7 @@ describe('IPC Whitelist — Set doğruluğu', () => {
   })
 
   it('terminal kanalları whitelist\'te', () => {
-    for (const ch of ['terminal-spawn', 'terminal-write', 'terminal-resize']) {
+    for (const ch of ['terminal-spawn', 'terminal-write', 'terminal-resize', 'cli-login-spawn', 'cli-login-kill']) {
       expect(ALLOWED_INVOKE_CHANNELS.has(ch)).toBe(true)
     }
   })

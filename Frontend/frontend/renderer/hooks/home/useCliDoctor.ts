@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 
+import { isRemotePage } from '../../lib/remote/transport';
 import { apiHataMesaji } from '../../lib/apiError';
 import type { TKey, TValues } from '../../lib/i18n';
 import { CLI_GROUPS, type CliDoctor, type CliGroupDef } from '../../components/home/providerGroups';
@@ -27,6 +28,8 @@ function useLocalCliDoctor({ API, http, token, showToast, t, onSignedIn }: Optio
   const [doctor, setDoctor] = useState<CliDoctor | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [busyCli, setBusyCli] = useState<string | null>(null);
+  const [loginFamily, setLoginFamily] = useState<string | null>(null);
+  const closeLogin = useCallback(() => setLoginFamily(null), []);
   const headers = { 'X-Session-Token': token ?? '' };
   const pending = useRef(new Map<string, number>());
   const starting = useRef(new Set<string>());
@@ -91,9 +94,9 @@ function useLocalCliDoctor({ API, http, token, showToast, t, onSignedIn }: Optio
     } finally { setBusyCli(null); }
   };
 
-  const loginCli = async (family: string) => {
+  const openExternalLogin = async (family: string): Promise<boolean> => {
     const g = CLI_GROUPS.find(group => group.availKey === family);
-    if (!API || !g || starting.current.has(family)) return;
+    if (!API || !g || starting.current.has(family)) return false;
     const deadline = Date.now() + LOGIN_FOCUS_MS;
     starting.current.add(family);
     setBusyCli(g.key);
@@ -101,12 +104,34 @@ function useLocalCliDoctor({ API, http, token, showToast, t, onSignedIn }: Optio
       await http.post(`${API}/cli-login/${g.availKey}`, null, { headers });
       pending.current.set(family, deadline);
       showToast(t('models.loginStarted'), 'info');
+      return true;
     } catch (e: any) {
       showToast(apiHataMesaji(e, t('models.loginFailed')), 'error');
+      return false;
     } finally {
       starting.current.delete(family);
       setBusyCli(null);
     }
+  };
+
+  const loginCli = async (family: string) => {
+    if (!API || !CLI_GROUPS.some(group => group.availKey === family)) return;
+    if (typeof window !== 'undefined' && !isRemotePage()
+      && typeof window.ipc?.invoke === 'function' && typeof window.ipc?.on === 'function') {
+      setLoginFamily(current => current ?? family);
+      return;
+    }
+    await openExternalLogin(family);
+  };
+
+  const refreshLogin = async (family: string): Promise<boolean | null> => {
+    const measured = await fetchDoctor(true, false);
+    const loggedIn = measured?.[family]?.loggedIn ?? null;
+    if (loggedIn === true) {
+      pending.current.delete(family);
+      onSignedIn?.(family);
+    }
+    return loggedIn;
   };
 
   /** Unknown until the doctor answered: no warning is shown before that. */
@@ -118,7 +143,10 @@ function useLocalCliDoctor({ API, http, token, showToast, t, onSignedIn }: Optio
     return state?.installed === false ? false : state?.loggedIn ?? null;
   };
 
-  return { doctor, fetchDoctor, refreshing, busyCli, installCli, loginCli, isInstalled, needsLogin, isLoggedIn };
+  return {
+    doctor, fetchDoctor, refreshing, busyCli, installCli, loginCli, isInstalled, needsLogin, isLoggedIn,
+    loginFamily, closeLogin, openExternalLogin, refreshLogin,
+  };
 }
 
 export const CliDoctorContext = createContext<ReturnType<typeof useLocalCliDoctor> | null>(null);
