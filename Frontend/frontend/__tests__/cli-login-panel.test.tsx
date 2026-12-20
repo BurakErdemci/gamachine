@@ -27,7 +27,10 @@ vi.mock('@xterm/xterm', () => ({
     private host!: HTMLElement
     loadAddon(addon: { activate: (term: { cols: number; rows: number }) => void }) { addon.activate(this) }
     open(host: HTMLElement) { this.host = host }
-    focus() {}
+    focus() {
+      this.host.tabIndex = 0
+      this.host.focus()
+    }
     write(data: string) { this.host.append(data) }
     onData(callback: (data: string) => void) {
       const listener = (event: Event) => callback((event as CustomEvent<string>).detail)
@@ -104,6 +107,13 @@ describe('fixed CLI sign-in command', () => {
       expect.stringContaining("[Environment]::GetEnvironmentVariable('Path', 'Machine'); " +
         "[Environment]::GetEnvironmentVariable('Path', 'User')"),
     ]), expect.objectContaining({ windowsHide: true }))
+  })
+
+  it.each([
+    ['win32', 'C:/Node/;;C:/Windows;"";', 'C:/Node', 'C:/Windows;C:/Node'],
+    ['darwin', '/node/::/usr/bin:', '/node', '/usr/bin:/node'],
+  ] as const)('puts bundled Node last on %s despite empty segments and trailing separators', (platform, PATH, node, expected) => {
+    expect(buildLoginSpawn(platform, 'codex', { PATH, GAMACHINE_NODE_DIR: node })?.env.PATH).toBe(expected)
   })
 
   it('uses the Windows registry PATH from each sign-in invocation and preserves process-only entries', () => {
@@ -198,7 +208,7 @@ function fakeIpc() {
 
 const API = 'http://backend.test'
 const token = 'session-token'
-const onLoginChanged = vi.fn()
+const onDoctorSettled = vi.fn()
 const showToast = vi.fn()
 
 function fakeHttp() {
@@ -219,7 +229,7 @@ function panelProps() {
 
 beforeEach(() => {
   aktifDilAyarla('en')
-  onLoginChanged.mockClear()
+  onDoctorSettled.mockClear()
   showToast.mockClear()
 })
 afterEach(() => {
@@ -236,7 +246,7 @@ describe('CLI sign-in panel', () => {
     const { ipc, emit, lastId, calls } = fakeIpc()
     const http = fakeHttp()
     function Host() {
-      const cli = useCliDoctor({ API, token, http, t: cevir, showToast, onLoginChanged })
+      const cli = useCliDoctor({ API, token, http, t: cevir, showToast, onDoctorSettled })
       return (
         <>
           <button onClick={() => { void cli.loginCli('codex') }}>Sign in</button>
@@ -260,8 +270,10 @@ describe('CLI sign-in panel', () => {
     expect(ipc.invoke).toHaveBeenCalledWith('terminal-write', { id, data: 'ABCD\r' })
 
     await act(async () => { emit(`terminal-exit-${id}`, { exitCode: 1 }) })
-    expect(http.get).toHaveBeenCalledExactlyOnceWith(`${API}/cli-doctor?refresh=true`, { headers: { 'X-Session-Token': token } })
-    expect(onLoginChanged).toHaveBeenCalledOnce()
+    expect(http.get.mock.calls.filter(([url]) => url.includes('/cli-doctor'))).toEqual([
+      [`${API}/cli-doctor?refresh=true`, { headers: { 'X-Session-Token': token } }],
+    ])
+    expect(onDoctorSettled).toHaveBeenCalledOnce()
     expect(screen.getByRole('status').textContent).toBe('Sign-in confirmed.')
     act(() => { vi.advanceTimersByTime(1199) })
     expect(screen.getByRole('dialog')).toBeTruthy()
@@ -349,6 +361,47 @@ describe('CLI sign-in panel', () => {
     expect(screen.getByRole('dialog').contains(document.activeElement)).toBe(true)
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
     expect(props.onClose).toHaveBeenCalledOnce()
+  })
+
+  it('keeps Escape available after the terminal exits with the Cancel button focused', async () => {
+    const { emit, lastId, calls } = fakeIpc()
+    const props = panelProps()
+    render(<CliLoginPanel {...props} />)
+    screen.getByRole('button', { name: 'Cancel' }).focus()
+    await act(async () => { emit(`terminal-exit-${lastId()}`, { exitCode: 1 }) })
+
+    const dialog = screen.getByRole('dialog')
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(props.onClose).toHaveBeenCalledOnce()
+    expect(calls('cli-login-kill')).toHaveLength(0)
+  })
+
+  it.each([
+    [false, 'Sign-in was not completed.'],
+    [true, 'Sign-in confirmed.'],
+  ] as const)('closes on window Escape after exit when the doctor reports %s', async (loggedIn, message) => {
+    vi.useFakeTimers()
+    const { emit, lastId, calls } = fakeIpc()
+    const props = panelProps()
+    props.refreshLogin.mockResolvedValue(loggedIn)
+
+    function Host() {
+      const [open, setOpen] = useState(true)
+      return open ? <CliLoginPanel {...props} onClose={() => setOpen(false)} /> : null
+    }
+
+    render(<Host />)
+    const cancel = screen.getByRole('button', { name: 'Cancel' })
+    cancel.focus()
+    expect(document.activeElement).toBe(cancel)
+    await act(async () => { emit('terminal-exit-' + lastId(), { exitCode: 0 }) })
+    expect(screen.getByRole('status').textContent).toBe(message)
+    expect(cancel.isConnected).toBe(false)
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(calls('cli-login-kill')).toHaveLength(0)
   })
 
   it('kills the running PTY when Close unmounts the panel', () => {

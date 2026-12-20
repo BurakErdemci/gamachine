@@ -31,6 +31,7 @@ export function CliLoginPanel({ family, refreshLogin, openExternalLogin, onClose
   const hintId = useId();
   const hostRef = useRef<HTMLDivElement>(null);
   const retryRef = useRef<HTMLButtonElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
   const mounted = useRef(false);
   const onCloseRef = useRef(onClose);
   const refreshRef = useRef(refreshLogin);
@@ -46,15 +47,25 @@ export function CliLoginPanel({ family, refreshLogin, openExternalLogin, onClose
   useEffect(() => {
     mounted.current = true;
     const previousFocus = document.activeElement;
+    // The focused Cancel button can disappear as the PTY exits.
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      onCloseRef.current();
+    };
+    window.addEventListener('keydown', handleEscape, true);
     return () => {
+      window.removeEventListener('keydown', handleEscape, true);
       mounted.current = false;
       if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus();
     };
   }, []);
 
   useEffect(() => {
-    if (cancelled) retryRef.current?.focus();
-  }, [cancelled]);
+    if (phase === 'cancelled') retryRef.current?.focus();
+    else if (phase !== 'running') closeRef.current?.focus();
+  }, [phase]);
 
   useEffect(() => {
     const ipc = window.ipc;
@@ -160,12 +171,6 @@ export function CliLoginPanel({ family, refreshLogin, openExternalLogin, onClose
         data-confirm-dialog
         aria-labelledby={titleId}
         aria-describedby={hintId}
-        onKeyDown={e => {
-          if (e.key !== 'Escape') return;
-          e.preventDefault();
-          e.stopPropagation();
-          onClose();
-        }}
         style={{ width: 'min(760px, 100%)', maxHeight: '100%', overflowY: 'auto' }}
       >
         <span className="confirm-stub" aria-hidden="true" />
@@ -183,7 +188,7 @@ export function CliLoginPanel({ family, refreshLogin, openExternalLogin, onClose
           {phase === 'running' && (
             <button type="button" className="btn btn-ghost" onClick={() => setPhase('cancelled')}>{t('confirm.cancel')}</button>
           )}
-          <button type="button" className="btn btn-ghost" onClick={onClose}>{t('cliLogin.close')}</button>
+          <button ref={closeRef} type="button" className="btn btn-ghost" onClick={onClose}>{t('cliLogin.close')}</button>
           {canRetry && (
             <>
               <button type="button" className="btn btn-ghost" disabled={externalPending} onClick={() => { void openExternal(); }}>

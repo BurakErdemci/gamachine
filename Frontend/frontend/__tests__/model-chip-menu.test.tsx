@@ -241,3 +241,29 @@ describe('thinking level: the menu and the composer show the same value', () => 
     expect((only[0] as HTMLButtonElement).disabled).toBe(true)
   })
 })
+
+it('reloads a model menu list even when the doctor response is unchanged', async () => {
+  let hasModels = false
+  const doctor = { cursor: { installed: true, loggedIn: null } }
+  const p = props({
+    isModelDropdownOpen: true,
+    aiConfig: { provider_type: 'subscription', model_name: 'cursor-auto', api_key: '' },
+    axios: {
+      get: vi.fn(async (url: string) => ({
+        data: url.includes('/cli-doctor') ? doctor : {
+          models: hasModels && url.endsWith('/cli-models/cursor')
+            ? [{ id: 'cursor-test', name: 'Cursor refreshed choice' }] : [],
+        },
+      })),
+      post: vi.fn(),
+    },
+  })
+  render(<ModelSelector {...p} />)
+  await flush()
+  expect(p.axios.get.mock.calls.some(([url]: [string]) => url.endsWith('/cli-models/cursor'))).toBe(true)
+  expect(screen.queryByRole('option', { name: /Cursor refreshed choice/ })).toBeNull()
+
+  hasModels = true
+  fireEvent.click(screen.getByRole('button', { name: cevir('models.refreshTitle') }))
+  expect(await screen.findByRole('option', { name: /Cursor refreshed choice/ })).toBeTruthy()
+})

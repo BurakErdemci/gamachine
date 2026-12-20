@@ -626,3 +626,14 @@ def test_a_managed_block_without_its_end_marker_refuses_the_turn_and_is_left_alo
 
     _refused(run_kimi)
     assert config.read_text(encoding="utf-8") == broken
+
+
+def test_login_error_after_partial_text_survives_a_long_stderr_diagnostic(run_kimi):
+    events = run_kimi(
+        _META + ['{"role":"assistant","content":"Looking."}'],
+        ["diagnostic " * 60 + " OAuth login expired"], rc=1,
+    )
+    (error,) = [e for e in events if e["type"] == "error"]
+
+    assert any(e["type"] == "delta" and e["text"] == "Looking." for e in events)
+    assert (error["code"], error["provider"]) == ("cli_auth_failed", "kimi")

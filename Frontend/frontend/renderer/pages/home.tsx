@@ -362,13 +362,19 @@ export default function Home() {
     try { localStorage.setItem('app-lang', l); } catch { /* keep the in-memory choice */ }
   };
   const t = useCallback((key: string, degerler?: TValues) => ceviriUygula(lang, key, degerler), [lang]);
-  const onCliLoginChanged = useCallback(() => {
-    if (auth.user) void ai.fetchProviderReady(auth.user.id);
-  }, [auth.user, ai.fetchProviderReady]);
+  const userId = auth.user?.id;
+  const onCliDoctorSettled = useCallback(() => {
+    if (userId != null) void ai.fetchProviderReady(userId);
+  }, [userId, ai.fetchProviderReady]);
   const cli = useCliDoctor({ API, http: axios, token: auth.user?.sessionToken, showToast, t,
-    onLoginChanged: onCliLoginChanged });
-  const { closeLogin } = cli;
+    onDoctorSettled: onCliDoctorSettled });
+  const { closeLogin, loginFamily } = cli;
   useEffect(() => closeLogin(), [API, auth.user?.sessionToken, backendError, fs.workspacePath, closeLogin]);
+  const wasLoginOpen = useRef(false);
+  useEffect(() => {
+    if (wasLoginOpen.current && !loginFamily && userId != null) void ai.fetchProviderReady(userId, true);
+    wasLoginOpen.current = !!loginFamily;
+  }, [loginFamily, userId, ai.fetchProviderReady]);
   // Same toasts as the project card's launch (useHub.launch); a remote browser cannot spawn Unity on the host.
   // A missing editor's toast offers its install: the mini Hub's install flow, which lives on the project screen,
   // so the toast's own workspace closes (after the same unsaved-file check as the sidebar's switch) and the Hub opens

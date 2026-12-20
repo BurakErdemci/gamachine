@@ -3,7 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import { isRemotePage } from '../../lib/remote/transport';
 import { apiHataMesaji } from '../../lib/apiError';
 import type { TKey, TValues } from '../../lib/i18n';
-import { CLI_GROUPS, type CliDoctor, type CliGroupDef } from '../../components/home/providerGroups';
+import { CLI_GROUPS, type CliDoctor, type CliGroupDef, type ModelItem } from '../../components/home/providerGroups';
 
 type Toast = (msg: string, type: 'success' | 'error' | 'warning' | 'info') => void;
 
@@ -16,7 +16,7 @@ interface Options {
   token?: string | null;
   showToast: Toast;
   t: (key: TKey, values?: TValues) => string;
-  onLoginChanged?: () => void;
+  onDoctorSettled?: () => void;
 }
 
 /**
@@ -24,9 +24,11 @@ interface Options {
  * it (`/cli-install/{cli}`, `/cli-login/{cli}`). The model menu and the settings screen's
  * "Modeller ve hesaplar" page both read it, so they cannot disagree about a CLI.
  */
-function useLocalCliDoctor({ API, http, token, showToast, t, onLoginChanged }: Options) {
+function useLocalCliDoctor({ API, http, token, showToast, t, onDoctorSettled }: Options) {
   const [doctor, setDoctor] = useState<CliDoctor | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [dynamicModels, setDynamicModels] = useState<Record<string, ModelItem[]>>({});
+  const [loadingModels, setLoadingModels] = useState<Record<string, boolean>>({});
   const [busyCli, setBusyCli] = useState<string | null>(null);
   const [loginFamily, setLoginFamily] = useState<string | null>(null);
   const closeLogin = useCallback(() => setLoginFamily(null), []);
@@ -35,6 +37,8 @@ function useLocalCliDoctor({ API, http, token, showToast, t, onLoginChanged }: O
   const starting = useRef(new Set<string>());
   const focusRefresh = useRef(false);
   const requestSeq = useRef(0);
+  const successfulSeq = useRef(0);
+  const modelRequests = useRef(new Map<string, object>());
   const manualSeq = useRef<number | null>(null);
   const scopeSeq = useRef(0);
   const lastDoctor = useRef<CliDoctor | null>(null);
@@ -42,6 +46,8 @@ function useLocalCliDoctor({ API, http, token, showToast, t, onLoginChanged }: O
 
   useEffect(() => {
     setDoctor(null);
+    setDynamicModels({});
+    setLoadingModels({});
     setRefreshing(false);
     setBusyCli(null);
     return () => {
@@ -51,9 +57,33 @@ function useLocalCliDoctor({ API, http, token, showToast, t, onLoginChanged }: O
       forcedRead.current = null;
       manualSeq.current = null;
       lastDoctor.current = null;
+      modelRequests.current.clear();
       ++scopeSeq.current;
     };
   }, [API, token]);
+
+  const fetchModels = useCallback(async (group: CliGroupDef) => {
+    const name = group.dynamic;
+    const state = lastDoctor.current?.[group.availKey];
+    if (!API || !name || state?.installed === false || state?.loggedIn === false) return;
+
+    const request = {};
+    modelRequests.current.set(name, request);
+    setLoadingModels(prev => ({ ...prev, [name]: true }));
+    try {
+      const res = await http.get(`${API}/cli-models/${name}`, { headers: { 'X-Session-Token': token ?? '' } });
+      if (modelRequests.current.get(name) === request && Array.isArray(res?.data?.models)) {
+        setDynamicModels(prev => ({ ...prev, [name]: res.data.models }));
+      }
+    } catch {
+      // Keep the last list available after a transient failure.
+    } finally {
+      if (modelRequests.current.get(name) === request) {
+        modelRequests.current.delete(name);
+        setLoadingModels(prev => ({ ...prev, [name]: false }));
+      }
+    }
+  }, [API, http, token]);
 
   const fetchDoctor = useCallback(async (refresh = false, notify = true): Promise<CliDoctor | undefined> => {
     if (!API) return;
@@ -68,20 +98,26 @@ function useLocalCliDoctor({ API, http, token, showToast, t, onLoginChanged }: O
       try {
         const res = await http.get(`${API}/cli-doctor${refresh ? '?refresh=true' : ''}`, { headers });
         if (scope !== scopeSeq.current) return;
-        if (seq !== requestSeq.current) return forcedRead.current ?? lastDoctor.current ?? undefined;
-        const measured: CliDoctor = res?.data || {};
-        const previous = lastDoctor.current;
+        const measured: CliDoctor | undefined = res?.data;
+        if (!measured || typeof measured !== 'object' || Array.isArray(measured)) {
+          throw new Error('Invalid CLI doctor response');
+        }
+        if (seq < successfulSeq.current) return lastDoctor.current ?? undefined;
+        successfulSeq.current = seq;
         lastDoctor.current = measured;
         setDoctor(measured);
-        if (CLI_GROUPS.some(({ availKey }) =>
-          (previous?.[availKey]?.loggedIn ?? null) !== (measured[availKey]?.loggedIn ?? null))) {
-          onLoginChanged?.();
-        }
-        if (refresh && notify) showToast(t('models.doctorRefreshed'), 'success');
+        if (manualSeq.current === seq) showToast(t('models.doctorRefreshed'), 'success');
         return measured;
       } catch {
-        if (scope === scopeSeq.current && seq === requestSeq.current && refresh && notify) {
+        if (scope === scopeSeq.current && manualSeq.current === seq) {
           showToast(t('models.doctorFailed'), 'error');
+        }
+      } finally {
+        if (scope === scopeSeq.current) {
+          onDoctorSettled?.();
+          for (const group of CLI_GROUPS) {
+            if (group.dynamic) void fetchModels(group);
+          }
         }
       }
     })();
@@ -96,7 +132,7 @@ function useLocalCliDoctor({ API, http, token, showToast, t, onLoginChanged }: O
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [API, http, token, showToast, t, onLoginChanged]);
+  }, [API, http, token, showToast, t, onDoctorSettled, fetchModels]);
 
   useEffect(() => {
     if (!API) return;
@@ -124,13 +160,18 @@ function useLocalCliDoctor({ API, http, token, showToast, t, onLoginChanged }: O
   }, [API, fetchDoctor, loginFamily]);
 
   const installCli = async (g: CliGroupDef) => {
+    const scope = scopeSeq.current;
     setBusyCli(g.key);
     try {
       await http.post(`${API}/cli-install/${g.availKey}`, null, { headers });
+      if (scope !== scopeSeq.current) return;
       showToast(t('models.installStarted'), 'info');
+      void fetchDoctor(true, false);
     } catch (e: any) {
-      showToast(apiHataMesaji(e, t('models.installFailed')), 'error');
-    } finally { setBusyCli(null); }
+      if (scope === scopeSeq.current) showToast(apiHataMesaji(e, t('models.installFailed')), 'error');
+    } finally {
+      if (scope === scopeSeq.current) setBusyCli(null);
+    }
   };
 
   const openExternalLogin = async (family: string): Promise<boolean> => {
@@ -188,7 +229,7 @@ function useLocalCliDoctor({ API, http, token, showToast, t, onLoginChanged }: O
 
   return {
     doctor, fetchDoctor, refreshing, busyCli, installCli, loginCli, isInstalled, needsLogin, isLoggedIn,
-    loginFamily, closeLogin, openExternalLogin, refreshLogin,
+    loginFamily, closeLogin, openExternalLogin, refreshLogin, dynamicModels, loadingModels, fetchModels,
   };
 }
 

@@ -45,16 +45,21 @@ export function readWindowsLoginPath(): string {
 // the profile and the common macOS export have made their additions.
 const MAC_LOGIN_PATH_ORDER = `export PATH="$(/usr/bin/awk 'BEGIN {
   prefix = ENVIRON["GAMACHINE_CLI_PREFIX"]
-  if (prefix != "") prefix = prefix "/bin"
+  if (prefix != "") prefix = (key(prefix) == "/" ? "/bin" : key(prefix) "/bin")
   node = ENVIRON["GAMACHINE_NODE_DIR"]
   count = split(ENVIRON["PATH"], dirs, ":")
   path = prefix
   for (i = 1; i <= count; i++) {
-    if (dirs[i] != "" && dirs[i] != prefix && dirs[i] != node)
+    if (dirs[i] != "" && key(dirs[i]) != key(prefix) && key(dirs[i]) != key(node))
       path = path (path == "" ? "" : ":") dirs[i]
   }
-  if (node != "" && node != prefix) path = path (path == "" ? "" : ":") node
+  if (node != "" && key(node) != key(prefix)) path = path (path == "" ? "" : ":") node
   print path
+}
+function key(dir) {
+  if (dir == "") return ""
+  sub(/\\/+$/, "", dir)
+  return dir == "" ? "/" : dir
 }')"`
 
 export function buildLoginSpawn(
@@ -77,7 +82,9 @@ export function buildLoginSpawn(
   if (prefixBin || node || registry) {
     const separator = isWin ? ';' : ':'
     const pathKey = (isWin && Object.keys(env).find(key => key.toUpperCase() === 'PATH')) || 'PATH'
-    const key = (dir: string) => isWin ? win32.normalize(dir).toLowerCase() : posix.normalize(dir)
+    const key = (dir: string) => isWin
+      ? win32.normalize(dir).replace(/\\+$/, '').toLowerCase()
+      : posix.normalize(dir).replace(/\/+$/, '')
     // Reserve the bundled Node's place at the end even when the inherited
     // environment already has it earlier.
     const seen = new Set<string>(node ? [key(node)] : [])

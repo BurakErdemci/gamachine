@@ -94,7 +94,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   // CLI doktoru: kurulu mu + giriş yapılmış mı (Kur/Giriş butonlarını sürer). Shared with the
   // settings screen's "Modeller ve hesaplar" page.
   const cli = useCliDoctor({ API, http: axios, token: user?.sessionToken, showToast, t });
-  const { doctor, fetchDoctor, busyCli, installCli, loginCli } = cli;
+  const { doctor, fetchDoctor, busyCli, installCli, loginCli, fetchModels, dynamicModels, loadingModels } = cli;
   const doctorRefreshing = cli.refreshing;
   useEffect(() => {
     if (!isModelDropdownOpen) return;
@@ -102,23 +102,15 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
     setSelProv(activeKey);
     setQuery('');
     if (!API) return;
-    fetchDoctor();
-    // Plan kilitleri TUR SIRASINDA öğrenilebilir (mesaj plan-blok yiyince backend
-    // blocklist'e yazar) → menü her açılışta yüklü dinamik listeleri arka planda
-    // tazele; yoksa kilit ancak uygulama yeniden başlayınca görünüyordu.
-    (['cursor', 'opencode', 'copilot', 'codex'] as const).forEach(cli => {
-      if (dynModels[cli]) fetchDynModels(cli, true);
-    });
-    if (activeGroup?.dynamic) fetchDynModels(activeGroup.dynamic);
+    void fetchDoctor();
     setTimeout(() => searchRef.current?.focus(), 60);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isModelDropdownOpen, API]);
 
   // The chip names a live-listed model, so its list is read once the model on screen is known (not only when the menu opens).
   useEffect(() => {
-    if (API && activeGroup?.dynamic) fetchDynModels(activeGroup.dynamic);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [API, activeGroup?.dynamic]);
+    if (activeGroup?.dynamic) void fetchModels(activeGroup);
+  }, [activeGroup, fetchModels]);
 
   // Esc closes the menu (the settings screen has its own Esc).
   useEffect(() => {
@@ -128,30 +120,11 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
     return () => document.removeEventListener('keydown', onKey);
   }, [isModelDropdownOpen, setIsModelDropdownOpen]);
 
-  // Cursor/OpenCode/Copilot/Codex: hesaba/kuruluma göre CANLI model listesi (sağlayıcı ilk seçilince çekilir).
-  const [dynModels, setDynModels] = useState<Record<string, ModelItem[]>>({});
-  const [dynLoading, setDynLoading] = useState<Record<string, boolean>>({});
-  const fetchDynModels = async (cli: 'cursor' | 'opencode' | 'copilot' | 'codex', force = false) => {
-    if (dynLoading[cli]) return;
-    if (!force && dynModels[cli]) return;
-    setDynLoading(prev => ({ ...prev, [cli]: true }));
-    try {
-      const res = await axios.get(`${API}/cli-models/${cli}`, { headers: { 'X-Session-Token': user?.sessionToken ?? '' } });
-      setDynModels(prev => ({ ...prev, [cli]: res.data?.models || [] }));
-    } catch {
-      // force-tazelemede eldeki listeyi SİLME (geçici ağ hatası kilitli/kilitsiz
-      // bilgisini kaybettirmesin); ilk yüklemede boş liste göster.
-      setDynModels(prev => ({ ...prev, [cli]: force && prev[cli] ? prev[cli] : [] }));
-    } finally {
-      setDynLoading(prev => ({ ...prev, [cli]: false }));
-    }
-  };
-
   const isGroupInstalled = cli.isInstalled;
   const groupNeedsLogin = cli.needsLogin;
 
   const groupModels = (g: CliGroupDef): ModelItem[] => {
-    if (g.dynamic) return dynModels[g.dynamic] || [];
+    if (g.dynamic) return cli.isLoggedIn(g) === false ? [] : dynamicModels[g.dynamic] || [];
     return (availableModels.subscription || []).filter(m => g.matches(m.id));
   };
 
@@ -240,13 +213,18 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
     const local = availableModels.local.filter(m => hit(m.name) || hit(m.id));
     return { cli, cloud, local };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, availableModels, dynModels]);
+  }, [q, availableModels, dynamicModels, doctor]);
 
-  // Arama açıkken dinamik listeleri de getir (sonuç tam olsun)
+  const searching = q.length > 0;
   useEffect(() => {
-    if (q) { fetchDynModels('cursor'); fetchDynModels('opencode'); fetchDynModels('copilot'); fetchDynModels('codex'); }
+    if (!searching) return;
+    for (const group of CLI_GROUPS) {
+      if (group.dynamic && !dynamicModels[group.dynamic]?.length && !loadingModels[group.dynamic]) {
+        void fetchModels(group);
+      }
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q]);
+  }, [searching, fetchModels]);
 
   const isActive = (id: string, orToggle?: boolean, m?: ModelItem) => {
     if (orToggle && m?.openrouter_id) return aiConfig.model_name === m.openrouter_id;
@@ -366,7 +344,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
       : (aiConfig.provider_type || effectiveProvider || '');
   const markIsClaude = activeKey === 'claude' || activeKey === 'cloud:anthropic';
   // A live-listed model (OpenCode, Cursor, ...) is named by the same rows the picker shows.
-  const liveRow = activeGroup?.dynamic ? dynModels[activeGroup.dynamic]?.find(m => m.id === aiConfig.model_name) : undefined;
+  const liveRow = activeGroup?.dynamic ? dynamicModels[activeGroup.dynamic]?.find(m => m.id === aiConfig.model_name) : undefined;
   const chipName = chipModelName(goster(liveRow?.name ?? displayModelName), markIsClaude);
   const activeFamily = activeGroup ? GROUP_USAGE_FAMILY[activeGroup.key] ?? null : null;
   const providerName = activeGroup ? activeGroup.label
@@ -407,7 +385,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   const pickProv = (key: string) => {
     setSelProv(key);
     const g = CLI_GROUPS.find(x => x.key === key);
-    if (g?.dynamic) fetchDynModels(g.dynamic);
+    if (g?.dynamic && !dynamicModels[g.dynamic]?.length && !loadingModels[g.dynamic]) void fetchModels(g);
   };
 
   const catalogError = availableModels.catalog_error ? (
@@ -428,7 +406,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
       const installed = isGroupInstalled(g);
       const needsLogin = groupNeedsLogin(g);
       const loggedIn = cli.isLoggedIn(g) === true;
-      const loading = g.dynamic ? dynLoading[g.dynamic] : false;
+      const loading = g.dynamic ? loadingModels[g.dynamic] : false;
       const fam = familyFor(usage, GROUP_USAGE_FAMILY[g.key]);
       return (
         <>
@@ -573,7 +551,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
                 </label>
                 <button
                   type="button"
-                  onClick={() => { if (!doctorRefreshing) { fetchDoctor(true); setDynModels({}); } }}
+                  onClick={() => { if (!doctorRefreshing) void fetchDoctor(true); }}
                   disabled={doctorRefreshing}
                   title={t('models.refreshTitle')}
                   aria-label={t('models.refreshTitle')}

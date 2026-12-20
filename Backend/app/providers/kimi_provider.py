@@ -670,9 +670,9 @@ class KimiProvider(BaseCLIProvider):
     def _failure_event(self, returncode, stderr_lines, text):
         if returncode in (0, None):
             return None
-        detail = "\n".join(line for line in stderr_lines
-                           if line.strip() and not line.startswith(self._KIMI_STDERR_NOISE))
-        detail = detail.strip()[:400]
+        diagnostic = "\n".join(line for line in stderr_lines
+                               if line.strip() and not line.startswith(self._KIMI_STDERR_NOISE)).strip()
+        detail = diagnostic[:400]
         if returncode in self._KIMI_CRASH_CODES:
             return {"type": "error", "code": "kimi_crashed", "reason": "process_exit",
                     "reset_session": True,
@@ -687,7 +687,7 @@ class KimiProvider(BaseCLIProvider):
                                 + (f"\n\n{detail}" if detail else ""))}
         if getattr(self, "_kimi_error_reported", False):
             return {}  # the stream's own error line already said it
-        low = detail.lower()
+        low = diagnostic.lower()
         if not text.strip() and "is not configured in config.toml" in low:
             # An empty home answers this too, so a missing login lands here first.
             return {"type": "error", "code": "kimi_model_unavailable",

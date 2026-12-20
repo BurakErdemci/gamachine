@@ -20,7 +20,7 @@ from cli_path import refresh_path_from_registry
 from providers import model_catalog
 from providers.agy_model_ids import api_model_replacement
 from providers.families import subscription_family
-from providers.cli_auth import cli_auth_status
+from providers.cli_auth import cli_auth_status, kill_cli_probe_tree
 from providers.oneshot_cli import installed_clis, resolve_general_cli as _resolve_general_cli
 from schemas import AIConfigRequest, APIKeySaveRequest
 from error_i18n import translate_detail
@@ -121,23 +121,33 @@ async def _run_cli_capture(cmd: list, family: str | None, timeout: float = 20.0)
     Modül düzeyinde duruyor (eskiden `create_config_router` içinde bir
     closure'dı) çünkü closure'ı test edebilmenin tek yolu HTTP ucundan geçmekti.
     """
-    import subprocess as sp
-    from providers.cli_base import build_spawn_env
+    from providers.cli_base import build_spawn_env, cli_job
+    from usage_limits import _CREATIONFLAGS, _NEW_SESSION
 
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        creationflags=getattr(sp, "CREATE_NO_WINDOW", 0),
+        creationflags=_CREATIONFLAGS,
+        start_new_session=_NEW_SESSION,
         env=build_spawn_env(family),
     )
+    job = cli_job(proc)
+    finished = False
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
+        finished = True
+        return out.decode("utf-8", errors="ignore")
+    except TimeoutError:
         return ""
-    return out.decode("utf-8", errors="ignore")
+    finally:
+        try:
+            if not finished:
+                await kill_cli_probe_tree(proc)
+        finally:
+            if job is not None:
+                job.close()
 
 
 def _parse_opencode_models(raw: str) -> list:
@@ -791,6 +801,7 @@ def create_config_router(db):
         _doctor_generation += 1
         _doctor_measurement = None
         _doctor_cache.clear()
+        _doctor_cache["generation"] = _doctor_generation
 
     async def measure_doctor(generation: int):
         from providers.oneshot_cli import resolve_cli_cmd
@@ -806,9 +817,9 @@ def create_config_router(db):
             # negatifi ÖNCE kontrol et, yoksa çıkış yapmış kullanıcı "giriş yapmış" görünür.
             if "not logged in" in low or "not authenticated" in low or "please log in" in low:
                 return False
-            if "logged in" in low or "logged in as" in low:
+            if "logged in" in low:
                 return True
-            return False if out.strip() else None
+            return None
 
         def copilot_other_auth() -> bool:
             # Copilot CLI also authenticates with a token env var or a gh login and then
@@ -860,8 +871,12 @@ def create_config_router(db):
         if not data["opencode"]["installed"]:
             data["opencode"]["loggedIn"] = None
 
-        if generation == _doctor_generation:
-            _doctor_cache.update(t=time.time(), data=data)
+        if generation > _doctor_cache.get("generation", 0):
+            _doctor_cache.update(t=time.time(), data=data, generation=generation)
+            if data.get("agy", {}).get("loggedIn") is True:
+                from agentic.chat_titles import clear_agy_signed_out_cache
+
+                clear_agy_signed_out_cache()
         return data
 
     @router.get("/cli-doctor")

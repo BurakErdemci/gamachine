@@ -8,6 +8,7 @@ const rig = vi.hoisted(() => ({
   user: { id: 1, name: 'Local user', sessionToken: 'first-session' },
   workspace: '/first-project',
   signedIn: false,
+  doctorSignedIn: undefined as boolean | undefined,
   toast: vi.fn(),
   dismiss: vi.fn(),
 }))
@@ -56,6 +57,7 @@ beforeEach(() => {
   rig.user = { id: 1, name: 'Local user', sessionToken: 'first-session' }
   rig.workspace = '/first-project'
   rig.signedIn = false
+  rig.doctorSignedIn = undefined
   localStorage.setItem('app-lang', 'en')
   vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('offline in test') }))
   vi.mocked(axios.get).mockImplementation(async (url: string) => {
@@ -66,7 +68,7 @@ beforeEach(() => {
       return { data: { ready: rig.signedIn, kind: 'cli', provider: 'codex', needs: rig.signedIn ? null : 'login' } }
     }
     if (url.includes('/cli-doctor')) {
-      return { data: { codex: { installed: true, loggedIn: rig.signedIn } } }
+      return { data: { codex: { installed: true, loggedIn: rig.doctorSignedIn ?? rig.signedIn } } }
     }
     throw new Error('offline in test')
   })
@@ -84,14 +86,18 @@ async function mountAndOpen() {
     if (channel === 'cli-login-spawn') return { success: true }
     if (channel === 'remote-control') return { ok: false, code: 'no_desktop' }
   })
-  vi.stubGlobal('ipc', { invoke, on: vi.fn(() => () => {}) })
+  const listeners = new Map<string, (event: { exitCode: number }) => void>()
+  vi.stubGlobal('ipc', { invoke, on: (name: string, handler: (event: { exitCode: number }) => void) => {
+    listeners.set(name, handler)
+    return () => { listeners.delete(name) }
+  } })
   const home = render(<Home />)
   const gate = await screen.findByRole('button', { name: 'Sign in' })
   fireEvent.click(gate)
   expect(screen.getAllByRole('dialog', { name: 'Codex' })).toHaveLength(1)
   const spawn = invoke.mock.calls.find(([channel]) => channel === 'cli-login-spawn')
   expect(spawn?.[1]).toEqual(expect.objectContaining({ family: 'codex' }))
-  return { home, invoke, gate, id: (spawn?.[1] as { id: string }).id }
+  return { home, invoke, gate, id: (spawn?.[1] as { id: string }).id, listeners }
 }
 
 it.each(['session', 'workspace'] as const)('unmounts and kills Home\'s panel when the %s changes', async scope => {
@@ -114,4 +120,31 @@ it('re-evaluates the actual Home chat gate after focus refresh changes CLI auth'
     'http://backend.test/cli-doctor?refresh=true',
     'http://backend.test/provider-ready/1',
   ]))
+})
+
+it('unlocks the actual chat gate after panel exit even when the doctor already reported signed in', async () => {
+  rig.doctorSignedIn = true
+  const { gate, id, listeners } = await mountAndOpen()
+  await act(async () => { fireEvent.focus(window) })
+  expect(gate.isConnected).toBe(true)
+  vi.mocked(axios.get).mockClear()
+
+  rig.signedIn = true
+  await act(async () => { listeners.get(`terminal-exit-${id}`)?.({ exitCode: 0 }) })
+
+  await waitFor(() => expect(gate.isConnected).toBe(false))
+  expect(axios.get).toHaveBeenCalledWith('http://backend.test/provider-ready/1', {
+    params: { provider_type: 'subscription', model_name: 'gpt-6.2-codex' },
+  })
+})
+
+it('rechecks the active chat model when the panel closes while still running', async () => {
+  const { gate } = await mountAndOpen()
+  vi.mocked(axios.get).mockClear()
+  rig.signedIn = true
+  fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+  await waitFor(() => expect(gate.isConnected).toBe(false))
+  expect(axios.get).toHaveBeenCalledWith('http://backend.test/provider-ready/1', {
+    params: { provider_type: 'subscription', model_name: 'gpt-6.2-codex', refresh: true },
+  })
 })

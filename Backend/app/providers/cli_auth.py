@@ -23,12 +23,30 @@ _UNSUPPORTED_STATUS_MARKERS = (
 )
 
 
+async def kill_cli_probe_tree(proc):
+    """Stop the CLI and children that may still hold the captured pipes."""
+    from usage_limits import _kill_probe
+
+    if proc.returncode is None:
+        await _kill_probe(proc)
+    elif sys.platform == "win32":
+        # A child can inherit the pipes before the launcher is assigned to the job.
+        from process_tree import collect_descendants, kill_pids
+
+        await kill_pids(collect_descendants(proc.pid))
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 async def cli_auth_status(family: str, env: dict | None = None, timeout: float = 15.0) -> bool | None:
     args = _STATUS_ARGS.get(family)
     if args is None:
         return None
 
-    from usage_limits import _CREATIONFLAGS, _NEW_SESSION, _kill_probe, _neutral_cwd
+    from usage_limits import _CREATIONFLAGS, _NEW_SESSION, _neutral_cwd
 
     proc = job = None
     finished = False
@@ -77,18 +95,7 @@ async def cli_auth_status(family: str, env: dict | None = None, timeout: float =
     finally:
         try:
             if proc is not None and not finished:
-                if proc.returncode is None:
-                    await _kill_probe(proc)
-                elif sys.platform == "win32":
-                    # A child can inherit the pipes before the launcher is assigned to the job.
-                    from process_tree import collect_descendants, kill_pids
-
-                    await kill_pids(collect_descendants(proc.pid))
-                else:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                await kill_cli_probe_tree(proc)
         finally:
             if job is not None:
                 job.close()

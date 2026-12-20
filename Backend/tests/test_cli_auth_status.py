@@ -331,3 +331,98 @@ async def test_agy_title_skips_spawn_and_caches_negative_status(monkeypatch, sig
     now += 1
     assert await chat_titles._run_agy(choice, "Prompt", ctx) == ""
     assert signed_out_agy.await_count == 2
+
+
+@pytest.mark.parametrize(("output", "expected"), [
+    ("error: unknown command 'status'", None),
+    ("Error: connect ETIMEDOUT", None),
+    ("Cursor is not logged in", False),
+    ("Logged in as demo", True),
+])
+async def test_cursor_doctor_only_reports_recognized_status(monkeypatch, output, expected):
+    monkeypatch.setenv("LOCAL_APP_TOKEN", "token")
+    installed = dict.fromkeys(("claude", "codex", "agy", "cursor", "copilot", "opencode", "kimi"), False)
+    monkeypatch.setattr(config_routes, "installed_clis", lambda resolve: {**installed, "cursor": True})
+    monkeypatch.setattr(oneshot_cli, "resolve_cli_cmd", lambda family: ["fake-cursor"])
+    capture = AsyncMock(return_value=output)
+    monkeypatch.setattr(config_routes, "_run_cli_capture", capture)
+    router = config_routes.create_config_router(MagicMock())
+    doctor = next(route.endpoint for route in router.routes if route.path == "/cli-doctor")
+
+    result = await doctor(refresh=False, x_session_token="token")
+
+    assert result["cursor"] == {"installed": True, "loggedIn": expected}
+    capture.assert_awaited_once_with(["fake-cursor", "status"], "cursor", timeout=10)
+
+
+async def test_cursor_status_timeout_kills_launcher_and_child(monkeypatch):
+    live = {101, 102}
+
+    def kill_parent():
+        live.discard(101)
+
+    proc = SimpleNamespace(pid=101, returncode=None, communicate=asyncio.Event().wait, kill=kill_parent)
+    spawn = AsyncMock(return_value=proc)
+
+    async def kill_tree(child):
+        assert child is proc
+        live.clear()
+
+    tree_kill = AsyncMock(side_effect=kill_tree)
+    monkeypatch.setattr(config_routes.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(usage_limits, "_kill_probe", tree_kill)
+
+    result = await config_routes._run_cli_capture(["fake-cursor", "status"], "cursor", timeout=0.01)
+
+    assert result == ""
+    assert not live
+    tree_kill.assert_awaited_once_with(proc)
+    assert spawn.await_args.kwargs["start_new_session"] == usage_limits._NEW_SESSION
+
+
+async def test_confirmed_agy_doctor_status_clears_the_title_skip(monkeypatch):
+    deadline = chat_titles.time.monotonic() + 600
+    monkeypatch.setenv("LOCAL_APP_TOKEN", "token")
+    monkeypatch.setattr(chat_titles, "_agy_signed_out_until", deadline)
+    installed = dict.fromkeys(("claude", "codex", "agy", "cursor", "copilot", "opencode", "kimi"), False)
+    monkeypatch.setattr(config_routes, "installed_clis", lambda resolve: {**installed, "agy": True})
+    monkeypatch.setattr(config_routes, "cli_auth_status", AsyncMock(side_effect=[None, True]))
+    monkeypatch.setattr(config_routes, "refresh_path_from_registry", Mock())
+    monkeypatch.setattr(oneshot_cli, "clear_plan_caps", Mock())
+    router = config_routes.create_config_router(MagicMock())
+    doctor = next(route.endpoint for route in router.routes if route.path == "/cli-doctor")
+
+    assert (await doctor(refresh=True, x_session_token="token"))["agy"]["loggedIn"] is None
+    assert chat_titles._agy_signed_out_until == deadline
+    assert (await doctor(refresh=True, x_session_token="token"))["agy"]["loggedIn"] is True
+    assert chat_titles._agy_signed_out_until == 0.0
+
+
+async def test_doctor_keeps_newest_successful_measurement_when_newer_request_fails(monkeypatch):
+    monkeypatch.setenv("LOCAL_APP_TOKEN", "token")
+    installed = dict.fromkeys(("claude", "agy", "cursor", "copilot", "opencode", "kimi"), False)
+    install_state = Mock(side_effect=[{**installed, "codex": True}, RuntimeError("measurement failed")])
+    monkeypatch.setattr(config_routes, "installed_clis", install_state)
+    monkeypatch.setattr(config_routes, "refresh_path_from_registry", Mock())
+    monkeypatch.setattr(oneshot_cli, "clear_plan_caps", Mock())
+    first_started, first_finish = asyncio.Event(), asyncio.Event()
+
+    async def status(family):
+        assert family == "codex"
+        first_started.set()
+        await first_finish.wait()
+        return True
+
+    monkeypatch.setattr(config_routes, "cli_auth_status", status)
+    router = config_routes.create_config_router(MagicMock())
+    doctor = next(route.endpoint for route in router.routes if route.path == "/cli-doctor")
+    first = asyncio.create_task(doctor(refresh=True, x_session_token="token"))
+    await asyncio.wait_for(first_started.wait(), timeout=2)
+    try:
+        with pytest.raises(RuntimeError, match="measurement failed"):
+            await doctor(refresh=True, x_session_token="token")
+    finally:
+        first_finish.set()
+        await first
+    assert (await doctor(x_session_token="token"))["codex"]["loggedIn"] is True
+    assert install_state.call_count == 2

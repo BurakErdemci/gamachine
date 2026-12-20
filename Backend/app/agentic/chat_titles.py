@@ -613,6 +613,11 @@ _AGY_SIGNED_OUT_TTL_S = 600
 _agy_signed_out_until = 0.0
 
 
+def clear_agy_signed_out_cache() -> None:
+    global _agy_signed_out_until
+    _agy_signed_out_until = 0.0
+
+
 async def _run_agy(choice: TitleModel, prompt: str, ctx: RunContext) -> str:
     global _agy_signed_out_until
     if time.monotonic() < _agy_signed_out_until:
@@ -638,9 +643,12 @@ async def _run_agy(choice: TitleModel, prompt: str, ctx: RunContext) -> str:
         # Would point agy back at the real config and undo the empty home.
         gemini_dir = env.pop("GEMINI_CONFIG_DIR", None)
         link_agy_login_files(home, gemini_dir or os.path.join(os.path.expanduser("~"), ".gemini"))
-        if await cli_auth_status("agy", env=env) is False:
+        signed_in = await cli_auth_status("agy", env=env)
+        if signed_in is False:
             _agy_signed_out_until = time.monotonic() + _AGY_SIGNED_OUT_TTL_S
             return ""
+        if signed_in is True:
+            clear_agy_signed_out_cache()
         if ctx.claim_title_slot is not None and not ctx.claim_title_slot():
             return ""
         proc = await asyncio.create_subprocess_exec(
