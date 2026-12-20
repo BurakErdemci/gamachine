@@ -1525,8 +1525,8 @@ def _recover_pending(project: str) -> List[str]:
     return retained
 
 
-def _missing_asset_metas(project, added, files):
-    """Only sidecars absent before checkout, for new assets and their new folders."""
+def _asset_meta_candidates(project, added, files):
+    """Sidecars omitted by the helper for new assets and their new folders."""
     candidates = set()
     for path in added:
         if not path.startswith("Assets/") or path.casefold().endswith(".meta"):
@@ -1534,7 +1534,37 @@ def _missing_asset_metas(project, added, files):
         while path != "Assets" and not os.path.lexists(os.path.join(project, path)):
             candidates.add(path + ".meta")
             path = path.rpartition("/")[0]
-    return {p for p in candidates.difference(files) if not os.path.lexists(os.path.join(project, p))}
+    return candidates.difference(files)
+
+
+def _generated_meta_stamp(full):
+    """Recognize fresh Unity metadata conservatively and pin its exact bytes."""
+    try:
+        info = os.lstat(full)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        with open(full, "rb") as stream:
+            data = stream.read()
+        lines = data.decode("utf-8-sig").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    if (len(lines) < 2 or lines[0] != "fileFormatVersion: 2"
+            or not re.fullmatch(r"guid: [0-9a-f]{32}", lines[1])):
+        return None
+    # A GUID alone does not establish ownership of notes or custom settings.
+    importer = False
+    for line in lines[2:]:
+        if not line.strip() or line == "folderAsset: yes":
+            continue
+        if not importer and re.fullmatch(r"\w+Importer:", line):
+            importer = True
+            continue
+        if not importer or not line.startswith("  ") or line.lstrip().startswith("#"):
+            return None
+        key, _, value = line.strip().partition(":")
+        if key in {"userData", "assetBundleName", "assetBundleVariant"} and value.strip():
+            return None
+    return [info.st_ino, info.st_mtime_ns, hashlib.sha256(data).hexdigest()]
 
 
 def _tree_with_metas(project, tree, generated):
@@ -1551,7 +1581,7 @@ def _tree_with_metas(project, tree, generated):
 
         run("read-tree", tree)
         for i in range(0, len(generated), _PENDING_ADD_CHUNK):
-            run("--literal-pathspecs", "add", "--", *generated[i:i + _PENDING_ADD_CHUNK])
+            run("--literal-pathspecs", "add", "-f", "--", *generated[i:i + _PENDING_ADD_CHUNK])
         return run("write-tree")
 
 
@@ -1587,7 +1617,15 @@ def _apply_editorless(project, record, ctx, base, head, timeout_s):
         return _refused([], "Cannot confirm the main revision and incoming paths.")
     for path in files:
         _plain_path(project, os.path.join(project, path))
-    missing_metas = _missing_asset_metas(project, added, files)
+    missing_metas = _asset_meta_candidates(project, added, files)
+    existing = sorted(p for p in missing_metas if os.path.lexists(os.path.join(project, p)))
+    if existing:
+        return _refused(existing, "Metadata already exists on main: " + ", ".join(existing),
+                        "ownership_conflict")
+    for owner, claims in ctx["owners"].items():
+        conflicts = claim_overlap(missing_metas, claims)
+        if conflicts:
+            return _refused(conflicts, f'Lane "{owner}" owns {", ".join(conflicts)}.', "file_owned")
     marker = _apply_marker(project)
     _write_apply_marker(marker, record, ctx, base, tree)
     try:
@@ -1627,6 +1665,7 @@ def _verify_apply(project, record, ctx, base, head, tree, files, deleted, missin
                 or path.casefold().endswith((".cs", ".meta", ".asmdef", ".asmref", ".rsp", ".dll")))
 
     generated = {}
+    uncertain = set()
 
     def unchanged(expected, *, importing=False):
         if _git_out(project, "rev-parse", "HEAD") != base:
@@ -1639,23 +1678,32 @@ def _verify_apply(project, record, ctx, base, head, tree, files, deleted, missin
         others = _git_names(project, "ls-files", "--others", "--exclude-standard")
         if others is None:
             return False
-        for path in filter(relevant, others):
+        # Ignored sidecars are also inputs to Unity. Inspect each candidate
+        # directly even when Git omits it from the untracked listing.
+        present = {p for p in missing_metas if os.path.lexists(os.path.join(project, p))}
+        for path in set(filter(relevant, others)) | (present if importing else set()):
             if not importing or path not in missing_metas:
                 return False
             full = os.path.join(project, path)
             try:
                 _plain_path(project, full)
-                info = os.lstat(full)
+                stamp = _generated_meta_stamp(full)
             except (OSError, LaneError):
                 return False
-            stamp = (info.st_ino, info.st_size, info.st_mtime_ns)
-            if not stat.S_ISREG(info.st_mode) or generated.setdefault(path, stamp) != stamp:
+            if not stamp or generated.setdefault(path, stamp) != stamp:
+                uncertain.add(path)
                 return False
-        if importing and not generated.keys() <= set(others):
+        if generated.keys() != present:
+            return False
+        if not importing and any(_generated_meta_stamp(os.path.join(project, p)) != generated[p]
+                                 for p in generated):
             return False
         return not _recreated_files(project, deleted)
 
     def interrupted():
+        if uncertain:
+            return _refused(sorted(uncertain), "Cannot attribute these local files to Unity: "
+                            + ", ".join(sorted(uncertain)), "interrupted")
         return _refused(files, "Main differs from the proposed Unity inputs. Review local changes "
                         "and commit or set them aside before retrying.",
                         "interrupted")

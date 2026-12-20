@@ -131,7 +131,7 @@ def test_metadata_created_immediately_after_checkout(project, monkeypatch, edit)
 
     def checkout(*args, **kwargs):
         result = original(*args, **kwargs)
-        if args[:4] == (project, "read-tree", "-m", "-u") and not result.returncode:
+        if args[:2] == (project, "read-tree") and "-u" in args and not result.returncode:
             meta.write_text(GUID)
         return result
 
@@ -240,3 +240,68 @@ def test_user_change_during_refresh_is_preserved(project, path, stage):
     assert local.read_text() == "mine"
     assert ul._git_out(project, "rev-parse", "HEAD") == base
     assert ul._git_out(project, "diff", "--cached", "--name-only") == (path if stage else "")
+
+
+def test_generated_folder_respects_another_lane_claim(project):
+    rec = new_lane(project)
+    before = ul._git_out(project, "rev-parse", "HEAD")
+
+    def refresh():
+        if Path(project, SCRIPT).exists():
+            Path(project, FOLDER).write_text(GUID + "folderAsset: yes\n")
+        return {"verdict": "clean"}
+
+    result = ul.merge_lane(project, rec, operation_id="claim", refresh=refresh,
+                           owners={"other": [FOLDER]})
+    assert result["result"] == "refused" and result["kind"] == "file_owned"
+    assert FOLDER in result["files"]
+    assert ul._git_out(project, "rev-parse", "HEAD") == before
+
+
+@pytest.mark.parametrize("path", [META, FOLDER])
+def test_ignored_sidecar_prevents_the_trial_checkout(project, path):
+    rec = new_lane(project)
+    before = ul._git_out(project, "rev-parse", "HEAD")
+    local = Path(project, path)
+    local.parent.mkdir(exist_ok=True)
+    local.write_text(GUID)
+    with Path(project, ".git/info/exclude").open("a") as stream:
+        stream.write(f"\n{path}\n")
+    result = ul.merge_lane(project, rec, operation_id="ignored", refresh=lambda: pytest.fail("import"))
+    assert result["result"] == "refused" and path in result["files"]
+    assert local.read_text() == GUID and ul._git_out(project, "rev-parse", "HEAD") == before
+
+
+@pytest.mark.parametrize("contents", ["local notes", GUID + "userData: Saved\n",
+                                      GUID + "MonoImporter:\n  userData: custom\n"])
+def test_first_local_save_is_preserved_outside_the_merge(project, contents):
+    rec = new_lane(project)
+    before = ul._git_out(project, "rev-parse", "HEAD")
+    meta = Path(project, META)
+
+    def refresh():
+        if Path(project, SCRIPT).exists():
+            meta.write_text(contents)
+        return {"verdict": "clean"}
+
+    result = ul.merge_lane(project, rec, operation_id="saved", refresh=refresh)
+    assert result["result"] == "refused" and META in result["message"]
+    assert ul._git_out(project, "rev-parse", "HEAD") == before
+    assert meta.read_text() == contents
+    assert ul._git_out(project, "diff", "--cached", "--name-only") == ""
+
+
+def test_generated_sidecar_does_not_replace_unrelated_staging(project):
+    rec = new_lane(project)
+    note = Path(project, "review.txt")
+
+    def refresh():
+        note.write_text("staged")
+        _run(project, "add", "--", note.name)
+        note.write_text("working")
+        return import_script(project)
+
+    result = ul.merge_lane(project, rec, operation_id="separate", refresh=refresh)
+    assert result["result"] == "merged" and set(result["files"]) == {SCRIPT, META}
+    assert ul._git_out(project, "show", ":" + note.name) == "staged"
+    assert note.read_text() == "working"
