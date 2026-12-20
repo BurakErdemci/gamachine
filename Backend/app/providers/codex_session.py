@@ -57,6 +57,7 @@ _COMPACT_TIMEOUT_S = 120.0
 # conversation_id → CodexSession (canlı, isteklerin ötesinde yaşar)
 _SESSIONS: Dict[int, "CodexSession"] = {}
 _RESUME_IDS: Dict[int, tuple[str, Optional[str]]] = {}
+_CLOSING: Dict[int, asyncio.Task] = {}
 
 # Server→Client onay/etkileşim request method'ları (id + method ile gelir → cevaplanmalı)
 _APPROVAL_METHODS = {
@@ -1004,6 +1005,9 @@ class CodexSession:
     async def start(self):
         if self._started:
             return
+        closing = _CLOSING.get(self.conversation_id)
+        if closing is not None:
+            await asyncio.shield(closing)
         # A restart after the process died must not reuse the old process's "ready".
         self._mcp_status.clear()
         spawn = _resolve_codex_appserver_cmd()
@@ -2039,7 +2043,15 @@ async def release_idle_session(conversation_id: int, idle_s: float = 0.0, *, tre
         await session.close(idle_release=True)
         return await descendants.confirm(conversation_id)
 
-    return asyncio.create_task(stop())
+    task = asyncio.create_task(stop())
+    _CLOSING[conversation_id] = task
+
+    def forget(done):
+        if _CLOSING.get(conversation_id) is done:
+            _CLOSING.pop(conversation_id)
+
+    task.add_done_callback(forget)
+    return task
 
 
 def get_session(conversation_id: int, *, computer_use: bool = False, browser_use: bool = False,
@@ -2073,9 +2085,14 @@ async def close_session(conversation_id: int):
     sess = _SESSIONS.pop(conversation_id, None)
     if sess is not None:
         await sess.close()
+    closing = _CLOSING.get(conversation_id)
+    if closing is not None:
+        await asyncio.shield(closing)
 
 
 async def close_all_sessions():
     _RESUME_IDS.clear()
     for cid in list(_SESSIONS.keys()):
         await close_session(cid)
+    if _CLOSING:
+        await asyncio.gather(*list(_CLOSING.values()), return_exceptions=True)
