@@ -832,8 +832,10 @@ class BaseCLIProvider(AIProvider):
                         "⚠️ İstek CLI'a iletilemedi (süreç girdi kanalını erken kapattı). "
                         "Mesajınız işlenmedi — lütfen tekrar deneyin.")}
                     return
-            # argv is delivered at spawn, stdin only after a successful close.
-            accept_queued_turn(getattr(self, "_conversation_id", None))
+            # Spawn and stdin close can both succeed before a login refusal.
+            def accepted():
+                accept_queued_turn(getattr(self, "_conversation_id", None))
+
             _stdout_reader = process.stdout
             logger.info(f"[CLIProvider:{self.binary_name}] PID={process.pid} başlatıldı")
 
@@ -956,11 +958,24 @@ class BaseCLIProvider(AIProvider):
                         _own_events = self._stream_json_events(ev, full_text)
                         if _own_events is not None:
                             for _own in _own_events:
+                                if (ev.get("role") == "assistant" and
+                                        _own.get("type") in ("delta", "thinking", "tool_call")):
+                                    accepted()
                                 if _own.get("type") == "delta":
                                     full_text += _own.get("text", "")
                                 yield _own
                             continue
                         ev_type = ev.get("type", "")
+                        if not ev.get("is_error") and not ev.get("error") and (
+                            (ev_type == "assistant" and (ev.get("message") or {}).get("content"))
+                            or (ev_type in ("assistant.message_delta", "assistant.message",
+                                            "assistant.reasoning_delta") and ev.get("data"))
+                            or (ev_type == "text" and (ev.get("part") or {}).get("text"))
+                            or (ev_type == "thinking" and ev.get("text"))
+                            or ev_type in ("tool_use", "tool_call", "tool.started", "tool.requested")
+                            or (ev_type == "result" and ev.get("subtype") == "success")
+                        ):
+                            accepted()
 
                         # ── Resume anahtarı yakalama (cursor: session_id her event'te;
                         #    opencode: sessionID her event'te; copilot: result.sessionId) ──
@@ -1302,6 +1317,8 @@ class BaseCLIProvider(AIProvider):
                         _hint = "\n💡 Bu model Copilot planında kullanılamıyor olabilir — 'Copilot Auto' modelini deneyin."
                     yield {"type": "error", "content": f"⚠️ CLI yanıt üretmedi: {_msg}{_hint}"}
 
+            elif process.returncode == 0 and full_text.strip() and not _is_json_provider:
+                accepted()
             yield {"type": "final", "text": self._clean_response(full_text)}
 
         except asyncio.CancelledError:

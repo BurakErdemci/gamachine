@@ -393,6 +393,30 @@ def test_api_turn_settles_when_sdk_opens_or_refuses_the_request(db, client, monk
     assert kinds.index(expected["type"]) < kinds.index("text" if accepted else "error")
 
 
+@pytest.mark.parametrize("line", [b"", b'{"type":"system","session_id":"init"}\n',
+                                 b'{"type":"error","content":"not logged in"}\n'])
+async def test_one_shot_refusal_after_spawn_is_not_a_receipt(monkeypatch, line):
+    cli = cli_base.BaseCLIProvider("cursor-auto")
+    cli._conversation_id = 7
+    cli._write_mcp_config = lambda *_: None
+    cli._cli_installed = lambda _: True
+    cli._resolve_exec = lambda cmd: cmd
+    cli._build_cmd = lambda prompt, *a: ["cursor", prompt]
+    process = FakeProcess(turns=[])
+    process.pid = 1
+    process.stdout.feed_data(line)
+    process.finish(1)
+    monkeypatch.setattr(cli_base.process_tree, "end_tree", AsyncMock())
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    log = []
+    token = cli_base.queued_turn.set(receipt(log))
+    try:
+        events = [e async for e in cli.analyze_code("queued")]
+    finally:
+        cli_base.queued_turn.reset(token)
+    assert events and not log
+
+
 @pytest.mark.parametrize("provider", ["cursor", "copilot", "opencode", "kimi", "agy", "codex"])
 @pytest.mark.parametrize("accepted", [False, True])
 def test_queued_turn_reports_actual_handoff_or_failure(db, client, monkeypatch, provider, accepted):
@@ -431,7 +455,7 @@ def test_queued_turn_reports_actual_handoff_or_failure(db, client, monkeypatch, 
                     process.stdin.drain = AsyncMock(side_effect=BrokenPipeError())
                 stream = session.stream(message)
             else:
-                cli = cli_base.BaseCLIProvider(provider)
+                cli = cli_base.BaseCLIProvider(provider + (":test" if provider == "opencode" else "-test"))
                 cli._conversation_id = cid
                 cli._write_mcp_config = lambda *_: None
                 cli._cli_installed = lambda _: True
@@ -450,6 +474,7 @@ def test_queued_turn_reports_actual_handoff_or_failure(db, client, monkeypatch, 
                         raise OSError("spawn refused")
                     process = FakeProcess(turns=[])
                     process.pid = 1
+                    process.stdout.feed_data(b'{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n')
                     process.stdin.wait_closed = AsyncMock(side_effect=None if accepted else BrokenPipeError())
                     if not via_stdin:
                         process.finish(0)

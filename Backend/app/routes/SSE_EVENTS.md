@@ -22,9 +22,10 @@ same decision. An example frame for a conversation follows.
 
 Claude correlates the UUID on its SDK user envelope with the replayed UUID.
 Codex accepts a matching user-message notification or successful steer reply,
-and uses the turn ID for an opening request. One-shot providers hand the
-prompt to the child at argv spawn or successful stdin close. Agy waits for
-the write to drain. API adapters acknowledge a successful SDK stream open
+and uses the turn ID for an opening request. A timed-out steer remains
+undecided unless its matching notification arrives. One-shot providers wait
+for provider output confirming prompt processing. Agy waits for a completed
+user input step or a successful turn result. API adapters acknowledge a successful SDK stream open
 or a successful blocking call. Codex handles its local usage command on
 successful lookup. These transport boundaries cannot establish how the
 model interpreted the prompt. An opening that ends with no handoff returns
