@@ -850,7 +850,10 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
     waiting_receipts = defaultdict(dict)
     # A returned opening remains a draft. A later attempt replaces only its
     # own row, even if two drafts have identical text.
-    draft_rows = defaultdict(dict)
+    draft_rows = {}
+    # User rows normally have no provider. Mark drafts until handoff so a
+    # transcript read can hide them after restart without a second DB read.
+    draft_provider = "__queued_opening__"
 
     def store_opening(turn, request):
         conv = turn.conversation_id
@@ -865,7 +868,7 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
             old = draft_rows[conv].get(key)
             if old is not None:
                 conn.execute("DELETE FROM messages WHERE conversation_id = ? AND id = ?", (conv, old))
-            row, _ = db.insert_message_in(conn, conv, "user", turn.message)
+            row, _ = db.insert_message_in(conn, conv, "user", turn.message, provider=draft_provider)
             conn.execute("INSERT INTO queued_openings VALUES (?, ?, ?, ?)", (conv, key, request.client_id, row))
         draft_rows[conv][key] = row
         return row
@@ -873,11 +876,12 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
     def visible_messages(conv):
         messages = db.get_conversation_messages(conv)
         hidden = set(draft_rows.get(conv, {}).values())
-        if not hidden:
+        if not isinstance(messages, list):
             return messages
-        return [m for m in messages if m.get("id") not in hidden]
+        return [m for m in messages if m.get("id") not in hidden and m.get("provider") != draft_provider]
 
     def check_queue_attempt(conv_id, key):
+        recover_openings(conv_id)
         if any(item.queue_id == key and item.frame is None for item in pending_receipts.get(conv_id, ())):
             raise HTTPException(status_code=409, detail="The queued message is still pending.")
         if any(item["queue_id"] == key and item["type"] == "queued_consumed"
@@ -895,6 +899,8 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
                     conn.execute("DELETE FROM messages WHERE id = ? AND conversation_id = ? "
                                  "AND EXISTS (SELECT 1 FROM queued_openings WHERE message_id = ? AND client_id <> ?)",
                                  (row, conv_id, row, frame["client_id"]))
+                    conn.execute("UPDATE messages SET provider = NULL WHERE id = ? AND provider = ?",
+                                 (row, draft_provider))
                     conn.execute("DELETE FROM queued_openings WHERE message_id = ?", (row,))
         for listener in tuple(queue_listeners):
             listener(conv_id, frame)
@@ -904,26 +910,31 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         pending_receipts[conv_id].add(receipt)
         return receipt
 
-    def recover_openings():
+    def recover_openings(conv, claimed=()):
+        """Load a chat once, only on queue access or when a turn took pending inputs."""
+        if conv in draft_rows:
+            return
         path = getattr(db, "db_path", None)
-        if not isinstance(path, (str, os.PathLike)) or not os.path.isfile(path):
+        if not isinstance(path, (str, os.PathLike)) or not os.path.isfile(os.fspath(path)):
+            draft_rows[conv] = {}
             return
         with closing(sqlite3.connect(path)) as conn:
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='queued_openings'").fetchone():
+                draft_rows[conv] = {}
                 return
-            # Only parked rows can run on their own after restart. Other rows
-            # stay hidden drafts until the sender explicitly retries them.
-            for conv, key, attempt, row, parked in conn.execute(
-                "SELECT q.conversation_id, q.queue_id, q.client_id, q.message_id, t.id "
-                "FROM queued_openings q LEFT JOIN turn_inputs t ON t.message_id = q.message_id"
-            ):
-                draft_rows[conv][key] = row
-                if parked is not None:
-                    receipt = QueueReceipt(conv, key, attempt, publish_queue)
-                    pending_receipts[conv].add(receipt)
-                    waiting_receipts[conv][row] = receipt
-
-    recover_openings()
+            rows = conn.execute(
+                "SELECT q.queue_id, q.client_id, q.message_id, t.id "
+                "FROM queued_openings q LEFT JOIN turn_inputs t ON t.message_id = q.message_id "
+                "WHERE q.conversation_id = ?", (conv,)
+            ).fetchall()
+        # A turn can be the first caller after restart. Claiming already
+        # removed its turn_inputs marks, but those rows still need receipts.
+        draft_rows[conv] = {key: row for key, _, row, _ in rows}
+        for key, attempt, row, parked in rows:
+            if parked is not None or row in claimed:
+                receipt = QueueReceipt(conv, key, attempt, publish_queue)
+                pending_receipts[conv].add(receipt)
+                waiting_receipts[conv][row] = receipt
 
     _mcp_pending: dict = {}   # gate_id → {tool, params, workspace_path}
     _computer_session_grants: set[tuple[int, str]] = set()
@@ -1963,6 +1974,7 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         withdrawn message never runs; 409 once a turn has taken it."""
         require_conversation_owner(db, x_session_token, conv_id)
         _refuse_side_chat(conv_id)
+        recover_openings(conv_id)
         outcome = db.withdraw_turn_input(conv_id, input_id)
         if outcome == "missing":
             raise HTTPException(status_code=404, detail="Queued message not found.")
@@ -2940,6 +2952,8 @@ Max 300 kelime. Türkçe yaz.
             carried = list(db.claim_turn_inputs(conv))
             claimed.extend(carried)
             turn.claimed = True
+            if carried:
+                recover_openings(conv, {r["message_id"] for r in carried})
             _own_ids += [r["message_id"] for r in carried]
         if not turn.http:
             if not carried:
@@ -3361,6 +3375,7 @@ Max 300 kelime. Türkçe yaz.
         """The chat's turn events after `since` (docs/remote-control.md)."""
         require_conversation_owner(db, x_session_token, conv_id)
         if queue_only:
+            recover_openings(conv_id)
             return {"queue_events": list(queue_history.get(conv_id, ())),
                     "queue_pending": [item.client_id for item in pending_receipts.get(conv_id, ())
                                       if item.frame is None]}

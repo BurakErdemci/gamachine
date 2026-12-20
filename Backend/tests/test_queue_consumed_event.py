@@ -1,7 +1,7 @@
 """Provider handoff, drop and reconnect with in-process transports only."""
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from claude_agent_sdk import UserMessage
@@ -290,7 +290,49 @@ async def test_withdraw_returns_the_attempt_then_deletion_clears_its_history(db,
     assert await endpoints["get_turn_events"](cid, 0, True, "") == {"queue_events": [], "queue_pending": []}
 
 
-async def test_router_restart_recovers_parked_attempt_without_duplicating_prompt(db, monkeypatch):
+async def test_router_and_ordinary_history_do_not_open_queue_storage(db, monkeypatch):
+    cid = db.create_conversation(1, "ordinary")
+    db.add_message(cid, "user", "ordinary message")
+    storage = Mock()
+    storage.connect.side_effect = AssertionError("unexpected queue database access")
+    monkeypatch.setattr(routes, "sqlite3", storage)
+    endpoints = {r.name: r.endpoint for r in routes.create_conversation_router(db).routes}
+    assert await endpoints["get_messages"](cid, "") == db.get_conversation_messages(cid)
+    await endpoints["get_turn_events"](cid, 0, False, "")
+    storage.connect.assert_not_called()
+
+
+async def test_restart_hides_a_returned_draft_before_replay(db):
+    cid = db.create_conversation(1, "draft after restart")
+    endpoints = {r.name: r.endpoint for r in routes.create_conversation_router(db).routes}
+    request = routes.StreamChatRequest(conversation_id=cid, user_id=1, message="still a draft",
+                                       queue_id="first", client_id="attempt-first", editor_code="code")
+    response = await endpoints["chat_stream"](request, "", None)
+    response._turn.on_abandon()
+    assert not db.pending_turn_input_ids(cid)
+    fresh = {r.name: r.endpoint for r in routes.create_conversation_router(db).routes}
+    assert await fresh["get_messages"](cid, "") == []
+    retry = await fresh["chat_stream"](request.model_copy(update={"client_id": "retry"}), "", None)
+    retry._turn.on_abandon()
+    assert [m["content"] for m in db.get_conversation_messages(cid)] == ["still a draft"]
+
+
+async def test_restart_before_withdrawal_returns_the_parked_attempt(db):
+    cid = db.create_conversation(1, "withdraw after restart")
+    endpoints = {r.name: r.endpoint for r in routes.create_conversation_router(db).routes}
+    request = routes.StreamChatRequest(conversation_id=cid, user_id=1, message="withdraw me",
+                                       queue_id="first", client_id="attempt-first")
+    response = await endpoints["chat_stream"](request, "", None)
+    response._turn.on_abandon()
+    row, = db.pending_turn_input_ids(cid)
+    fresh = {r.name: r.endpoint for r in routes.create_conversation_router(db).routes}
+    await fresh["withdraw_turn_input"](cid, row, "")
+    assert await fresh["get_turn_events"](cid, 0, True, "") == {
+        "queue_events": [frame(consumed=False)], "queue_pending": []}
+
+
+@pytest.mark.parametrize("replay_first", [True, False])
+async def test_router_restart_recovers_parked_attempt_without_duplicating_prompt(db, monkeypatch, replay_first):
     from database import DatabaseManager
 
     cid = db.create_conversation(1, "restart")
@@ -315,7 +357,8 @@ async def test_router_restart_recovers_parked_attempt_without_duplicating_prompt
     assert db.pending_turn_input_ids(cid) and not delivered
     fresh = routes.create_conversation_router(DatabaseManager(db.db_path))
     endpoints = {r.name: r.endpoint for r in fresh.routes}
-    assert (await endpoints["get_turn_events"](cid, 0, True, ""))["queue_pending"] == ["attempt-first"]
+    if replay_first:
+        assert (await endpoints["get_turn_events"](cid, 0, True, ""))["queue_pending"] == ["attempt-first"]
     following = routes.StreamChatRequest(conversation_id=cid, user_id=1, message="continue")
     response = await endpoints["chat_stream"](following, "", None)
     async for _ in response.body_iterator:
@@ -324,6 +367,8 @@ async def test_router_restart_recovers_parked_attempt_without_duplicating_prompt
     assert await endpoints["get_turn_events"](cid, 0, True, "") == {
         "queue_events": [frame()], "queue_pending": []}
     assert not db.pending_turn_input_ids(cid)
+    assert [m["content"] for m in await endpoints["get_messages"](cid, "") if m["role"] == "user"] == [
+        "unique prompt", "continue"]
 
 
 async def test_disconnected_waiting_inputs_keep_ids_when_carried_by_one_turn(db, monkeypatch):
