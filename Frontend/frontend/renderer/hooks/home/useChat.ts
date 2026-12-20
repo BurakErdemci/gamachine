@@ -556,7 +556,11 @@ export const useChat = (
     }
     if (frame.type === 'queued_returned') {
       patchConv(convId, r => ({
-        queue: r.queue.map(q => q.id === item.id ? unsend(q) : q),
+        // A live stream can race a still-pending submission. Retain the
+        // identity until the end-of-turn replay checks it before draining.
+        queue: r.queue.map(q => q.id === item.id
+          ? { ...unsend(q), restoredId: !q.opening && !q.turnEnded && q.submitted ? q.clientId : undefined }
+          : q),
         // A refused opening turn needs explicit retry, never a drain loop.
         queuePaused: r.queuePaused || !!item.opening,
       }));
@@ -587,22 +591,33 @@ export const useChat = (
       if (Array.isArray(data?.queue_events)) {
         for (const frame of data.queue_events) applyReceipt(convId, frame);
         if (Array.isArray(data.queue_pending)) {
-          // A restart loses both ledgers. Exclude POSTs still in flight at
-          // snapshot time and never apply an old snapshot to a new retry.
+          // Only touch attempts present when this snapshot was requested.
           const pending = new Set<string>(data.queue_pending);
           restoreUnknown(convId, new Set(sent.flatMap(q =>
             q.clientId && (q.submitted || expired?.has(q.clientId)) && !pending.has(q.clientId) ? [q.clientId] : [])));
-          if (expired && rt(convId).queue.some(q => q.clientId && expired.has(q.clientId) && pending.has(q.clientId))) {
+          const renew = new Set(sent.flatMap(q => {
+            const id = q.restoredId ?? q.clientId;
+            return id && pending.has(id) && (q.restoredId || expired?.has(id)) ? [id] : [];
+          }));
+          if (renew.size && rt(convId).queue.length) {
             const now = Date.now();
             patchConv(convId, r => ({
-              queue: r.queue.map(q => q.clientId && expired.has(q.clientId) && pending.has(q.clientId)
-                ? { ...q, sentAt: now } : q),
+              queue: r.queue.map(q => {
+                if (q.restoredId && renew.has(q.restoredId)) {
+                  return { ...q, state: 'sent', submitted: true, turnEnded: true, sentAt: now,
+                    clientId: q.restoredId, restoredId: undefined };
+                }
+                return q.clientId && renew.has(q.clientId) ? { ...q, sentAt: now } : q;
+              }),
             }));
           }
           return;
         }
       }
-    } catch { /* Keep outstanding items for the next reconnect. */ }
+    } catch { /* Never auto-retry an attempt whose status is unavailable. */ }
+    if (sent.some(q => q.restoredId) && rt(convId).queue.some(q => q.restoredId)) {
+      patchConv(convId, () => ({ queuePaused: true }));
+    }
     if (expired) restoreUnknown(convId, expired);
   }, [API, applyReceipt, patchConv, restoreUnknown, rt]);
   // Only an outstanding provider decision can renew the deadline.
@@ -1613,10 +1628,14 @@ export const useChat = (
           queuePaused: r.queuePaused || (failed && r.queue.length > 0),
         }));
         endSentTurn(targetConvId);
-        void replayQueue(targetConvId);
-        // Synchronously, before this task yields: a wake frame handled after
-        // this point finds the chat busy with the queued message.
-        if (!failed) drainQueueRef.current(targetConvId);
+        const replay = replayQueue(targetConvId);
+        if (!failed) {
+          // Only a disputed return needs to wait for the ledger. Ordinary
+          // queued work takes the next turn synchronously before a wake.
+          if (rt(targetConvId).queue.some(q => q.restoredId)) {
+            void replay.then(() => drainQueueRef.current(targetConvId));
+          } else drainQueueRef.current(targetConvId);
+        }
         if (!visible && finishedCleanly && !lossy) void syncFinished(targetConvId);
       }
     }

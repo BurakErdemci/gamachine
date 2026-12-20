@@ -85,6 +85,9 @@ async function open(start = true, model = 'claude-opus-5', provider = 'subscript
   return { ...hook, send, chat: () => hook.result.current }
 }
 async function finish(turn = turns[0]) {
+  // A normal idle provider holds no attempts beyond its turn unless the
+  // scenario explicitly models a background session.
+  pending ??= []
   turn.push({ type: 'done', stop_reason: 'complete' })
   turn.close()
   await flush()
@@ -117,6 +120,7 @@ it('keeps the tag in both views past turn end across a provider switch while del
   let confirm!: (body: { status: string }) => void
   inject = () => new Promise(resolve => { confirm = resolve })
   await send('old note')
+  pending = [submissions[0].client_id]
   await finish()
   act(() => vi.advanceTimersByTime(119000))
   rerender('agy-gemini-3-pro')
@@ -171,6 +175,7 @@ it('a missing decision expires even if another provider starts a long turn', asy
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
   const { chat, send, rerender } = await open()
   await send('recover')
+  pending = [submissions[0].client_id]
   await finish()
   rerender('agy-gemini-3-pro')
   await send('next')
@@ -219,6 +224,7 @@ it('honours a late matching receipt even after a missing attempt was restored', 
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
   const { chat, send } = await open()
   await send('note')
+  pending = [submissions[0].client_id]
   await finish()
   pending = []
   act(() => vi.advanceTimersByTime(121000))
@@ -279,11 +285,26 @@ it('returns a duplicate without losing it, retries with a fresh attempt and igno
   expect(chat().messages.filter(m => m.content === 'same')).toHaveLength(2)
 })
 
+it('checks an early return against pending attempts before resending', async () => {
+  const { chat, send } = await open()
+  await send('steer me')
+  pending = [submissions[0].client_id]
+  turns[0].push(returned(submissions[0]))
+  await finish()
+  expect(turns).toHaveLength(1)
+  expect(chat().queue[0].state).toBe('sent')
+  wakes[0].push(consumed(submissions[0]))
+  await flush()
+  expect(chat().queue).toEqual([])
+})
+
 it('drains once when a mid-turn refusal arrives after its turn ended', async () => {
   const { chat, send } = await open()
   await send('later')
+  pending = [submissions[0].client_id]
   await finish()
   expect(turns).toHaveLength(1)
+  pending = []
   wakes[0].push(returned(submissions[0]))
   await flush()
   expect(turns).toHaveLength(2)
@@ -296,6 +317,7 @@ it('drains once when a mid-turn refusal arrives after its turn ended', async () 
 it('an old receipt on a newer stream never splits its assistant bubble', async () => {
   const { chat, send } = await open()
   await send('previous note')
+  pending = [submissions[0].client_id]
   await finish()
   await send('next question')
   turns[1].push({ type: 'text', content: 'one' })
