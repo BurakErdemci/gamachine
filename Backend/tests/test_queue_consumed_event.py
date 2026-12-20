@@ -191,6 +191,18 @@ def replay(client, cid):
     return response.json()["queue_events"]
 
 
+def test_paired_browser_wake_stream_passes_queue_decisions_but_not_desktop_commands():
+    from remote import ui_dispatch
+
+    for event in (frame(), frame(consumed=False), {"type": "remote_message"}):
+        data = {**event, "conversation_id": 7}
+        output = ui_dispatch._SseFilter().feed(f"data: {json.dumps(data)}\n\n".encode())
+        if event["type"] == "remote_message":
+            assert not output
+        else:
+            assert json.loads(output[6:]) == data
+
+
 async def test_wake_receipt_is_owner_scoped_and_does_not_repeat_the_message(db, monkeypatch):
     from remote import desktop_channel
 
