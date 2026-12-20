@@ -29,7 +29,8 @@ export interface BrowserState {
   annotating: boolean;
   /** The chat's last few downloads, oldest first. */
   downloads: BrowserDownload[];
-  pageMessage?: { kind: string; message: string };
+  pageMessage?: { kind: string; message: string; tabId: number };
+  promptUnavailable?: boolean;
 }
 
 const DOWNLOAD_STATES = ['awaiting_approval', 'progressing', 'completed', 'cancelled', 'interrupted', 'blocked'] as const;
@@ -85,8 +86,9 @@ function toState(raw: any): BrowserState {
     activeTabId: Number.isInteger(raw.activeTabId) ? raw.activeTabId : null,
     annotating: raw.annotating === true,
     downloads: toDownloads(raw.downloads),
-    ...(typeof raw.pageMessage?.message === 'string' && typeof raw.pageMessage.kind === 'string'
-      ? { pageMessage: { kind: raw.pageMessage.kind, message: stripBidi(raw.pageMessage.message) } } : {}),
+    promptUnavailable: raw.promptUnavailable === true,
+    ...(typeof raw.pageMessage?.message === 'string' && typeof raw.pageMessage.kind === 'string' && Number.isInteger(raw.pageMessage.tab_id)
+      ? { pageMessage: { kind: raw.pageMessage.kind, message: stripBidi(raw.pageMessage.message), tabId: raw.pageMessage.tab_id } } : {}),
   };
 }
 
@@ -511,14 +513,16 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
       )}
       {stopFailed && <p className="bp-stop-failed" role="alert">{t('bp.stopFailed')}</p>}
       {state.blockedOrigins && (
-        <p role="status" style={{ margin: 0, fontSize: 12, overflowWrap: 'anywhere', maxHeight: '5em', overflowY: 'auto' }}>
+        <p role="status" className="bp-notice">
           {t('bp.blockedOrigins', { origins: stripBidi(state.blockedOrigins) })}
         </p>
       )}
+      {!remote && state.promptUnavailable && (
+        <p role="status" className="bp-notice">{t('bp.promptUnavailable')}</p>
+      )}
       {!remote && state.pageMessage && (
-        <div role="status" title={state.pageMessage.kind}
-          style={{ padding: '3px 10px', fontSize: 12, overflowWrap: 'anywhere', maxHeight: '4em', overflowY: 'auto' }}>
-          {lang === 'tr' ? 'Sayfa mesajı' : 'Page message'} ({state.pageMessage.kind}) · {state.pageMessage.message}
+        <div role="status" className="bp-notice bp-page-message" title={state.pageMessage.kind}>
+          {t('bp.pageMessage')} #{state.pageMessage.tabId} ({state.pageMessage.kind}) · {state.pageMessage.message}
         </div>
       )}
       {!remote && state.downloads.length > 0 && (
