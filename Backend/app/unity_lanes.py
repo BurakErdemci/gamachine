@@ -87,13 +87,13 @@ def lane_dir(project: str, name: str) -> str:
 
 
 def _git(project: str, *args: str, timeout: int = _GIT_TIMEOUT_S,
-         utf8: bool = False) -> "subprocess.CompletedProcess":
+         utf8: bool = False, index_file: Optional[str] = None) -> "subprocess.CompletedProcess":
     """`git`; `utf8`: its output decoded as UTF-8 whatever the console's code page is."""
     return subprocess.run(
         ["git", "-C", project, *args],
         capture_output=True, text=True, timeout=timeout,
         encoding="utf-8" if utf8 else None, errors="replace" if utf8 else None,
-        env=build_spawn_env(),
+        env=build_spawn_env(overrides={"GIT_INDEX_FILE": index_file} if index_file else None),
     )
 
 
@@ -1400,9 +1400,10 @@ def _apply_paths(project: str, base: str, tree: str) -> tuple:
     if changes is None or len(changes) % 2:
         raise LaneError("Cannot determine provisional paths.")
     paths = changes[1::2]
+    added = {p for status, p in zip(changes[::2], paths) if status == "A"}
     deleted = {p for status, p in zip(changes[::2], paths) if status == "D"}
     if not deleted:
-        return paths, set()
+        return paths, set(), added
     fold = str.casefold if _git_out(project, "config", "--bool", "core.ignorecase") == "true" else str
     # A file replaced by a tracked subtree still exists as a directory.
     # Treat its root and descendants as one replacement during rollback.
@@ -1412,7 +1413,7 @@ def _apply_paths(project: str, base: str, tree: str) -> tuple:
         while name and name not in present:
             present.add(name)
             name = name.rpartition("/")[0]
-    return paths, {p for p in deleted if fold(p) not in present}
+    return paths, {p for p in deleted if fold(p) not in present}, added
 
 
 def _recreated_files(project: str, deleted: set) -> set:
@@ -1426,7 +1427,7 @@ def _restore_apply(project: str, base: str, tree: str) -> List[str]:
         raise LaneError("Cannot determine the current main revision.")
     committed = [] if current == base else _git_names(
         project, "diff", "--name-only", "--no-renames", base, current)
-    paths, deleted = _apply_paths(project, base, tree)
+    paths, deleted, _ = _apply_paths(project, base, tree)
     for path in paths:
         _plain_path(project, os.path.join(project, path))
     staged = _git_names(project, "diff", "--cached", "--name-only", "--no-renames", tree)
@@ -1502,6 +1503,44 @@ def _recover_pending(project: str) -> List[str]:
     return retained
 
 
+def _missing_asset_metas(project, added, files):
+    """Only sidecars absent before checkout, for new assets and their new folders."""
+    candidates = set()
+    for path in added:
+        if not path.startswith("Assets/") or path.casefold().endswith(".meta"):
+            continue
+        while path != "Assets" and not os.path.lexists(os.path.join(project, path)):
+            candidates.add(path + ".meta")
+            path = path.rpartition("/")[0]
+    return {p for p in candidates.difference(files) if not os.path.lexists(os.path.join(project, p))}
+
+
+def _tree_with_metas(project, tree, generated):
+    # Build from the immutable proposal. A concurrent user 'git add' must
+    # neither enter the merge commit nor be overwritten by our own add.
+    with tempfile.TemporaryDirectory(prefix="gamachine-meta-") as directory:
+        index = os.path.join(directory, "index")
+
+        def run(*args):
+            result = _git(project, *args, index_file=index, utf8=True)
+            if result.returncode:
+                raise LaneError("Cannot include generated metadata: " + result.stderr.strip())
+            return result.stdout.strip()
+
+        run("read-tree", tree)
+        for i in range(0, len(generated), _PENDING_ADD_CHUNK):
+            run("--literal-pathspecs", "add", "--", *generated[i:i + _PENDING_ADD_CHUNK])
+        return run("write-tree")
+
+
+def _write_apply_marker(path, record, ctx, base, tree):
+    with open(path, "x", encoding="utf-8") as fh:
+        json.dump({"base": base, "tree": tree, "lane": record.name,
+                   "operation_id": ctx["operation_id"]}, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 def _apply_editorless(project, record, ctx, base, head, timeout_s):
     # Compute the result without creating MERGE_HEAD. Persist the rollback
     # coordinates before the first checkout, so even a process exit is retryable.
@@ -1510,24 +1549,21 @@ def _apply_editorless(project, record, ctx, base, head, timeout_s):
         return _refused([], "Cannot prepare the lane tree: " + (result.stderr or result.stdout).strip())
     tree = result.stdout.strip()
     try:
-        files, deleted = _apply_paths(project, base, tree)
+        files, deleted, added = _apply_paths(project, base, tree)
     except LaneError as exc:
         return _refused([], str(exc))
     if _git_out(project, "rev-parse", "HEAD") != base:
         return _refused([], "Cannot confirm the main revision and incoming paths.")
     for path in files:
         _plain_path(project, os.path.join(project, path))
+    missing_metas = _missing_asset_metas(project, added, files)
     marker = _apply_marker(project)
-    with open(marker, "x", encoding="utf-8") as fh:
-        json.dump({"base": base, "tree": tree, "lane": record.name,
-                   "operation_id": ctx["operation_id"]}, fh)
-        fh.flush()
-        os.fsync(fh.fileno())
+    _write_apply_marker(marker, record, ctx, base, tree)
     try:
         checkout = _git(project, "read-tree", "-m", "-u", base, tree, timeout=timeout_s)
         if checkout.returncode:
             return _refused(files, "Cannot check out the lane tree: " + checkout.stderr.strip())
-        refusal = _verify_apply(project, record, ctx, base, head, tree, files, deleted, timeout_s)
+        refusal = _verify_apply(project, record, ctx, base, head, tree, files, deleted, missing_metas, timeout_s)
         if not refusal:
             os.unlink(marker)
             return None
@@ -1551,7 +1587,7 @@ def _refresh_verdict(ctx):
     return {"verdict": "unknown", "reason": "No Unity verdict returned."}
 
 
-def _verify_apply(project, record, ctx, base, head, tree, files, deleted, timeout_s):
+def _verify_apply(project, record, ctx, base, head, tree, files, deleted, missing_metas, timeout_s):
     """Check all Unity inputs, including dependencies the helper never touched."""
     incoming = set(files)
 
@@ -1559,15 +1595,33 @@ def _verify_apply(project, record, ctx, base, head, tree, files, deleted, timeou
         return (path in incoming or path.casefold().startswith(("assets/", "packages/", "projectsettings/"))
                 or path.casefold().endswith((".cs", ".meta", ".asmdef", ".asmref", ".rsp", ".dll")))
 
-    def unchanged():
+    generated = {}
+
+    def unchanged(expected, *, importing=False):
         if _git_out(project, "rev-parse", "HEAD") != base:
             return False
-        for command in (("diff", "--cached", "--name-only", "--no-renames", tree),
-                        ("diff", "--name-only", "--no-renames"),
-                        ("ls-files", "--others", "--exclude-standard")):
+        for command in (("diff", "--cached", "--name-only", "--no-renames", expected),
+                        ("diff", "--name-only", "--no-renames")):
             changes = _git_names(project, *command)
             if changes is None or any(map(relevant, changes)):
                 return False
+        others = _git_names(project, "ls-files", "--others", "--exclude-standard")
+        if others is None:
+            return False
+        for path in filter(relevant, others):
+            if not importing or path not in missing_metas:
+                return False
+            full = os.path.join(project, path)
+            try:
+                _plain_path(project, full)
+                info = os.lstat(full)
+            except (OSError, LaneError):
+                return False
+            stamp = (info.st_ino, info.st_size, info.st_mtime_ns)
+            if not stat.S_ISREG(info.st_mode) or generated.setdefault(path, stamp) != stamp:
+                return False
+        if importing and not generated.keys() <= set(others):
+            return False
         return not _recreated_files(project, deleted)
 
     def interrupted():
@@ -1575,24 +1629,40 @@ def _verify_apply(project, record, ctx, base, head, tree, files, deleted, timeou
                         "and commit or set them aside before retrying.",
                         "interrupted")
 
-    if not unchanged():
+    if not unchanged(tree, importing=True):
         return interrupted()
     report = ctx["unity"] = _refresh_verdict(ctx)
-    if not unchanged():
+    if not unchanged(tree, importing=True):
         return interrupted()
     if report["verdict"] == "clean":
         message = f'Merge Unity lane {record.name}\n\nGamachine-Operation: {ctx["operation_id"]}'
         try:
+            if generated:
+                verified = _tree_with_metas(project, tree, sorted(generated))
+                if not unchanged(tree, importing=True):
+                    return interrupted()
+                # Publish the new rollback coordinates before touching the index.
+                # Without -u the two-tree merge never writes working files.
+                marker = _apply_marker(project)
+                with tempfile.TemporaryDirectory(dir=os.path.dirname(marker)) as directory:
+                    pending = os.path.join(directory, "pending")
+                    _write_apply_marker(pending, record, ctx, base, verified)
+                    os.replace(pending, marker)
+                if _git(project, "read-tree", "-m", tree, verified).returncode:
+                    return interrupted()
+                tree = verified
             # A porcelain commit can run a formatter and re-read a different
             # index. Construct the two-parent commit from the verified object.
             commit = _git(project, "commit-tree", tree, "-p", base, "-p", head, "-m", message,
                           timeout=timeout_s, utf8=True)
-            if commit.returncode == 0 and unchanged():
+            if commit.returncode == 0:
+                if not unchanged(tree):
+                    return interrupted()
                 commit = _git(project, "update-ref", "-m", f"Apply Unity lane {record.name}",
                               "HEAD", commit.stdout.strip(), base, timeout=timeout_s, utf8=True)
                 if commit.returncode == 0:
                     return None
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except (OSError, subprocess.TimeoutExpired, LaneError) as exc:
             reason = f"Could not finish the merge commit: {exc}"
         else:
             reason = (commit.stderr or commit.stdout).strip()
