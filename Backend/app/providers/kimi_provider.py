@@ -687,20 +687,8 @@ class KimiProvider(BaseCLIProvider):
                                 + (f"\n\n{detail}" if detail else ""))}
         if getattr(self, "_kimi_error_reported", False):
             return {}  # the stream's own error line already said it
-        if text.strip():
-            if not detail:
-                return None  # an answer came: generic exit-code handling
-            # rc 1 is kimi's only failure signal and the generic code reads it as
-            # success, so a failure after the first step's text would look finished.
-            event = {"type": "error", "code": "kimi_failed", "reason": "process_exit",
-                     "content": _say(self.language,
-                                     f"⚠️ Kimi Code turu yarıda kesildi (rc={returncode}): {detail}",
-                                     f"⚠️ The Kimi Code turn was cut short (rc={returncode}): {detail}")}
-            if returncode != 1:
-                event["reset_session"] = True  # as the generic branch: a killed CLI can leave a half-written session
-            return event
         low = detail.lower()
-        if "is not configured in config.toml" in low:
+        if not text.strip() and "is not configured in config.toml" in low:
             # An empty home answers this too, so a missing login lands here first.
             return {"type": "error", "code": "kimi_model_unavailable",
                     "reason": "provider_access", "retryable": False,
@@ -723,6 +711,18 @@ class KimiProvider(BaseCLIProvider):
                         "çalıştırıp giriş yap, sonra tekrar dene.",
                         "🔑 You are not logged in to Kimi Code. Run `kimi login` in a "
                         "terminal, log in, then try again.")}
+        if text.strip():
+            if not detail:
+                return None  # an answer came: generic exit-code handling
+            # rc 1 is kimi's only failure signal and the generic code reads it as
+            # success, so a failure after the first step's text would look finished.
+            event = {"type": "error", "code": "kimi_failed", "reason": "process_exit",
+                     "content": _say(self.language,
+                                     f"⚠️ Kimi Code turu yarıda kesildi (rc={returncode}): {detail}",
+                                     f"⚠️ The Kimi Code turn was cut short (rc={returncode}): {detail}")}
+            if returncode != 1:
+                event["reset_session"] = True  # as the generic branch: a killed CLI can leave a half-written session
+            return event
         return {"type": "error", "code": "kimi_failed", "reason": "process_exit",
                 "content": _say(
                     self.language,

@@ -1,15 +1,23 @@
 import React, { useState } from 'react'
+import { execFileSync } from 'child_process'
+import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { buildLoginSpawn, MAC_CLI_PATH, MAC_LOGIN_CMDS, WINDOWS_LOGIN_CMDS } from '../main/helpers/cli-login'
+import { buildLoginSpawn, MAC_CLI_PATH, MAC_LOGIN_CMDS, readWindowsLoginPath, WINDOWS_LOGIN_CMDS, watchLoginRenderer } from '../main/helpers/cli-login'
 import { CliLoginPanel } from '../renderer/components/home/CliLoginPanel'
 import { useCliDoctor } from '../renderer/hooks/home/useCliDoctor'
-import { aktifDilAyarla, cevir } from '../renderer/lib/i18n'
+import { aktifDilAyarla, cevir, translations } from '../renderer/lib/i18n'
 import { remoteEventAllowed, remoteIpcAllowed } from '../renderer/lib/remote/desktopRunner'
 import * as remoteTransport from '../renderer/lib/remote/transport'
+
+vi.mock('child_process', async importOriginal => {
+  const real = await importOriginal<typeof import('child_process')>()
+  const execFileSync = vi.fn()
+  return { ...real, execFileSync, default: { ...real, execFileSync } }
+})
 
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {
@@ -17,7 +25,7 @@ vi.mock('@xterm/xterm', () => ({
     rows = 24
     options = {}
     private host!: HTMLElement
-    loadAddon() {}
+    loadAddon(addon: { activate: (term: { cols: number; rows: number }) => void }) { addon.activate(this) }
     open(host: HTMLElement) { this.host = host }
     focus() {}
     write(data: string) { this.host.append(data) }
@@ -29,13 +37,24 @@ vi.mock('@xterm/xterm', () => ({
     dispose() { this.host.textContent = '' }
   },
 }))
-vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit() {} } }))
+const fit = vi.hoisted(() => vi.fn())
+vi.mock('@xterm/addon-fit', () => ({
+  FitAddon: class {
+    private term!: { cols: number; rows: number }
+    activate(term: { cols: number; rows: number }) { this.term = term }
+    fit() {
+      fit()
+      this.term.cols = 97
+      this.term.rows = 31
+    }
+  },
+}))
 
 describe('fixed CLI sign-in command', () => {
   it.each(Object.entries(WINDOWS_LOGIN_CMDS))('builds the Windows sign-in for %s', (family, command) => {
     expect(buildLoginSpawn('win32', family, { PATH: 'base' })).toEqual({
       file: 'powershell.exe',
-      args: ['-NoLogo', '-NoProfile', '-Command', command],
+      args: ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command],
       env: { PATH: 'base' },
     })
   })
@@ -63,19 +82,37 @@ describe('fixed CLI sign-in command', () => {
 
   it('prepends Windows directories while preserving the existing Path spelling and original environment', () => {
     const env = { GAMACHINE_NODE_DIR: 'C:/Node', GAMACHINE_CLI_PREFIX: 'C:/Tools', Path: 'C:/Base' }
-    expect(buildLoginSpawn('win32', 'codex', env)?.env).toEqual({ ...env, Path: 'C:/Node;C:/Tools;C:/Base' })
+    expect(buildLoginSpawn('win32', 'codex', env)?.env).toEqual({ ...env, Path: 'C:/Tools;C:/Base;C:/Node' })
     expect(env.Path).toBe('C:/Base')
   })
 
-  it('prepends the macOS Node and prefix bin directories', () => {
+  it('puts macOS CLI tools first and the bundled Node last', () => {
     const env = { GAMACHINE_NODE_DIR: '/node', GAMACHINE_CLI_PREFIX: '/tools', PATH: '/bin' }
-    expect(buildLoginSpawn('darwin', 'codex', env)?.env.PATH).toBe('/node:/tools/bin:/bin')
+    expect(buildLoginSpawn('darwin', 'codex', env)?.env.PATH).toBe('/tools/bin:/bin:/node')
   })
 
   it('handles either override by itself and leaves an absent PATH absent without overrides', () => {
     expect(buildLoginSpawn('win32', 'codex', { GAMACHINE_CLI_PREFIX: 'C:/Tools' })?.env.PATH).toBe('C:/Tools')
-    expect(buildLoginSpawn('darwin', 'codex', { GAMACHINE_NODE_DIR: '/node', PATH: '/bin' })?.env.PATH).toBe('/node:/bin')
+    expect(buildLoginSpawn('darwin', 'codex', { GAMACHINE_NODE_DIR: '/node', PATH: '/bin' })?.env.PATH).toBe('/bin:/node')
     expect(buildLoginSpawn('darwin', 'codex', {})?.env).not.toHaveProperty('PATH')
+  })
+
+  it('reads the machine and user PATH from a hidden PowerShell process', () => {
+    vi.mocked(execFileSync).mockReturnValueOnce('C:/Machine\r\nC:/User\r\n')
+    expect(readWindowsLoginPath()).toBe('C:/Machine;C:/User')
+    expect(execFileSync).toHaveBeenCalledWith('powershell.exe', expect.arrayContaining([
+      expect.stringContaining("[Environment]::GetEnvironmentVariable('Path', 'Machine'); " +
+        "[Environment]::GetEnvironmentVariable('Path', 'User')"),
+    ]), expect.objectContaining({ windowsHide: true }))
+  })
+
+  it('uses the Windows registry PATH from each sign-in invocation and preserves process-only entries', () => {
+    const readPath = vi.fn().mockReturnValueOnce('C:/Windows;C:/User')
+      .mockReturnValueOnce('C:/Windows;C:/User;C:/New')
+    const env = { Path: 'C:/NODE;C:/Windows;C:/Extra', GAMACHINE_CLI_PREFIX: 'C:/Tools', GAMACHINE_NODE_DIR: 'C:/Node' }
+    expect(buildLoginSpawn('win32', 'codex', env, readPath)?.env.Path).toBe('C:/Tools;C:/Windows;C:/User;C:/Extra;C:/Node')
+    expect(buildLoginSpawn('win32', 'codex', env, readPath)?.env.Path).toBe('C:/Tools;C:/Windows;C:/User;C:/New;C:/Extra;C:/Node')
+    expect(readPath).toHaveBeenCalledTimes(2)
   })
 
   it('matches both backend maps and the macOS PATH export', () => {
@@ -92,11 +129,55 @@ describe('fixed CLI sign-in command', () => {
   })
 
   it('keeps sign-in IPC calls and their output channels inaccessible remotely', () => {
+    for (const channel of ['terminal-write', 'terminal-resize']) {
+      expect(remoteIpcAllowed(channel, [{ id: 'cli-login.123' }])).toBe(false)
+      expect(remoteIpcAllowed(channel, [{ id: 'workspace-terminal' }])).toBe(true)
+    }
     expect(remoteIpcAllowed('cli-login-spawn', [{ family: 'codex' }])).toBe(false)
     expect(remoteIpcAllowed('cli-login-kill', [{ id: 'cli-login.123' }])).toBe(false)
     expect(remoteEventAllowed('terminal-data-cli-login.123')).toBe(false)
     expect(remoteEventAllowed('terminal-exit-cli-login.123')).toBe(false)
   })
+})
+
+describe('sign-in PTY ownership', () => {
+  it.each([
+    ['destroyed', []],
+    ['render-process-gone', []],
+    ['did-start-navigation', [{ isMainFrame: true, isSameDocument: false }]],
+    ['did-start-navigation', [{}, 'app://./home.html', false, true]],
+  ] as const)('cleans up the lost renderer on %s', (event, args) => {
+    const owner = new EventEmitter()
+    const unrelated = new EventEmitter()
+    const killOwned = vi.fn()
+    const killOther = vi.fn()
+    watchLoginRenderer(owner, killOwned)
+    watchLoginRenderer(unrelated, killOther)
+    owner.emit(event, ...args)
+    expect(killOwned).toHaveBeenCalledOnce()
+    expect(killOther).not.toHaveBeenCalled()
+  })
+
+  it('ignores in-page and subframe navigation and wires cleanup to the spawning owner', () => {
+    const owner = new EventEmitter()
+    const killOwned = vi.fn()
+    watchLoginRenderer(owner, killOwned)
+    owner.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true })
+    owner.emit('did-start-navigation', { isMainFrame: false, isSameDocument: false })
+    expect(killOwned).not.toHaveBeenCalled()
+    const main = readFileSync(join(__dirname, '../main/background.ts'), 'utf8')
+    expect(main).toContain('watchLoginRenderer(sender, () => killLoginPtys(sender))')
+    expect(main).toContain('if (!owner || sender === owner) killLoginPty(id)')
+  })
+})
+
+it('keeps the localized sign-in label used by the UI', () => {
+  for (const lang of ['tr', 'en'] as const) {
+    expect(translations[lang]['set.cli.login']).toBeTruthy()
+    for (const key of ['models.login', 'mm.sub.needsLogin', 'mm.note.login']) {
+      expect(Object.keys(translations[lang])).not.toContain(key)
+    }
+  }
 })
 
 function fakeIpc() {
@@ -117,7 +198,7 @@ function fakeIpc() {
 
 const API = 'http://backend.test'
 const token = 'session-token'
-const onSignedIn = vi.fn()
+const onLoginChanged = vi.fn()
 const showToast = vi.fn()
 
 function fakeHttp() {
@@ -138,7 +219,7 @@ function panelProps() {
 
 beforeEach(() => {
   aktifDilAyarla('en')
-  onSignedIn.mockClear()
+  onLoginChanged.mockClear()
   showToast.mockClear()
 })
 afterEach(() => {
@@ -155,7 +236,7 @@ describe('CLI sign-in panel', () => {
     const { ipc, emit, lastId, calls } = fakeIpc()
     const http = fakeHttp()
     function Host() {
-      const cli = useCliDoctor({ API, token, http, t: cevir, showToast, onSignedIn })
+      const cli = useCliDoctor({ API, token, http, t: cevir, showToast, onLoginChanged })
       return (
         <>
           <button onClick={() => { void cli.loginCli('codex') }}>Sign in</button>
@@ -180,13 +261,37 @@ describe('CLI sign-in panel', () => {
 
     await act(async () => { emit(`terminal-exit-${id}`, { exitCode: 1 }) })
     expect(http.get).toHaveBeenCalledExactlyOnceWith(`${API}/cli-doctor?refresh=true`, { headers: { 'X-Session-Token': token } })
-    expect(onSignedIn).toHaveBeenCalledExactlyOnceWith('codex')
+    expect(onLoginChanged).toHaveBeenCalledOnce()
     expect(screen.getByRole('status').textContent).toBe('Sign-in confirmed.')
     act(() => { vi.advanceTimersByTime(1199) })
     expect(screen.getByRole('dialog')).toBeTruthy()
     act(() => { vi.advanceTimersByTime(1) })
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(calls('cli-login-kill')).toHaveLength(0)
+  })
+
+  it('fits the terminal and sends its dimensions when the panel resizes', () => {
+    const { lastId, calls } = fakeIpc()
+    render(<CliLoginPanel {...panelProps()} />)
+    const host = screen.getByRole('group', { name: 'Sign-in terminal' })
+    Object.defineProperties(host, { offsetWidth: { value: 700 }, offsetHeight: { value: 300 } })
+    fit.mockClear()
+    fireEvent(window, new Event('resize'))
+    expect(fit).toHaveBeenCalledOnce()
+    expect(calls('terminal-resize')).toEqual([['terminal-resize', { id: lastId(), cols: 97, rows: 31 }]])
+  })
+
+  it('closes after a zero exit with unknown sign-in state and reports neutral completion', async () => {
+    vi.useFakeTimers()
+    const { emit, lastId } = fakeIpc()
+    const props = panelProps()
+    props.refreshLogin.mockResolvedValue(null)
+    render(<CliLoginPanel {...props} family="kimi" />)
+    await act(async () => { emit('terminal-exit-' + lastId(), { exitCode: 0 }) })
+    expect(screen.getByRole('status').textContent).toBe('Sign-in finished.')
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+    act(() => { vi.advanceTimersByTime(1200) })
+    expect(props.onClose).toHaveBeenCalledOnce()
   })
 
   it.each([
@@ -198,7 +303,7 @@ describe('CLI sign-in panel', () => {
     props.refreshLogin.mockResolvedValue(loggedIn)
     render(<CliLoginPanel {...props} />)
     const first = lastId()
-    await act(async () => { emit(`terminal-exit-${first}`, { exitCode: 0 }) })
+    await act(async () => { emit(`terminal-exit-${first}`, { exitCode: loggedIn === null ? 1 : 0 }) })
     expect(props.refreshLogin).toHaveBeenCalledExactlyOnceWith('codex')
     expect(screen.getByRole('status').textContent).toBe(message)
     expect(screen.getByRole('button', { name: 'Open in external terminal' })).toBeTruthy()
@@ -233,12 +338,17 @@ describe('CLI sign-in panel', () => {
     const props = panelProps()
     render(<CliLoginPanel {...props} />)
     const id = lastId()
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Cancel' })) })
+    const cancel = screen.getByRole('button', { name: 'Cancel' })
+    cancel.focus()
+    await act(async () => { fireEvent.click(cancel) })
     expect(ipc.invoke).toHaveBeenCalledWith('cli-login-kill', { id })
     expect(screen.getByRole('status').textContent).toBe('Sign-in cancelled.')
     expect(listeners.size).toBe(0)
     await act(async () => { emit(`terminal-exit-${id}`, { exitCode: 1 }) })
     expect(props.refreshLogin).not.toHaveBeenCalled()
+    expect(screen.getByRole('dialog').contains(document.activeElement)).toBe(true)
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(props.onClose).toHaveBeenCalledOnce()
   })
 
   it('kills the running PTY when Close unmounts the panel', () => {

@@ -1,5 +1,6 @@
+import { execFileSync } from 'child_process'
 import { existsSync } from 'fs'
-import { posix } from 'path'
+import { posix, win32 } from 'path'
 
 export const WINDOWS_LOGIN_CMDS = Object.freeze({
   cursor: 'agent login',
@@ -8,7 +9,7 @@ export const WINDOWS_LOGIN_CMDS = Object.freeze({
   opencode: 'opencode auth login',
   claude: 'claude auth login',
   agy: 'agy login',
-  kimi: 'kimi',
+  kimi: 'kimi login',
 })
 
 export const MAC_LOGIN_CMDS = Object.freeze({
@@ -25,7 +26,43 @@ export function terminalShell(platform: NodeJS.Platform, env: NodeJS.ProcessEnv)
   return ['/bin/zsh', '/usr/bin/zsh', '/bin/bash', '/usr/bin/bash', '/bin/sh'].find(existsSync) ?? shell
 }
 
-export function buildLoginSpawn(platform: NodeJS.Platform, family: unknown, env: NodeJS.ProcessEnv) {
+export function readWindowsLoginPath(): string {
+  // Use the live, expanded registry values so installers can update PATH
+  // without an Electron restart. A failed read leaves the inherited PATH usable.
+  const readPath = '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ' +
+    "[Environment]::GetEnvironmentVariable('Path', 'Machine'); " +
+    "[Environment]::GetEnvironmentVariable('Path', 'User')"
+  try {
+    return execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', readPath], {
+      encoding: 'utf8', windowsHide: true, timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'],
+    }).split(/\r?\n/).filter(Boolean).join(';')
+  } catch {
+    return ''
+  }
+}
+
+// Login shell profiles can reorder PATH. Apply the same precedence again after
+// the profile and the common macOS export have made their additions.
+const MAC_LOGIN_PATH_ORDER = `export PATH="$(/usr/bin/awk 'BEGIN {
+  prefix = ENVIRON["GAMACHINE_CLI_PREFIX"]
+  if (prefix != "") prefix = prefix "/bin"
+  node = ENVIRON["GAMACHINE_NODE_DIR"]
+  count = split(ENVIRON["PATH"], dirs, ":")
+  path = prefix
+  for (i = 1; i <= count; i++) {
+    if (dirs[i] != "" && dirs[i] != prefix && dirs[i] != node)
+      path = path (path == "" ? "" : ":") dirs[i]
+  }
+  if (node != "" && node != prefix) path = path (path == "" ? "" : ":") node
+  print path
+}')"`
+
+export function buildLoginSpawn(
+  platform: NodeJS.Platform,
+  family: unknown,
+  env: NodeJS.ProcessEnv,
+  readRegistryPath?: () => string,
+) {
   if (platform !== 'win32' && platform !== 'darwin') return null
   const isWin = platform === 'win32'
   const commands = isWin ? WINDOWS_LOGIN_CMDS : MAC_LOGIN_CMDS
@@ -34,15 +71,44 @@ export function buildLoginSpawn(platform: NodeJS.Platform, family: unknown, env:
   const command = commands[family as keyof typeof commands]
   const loginEnv = { ...env }
   const prefix = env.GAMACHINE_CLI_PREFIX
-  const dirs = [env.GAMACHINE_NODE_DIR, prefix && (isWin ? prefix : posix.join(prefix, 'bin'))].filter(Boolean)
-  if (dirs.length) {
+  const prefixBin = prefix && (isWin ? prefix : posix.join(prefix, 'bin'))
+  const node = env.GAMACHINE_NODE_DIR
+  const registry = isWin ? readRegistryPath?.() : undefined
+  if (prefixBin || node || registry) {
+    const separator = isWin ? ';' : ':'
     const pathKey = (isWin && Object.keys(env).find(key => key.toUpperCase() === 'PATH')) || 'PATH'
-    loginEnv[pathKey] = [...dirs, env[pathKey]].filter(Boolean).join(isWin ? ';' : ':')
+    const key = (dir: string) => isWin ? win32.normalize(dir).toLowerCase() : posix.normalize(dir)
+    // Reserve the bundled Node's place at the end even when the inherited
+    // environment already has it earlier.
+    const seen = new Set<string>(node ? [key(node)] : [])
+    const current = [registry, env[pathKey]].filter(Boolean).join(separator).split(separator)
+      .map(dir => isWin ? dir.trim().replace(/^"|"$/g, '') : dir)
+      .filter(dir => {
+        if (!dir || seen.has(key(dir))) return false
+        seen.add(key(dir))
+        return true
+      })
+    const middle = prefixBin ? current.filter(dir => key(dir) !== key(prefixBin)) : current
+    loginEnv[pathKey] = [prefixBin, ...middle, (prefixBin && node && key(node) === key(prefixBin)) ? undefined : node]
+      .filter(Boolean).join(separator)
   }
 
   return {
     file: terminalShell(platform, env),
-    args: isWin ? ['-NoLogo', '-NoProfile', '-Command', command] : ['-lc', `${MAC_CLI_PATH}; ${command}`],
+    args: isWin
+      ? ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command]
+      : ['-lc', [MAC_CLI_PATH, prefixBin || node ? MAC_LOGIN_PATH_ORDER : '', command].filter(Boolean).join('; ')],
     env: loginEnv,
   }
+}
+
+export function watchLoginRenderer(sender: Pick<NodeJS.EventEmitter, 'on' | 'once'>, onLost: () => void) {
+  sender.once('destroyed', onLost)
+  sender.on('render-process-gone', onLost)
+  sender.on('did-start-navigation', (
+    details: { isMainFrame?: boolean; isSameDocument?: boolean },
+    _url: string, isInPlace: boolean, isMainFrame: boolean,
+  ) => {
+    if ((details.isMainFrame ?? isMainFrame) && !(details.isSameDocument ?? isInPlace)) onLost()
+  })
 }

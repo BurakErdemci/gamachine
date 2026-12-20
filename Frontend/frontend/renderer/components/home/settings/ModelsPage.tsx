@@ -53,14 +53,15 @@ export const ModelsPage = ({
   const pageUsage = useUsageLimits({ api: API, token, http, enabled: !!API, menuOpen: true });
   const models = availableModels ?? { local: [], cloud: [], subscription: [] };
 
-  // Dynamic CLI lists (Codex, Copilot, Cursor, OpenCode) for the default-model list. Asked only
-  // for a CLI that is installed and signed in: listing spawns the CLI.
+  // Cursor and Copilot can list models even when the doctor could not confirm sign-in.
   const [dyn, setDyn] = useState<Record<string, ModelItem[]>>({});
   useEffect(() => { if (API && http) void cli.fetchDoctor(); }, [API, http]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!API || !http || !cli.doctor) return;
     for (const g of CLI_GROUPS) {
-      if (!g.dynamic || dyn[g.dynamic] || cli.isLoggedIn(g) !== true) continue;
+      if (!g.dynamic || dyn[g.dynamic]) continue;
+      const loggedIn = cli.isLoggedIn(g);
+      if (loggedIn === false || (loggedIn === null && g.key !== 'cursor' && g.key !== 'copilot')) continue;
       const name = g.dynamic;
       http.get(`${API}/cli-models/${name}`, { headers: { 'X-Session-Token': token ?? '' } })
         .then((res: any) => setDyn(prev => ({ ...prev, [name]: Array.isArray(res?.data?.models) ? res.data.models : [] })))
@@ -70,7 +71,8 @@ export const ModelsPage = ({
   }, [API, http, cli.doctor]);
 
   const groupModels = (g: CliGroupDef): ModelItem[] =>
-    g.dynamic ? (dyn[g.dynamic] || []) : (models.subscription || []).filter(m => g.matches(m.id));
+    g.dynamic ? (cli.isLoggedIn(g) === false ? [] : dyn[g.dynamic] || [])
+      : (models.subscription || []).filter(m => g.matches(m.id));
 
   const cloudGroups = useMemo(() => {
     const order: string[] = [];

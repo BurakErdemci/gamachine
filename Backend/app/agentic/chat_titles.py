@@ -336,6 +336,7 @@ def sanitize_title(raw: Any) -> Optional[str]:
 class RunContext:
     provider_type: str
     api_key: str
+    claim_title_slot: Optional[Callable[[], bool]] = None
 
 
 def claude_title_options(model: str, cwd: str, effort: Optional[str] = None):
@@ -640,6 +641,8 @@ async def _run_agy(choice: TitleModel, prompt: str, ctx: RunContext) -> str:
         if await cli_auth_status("agy", env=env) is False:
             _agy_signed_out_until = time.monotonic() + _AGY_SIGNED_OUT_TTL_S
             return ""
+        if ctx.claim_title_slot is not None and not ctx.claim_title_slot():
+            return ""
         proc = await asyncio.create_subprocess_exec(
             *spawn, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, env=env, cwd=work,
@@ -881,21 +884,23 @@ def after_reply(db, conv_id: int, provider_type: str, model_name: str,
         if not state or state["title_source"] != "auto" or state["side_of"] is not None:
             return None
         refresh = count not in TRIGGER_REPLIES
-        if refresh:
-            # Replies written outside a chat turn (wake turns, interrupted
-            # replies) never call this, so the count can step over a multiple
-            # of REFRESH_EVERY: a point is due once the count has crossed it.
-            point = MAX_RUNS + count // REFRESH_EVERY
-            if state["auto_title_runs"] >= point or not db.claim_auto_title_refresh(conv_id, point):
-                return None
-        # The 1st reply may only claim the first run; a chat first seen at its
-        # 3rd reply (feature turned on late) may still use one.
-        elif not db.claim_auto_title_run(conv_id, 1 if count == 1 else MAX_RUNS):
+        # Later replies can step over a refresh point. The first reply can
+        # only claim the first run; the third can claim up to MAX_RUNS.
+        point = MAX_RUNS + count // REFRESH_EVERY if refresh else (1 if count == 1 else MAX_RUNS)
+        if state["auto_title_runs"] >= point:
+            return None
+        claim = db.claim_auto_title_refresh if refresh else db.claim_auto_title_run
+
+        def claim_slot() -> bool:
+            return claim(conv_id, point)
+
+        # agy checks sign-in from its isolated home before using the slot.
+        defer_claim = choice.runner == "agy"
+        if not defer_claim and not claim_slot():
             return None
         _RUNNING.add(conv_id)
-        task = asyncio.get_running_loop().create_task(
-            _job(db, conv_id, state, choice, RunContext(provider_type or "", api_key or ""),
-                 refresh, language))
+        ctx = RunContext(provider_type or "", api_key or "", claim_slot if defer_claim else None)
+        task = asyncio.get_running_loop().create_task(_job(db, conv_id, state, choice, ctx, refresh, language))
     except Exception as exc:
         _RUNNING.discard(conv_id)
         logger.warning("[chat-title] conv=%s not scheduled: %s", conv_id, exc)
@@ -921,6 +926,8 @@ async def _job(db, conv_id: int, state: Dict[str, Any], choice: TitleModel,
         raw = await asyncio.wait_for(
             RUNNERS[choice.runner](choice, build_title_prompt(text, current, language), ctx),
             timeout=TIMEOUT_S)
+        if not raw and choice.runner == "agy":
+            return
         title = sanitize_title(raw)
         if not title:
             logger.warning("[chat-title] conv=%s unusable answer (%s chars); title kept",

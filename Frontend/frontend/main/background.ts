@@ -34,7 +34,7 @@ import {
 } from './helpers/ipc-trust'
 import { applyContentSecurityPolicy } from './helpers/csp'
 import { assertRegistrableChannel } from './helpers/ipc-whitelist'
-import { buildLoginSpawn, terminalShell } from './helpers/cli-login'
+import { buildLoginSpawn, readWindowsLoginPath, terminalShell, watchLoginRenderer } from './helpers/cli-login'
 import { mt, setUiLanguage } from './helpers/main-i18n'
 import { inspectProject, isUnityProjectDir } from './helpers/unity-project'
 import { findUnityHub, startHub, isHubRunning, isLicensingReady } from './helpers/unity-hub'
@@ -193,6 +193,7 @@ handleSecure('ui-language-set', (_event, language: unknown) => {
 // --- TERMINAL YÖNETİMİ ---
 const ptyProcesses: Map<string, pty.IPty> = new Map();
 const loginPtyOwners = new Map<string, Electron.WebContents>();
+const watchedLoginRenderers = new WeakSet<Electron.WebContents>();
 
 function killLoginPty(id: string) {
   const shell = ptyProcesses.get(id);
@@ -201,8 +202,10 @@ function killLoginPty(id: string) {
   try { shell?.kill(); } catch { /* Already exited. */ }
 }
 
-function killLoginPtys() {
-  for (const id of loginPtyOwners.keys()) killLoginPty(id);
+function killLoginPtys(owner?: Electron.WebContents) {
+  for (const [id, sender] of loginPtyOwners) {
+    if (!owner || sender === owner) killLoginPty(id);
+  }
 }
 
 function terminalForSender(id: string, sender: Electron.WebContents) {
@@ -218,13 +221,18 @@ function ptySize(value: unknown, fallback: number) {
 }
 
 handleSecure('cli-login-spawn', (event, { id, family, cols, rows } = {}) => {
-  const login = buildLoginSpawn(process.platform, family, process.env);
   // Dots keep these output channels outside the remote terminal subscription pattern.
-  if (!login || typeof id !== 'string' || !/^cli-login\.[0-9a-f]{32}$/.test(id) || ptyProcesses.has(id)) {
+  if (typeof id !== 'string' || !/^cli-login\.[0-9a-f]{32}$/.test(id) || ptyProcesses.has(id)) {
     return { success: false };
   }
+  const login = buildLoginSpawn(process.platform, family, process.env, readWindowsLoginPath);
+  if (!login) return { success: false };
 
   const { sender } = event;
+  if (!watchedLoginRenderers.has(sender)) {
+    watchLoginRenderer(sender, () => killLoginPtys(sender));
+    watchedLoginRenderers.add(sender);
+  }
   try {
     const shell = pty.spawn(login.file, login.args, {
       name: 'xterm-256color',

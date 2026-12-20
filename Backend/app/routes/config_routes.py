@@ -89,7 +89,7 @@ _WINDOWS_LOGIN_CMDS = {
     "opencode": "opencode auth login",
     "claude":   "claude auth login",
     "agy":      "agy login",
-    "kimi":     "kimi",
+    "kimi":     "kimi login",
 }
 
 _MAC_LOGIN_CMDS = {
@@ -99,7 +99,7 @@ _MAC_LOGIN_CMDS = {
     "opencode": "opencode auth login",
     "claude":   "claude auth login",
     "agy":      "agy login",
-    "kimi":     "kimi",
+    "kimi":     "kimi login",
 }
 
 # Native installer'ların yaygın hedefleri. Script login aşamasına geçtiğinde
@@ -783,22 +783,17 @@ def create_config_router(db):
 
     # ── CLI doktoru: kurulu mu + giriş yapılmış mı ──────────────────
     _doctor_cache: dict = {}
+    _doctor_generation = 0
+    _doctor_measurement: asyncio.Task | None = None
 
-    @router.get("/cli-doctor")
-    async def cli_doctor(refresh: bool = False, x_session_token: str = Header(alias="X-Session-Token", default="")):
-        _check_token(x_session_token)
-        import time
+    def invalidate_doctor():
+        nonlocal _doctor_generation, _doctor_measurement
+        _doctor_generation += 1
+        _doctor_measurement = None
+        _doctor_cache.clear()
+
+    async def measure_doctor(generation: int):
         from providers.oneshot_cli import resolve_cli_cmd
-
-        if not refresh and _doctor_cache.get("t", 0) > time.time() - 60:
-            return _doctor_cache["data"]
-        if refresh:
-            refresh_path_from_registry()
-            # Kullanıcı yenilemesi = "durumu baştan öğren": Cursor/Copilot plan
-            # yetenekleri de sıfırlanır ve probe ile yeniden öğrenilir.
-            from providers.oneshot_cli import clear_plan_caps
-            clear_plan_caps()
-            _cli_models_cache.clear()
 
         async def cursor_login() -> bool | None:
             base = resolve_cli_cmd("cursor")
@@ -865,9 +860,28 @@ def create_config_router(db):
         if not data["opencode"]["installed"]:
             data["opencode"]["loggedIn"] = None
 
-        _doctor_cache["t"] = time.time()
-        _doctor_cache["data"] = data
+        if generation == _doctor_generation:
+            _doctor_cache.update(t=time.time(), data=data)
         return data
+
+    @router.get("/cli-doctor")
+    async def cli_doctor(refresh: bool = False, x_session_token: str = Header(alias="X-Session-Token", default="")):
+        nonlocal _doctor_generation, _doctor_measurement
+        _check_token(x_session_token)
+        if not refresh:
+            if _doctor_measurement is not None and not _doctor_measurement.done():
+                return await asyncio.shield(_doctor_measurement)
+            if _doctor_cache.get("t", 0) > time.time() - 60:
+                return _doctor_cache["data"]
+        else:
+            refresh_path_from_registry()
+            from providers.oneshot_cli import clear_plan_caps
+            clear_plan_caps()
+            _cli_models_cache.clear()
+
+        _doctor_generation += 1
+        _doctor_measurement = asyncio.create_task(measure_doctor(_doctor_generation))
+        return await asyncio.shield(_doctor_measurement)
 
     # ── Tek tık kurulum / giriş: kullanıcının GÖREBİLECEĞİ bir terminal
     #    penceresi açar (kurulum çıktısı + tarayıcı login akışı orada yaşar). ──
@@ -884,7 +898,7 @@ def create_config_router(db):
         # can find it through interactive shell setup such as nvm or fnm.
         _open_visible_terminal(_install_terminal_command(cli, cmd, needs_npm, sys.platform))
         refresh_path_from_registry()
-        _doctor_cache.clear()
+        invalidate_doctor()
         return {"status": "started", "message": translate_detail("Kurulum penceresi açıldı.", x_ui_lang)}
 
     @router.post("/cli-login/{cli}")
@@ -906,7 +920,7 @@ def create_config_router(db):
                 f"-ForegroundColor Cyan; {cmd}"
             )
         _open_visible_terminal(visible_cmd)
-        _doctor_cache.clear()
+        invalidate_doctor()
         return {"status": "started", "message": translate_detail("Giriş penceresi açıldı.", x_ui_lang)}
 
     return router

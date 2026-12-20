@@ -362,10 +362,11 @@ export default function Home() {
     try { localStorage.setItem('app-lang', l); } catch { /* keep the in-memory choice */ }
   };
   const t = useCallback((key: string, degerler?: TValues) => ceviriUygula(lang, key, degerler), [lang]);
-  const onCliSignedIn = useCallback((family: string) => {
-    if (auth.user && ai.providerReady?.provider === family) void ai.fetchProviderReady(auth.user.id);
-  }, [auth.user, ai.providerReady?.provider, ai.fetchProviderReady]);
-  const cli = useCliDoctor({ API, http: axios, token: auth.user?.sessionToken, showToast, t, onSignedIn: onCliSignedIn });
+  const onCliLoginChanged = useCallback(() => {
+    if (auth.user) void ai.fetchProviderReady(auth.user.id);
+  }, [auth.user, ai.fetchProviderReady]);
+  const cli = useCliDoctor({ API, http: axios, token: auth.user?.sessionToken, showToast, t,
+    onLoginChanged: onCliLoginChanged });
   const { closeLogin } = cli;
   useEffect(() => closeLogin(), [API, auth.user?.sessionToken, backendError, fs.workspacePath, closeLogin]);
   // Same toasts as the project card's launch (useHub.launch); a remote browser cannot spawn Unity on the host.

@@ -854,6 +854,32 @@ def test_agy_chat_gets_its_title_after_the_first_reply(db, fake_agy, monkeypatch
     assert db.get_title_state(cid)["auto_title_runs"] == 1 and len(spawner.calls) == 1
 
 
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("replies", [1, ct.REFRESH_EVERY])
+def test_signed_out_agy_does_not_claim_title_slot(db, fake_agy, monkeypatch, cached, replies):
+    from unittest.mock import AsyncMock
+    from providers import cli_auth
+
+    monkeypatch.setattr(ct, "sys", SimpleNamespace(platform="win32"))
+    _use(monkeypatch, ct._run_agy, "agy")
+    monkeypatch.setattr(ct, "_agy_signed_out_until", ct.time.monotonic() + 60 if cached else 0)
+    probe = AsyncMock(return_value=False)
+    monkeypatch.setattr(cli_auth, "cli_auth_status", probe)
+    spawner = _Spawner(_FakeProc(_agy_answer()))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawner)
+    cid = _chat(db, replies=replies)
+    _run(_reply_and_wait(db, cid, model="gemini-3.8-flash"))
+    assert probe.await_count == (0 if cached else 1)
+    assert not spawner.calls
+    assert db.get_title_state(cid)["auto_title_runs"] == 0
+
+    monkeypatch.setattr(ct, "_agy_signed_out_until", 0)
+    probe.return_value = True
+    _run(_reply_and_wait(db, cid, model="gemini-3.8-flash"))
+    assert len(spawner.calls) == 1
+    assert db.get_title_state(cid)["auto_title_runs"] == (1 if replies == 1 else ct.MAX_RUNS + 1)
+
+
 def test_agy_runner_does_not_wait_for_the_agy_turn_lock(fake_agy, monkeypatch):
     from providers.cli_base import BaseCLIProvider
     monkeypatch.setattr(BaseCLIProvider, "_AGY_LOCK", asyncio.Lock())

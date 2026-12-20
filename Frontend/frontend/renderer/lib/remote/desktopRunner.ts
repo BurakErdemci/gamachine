@@ -37,9 +37,11 @@ const REQUEST_ID = /^[0-9a-f]{16}$/;
 
 export function remoteIpcAllowed(channel: string, args: unknown[]): boolean {
   if (!ALLOW.has(channel)) return false;
+  const first = args[0] as Record<string, unknown> | undefined;
+  if ((channel === 'terminal-write' || channel === 'terminal-resize')
+    && typeof first?.id === 'string' && first.id.startsWith('cli-login.')) return false;
   const ops = OPS[channel];
   if (!ops) return true;
-  const first = args[0] as Record<string, unknown> | undefined;
   return !!first && typeof first === 'object' && typeof first.op === 'string' && ops.has(first.op);
 }
 

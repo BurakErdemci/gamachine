@@ -408,6 +408,17 @@ def test_a_failure_after_answer_text_is_an_error_and_keeps_the_text(run_kimi):
     assert any(e["type"] == "delta" and "look at the file" in e["text"] for e in events)
 
 
+def test_expired_sign_in_after_partial_text_keeps_provider_and_error_code(run_kimi):
+    events = run_kimi([
+        '{"role":"meta","type":"system.version","version":"2.5.3"}',
+        '{"role":"assistant","content":"partial answer"}',
+    ], ["error: OAuth login expired. Send /login to login."], rc=1)
+
+    (error,) = [event for event in events if event["type"] == "error"]
+    assert (error["code"], error["provider"]) == ("cli_auth_failed", "kimi")
+    assert any(event["type"] == "delta" and "partial answer" in event["text"] for event in events)
+
+
 def test_a_clean_exit_with_text_is_not_an_error(run_kimi):
     events = run_kimi([
         '{"role":"meta","type":"system.version","version":"2.5.3"}',

@@ -14,7 +14,7 @@ interface Props {
   onClose: () => void;
 }
 
-type Phase = 'running' | 'checking' | 'success' | 'signedOut' | 'unconfirmed' | 'startFailed' | 'cancelled';
+type Phase = 'running' | 'checking' | 'success' | 'finished' | 'signedOut' | 'unconfirmed' | 'startFailed' | 'cancelled';
 
 const TERMINAL_COLORS = {
   '--term-bg': '#10141e', '--term-text': '#e1e3ea', '--term-prompt': '#8ccfc2',
@@ -30,6 +30,7 @@ export function CliLoginPanel({ family, refreshLogin, openExternalLogin, onClose
   const titleId = useId();
   const hintId = useId();
   const hostRef = useRef<HTMLDivElement>(null);
+  const retryRef = useRef<HTMLButtonElement>(null);
   const mounted = useRef(false);
   const onCloseRef = useRef(onClose);
   const refreshRef = useRef(refreshLogin);
@@ -50,6 +51,10 @@ export function CliLoginPanel({ family, refreshLogin, openExternalLogin, onClose
       if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus();
     };
   }, []);
+
+  useEffect(() => {
+    if (cancelled) retryRef.current?.focus();
+  }, [cancelled]);
 
   useEffect(() => {
     const ipc = window.ipc;
@@ -76,7 +81,7 @@ export function CliLoginPanel({ family, refreshLogin, openExternalLogin, onClose
     const offData = ipc.on(`terminal-data-${id}`, data => {
       if (active && typeof data === 'string') term.write(data);
     });
-    const offExit = ipc.on(`terminal-exit-${id}`, async () => {
+    const offExit = ipc.on(`terminal-exit-${id}`, async (result: { exitCode?: number } | undefined) => {
       if (!active || !running) return;
       running = false;
       term.options.disableStdin = true;
@@ -84,8 +89,8 @@ export function CliLoginPanel({ family, refreshLogin, openExternalLogin, onClose
 
       const loggedIn = await refreshRef.current(family).catch(() => null);
       if (!active) return;
-      if (loggedIn === true) {
-        setPhase('success');
+      if (loggedIn === true || (loggedIn === null && result?.exitCode === 0)) {
+        setPhase(loggedIn === true ? 'success' : 'finished');
         closeTimer = setTimeout(() => onCloseRef.current(), 1200);
       } else {
         setPhase(loggedIn === false ? 'signedOut' : 'unconfirmed');
@@ -152,9 +157,15 @@ export function CliLoginPanel({ family, refreshLogin, openExternalLogin, onClose
         className="confirm"
         role="dialog"
         aria-modal="true"
+        data-confirm-dialog
         aria-labelledby={titleId}
         aria-describedby={hintId}
-        onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } }}
+        onKeyDown={e => {
+          if (e.key !== 'Escape') return;
+          e.preventDefault();
+          e.stopPropagation();
+          onClose();
+        }}
         style={{ width: 'min(760px, 100%)', maxHeight: '100%', overflowY: 'auto' }}
       >
         <span className="confirm-stub" aria-hidden="true" />
@@ -178,7 +189,7 @@ export function CliLoginPanel({ family, refreshLogin, openExternalLogin, onClose
               <button type="button" className="btn btn-ghost" disabled={externalPending} onClick={() => { void openExternal(); }}>
                 {t('cliLogin.external')}
               </button>
-              <button type="button" className="btn btn-primary confirm-go" disabled={externalPending} onClick={retry}>{t('cliLogin.retry')}</button>
+              <button ref={retryRef} type="button" className="btn btn-primary confirm-go" disabled={externalPending} onClick={retry}>{t('cliLogin.retry')}</button>
             </>
           )}
         </footer>

@@ -16,7 +16,7 @@ interface Options {
   token?: string | null;
   showToast: Toast;
   t: (key: TKey, values?: TValues) => string;
-  onSignedIn?: (family: string) => void;
+  onLoginChanged?: () => void;
 }
 
 /**
@@ -24,7 +24,7 @@ interface Options {
  * it (`/cli-install/{cli}`, `/cli-login/{cli}`). The model menu and the settings screen's
  * "Modeller ve hesaplar" page both read it, so they cannot disagree about a CLI.
  */
-function useLocalCliDoctor({ API, http, token, showToast, t, onSignedIn }: Options) {
+function useLocalCliDoctor({ API, http, token, showToast, t, onLoginChanged }: Options) {
   const [doctor, setDoctor] = useState<CliDoctor | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [busyCli, setBusyCli] = useState<string | null>(null);
@@ -35,30 +35,68 @@ function useLocalCliDoctor({ API, http, token, showToast, t, onSignedIn }: Optio
   const starting = useRef(new Set<string>());
   const focusRefresh = useRef(false);
   const requestSeq = useRef(0);
+  const manualSeq = useRef<number | null>(null);
+  const scopeSeq = useRef(0);
+  const lastDoctor = useRef<CliDoctor | null>(null);
+  const forcedRead = useRef<Promise<CliDoctor | undefined> | null>(null);
 
-  useEffect(() => () => {
-    pending.current.clear();
-    ++requestSeq.current;
+  useEffect(() => {
+    setDoctor(null);
+    setRefreshing(false);
+    setBusyCli(null);
+    return () => {
+      pending.current.clear();
+      starting.current.clear();
+      focusRefresh.current = false;
+      forcedRead.current = null;
+      manualSeq.current = null;
+      lastDoctor.current = null;
+      ++scopeSeq.current;
+    };
   }, [API, token]);
 
-  const fetchDoctor = useCallback(async (refresh = false, notify = true) => {
+  const fetchDoctor = useCallback(async (refresh = false, notify = true): Promise<CliDoctor | undefined> => {
     if (!API) return;
+    if (!refresh && forcedRead.current) return forcedRead.current;
+    const scope = scopeSeq.current;
     const seq = ++requestSeq.current;
-    if (refresh && notify) setRefreshing(true);
+    if (refresh && notify) {
+      manualSeq.current = seq;
+      setRefreshing(true);
+    }
+    const request = (async () => {
+      try {
+        const res = await http.get(`${API}/cli-doctor${refresh ? '?refresh=true' : ''}`, { headers });
+        if (scope !== scopeSeq.current) return;
+        if (seq !== requestSeq.current) return forcedRead.current ?? lastDoctor.current ?? undefined;
+        const measured: CliDoctor = res?.data || {};
+        const previous = lastDoctor.current;
+        lastDoctor.current = measured;
+        setDoctor(measured);
+        if (CLI_GROUPS.some(({ availKey }) =>
+          (previous?.[availKey]?.loggedIn ?? null) !== (measured[availKey]?.loggedIn ?? null))) {
+          onLoginChanged?.();
+        }
+        if (refresh && notify) showToast(t('models.doctorRefreshed'), 'success');
+        return measured;
+      } catch {
+        if (scope === scopeSeq.current && seq === requestSeq.current && refresh && notify) {
+          showToast(t('models.doctorFailed'), 'error');
+        }
+      }
+    })();
+    if (refresh) forcedRead.current = request;
     try {
-      const res = await http.get(`${API}/cli-doctor${refresh ? '?refresh=true' : ''}`, { headers });
-      if (seq !== requestSeq.current) return;
-      const measured: CliDoctor = res?.data || {};
-      setDoctor(measured);
-      if (refresh && notify) showToast(t('models.doctorRefreshed'), 'success');
-      return measured;
-    } catch {
-      if (seq === requestSeq.current && refresh && notify) showToast(t('models.doctorFailed'), 'error');
+      return await request;
     } finally {
-      if (refresh && notify) setRefreshing(false);
+      if (forcedRead.current === request) forcedRead.current = null;
+      if (manualSeq.current === seq) {
+        manualSeq.current = null;
+        setRefreshing(false);
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [API, http, token, showToast, t]);
+  }, [API, http, token, showToast, t, onLoginChanged]);
 
   useEffect(() => {
     if (!API) return;
@@ -66,23 +104,24 @@ function useLocalCliDoctor({ API, http, token, showToast, t, onSignedIn }: Optio
       for (const [family, deadline] of pending.current) {
         if (deadline <= Date.now()) pending.current.delete(family);
       }
-      if (focusRefresh.current || pending.current.size === 0) return;
+      if (focusRefresh.current || (!loginFamily && pending.current.size === 0)) return;
       const checks = [...pending.current];
+      const scope = scopeSeq.current;
       focusRefresh.current = true;
       try {
         const measured = await fetchDoctor(true, false);
         for (const [family, deadline] of checks) {
-          if (pending.current.get(family) !== deadline || measured?.[family]?.loggedIn !== true) continue;
-          pending.current.delete(family);
-          onSignedIn?.(family);
+          if (pending.current.get(family) === deadline && measured?.[family]?.loggedIn === true) {
+            pending.current.delete(family);
+          }
         }
       } finally {
-        focusRefresh.current = false;
+        if (scope === scopeSeq.current) focusRefresh.current = false;
       }
     };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
-  }, [API, fetchDoctor, onSignedIn]);
+  }, [API, fetchDoctor, loginFamily]);
 
   const installCli = async (g: CliGroupDef) => {
     setBusyCli(g.key);
@@ -97,20 +136,27 @@ function useLocalCliDoctor({ API, http, token, showToast, t, onSignedIn }: Optio
   const openExternalLogin = async (family: string): Promise<boolean> => {
     const g = CLI_GROUPS.find(group => group.availKey === family);
     if (!API || !g || starting.current.has(family)) return false;
+    const scope = scopeSeq.current;
     const deadline = Date.now() + LOGIN_FOCUS_MS;
+    pending.current.set(family, deadline);
     starting.current.add(family);
     setBusyCli(g.key);
     try {
       await http.post(`${API}/cli-login/${g.availKey}`, null, { headers });
-      pending.current.set(family, deadline);
+      if (scope !== scopeSeq.current) return false;
       showToast(t('models.loginStarted'), 'info');
       return true;
     } catch (e: any) {
-      showToast(apiHataMesaji(e, t('models.loginFailed')), 'error');
+      if (scope === scopeSeq.current) {
+        if (pending.current.get(family) === deadline) pending.current.delete(family);
+        showToast(apiHataMesaji(e, t('models.loginFailed')), 'error');
+      }
       return false;
     } finally {
-      starting.current.delete(family);
-      setBusyCli(null);
+      if (scope === scopeSeq.current) {
+        starting.current.delete(family);
+        setBusyCli(null);
+      }
     }
   };
 
@@ -127,10 +173,7 @@ function useLocalCliDoctor({ API, http, token, showToast, t, onSignedIn }: Optio
   const refreshLogin = async (family: string): Promise<boolean | null> => {
     const measured = await fetchDoctor(true, false);
     const loggedIn = measured?.[family]?.loggedIn ?? null;
-    if (loggedIn === true) {
-      pending.current.delete(family);
-      onSignedIn?.(family);
-    }
+    if (loggedIn === true) pending.current.delete(family);
     return loggedIn;
   };
 

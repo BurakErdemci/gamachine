@@ -1,7 +1,10 @@
 """Non-interactive subscription CLI sign-in checks."""
 import asyncio
+import os
+import signal
+import sys
 
-from providers.cli_base import BaseCLIProvider
+from providers.cli_base import BaseCLIProvider, cli_job
 from providers.oneshot_cli import resolve_general_cli
 from spawn_env import build_spawn_env
 
@@ -19,7 +22,8 @@ async def cli_auth_status(family: str, env: dict | None = None, timeout: float =
 
     from usage_limits import _CREATIONFLAGS, _NEW_SESSION, _kill_probe, _neutral_cwd
 
-    proc = None
+    proc = job = None
+    finished = False
     try:
         executable = resolve_general_cli(family)
         if family == "agy":
@@ -47,15 +51,29 @@ async def cli_auth_status(family: str, env: dict | None = None, timeout: float =
                 stderr=asyncio.subprocess.PIPE, env=spawn_env, cwd=_neutral_cwd(),
                 creationflags=_CREATIONFLAGS, start_new_session=_NEW_SESSION,
             )
-            stdout, stderr = await proc.communicate()
-        # Older CLI versions can use exit code 1 for an unsupported status command.
-        # The captured streams can contain account identity and never leave this probe.
-        output = (stdout + b"\n" + stderr).lower()
-        if b"unknown" in output or b"unrecognized" in output:
-            return None
+            job = cli_job(proc)
+            await proc.communicate()
+            finished = True
+        # Exit 0 and 1 are authoritative. Other exits (including unsupported
+        # commands) are inconclusive without reading account-bearing output.
         return {0: True, 1: False}.get(proc.returncode)
     except (TimeoutError, OSError):
         return None
     finally:
-        if proc is not None and proc.returncode is None:
-            await _kill_probe(proc)
+        try:
+            if proc is not None and not finished:
+                if proc.returncode is None:
+                    await _kill_probe(proc)
+                elif sys.platform == "win32":
+                    # A child can inherit the pipes before the launcher is assigned to the job.
+                    from process_tree import collect_descendants, kill_pids
+
+                    await kill_pids(collect_descendants(proc.pid))
+                else:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        finally:
+            if job is not None:
+                job.close()

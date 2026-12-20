@@ -62,9 +62,9 @@ describe('CLI doctor', () => {
 
   it('refreshes on focus after starting login, until the family is signed in', async () => {
     const http = fakeHttp()
-    const onSignedIn = vi.fn()
+    const onLoginChanged = vi.fn()
     const showToast = vi.fn()
-    const { result } = renderHook(() => useCliDoctor({ API, http, token, showToast, t: cevir, onSignedIn }))
+    const { result } = renderHook(() => useCliDoctor({ API, http, token, showToast, t: cevir, onLoginChanged }))
     await act(async () => { fireEvent.focus(window) })
     expect(http.get).not.toHaveBeenCalled()
 
@@ -74,14 +74,76 @@ describe('CLI doctor', () => {
     await act(async () => { fireEvent.focus(window) })
     expect(http.get).toHaveBeenCalledWith(`${API}/cli-doctor?refresh=true`, { headers })
     expect(result.current.isLoggedIn(codex)).toBe(false)
-    expect(onSignedIn).not.toHaveBeenCalled()
+    expect(onLoginChanged).toHaveBeenCalledOnce()
 
     http.get.mockResolvedValueOnce({ data: { ...statuses, codex: { installed: true, loggedIn: true } } })
     await act(async () => { fireEvent.focus(window) })
     expect(result.current.isLoggedIn(codex)).toBe(true)
-    expect(onSignedIn).toHaveBeenCalledExactlyOnceWith('codex')
+    expect(onLoginChanged).toHaveBeenCalledTimes(2)
     await act(async () => { fireEvent.focus(window) })
     expect(http.get).toHaveBeenCalledTimes(2)
+  })
+
+  it('refreshes on the first focus even if the external terminal POST has not answered', async () => {
+    const http = fakeHttp()
+    let finish!: (response: { data: { status: string } }) => void
+    http.post.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const { result } = renderHook(() => useCliDoctor({ API, http, token, showToast: vi.fn(), t: cevir }))
+    let login!: Promise<void>
+    act(() => { login = result.current.loginCli('codex') })
+    await act(async () => { fireEvent.focus(window) })
+    expect(http.get).toHaveBeenCalledExactlyOnceWith(API + '/cli-doctor?refresh=true', { headers })
+    await act(async () => {
+      finish({ data: { status: 'started' } })
+      await login
+    })
+  })
+
+  it('keeps a manual refresh when an older read finishes late and another read starts during it', async () => {
+    const http = fakeHttp()
+    const onLoginChanged = vi.fn()
+    const showToast = vi.fn()
+    const { result } = renderHook(() => useCliDoctor({ API, http, token, showToast, t: cevir, onLoginChanged }))
+    await act(async () => { await result.current.fetchDoctor() })
+    onLoginChanged.mockClear()
+    const manual = { ...statuses, codex: { installed: true, loggedIn: true } }
+    let finishOld!: (response: { data: typeof statuses }) => void
+    let finishManual!: (response: { data: typeof statuses }) => void
+    http.get.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+      .mockImplementationOnce(() => new Promise(resolve => { finishManual = resolve }))
+    let old!: Promise<unknown>, refresh!: Promise<unknown>, joined!: Promise<unknown>
+    act(() => {
+      old = result.current.fetchDoctor()
+      refresh = result.current.fetchDoctor(true)
+      joined = result.current.fetchDoctor()
+    })
+    await act(async () => {
+      finishManual({ data: manual })
+      await refresh
+      expect(await joined).toEqual(manual)
+      finishOld({ data: statuses })
+      await old
+    })
+    expect(http.get).toHaveBeenCalledTimes(3)
+    expect(result.current.isLoggedIn(codex)).toBe(true)
+    expect(onLoginChanged).toHaveBeenCalledOnce()
+    expect(result.current.refreshing).toBe(false)
+  })
+
+  it('signals a readiness change when an ordinary doctor read finds sign-in completed', async () => {
+    const http = fakeHttp()
+    const onLoginChanged = vi.fn()
+    const { result } = renderHook(() => useCliDoctor({ API, http, token, showToast: vi.fn(), t: cevir, onLoginChanged }))
+    await act(async () => { await result.current.fetchDoctor() })
+    onLoginChanged.mockClear()
+
+    const signedIn = { ...statuses, codex: { installed: true, loggedIn: true } }
+    for (let i = 0; i < 2; i++) {
+      http.get.mockResolvedValueOnce({ data: signedIn })
+      await act(async () => { await result.current.fetchDoctor() })
+    }
+    expect(result.current.isLoggedIn(codex)).toBe(true)
+    expect(onLoginChanged).toHaveBeenCalledOnce()
   })
 
   it('stops waiting for focus ten minutes after the login click', async () => {
@@ -93,6 +155,24 @@ describe('CLI doctor', () => {
     await act(async () => { fireEvent.focus(window) })
     expect(http.get).not.toHaveBeenCalled()
   })
+})
+
+it.each(['cursor', 'copilot'])('shows %s default-model choices while login is unknown', async family => {
+  const http = {
+    ...fakeHttp(),
+    get: vi.fn(async (url: string) => {
+      if (url.includes('/cli-doctor')) return { data: { [family]: { installed: true, loggedIn: null } } }
+      if (url.endsWith('/cli-models/' + family)) return { data: { models: [{ id: family + '-auto', name: 'Automatic test model' }] } }
+      return { data: { families: [] } }
+    }),
+  }
+  render(<ModelsPage
+    aiConfig={{ provider_type: 'subscription', model_name: 'claude-opus-5-5', api_key: '', thinking_level: 'medium' }}
+    providersWithKeys={[]} onDeleteKey={vi.fn()} saved={vi.fn()} onSaveDefaultModel={vi.fn()}
+    API={API} http={http} token={token}
+  />)
+  const option = await within(screen.getByTestId('default-model-select')).findByRole('option', { name: 'Automatic test model' })
+  expect(option.getAttribute('value')).toBe('subscription\u0000' + family + '-auto')
 })
 
 it('shows a sign-in action and the measured state in each installed ModelsPage row', async () => {
