@@ -67,6 +67,7 @@ async def test_claude_replayed_uuid_handles_rewrites_out_of_order_and_an_unread_
         await asyncio.wait_for(task, 2)
         assert log == [(7, frame("second")), (7, frame(consumed=False))]
         assert [e for e in events if e["type"].startswith("queued_")] == [e for _, e in log]
+        assert not any(e["type"] == "user_injected_dropped" for e in events)
         assert [e["text"] for e in events if e["type"] == "user_injected"] == ["same"]
     finally:
         task.cancel()

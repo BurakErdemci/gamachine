@@ -1876,7 +1876,7 @@ class ClaudeSDKSession:
         for entry in pending:
             if entry.get("receipt"):
                 entry["receipt"].settle(False, self._out_q)
-        ids = [e["client_id"] for e in pending if e["client_id"] is not None]
+        ids = [e["client_id"] for e in pending if e["client_id"] is not None and not e.get("receipt")]
         if not ids:
             return
         frame = {"type": "user_injected_dropped", "client_ids": ids}
