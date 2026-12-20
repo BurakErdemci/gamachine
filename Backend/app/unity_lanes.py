@@ -87,8 +87,11 @@ def lane_dir(project: str, name: str) -> str:
 
 
 def _git(project: str, *args: str, timeout: int = _GIT_TIMEOUT_S,
-         utf8: bool = False, index_file: Optional[str] = None) -> "subprocess.CompletedProcess":
+         utf8: bool = False, index_file: Optional[str] = None,
+         expected_branch: Optional[str] = None) -> "subprocess.CompletedProcess":
     """`git`; `utf8`: its output decoded as UTF-8 whatever the console's code page is."""
+    if expected_branch and _git_out(project, "symbolic-ref", "--quiet", "HEAD") != expected_branch:
+        raise LaneError(f"The active branch changed before publication to {expected_branch}.")
     return subprocess.run(
         ["git", "-C", project, *args],
         capture_output=True, text=True, timeout=timeout,
@@ -1677,10 +1680,21 @@ def _verify_apply(project, record, ctx, base, head, tree, files, deleted, missin
             if commit.returncode == 0:
                 if not unchanged(tree):
                     return interrupted()
-                commit = _git(project, "update-ref", "-m", f"Apply Unity lane {record.name}",
-                              "HEAD", commit.stdout.strip(), base, timeout=timeout_s, utf8=True)
-                if commit.returncode == 0:
-                    return None
+                # Name the original ref explicitly. A switch after the last
+                # check must never redirect the update via HEAD.
+                branch = ctx["branch"]
+                sha = commit.stdout.strip()
+                try:
+                    commit = _git(project, "update-ref", "--no-deref", "-m", f"Apply Unity lane {record.name}",
+                                  branch, sha, base, expected_branch=branch, timeout=timeout_s, utf8=True)
+                except (OSError, subprocess.TimeoutExpired):
+                    if _git_out(project, "rev-parse", "--verify", branch) != sha:
+                        raise
+                else:
+                    if commit.returncode:
+                        raise LaneError((commit.stderr or commit.stdout).strip())
+                ctx["published"] = sha
+                return None
         except (OSError, subprocess.TimeoutExpired, LaneError) as exc:
             reason = f"Could not finish the merge commit: {exc}"
         else:
@@ -1704,6 +1718,10 @@ def merge_lane(project: str, record: LaneRecord, *, timeout_s: int = 300,
     with _merge_lock_for(project):
         try:
             _recover_pending(project)
+            if record.editorless:
+                recovered = recover_apply(project, record.name, operation_id)
+                if recovered:
+                    return recovered
         except (OSError, ValueError, KeyError, LaneError) as exc:
             return _refused([], f"Cannot recover the previous apply: {exc}", "interrupted")
         ctx: dict = {"before_remove": before_remove, "refresh": refresh,
@@ -1798,6 +1816,10 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
             "commit ettirin (veya silin) ya da lane_merge'i commit_pending=true ile "
             f"çağırın: {', '.join(dirty)}"
         ), "uncommitted")
+    if record.editorless:
+        undo["branch"] = _git_out(project, "symbolic-ref", "--quiet", "HEAD")
+        if not undo["branch"] or not undo["branch"].startswith("refs/heads/"):
+            return _refused([], "Select a main project branch before applying a lane.")
     base = _git_out(project, "rev-parse", "--verify", "HEAD")
     if not head_sha or not base:
         return _refused([], "Cannot determine the lane and main revisions.")
@@ -1945,7 +1967,8 @@ def _merge_editor_lane(project, record, timeout_s):
 
 
 def _after_merge(project, record, undo, head_sha, noise, dirty):
-    files_res = _git(project, "diff", "--name-only", "HEAD^1", "HEAD")
+    revision = undo.get("published", "HEAD")
+    files_res = _git(project, "diff", "--name-only", revision + "^1", revision)
     files = ([_unquote_git_path(ln) for ln in files_res.stdout.splitlines() if ln.strip()]
              if files_res.returncode == 0 else [])
     # A refresh can take minutes. Work added in the meantime must survive.

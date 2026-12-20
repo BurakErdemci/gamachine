@@ -1,4 +1,5 @@
 """Exercise the provisional checkout and the real two-parent merge with fake Unity."""
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,54 @@ def new_lane(project, *, with_meta=False, editorless=True):
     _run(rec.dir, "add", "Assets")
     _run(rec.dir, "commit", "-qm", "Add Foo")
     return rec
+
+
+def import_script(project):
+    if Path(project, SCRIPT).exists():
+        Path(project, META).write_text(GUID)
+    return {"verdict": "clean"}
+
+
+def test_branch_change_at_publication_leaves_both_branches_untouched(project, monkeypatch):
+    rec = new_lane(project)
+    before = ul._git_out(project, "rev-parse", "HEAD")
+    target = ul._git_out(project, "symbolic-ref", "HEAD")
+    original = ul._git
+
+    def switch(cwd, *args, **kwargs):
+        if cwd == project and args[0] == "update-ref":
+            _run(project, "switch", "-c", "other")
+        return original(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(ul, "_git", switch)
+    result = ul.merge_lane(project, rec, refresh=lambda: import_script(project), operation_id="branch")
+    assert ul._git_out(project, "rev-parse", target) == before
+    assert ul._git_out(project, "rev-parse", "refs/heads/other") == before
+    assert result["result"] == "refused"
+    assert ul._git_out(project, "status", "--porcelain") == ""
+
+
+def test_publication_timeout_and_retry_report_the_original_files(project, monkeypatch):
+    rec = new_lane(project)
+    original = ul._git
+
+    def timeout(cwd, *args, **kwargs):
+        response = original(cwd, *args, **kwargs)
+        if cwd == project and args[0] == "update-ref":
+            assert response.returncode == 0
+            raise subprocess.TimeoutExpired(args, 1)
+        return response
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ul, "_git", timeout)
+        first = ul.merge_lane(project, rec, refresh=lambda: import_script(project), operation_id="lost")
+    published = ul._git_out(project, "rev-parse", "HEAD")
+    retry = ul.merge_lane(project, rec, refresh=lambda: pytest.fail("second import"), operation_id="lost")
+    for result in (first, retry):
+        assert result["result"] == "merged", result
+        assert set(result["files"]) == {SCRIPT, META}
+    assert retry["recovered_commit"] == published == ul._git_out(project, "rev-parse", "HEAD")
+    assert ul._git_out(project, "status", "--porcelain") == ""
 
 
 @pytest.mark.parametrize("with_meta", [True, False])
