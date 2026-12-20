@@ -1,4 +1,4 @@
-import type { Cookie, DownloadItem, Input, NativeImage, Rectangle, Session, WebContents, WebContentsView, WebContentsViewConstructorOptions } from 'electron'
+import type { Cookie, DownloadItem, HandlerDetails, Input, NativeImage, Rectangle, Session, WebContents, WebContentsView, WebContentsViewConstructorOptions } from 'electron'
 import type { HttpClient } from './remote-control'
 import type { BrowserCommand } from './browser-server'
 import { randomBytes } from 'crypto'
@@ -127,6 +127,7 @@ const DOWNLOAD_APPROVAL_MS = 3 * 60_000
 const MAX_DOWNLOAD_WAIT_MS = 30_000
 const DOWNLOAD_POLL_MS = 250
 const DOWNLOAD_EMIT_MS = 500
+const POPUP_REPLY_WAIT_MS = 1_000
 const MAX_CHAT_DOWNLOADS = 50
 const LIVE_DOWNLOADS = 5
 const MAX_DOWNLOAD_NAME = 180
@@ -321,7 +322,28 @@ export interface BrowserLivePayload {
   error?: string
   /** This chat's last few downloads, oldest first; left out while it has none. */
   downloads?: Omit<DownloadView, 'host' | 'reason'>[]
+  pageMessage?: PageMessage
 }
+
+type PageMessage = {
+  kind: 'alert' | 'confirm' | 'prompt' | 'beforeunload'
+  message: string
+  answer?: string
+}
+
+// Electron 34 replaces prompt with a throwing function before page scripts run. Override it in
+// the page world only. The console carries untrusted text, never a command or the default value.
+const PROMPT_PREFIX = 'gamachine:page-prompt:'
+const PROMPT_SCRIPT = `(() => {
+  const original = window.prompt
+  const info = console.info.bind(console)
+  const prompt = function (message = '') {
+    info('${PROMPT_PREFIX}' + String(message).trim().slice(0, 300))
+    return null
+  }
+  prompt.restoreUserPrompt = () => { if (window.prompt === prompt) window.prompt = original }
+  window.prompt = prompt
+})()`
 
 type Reply = { ok: boolean; error?: string; url: string; title: string; [key: string]: unknown }
 type LoadResult = { ok: true } | { ok: false; error: string }
@@ -1034,6 +1056,15 @@ export function isEscape(input: { type?: string; key?: string; control?: boolean
   return input.type === 'keyDown' && input.key === 'Escape' && !input.isAutoRepeat && !input.control && !input.meta && !input.shift && !input.alt
 }
 
+interface DownloadPopup {
+  tab: Tab
+  view?: WebContentsView
+  origin: PageOrigin
+  roots: readonly string[] | null
+  done: Promise<void>
+  finish: (download?: boolean) => void
+}
+
 /** One page: a chat's agent tab, or a tab the user opened. */
 interface Tab {
   id: number
@@ -1046,6 +1077,12 @@ interface Tab {
   loadWaiter: ((result: LoadResult) => void) | null
   popupBlocked: string | null
   fileBlock?: { origins: string[]; reported: boolean }
+  dialogs?: {
+    pending: PageMessage[]
+    notice?: PageMessage
+    hide?: ReturnType<typeof setTimeout>
+    restore: () => void
+  }
   userControl: boolean
   /** When the user last pressed a key or mouse button in this page (not the host's own `press`); null if never. */
   lastGesture: number | null
@@ -1176,6 +1213,8 @@ export class BrowserHost {
   private readonly haltListeners = new Set<{ conversationId: number; wake: () => void }>()
   /** When each chat's pages last opened a tab, for the rate limit. */
   private readonly pageOpens = new Map<number, number[]>()
+  /** At most one uncommitted popup per opener, including time spent checking its address. */
+  private readonly downloadPopups = new Map<Tab, DownloadPopup>()
   /** Every download of this run, by id; an entry names its chat. */
   private readonly downloads = new Map<string, DownloadEntry>()
   /** Per chat: the agent downloads its next agent reply reports, oldest first. */
@@ -1368,10 +1407,33 @@ export class BrowserHost {
     session.setPermissionCheckHandler(() => false)
     session.on('will-download', (event, item, webContents) => this.willDownload(event, item, webContents))
     session.webRequest.onBeforeRequest((details, callback) => {
-      void this.requestBlocked(details.url, details.resourceType, details.webContentsId, details.frame).then(
-        (blocked) => callback({ cancel: blocked }),
-        () => callback({ cancel: true }),
-      )
+      const respond = (cancel: boolean) => {
+        callback({ cancel })
+        if (cancel && details.resourceType === 'mainFrame') this.popupOfContents(details.webContentsId)?.finish()
+      }
+      void this.requestBlocked(details.url, details.resourceType, details.webContentsId, details.frame).then(respond, () => respond(true))
+    })
+    // Playable audio normally opens Chromium's player. Only for a download popup, ask Chromium to
+    // hand that same response to will-download, retaining the supplied filename and any signed URL.
+    session.webRequest.onHeadersReceived?.((details, callback) => {
+      const popup = this.popupOfContents(details.webContentsId)
+      const headers = details.responseHeaders
+      if (!popup || !headers || details.resourceType !== 'mainFrame' || details.statusCode !== 200) return callback({})
+      const key = (name: string) => Object.keys(headers).find(k => k.toLowerCase() === name) ?? name
+      const type = headers[key('content-type')]?.[0] ?? ''
+      const disposition = key('content-disposition')
+      const value = headers[disposition]?.[0] ?? ''
+      if (/^attachment\b/i.test(value)) return callback({})
+      if (/^audio\//i.test(type)) {
+        const attachment = /^inline\b/i.test(value) ? value.replace(/^inline/i, 'attachment') : 'attachment'
+        return callback({ responseHeaders: { ...headers, [disposition]: [attachment] } })
+      }
+      if (/^(text\/html|application\/xhtml\+xml)\b/i.test(type)) {
+        callback({ cancel: true })
+        popup.finish()
+        return
+      }
+      callback({})
     })
     // The pre-check resolves the name itself, so a rebinding server can still answer the browser's own
     // lookup with a private address. The connected IP is the ground truth: the first request can reach
@@ -1382,29 +1444,92 @@ export class BrowserHost {
 
   // ---- downloads ----
 
+  private popupOfContents(id?: number): DownloadPopup | undefined {
+    if (id === undefined) return
+    for (const popup of this.downloadPopups.values()) {
+      if (popup.view?.webContents.id === id) return popup
+    }
+  }
+
+  private async popupAllowed(url: string, popup: DownloadPopup): Promise<boolean> {
+    const ctx = this.navContext(popup.roots)
+    if (!isAllowedRequest(url, popup.origin, ctx) || !isAllowedNavigation(url, ctx)) return false
+    const parsed = new URL(url)
+    return parsed.protocol === 'file:' || !(await this.hostBlocked(parsed.hostname))
+  }
+
+  /** Never give the page a window. Let Chromium classify one navigation in the hardened session,
+   * with no script, child requests, or attachment to the app window. A document load is a refusal. */
+  private async downloadPopup(tab: Tab, { url, referrer, postBody }: HandlerDetails): Promise<void> {
+    const origin = this.openerOrigin(tab)
+    const roots = tab.fileRoots
+    // Never replay a form submission to find out whether its response would have been a download.
+    if (postBody || !this.deps.downloadsDir || this.stopped || this.clearing || this.downloadPopups.has(tab)) {
+      tab.popupBlocked = url
+      return
+    }
+    let resolve!: () => void
+    const done = new Promise<void>(r => { resolve = r })
+    const finish = (download = false) => {
+      if (this.downloadPopups.get(tab) !== popup) return
+      this.downloadPopups.delete(tab)
+      this.clear(timer)
+      if (!download) tab.popupBlocked = url
+      resolve()
+      // Do not destroy the initiating WebContents inside Electron's will-download callback.
+      const close = () => {
+        const wc = popup.view?.webContents
+        if (wc && !wc.isDestroyed()) wc.close()
+      }
+      if (download) queueMicrotask(close)
+      else close()
+    }
+    const popup: DownloadPopup = { tab, roots, origin, done, finish }
+    this.downloadPopups.set(tab, popup)
+    const timer = this.later(() => finish(), NAVIGATION_TIMEOUT_MS)
+    try {
+      const allowed = await this.popupAllowed(url, popup)
+      if (!allowed || this.downloadPopups.get(tab) !== popup || !this.isLive(tab) || !tab.agent || this.clearing) return finish()
+      popup.view = this.deps.createView({ webPreferences: {
+        session: this.session(), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true,
+        webviewTag: false, javascript: false, disableDialogs: true,
+      } })
+      const wc = popup.view.webContents
+      wc.setWindowOpenHandler(() => ({ action: 'deny' }))
+      wc.on('will-navigate', event => event.preventDefault())
+      wc.once('destroyed', () => finish())
+      wc.once('render-process-gone', () => finish())
+      await wc.loadURL(url, { httpReferrer: referrer })
+      finish()
+    } catch (error) {
+      // A download aborts the navigation. will-download can arrive after the rejection.
+      if ((error as NodeJS.ErrnoException)?.code !== 'ERR_ABORTED' && (error as { errno?: number })?.errno !== -3) finish()
+    }
+  }
+
   /**
    * Every download starts here. One from no tab of ours is cancelled. The user's own goes straight to the
    * downloads folder with no type limit; the agent's is cancelled for a blocked type, else paused until the
    * backend's card (or its click card) answers, and reported in the chat's next agent reply.
    */
   private willDownload(event: { preventDefault(): void }, item: DownloadItem, webContents?: WebContents): void {
-    const tab = webContents ? [...this.tabs.values()].find((one) =>
-      !one.view.webContents.isDestroyed() && one.view.webContents.id === webContents.id) : undefined
-    const dir = this.deps.downloadsDir?.()
+    const popup = this.popupOfContents(webContents?.id)
+    const tab = popup?.tab ?? this.tabOfContents(webContents?.id)
     const refuse = () => {
       event.preventDefault()
       try { item.cancel() } catch { /* already gone */ }
     }
-    if (!tab || !dir) return refuse()
+    if (!tab || !this.isLive(tab) || (popup && (!tab.agent || this.clearing))) return refuse()
+    popup?.finish(true)
     const now = this.now()
-    const origin = this.downloadOrigin(tab, now)
-    let filename = '', url = '', mime = '', total = 0
+    const origin = popup ? 'agent' : this.downloadOrigin(tab, now)
+    let filename = 'download', url = '', mime = '', total = 0, failed = false
     try {
       filename = downloadName(item.getFilename())
       url = item.getURL()
       mime = item.getMimeType()
       total = item.getTotalBytes()
-    } catch { return refuse() }
+    } catch { failed = true }
     let host = ''
     try { host = new URL(url).hostname } catch { /* a data: or blob: download has no host */ }
     const entry: DownloadEntry = { id: `d${randomBytes(6).toString('hex')}`, conversationId: tab.conversationId, tabId: tab.id, origin, filename,
@@ -1416,10 +1541,20 @@ export class BrowserHost {
       entry.state = 'blocked'
       entry.reason = `.${blocked} files are never downloaded for the agent`
     } else {
-      entry.savePath = uniqueDownloadPath(dir, filename, (file) => this.pathTaken(file))
-      try { item.setSavePath(entry.savePath) } catch { return refuse() }
+      try {
+        const dir = this.deps.downloadsDir?.()
+        if (failed || !dir) throw new Error('download_unavailable')
+        entry.savePath = uniqueDownloadPath(dir, filename, (file) => this.pathTaken(file))
+        item.setSavePath(entry.savePath)
+        if (origin === 'agent') item.pause()
+      } catch {
+        refuse()
+        entry.state = 'interrupted'
+        entry.reason = 'The download could not be started.'
+      }
+    }
+    if (entry.state === 'progressing') {
       if (origin === 'agent') {
-        try { item.pause() } catch { return refuse() }
         entry.state = 'awaiting_approval'
         entry.timer = this.later(() => {
           if (entry.state === 'awaiting_approval') this.cancelDownload(entry, 'nobody approved it within 3 minutes')
@@ -1446,8 +1581,9 @@ export class BrowserHost {
       item.on('done', (_event, state) => {
         if (entry.timer) this.clear(entry.timer)
         entry.timer = null
-        entry.receivedBytes = item.getReceivedBytes()
         if (entry.state !== 'cancelled') entry.state = state
+        if (entry.state === 'interrupted') entry.reason = 'The download was interrupted.'
+        try { entry.receivedBytes = item.getReceivedBytes() } catch { /* keep the last progress update */ }
         this.emitDownloads(entry)
       })
     }
@@ -1546,7 +1682,8 @@ export class BrowserHost {
       // Counted in rounds, not by the clock: a Stop or the host's shutdown ends the wait early.
       for (let round = 0; round < Math.ceil(wait / DOWNLOAD_POLL_MS); round++) {
         if (this.stopped || this.haltEpoch(conversationId) !== epoch) break
-        if (!this.chatDownloads(conversationId).some((entry) => entry.state === 'progressing')) break
+        const pending = [...this.downloadPopups.keys()].some(tab => tab.conversationId === conversationId)
+        if (!pending && !this.chatDownloads(conversationId).some((entry) => entry.state === 'progressing')) break
         await new Promise((resolve) => this.later(resolve, DOWNLOAD_POLL_MS))
       }
       return { ok: true, downloads: this.chatDownloads(conversationId).map((entry) => this.downloadView(entry)), ...page }
@@ -1576,9 +1713,11 @@ export class BrowserHost {
     const literal = isIP(host) !== 0
     const localName = !literal && isLoopbackHost(host)
     if (literal && !isLoopbackAddress(ip)) return
+    const popup = this.popupOfContents(details.webContentsId)
     if ((literal || localName) && isLoopbackAddress(ip) &&
-      this.requestOrigin(this.tabOfContents(details.webContentsId), details.resourceType ?? '', details.frame) === 'loopback') return
+      (popup?.origin ?? this.requestOrigin(this.tabOfContents(details.webContentsId), details.resourceType ?? '', details.frame)) === 'loopback') return
     if (!literal && !localName) this.denyHost(host)
+    if (popup) return popup.finish()
     // A request with no page behind it (a worker) cannot be pinned to one tab, so every tab is stopped.
     const hit = [...this.tabs.values()].filter((tab) => details.webContentsId === undefined ||
       (!tab.view.webContents.isDestroyed() && tab.view.webContents.id === details.webContentsId))
@@ -1603,6 +1742,14 @@ export class BrowserHost {
     let parsed: URL
     try { parsed = new URL(url) } catch { return true }
     const navigation = resourceType === 'mainFrame' || resourceType === 'subFrame'
+    const popup = this.popupOfContents(webContentsId)
+    if (popup) {
+      if (resourceType !== 'mainFrame' || this.clearing || this.isBeingRemoved(url) ||
+          !(await this.popupAllowed(url, popup)) || this.downloadPopups.get(popup.tab) !== popup) return true
+      // Follow redirects by the previous hop, never changing the opener's own navigation history.
+      popup.origin = pageOriginOf(url)
+      return false
+    }
     const tab = this.tabOfContents(webContentsId)
     const frameOf = typeof frame === 'string' ? { url: frame, parent: null } : frame
     // Read now: a frame's address is gone once it navigates.
@@ -1719,6 +1866,7 @@ export class BrowserHost {
     const tab: Tab = { id: ++this.nextTabId, conversationId, agent, view, favicon: '', snapshotId: '', loadWaiter: null,
       popupBlocked: null, userControl: false, lastGesture: null, userTouched: false, annotating: false, overlay: null, pick: null, notes: [], pinSeq: 0, frameSeq: 0, navGen: 0, waiting: 0, refreshing: false, refreshTimer: null, shows: null, faviconSeq: 0, target: null, hops: new Map(), hostNav: null, hopGen: 0, fileRoots: null, fileRootsByUrl: new Map(), gone, markGone, expected: [], busy: 0, lastAgentCommandAt: null, lastUserNavigationAt: null, lastUsed: 0 }
     this.wire(tab)
+    if (agent) this.handleAgentDialogs(tab)
     win.contentView.addChildView(view)
     view.setBounds(this.bounds)
     this.tabs.set(tab.id, tab)
@@ -1742,10 +1890,89 @@ export class BrowserHost {
     return oldest !== null
   }
 
+  private handleAgentDialogs(tab: Tab): void {
+    const wc = tab.view.webContents
+    const report = (kind: PageMessage['kind'], text: string) => {
+      const dialogs = tab.dialogs
+      if (!tab.agent || !dialogs || !this.isLive(tab)) return
+      const message = text.trim().slice(0, 300)
+      const notice: PageMessage = { kind, message }
+      if (kind === 'confirm') notice.answer = 'cancel (false)'
+      if (kind === 'prompt') notice.answer = 'cancel (null)'
+      if (kind === 'beforeunload') notice.answer = 'leave'
+      // A page can send arbitrarily many messages between commands.
+      if (dialogs.pending.length === 8) dialogs.pending.shift()
+      dialogs.pending.push(notice)
+      dialogs.notice = notice
+      if (dialogs.hide) this.clear(dialogs.hide)
+      dialogs.hide = this.later(() => {
+        delete dialogs.hide
+        delete dialogs.notice
+        this.emitLive(tab.conversationId)
+      }, 8_000)
+      this.emitLive(tab.conversationId)
+    }
+
+    // Electron 34's built-in -run-dialog listener calls showMessageBox even on the first alert
+    // with safeDialogs. It does not check preventDefault. Swap it only while this tab is the agent's.
+    const events: NodeJS.EventEmitter = wc
+    const native = events.rawListeners('-run-dialog')
+    const answer = (event: { dialogType: PageMessage['kind']; messageText: string }, done: (ok: boolean, input: string) => void) => {
+      done(event.dialogType === 'alert', '')
+      report(event.dialogType, event.messageText)
+    }
+    const leave = (event: { preventDefault(): void; messageText?: string }) => {
+      event.preventDefault()
+      // Electron 34 forwards no site-supplied message for beforeunload.
+      report('beforeunload', event.messageText || 'The page asked whether to leave.')
+    }
+    const prompt = (_event: unknown, _level: number, text: string) => {
+      if (text.startsWith(PROMPT_PREFIX)) report('prompt', text.slice(PROMPT_PREFIX.length))
+    }
+    events.removeAllListeners('-run-dialog')
+    events.on('-run-dialog', answer)
+    wc.on('will-prevent-unload', leave)
+    wc.on('console-message', prompt)
+
+    const client = wc.debugger
+    let attached = false
+    try {
+      if (client && !client.isAttached()) {
+        client.attach()
+        attached = true
+        // Queue both before loadURL. A fresh view has no renderer to answer until its first load.
+        void Promise.all([
+          client.sendCommand('Page.enable'),
+          client.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: PROMPT_SCRIPT, runImmediately: true }),
+        ]).catch(() => { if (attached && this.isLive(tab)) this.log('[browser] prompt override failed') })
+      }
+    } catch { this.log('[browser] prompt override unavailable') }
+
+    const restore = () => {
+      if (tab.dialogs?.hide) this.clear(tab.dialogs.hide)
+      delete tab.dialogs
+      events.off('-run-dialog', answer)
+      for (const listener of native) events.on('-run-dialog', listener as typeof answer)
+      wc.off('will-prevent-unload', leave)
+      wc.off('console-message', prompt)
+      if (!attached) return
+      attached = false
+      // Detach drops the new-document script. Restore the current documents without a reload.
+      if (client.isAttached()) client.detach()
+      try {
+        for (const frame of wc.mainFrame.framesInSubtree) {
+          void frame.executeJavaScript('window.prompt?.restoreUserPrompt?.()').catch(() => { /* frame gone */ })
+        }
+      } catch { /* renderer exited during handoff */ }
+    }
+    tab.dialogs = { pending: [], restore }
+  }
+
   private wire(tab: Tab): void {
     const wc = tab.view.webContents
-    wc.setWindowOpenHandler(({ url, disposition }) => {
-      if (tab.agent) tab.popupBlocked = url
+    wc.setWindowOpenHandler((details) => {
+      const { url, disposition } = details
+      if (tab.agent) void this.downloadPopup(tab, details)
       // A page-open the lock refuses does not spend the page's tab budget.
       else if ((disposition === 'foreground-tab' || disposition === 'background-tab') && !this.clearing && this.pageMayOpenTab(tab) &&
         isAllowedRequest(url, this.openerOrigin(tab), this.navContext(tab.fileRoots))) {
@@ -1952,8 +2179,13 @@ export class BrowserHost {
 
   /** `next` becomes the chat's single agent tab; the old one turns into a user tab. */
   private moveAgent(old: Tab | null, next: Tab): void {
-    if (old) old.agent = false
+    if (old) {
+      this.downloadPopups.get(old)?.finish()
+      old.agent = false
+      old.dialogs?.restore()
+    }
     next.agent = true
+    this.handleAgentDialogs(next)
     next.expected = []
   }
 
@@ -2005,6 +2237,8 @@ export class BrowserHost {
   }
 
   private closeTab(tab: Tab): void {
+    if (tab.dialogs?.hide) this.clear(tab.dialogs.hide)
+    this.downloadPopups.get(tab)?.finish()
     // The mode, the pick and the overlay go without a live event of their own (the close sends one); so do the notes.
     tab.annotating = false
     this.endAnnotate(tab)
@@ -2682,6 +2916,7 @@ export class BrowserHost {
     if (this.clearing) return { error: 'clearing' }
     this.clearing = true
     try {
+      for (const popup of this.downloadPopups.values()) popup.finish()
       return await work()
     } finally {
       this.clearing = false
@@ -2821,13 +3056,15 @@ export class BrowserHost {
       .map(({ id, filename, totalBytes, receivedBytes, state }) => ({ id, filename, bytes: totalBytes > 0 ? totalBytes : null, received: receivedBytes, state }))
     const shown = this.selectedTab(conversationId)
     const wc = shown?.view.webContents
+    const agent = this.agentTab(conversationId)
     return {
       active: tabs.length > 0,
       conversationId,
       url: wc ? wc.getURL() : '',
       title: wc ? wc.getTitle() : '',
       loading: wc ? wc.isLoading() : false,
-      userControl: this.agentTab(conversationId)?.userControl ?? false,
+      userControl: agent?.userControl ?? false,
+      ...(agent?.dialogs?.notice ? { pageMessage: agent.dialogs.notice } : {}),
       tabs: tabs.map((tab) => ({ id: tab.id, url: tab.view.webContents.getURL(), title: tab.view.webContents.getTitle(),
         loading: tab.view.webContents.isLoading(), favicon: tab.favicon, agent: tab.agent })),
       activeTabId: shown ? shown.id : null,
@@ -3356,6 +3593,7 @@ export class BrowserHost {
     for (const listener of [...this.haltListeners]) if (only === null || listener.conversationId === only) listener.wake()
     for (const tab of [...this.tabs.values()]) {
       if (!tab.agent || (only !== null && tab.conversationId !== only)) continue
+      this.downloadPopups.get(tab)?.finish()
       this.settleLoad(tab, { ok: false, error: 'halted' })
       const wc = tab.view.webContents
       if (!wc.isDestroyed()) wc.stop()
@@ -3481,6 +3719,14 @@ export class BrowserHost {
     tab.busy++
     try {
       const result = await this.run(tab, cmd.op, cmd.args && typeof cmd.args === 'object' ? cmd.args : {}, halted)
+      // Give an immediate attachment a chance to use the initiating click's approval. A slow one
+      // is still reported on the next command, without holding up this one for a navigation timeout.
+      const popup = this.downloadPopups.get(tab)
+      if (popup && !halted()) {
+        let timer!: ReturnType<typeof setTimeout>
+        await Promise.race([popup.done, new Promise(resolve => { timer = this.later(resolve, POPUP_REPLY_WAIT_MS) })])
+        this.clear(timer)
+      }
       // A Stop (or the chat's deletion) that arrived while the command awaited wins over whatever it came back with.
       const extra = halted() ? { error: 'halted' } : result
       reply = { ok: !extra.error, ...extra, ...this.base(wc) } as Reply
@@ -3492,6 +3738,9 @@ export class BrowserHost {
     } finally {
       tab.busy--
       tab.lastAgentCommandAt = this.now()
+    }
+    if (cmd.op !== 'describe' && tab.dialogs?.pending.length) {
+      reply.page_messages = tab.dialogs.pending.splice(0)
     }
     if (tab.popupBlocked) {
       reply.popup_blocked = tab.popupBlocked

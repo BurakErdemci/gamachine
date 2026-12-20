@@ -29,6 +29,7 @@ export interface BrowserState {
   annotating: boolean;
   /** The chat's last few downloads, oldest first. */
   downloads: BrowserDownload[];
+  pageMessage?: { kind: string; message: string };
 }
 
 const DOWNLOAD_STATES = ['awaiting_approval', 'progressing', 'completed', 'cancelled', 'interrupted', 'blocked'] as const;
@@ -84,6 +85,8 @@ function toState(raw: any): BrowserState {
     activeTabId: Number.isInteger(raw.activeTabId) ? raw.activeTabId : null,
     annotating: raw.annotating === true,
     downloads: toDownloads(raw.downloads),
+    ...(typeof raw.pageMessage?.message === 'string' && typeof raw.pageMessage.kind === 'string'
+      ? { pageMessage: { kind: raw.pageMessage.kind, message: stripBidi(raw.pageMessage.message) } } : {}),
   };
 }
 
@@ -171,7 +174,7 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
   chatOpen?: boolean;
   onToggleChat?: () => void;
 }) {
-  const { t } = useLang();
+  const { t, lang } = useLang();
   const { appearance } = useAppearance();
   const remote = isRemotePage();
   const state = useBrowserLive(conversationId);
@@ -504,6 +507,12 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
         <p role="status" style={{ margin: 0, fontSize: 12, overflowWrap: 'anywhere', maxHeight: '5em', overflowY: 'auto' }}>
           {t('bp.blockedOrigins', { origins: stripBidi(state.blockedOrigins) })}
         </p>
+      )}
+      {!remote && state.pageMessage && (
+        <div role="status" title={state.pageMessage.kind}
+          style={{ padding: '3px 10px', fontSize: 12, overflowWrap: 'anywhere', maxHeight: '4em', overflowY: 'auto' }}>
+          {lang === 'tr' ? 'Sayfa mesajı' : 'Page message'} ({state.pageMessage.kind}) · {state.pageMessage.message}
+        </div>
       )}
       {!remote && state.downloads.length > 0 && (
         // Inline layout: the panel's stylesheet is not part of this change.

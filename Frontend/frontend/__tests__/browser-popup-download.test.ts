@@ -1,0 +1,197 @@
+import { EventEmitter } from 'events'
+import path from 'path'
+import { describe, expect, it, vi } from 'vitest'
+import { BrowserHost } from '../main/helpers/browser-host'
+
+const url = 'https://files.example/export?id=42'
+const dir = path.join('user', 'Downloads')
+const scroll = { op: 'scroll', conversation_id: 4, args: { direction: 'down' } }
+
+async function fixture() {
+  const session: any = Object.assign(new EventEmitter(), {
+    setPermissionRequestHandler: vi.fn(), setPermissionCheckHandler: vi.fn(),
+    webRequest: { onBeforeRequest: vi.fn(), onHeadersReceived: vi.fn(), onResponseStarted: vi.fn(), onCompleted: vi.fn() },
+  })
+  const contents: any[] = []
+  const createView = vi.fn((_options) => {
+    const wc: any = Object.assign(new EventEmitter(), {
+      id: contents.length + 1, isDestroyed: () => wc.close.mock.calls.length > 0, close: vi.fn(), stop: vi.fn(),
+      getURL: () => 'https://music.example/', getTitle: () => 'Music', isLoading: () => false,
+      setWindowOpenHandler: (handler: unknown) => { wc.open = handler },
+      executeJavaScriptInIsolatedWorld: vi.fn(async () => ({})),
+      loadURL: vi.fn(() => new Promise<void>((resolve, reject) => { wc.finish = resolve; wc.fail = reject })),
+    })
+    contents.push(wc)
+    return { webContents: wc, setBounds: vi.fn(), setVisible: vi.fn() } as any
+  })
+  const win: any = { isDestroyed: () => false, contentView: { addChildView: vi.fn(), removeChildView: vi.fn() }, webContents: { send: vi.fn() } }
+  const host = new BrowserHost({
+    window: () => win, createView, fromPartition: () => session,
+    http: { request: vi.fn(async () => ({ data: {} })) } as any,
+    baseUrl: () => 'http://127.0.0.1:9', appToken: 'tok', uiSecret: 'secret',
+    lookup: async (name) => [{ address: name === 'private.example' ? '10.0.0.1' : '93.184.216.34', family: 4 }],
+    downloadsDir: () => dir, fileExists: file => file === path.join(dir, 'track.wav'),
+  })
+  expect(await host.handle(scroll)).toMatchObject({ ok: true })
+  const open = (target = url) => contents[0].open({ url: target, disposition: 'new-window' })
+  const start = async (target = url) => {
+    expect(open(target)).toEqual({ action: 'deny' })
+    await vi.waitFor(() => expect(contents).toHaveLength(2))
+    expect(contents[1].loadURL.mock.calls[0][0]).toBe(target)
+    return contents[1]
+  }
+  const download = (wc: any, filename = 'track.wav') => {
+    const item = Object.assign(new EventEmitter(), {
+      getFilename: () => filename, getURL: () => url, getMimeType: () => 'audio/wav',
+      getTotalBytes: () => 128, getReceivedBytes: () => 128,
+      setSavePath: vi.fn(), pause: vi.fn(), resume: vi.fn(), cancel: vi.fn(),
+    })
+    session.emit('will-download', { preventDefault: vi.fn() }, item, wc)
+    return item
+  }
+  return { host, open, start, download, createView, contents, session, win }
+}
+
+describe('agent popup downloads', () => {
+  it('routes an extensionless attachment to the opener through approval and download_info', async () => {
+    const f = await fixture()
+    const wc = await f.start()
+    expect(f.createView.mock.calls[1][0].webPreferences).toMatchObject({
+      session: f.session, sandbox: true, nodeIntegration: false, javascript: false, disableDialogs: true,
+    })
+    expect(f.win.contentView.addChildView).toHaveBeenCalledTimes(1)
+    expect(f.host.livePayload(4).tabs).toHaveLength(1)
+    expect(f.contents[0].loadURL).not.toHaveBeenCalled()
+    const headers = f.session.webRequest.onHeadersReceived.mock.calls[0][0]
+    const callback = vi.fn()
+    headers({ url, webContentsId: wc.id, resourceType: 'mainFrame', statusCode: 200,
+      responseHeaders: { 'Content-Type': ['audio/wav'], 'Content-Disposition': ['attachment; filename="track.wav"'] } }, callback)
+    expect(callback).toHaveBeenCalledWith({})
+    // Chromium aborts the navigation when it turns into a download.
+    wc.fail(Object.assign(new Error('ERR_ABORTED'), { errno: -3 }))
+    await Promise.resolve()
+    const item = f.download(wc)
+    const savePath = path.join(dir, 'track (1).wav')
+    expect(item.setSavePath).toHaveBeenCalledWith(savePath)
+    expect(item.pause).toHaveBeenCalled()
+    const reply = await f.host.handle(scroll)
+    expect(reply.popup_blocked).toBeUndefined()
+    expect(reply.download).toMatchObject({ filename: 'track.wav', state: 'awaiting_approval', tab_id: f.host.livePayload(4).activeTabId })
+    const args = { id: (reply.download as any).id }
+    await f.host.handle({ op: 'download_resume', conversation_id: 4, args })
+    expect(item.resume).toHaveBeenCalledOnce()
+    item.emit('done', {}, 'completed')
+    expect(await f.host.handle({ op: 'download_info', conversation_id: 4, args }))
+      .toMatchObject({ ok: true, download: { filename: 'track.wav', savePath, state: 'completed' } })
+    await vi.waitFor(() => expect(wc.close).toHaveBeenCalledOnce())
+  })
+
+  it('treats a playable audio response as an attachment only in the detached view', async () => {
+    const f = await fixture()
+    const wc = await f.start()
+    const headers = f.session.webRequest.onHeadersReceived.mock.calls[0][0]
+    const response = { 'content-type': ['audio/mpeg'], 'Content-Disposition': ['inline; filename="track.mp3"'] }
+    const receive = (webContentsId: number) => {
+      const callback = vi.fn()
+      headers({ url, webContentsId, resourceType: 'mainFrame', statusCode: 200, responseHeaders: response }, callback)
+      return callback.mock.calls[0][0]
+    }
+    expect(receive(f.contents[0].id).responseHeaders).toBeUndefined()
+    expect(receive(wc.id).responseHeaders['Content-Disposition']).toEqual(['attachment; filename="track.mp3"'])
+    expect(f.download(wc, 'setup.exe').cancel).toHaveBeenCalled()
+    expect((await f.host.handle(scroll)).download).toMatchObject({ state: 'blocked', filename: 'setup.exe' })
+  })
+
+  it('cancels HTML before it commits and reports the blocked popup only once', async () => {
+    const f = await fixture()
+    const target = 'https://files.example/login.wav'
+    const wc = await f.start(target)
+    const headers = f.session.webRequest.onHeadersReceived.mock.calls[0][0]
+    const callback = vi.fn()
+    headers({ url: target, webContentsId: wc.id, resourceType: 'mainFrame', statusCode: 200,
+      responseHeaders: { 'Content-Type': ['text/html; charset=utf-8'] } }, callback)
+    expect(callback).toHaveBeenCalledWith({ cancel: true })
+    await vi.waitFor(() => expect(wc.close).toHaveBeenCalled())
+    expect((await f.host.handle(scroll)).popup_blocked).toBe(target)
+    expect((await f.host.handle(scroll)).popup_blocked).toBeUndefined()
+    expect(f.host.livePayload(4).downloads).toBeUndefined()
+    expect(f.win.contentView.addChildView).toHaveBeenCalledTimes(1)
+  })
+
+  it('discards a document that loaded normally without will-download', async () => {
+    const f = await fixture()
+    const wc = await f.start()
+    wc.finish()
+    expect((await f.host.handle(scroll)).popup_blocked).toBe(url)
+    expect(wc.close).toHaveBeenCalledOnce()
+    expect(f.host.livePayload(4).downloads).toBeUndefined()
+  })
+
+  it.each(['http://127.0.0.1:9/file.wav', 'file:///private/file.wav', 'https://private.example/file.wav'])(
+    'does not load a forbidden target %s', async target => {
+      const f = await fixture()
+      expect(f.open(target)).toEqual({ action: 'deny' })
+      expect((await f.host.handle(scroll)).popup_blocked).toBe(target)
+      expect(f.contents.every(wc => !wc.loadURL.mock.calls.length)).toBe(true)
+    })
+
+  it('rejects a redirect back to loopback after a public hop, without changing the opener origin', async () => {
+    const f = await fixture()
+    f.host.setRuntime({ port: 53001, token: 'test' })
+    await f.host.handle({ op: 'ports', denied_ports: [53002] } as never)
+    const local = 'http://localhost:53003/'
+    f.contents[0].getURL = () => local
+    const wc = await f.start(local)
+    const before = f.session.webRequest.onBeforeRequest.mock.calls[0][0]
+    const request = (target: string) => new Promise(resolve =>
+      before({ url: target, resourceType: 'mainFrame', webContentsId: wc.id }, resolve))
+    expect(await request(local)).toEqual({ cancel: false })
+    expect(await request(url)).toEqual({ cancel: false })
+    expect(await request(local)).toEqual({ cancel: true })
+    expect(wc.close).toHaveBeenCalledOnce()
+    expect((await f.host.handle(scroll)).popup_blocked).toBe(local)
+    expect(f.download(wc).cancel).toHaveBeenCalled()
+    expect(await f.host.requestBlocked(local, 'mainFrame', f.contents[0].id, local)).toBe(false)
+  })
+
+  it('rejects a private connected address even after a public lookup', async () => {
+    const f = await fixture()
+    const wc = await f.start()
+    const started = f.session.webRequest.onResponseStarted.mock.calls[0][0]
+    started({ url, ip: '10.0.0.1', webContentsId: wc.id, resourceType: 'mainFrame' })
+    expect(f.download(wc).cancel).toHaveBeenCalled()
+    expect((await f.host.handle(scroll)).popup_blocked).toBe(url)
+    expect(f.contents[0].stop).not.toHaveBeenCalled()
+  })
+
+  it('refuses a private redirect and ignores a late download after Stop', async () => {
+    const f = await fixture()
+    const wc = await f.start()
+    expect(await f.host.requestBlocked(url, 'mainFrame', wc.id)).toBe(false)
+    expect(await f.host.requestBlocked('https://private.example/file', 'mainFrame', wc.id)).toBe(true)
+    expect(await f.host.requestBlocked('http://localhost:9/file', 'mainFrame', wc.id)).toBe(true)
+    await f.host.handle({ op: 'halt', conversation_id: 4 })
+    expect(wc.close).toHaveBeenCalled()
+    expect(f.download(wc).cancel).toHaveBeenCalled()
+    expect(f.host.livePayload(4).downloads).toBeUndefined()
+  })
+
+  it('includes an immediate download in the reply to the command that opened the popup', async () => {
+    const f = await fixture()
+    f.contents[0].executeJavaScriptInIsolatedWorld.mockImplementationOnce(async () => {
+      f.open()
+      return {}
+    })
+    const reply = f.host.handle(scroll)
+    await vi.waitFor(() => expect(f.contents[1]?.loadURL).toHaveBeenCalled())
+    const item = f.download(f.contents[1])
+    expect((await reply).download).toMatchObject({ filename: 'track.wav', state: 'awaiting_approval' })
+    item.emit('done', {}, 'interrupted')
+    const answer = vi.fn()
+    f.contents[0].emit('-run-dialog', { dialogType: 'alert', messageText: 'Download failed' }, answer)
+    expect(answer).toHaveBeenCalledExactlyOnceWith(true, '')
+    expect((await f.host.handle({ op: 'downloads', conversation_id: 4 })).downloads)
+      .toMatchObject([{ state: 'interrupted', reason: expect.stringMatching(/interrupt/i) }])
+    expect((await f.host.handle(scroll)).page_messages).toEqual([{ kind: 'alert', message: 'Download failed' }])
+  })
+})
