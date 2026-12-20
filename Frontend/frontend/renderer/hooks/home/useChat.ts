@@ -1321,6 +1321,11 @@ export const useChat = (
                 // A mail wake: the server ran the turn on the stored note, not
                 // on the notice text this row was drawn with.
                 updateMessages(prev => prev.map(msg => (msg.id === userMsg.id ? { ...msg, content: data.content } : msg)));
+                if (queued?.clientId) patchConv(targetConvId, r => ({
+                  queue: r.queue.map(q => q.clientId === queued.clientId && q.opening
+                    ? { ...q, opening: { ...q.opening, user: { ...q.opening.user, content: data.content } } }
+                    : q),
+                }));
                 continue;
               }
               if (data.type === 'user_injected') continue;

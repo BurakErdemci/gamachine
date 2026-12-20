@@ -341,6 +341,17 @@ it('compaction uses recorded ids even with identical rows and a disconnected tur
   expect(chat().queue.map(q => q.clientId)).toEqual([submissions[0].client_id])
 })
 
+it('keeps a mail note received before the queued opening receipt', async () => {
+  const { chat, send } = await open(true, 'cursor-auto')
+  inject = async () => ({ status: 'not_running' })
+  await send('queued text')
+  await finish()
+  turns[1].push({ type: 'wake_message', content: 'MAIL NOTE + queued text' })
+  turns[1].push(consumed(turns[1]))
+  await flush()
+  expect(chat().messages.map(m => m.content)).toContain('MAIL NOTE + queued text')
+})
+
 it('a one-shot turn carries the queued id and waits for provider handoff or explicit refusal', async () => {
   const { chat, send } = await open(true, 'cursor-auto')
   inject = async () => ({ status: 'not_running' })
