@@ -81,7 +81,9 @@ def test_tool_descriptions_carry_the_rules():
     assert "refresh_unity" in tools["lane_merge"].description
     assert set(tools["lane_merge"].input_schema["properties"]) == {"lane", "commit_pending", "operation_id"}
     params = tools["agent_start"].input_schema["properties"]
-    assert set(params) == {"model", "brief", "effort", "name", "lane", "lane_mode", "claimed_files"}
+    assert set(params) == {
+        "model", "brief", "effort", "name", "lane", "lane_mode", "claimed_files", "editor_reason"
+    }
     assert params["lane_mode"]["default"] == "editorless"
 
 
@@ -115,7 +117,6 @@ def test_tools_return_the_backends_words_and_refusals(backend, monkeypatch):
     monkeypatch.delenv("GAMACHINE_CONVERSATION_ID")
     assert "inside a Gamachine chat" in asyncio.run(agent_tools.agent_list())
     assert len(backend.calls) == 2
-
 
 
 def test_a_read_only_turn_cannot_start_or_steer_a_helper(backend, monkeypatch):

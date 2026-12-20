@@ -29,6 +29,16 @@ TOOLS = (TOOL_MODELS, TOOL_START, TOOL_MESSAGE, TOOL_STOP, TOOL_CLOSE, TOOL_LIST
 
 _NO_CHAT = "This tool works only from inside a Gamachine chat."
 _UNREACHABLE = "Gamachine could not be reached; nothing was done."
+_EDITOR_REASON_REFUSAL = (
+    "Refused: lane_mode='editor' requires a one-sentence editor_reason explaining why the "
+    "main Unity editor cannot serve. Default workflow: use lane_mode='editorless' so helpers "
+    "write and commit code with compile_check, then run play tests, scene checks and captures "
+    "in the single main editor after lane_merge (one helper's work at a time: merge, refresh, "
+    "play, hand findings back with agent_message) or run prepared tests side by side with "
+    "run_playtest(fixtures=[...]). Reserve lane_mode='editor' (~6 GB RAM) for work that "
+    "cannot be checked in the main editor (for example, iterating on a scene in isolation "
+    "before it can be merged)."
+)
 
 # Shared by every tool description: the rules the backend enforces or the
 # model must keep on its own.
@@ -83,10 +93,14 @@ async def agent_models() -> str:
 
 async def agent_start(model: str, brief: str, effort: str = "auto", name: str = "",
                       lane: str = "", lane_mode: str = "editorless",
-                      claimed_files: Optional[list[str]] = None) -> str:
+                      claimed_files: Optional[list[str]] = None,
+                      editor_reason: str = "") -> str:
     # A helper runs as an ordinary turn, so a read-only turn must not start or steer one.
     if (refusal := read_only_refusal()) is not None:
         return refusal
+    reason = editor_reason.strip() if isinstance(editor_reason, str) else ""
+    if lane_mode == "editor" and not reason:
+        return _EDITOR_REASON_REFUSAL
     body = {"model": model, "brief": brief, "effort": effort, "name": name}
     if lane:
         body["lane"] = lane
@@ -144,13 +158,22 @@ def register_agent_tools(mcp: MCPServer) -> None:
         "with a self-contained report, which comes back here as its result (long results are "
         "cut; agent_result gives the full text). `name` is an optional short label. "
         "`lane`: optional Unity worktree name (lowercase letters, digits, hyphen). Ask first. "
-        "Named lanes default to lane_mode='editorless' for parallel code work with compile_check. "
-        "Reserve separate project-relative paths in claimed_files for each editorless helper. "
-        "Use lane_mode='editor' only for helpers needing their own batch Unity editor. " + _RULES))
+        "Single-editor default: named lanes default to lane_mode='editorless'. Helpers write "
+        "and commit code in editorless lanes with compile_check (reserve separate "
+        "project-relative paths in claimed_files per helper). Run play tests, scene checks "
+        "and captures in the single main Unity editor after lane_merge, one helper's work at "
+        "a time (merge, refresh, play, then hand findings back with agent_message); run "
+        "prepared tests side by side in the main editor with run_playtest(fixtures=[...]). "
+        "lane_mode='editor' is the exception (~6 GB RAM) for work that cannot be checked in "
+        "the main editor (for example, iterating on a scene or prefab in isolation before "
+        "merge); it requires a one-sentence `editor_reason` stating why the main editor "
+        "cannot serve. " + _RULES))
     async def agent_start_tool(model: str, brief: str, effort: str = "auto", name: str = "",
                                lane: str = "", lane_mode: str = "editorless",
-                               claimed_files: Optional[list[str]] = None) -> str:
-        return await agent_start(model, brief, effort, name, lane, lane_mode, claimed_files)
+                               claimed_files: Optional[list[str]] = None,
+                               editor_reason: str = "") -> str:
+        return await agent_start(model, brief, effort, name, lane, lane_mode, claimed_files,
+                                 editor_reason)
 
     @mcp.tool(name=TOOL_MESSAGE, description=(
         "Sends `text` to sub-agent `agent_id`. A running sub-agent gets it at its next turn "
