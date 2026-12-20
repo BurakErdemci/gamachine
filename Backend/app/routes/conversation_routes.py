@@ -9,8 +9,9 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Dict, List, Any, Optional
 import logging
-from collections import defaultdict
+from collections import defaultdict, deque
 from time import time
+from weakref import WeakSet
 
 from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -46,6 +47,7 @@ from computer_use import platform as computer_platform
 from computer_use.platform import valid_app_id as valid_bundle_id
 from unity_ai_mcp import unity_project_presence
 from providers.agy_provider import AgyStepGateError
+from providers.cli_base import QueueReceipt, queued_turn
 
 logger = logging.getLogger(__name__)
 
@@ -245,7 +247,29 @@ class _TurnRecord:
 class ChatInjectRequest(BaseModel):
     # The cap of the chat message routes (schemas.ChatRequest).
     message: str = Field(max_length=200_000)
-    client_id: str
+    client_id: str = Field(min_length=1, max_length=128)
+    queue_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
+
+
+class StreamChatRequest(ChatRequest):
+    queue_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
+    client_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
+
+
+async def _queued_events(events, receipt):
+    """Bind the receipt only while advancing this runner, never across SSE yields."""
+    try:
+        while True:
+            token = queued_turn.set(receipt)
+            try:
+                event = await anext(events)
+            except StopAsyncIteration:
+                return
+            finally:
+                queued_turn.reset(token)
+            yield event
+    finally:
+        await events.aclose()
 
 
 class _TurnReply:
@@ -742,6 +766,7 @@ class _Accepted:
         self.mail_depth = mail_depth
         self.mail_rows = mail_rows
         self.user_row = user_row
+        self.receipt = None
         # The rows this turn's request stored as its input.
         self.own_rows = own_rows or []
 
@@ -812,6 +837,26 @@ CONNECTOR_HALTED_REASON = "The user pressed Stop in this chat. Do not call conne
 
 def create_conversation_router(db, progress_store=None):  # Kept only for call compatibility.
     router = APIRouter()
+    # Receipt history survives stream loss and transcript compaction. Like
+    # the turn ring it is process-local and contains no submitted text.
+    queue_history = defaultdict(lambda: deque(maxlen=512))
+    # Only a live provider, gate or request should keep an attempt pending.
+    pending_receipts = defaultdict(WeakSet)
+    queue_listeners = set()
+    # If an HTTP stream disconnects at the turn gate, its stored row can be
+    # claimed by a later or background turn. Follow the row, not the socket.
+    waiting_receipts = defaultdict(dict)
+
+    def publish_queue(conv_id, frame):
+        queue_history[conv_id].append(dict(frame))
+        for listener in tuple(queue_listeners):
+            listener(conv_id, frame)
+
+    def new_receipt(conv_id, request):
+        receipt = QueueReceipt(conv_id, request.queue_id, request.client_id, publish_queue)
+        pending_receipts[conv_id].add(receipt)
+        return receipt
+
     _mcp_pending: dict = {}   # gate_id → {tool, params, workspace_path}
     _computer_session_grants: set[tuple[int, str]] = set()
     _computer_runtime = {"running": False, "driver_path": None, "socket_path": None}
@@ -1742,6 +1787,7 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
             turn_events.RING.add_listener(ring_listener)
             _claude_sessions.add_bg_tasks_listener(bg_tasks_listener)
             _claude_sessions.add_inject_listener(inject_listener)
+            queue_listeners.add(inject_listener)
             # A stream that connects while tasks run learns them at once.
             for _conv, _tasks in _claude_sessions.bg_tasks_snapshots().items():
                 offer_bg_tasks(_conv, _tasks)
@@ -1755,7 +1801,8 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
                         frame = pending_remote if pending_remote is not None else remote_q.get_nowait()
                         pending_remote = None
                         # CHANNEL is shared by every stream: a chat's image goes only to its owner's.
-                        if frame.get("type") == chat_files.FRAME_TYPE and not frame_owned(frame):
+                        if frame.get("type") in (chat_files.FRAME_TYPE, "queued_consumed", "queued_returned",
+                                                "user_injected", "user_injected_dropped") and not frame_owned(frame):
                             continue
                         last_frame = time()
                         yield "data: " + json.dumps(frame) + "\n\n"
@@ -1811,6 +1858,7 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
                 turn_events.RING.remove_listener(ring_listener)
                 _claude_sessions.remove_bg_tasks_listener(bg_tasks_listener)
                 _claude_sessions.remove_inject_listener(inject_listener)
+                queue_listeners.discard(inject_listener)
                 desktop_channel.CHANNEL.unlisten(remote_q)
 
         return StreamingResponse(localize_sse(gen(), x_ui_lang), media_type="text/event-stream")
@@ -1857,6 +1905,9 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
             raise HTTPException(status_code=409, detail={
                 "code": "not_user", "message": "Only your own queued messages can be removed."})
         # A terminal agent waiting on this message's reply learns that none comes.
+        receipt = waiting_receipts.get(conv_id, {}).pop(input_id, None)
+        if receipt:
+            receipt.settle(False)
         _end_turn_reply(conv_id, input_id, None, "stopped")
         return {"status": "withdrawn", "id": input_id,
                 "queue": db.list_queued_user_inputs(conv_id)}
@@ -2036,6 +2087,9 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         # After the cards close above, so their card_closed events do not
         # outlive the chat; later writes for this id are ignored.
         turn_events.drop(conv_id)
+        queue_history.pop(conv_id, None)
+        pending_receipts.pop(conv_id, None)
+        waiting_receipts.pop(conv_id, None)
         turn_runner.forget(conv_id)
         _waiting_rows.pop(conv_id, None)
         subagents.forget_progress(conv_id)
@@ -2418,7 +2472,7 @@ Max 300 kelime. Türkçe yaz.
         return await asyncio.shield(task)
 
     @router.post("/chat-stream")
-    async def chat_stream(request: ChatRequest, x_session_token: str = Header(alias="X-Session-Token"),
+    async def chat_stream(request: StreamChatRequest, x_session_token: str = Header(alias="X-Session-Token"),
                           x_ui_lang: str | None = Header(default=None, alias="X-UI-Lang")):
         """
         Agentic Architecture (Phase 3) için SSE tabanlı akış endpoint'i.
@@ -2442,7 +2496,11 @@ Max 300 kelime. Türkçe yaz.
         # wake ticket, mail claim; their errors stay HTTP errors). The turn
         # opens (history, runner) only once it holds the chat's gate.
         accepted = _accept_turn(turn)
+        if getattr(request, "queue_id", None) and request.client_id and turn.origin == "user":
+            accepted.receipt = new_receipt(conv, request)
         if accepted.early is not None:
+            if accepted.receipt:
+                accepted.receipt.settle(False)
             return StreamingResponse(
                 localize_sse(_tag_sse_stream(accepted.early(), conv), turn.ui_language),
                 media_type="text/event-stream")
@@ -2455,6 +2513,8 @@ Max 300 kelime. Türkçe yaz.
                 # turn answers it instead of it going unanswered (nothing is
                 # marked when the chat was deleted meanwhile).
                 db.queue_turn_input(conv, accepted.user_row, "user")
+                if accepted.receipt:
+                    waiting_receipts[conv][accepted.user_row] = accepted.receipt
                 if turn.files and accepted.user_row in db.pending_turn_input_ids(conv):
                     notice = (
                         "Bağlantı kapandığı için sıradaki mesajın dosya ekleri modele ulaşmadı. "
@@ -2548,6 +2608,9 @@ Max 300 kelime. Türkçe yaz.
             stream = _open_turn(turn, accepted, claimed, inflight)
         except Exception:
             logger.exception("[turn-gate] conv=%s turn not opened", turn.conversation_id)
+            if accepted and accepted.receipt:
+                accepted.receipt.settle(False)
+                yield f"data: {json.dumps(accepted.receipt.frame)}\n\n"
             if claimed:
                 # Nothing ran on them: they wait for the chat's next turn.
                 try:
@@ -2921,6 +2984,15 @@ Max 300 kelime. Türkçe yaz.
             _end_turn_reply(turn.conversation_id, _turn_user_row, None, "error")
             raise
 
+        receipt = accepted.receipt if accepted else None
+        for row in claimed:
+            waiting = waiting_receipts.get(conv, {}).pop(row["message_id"], None)
+            if waiting:
+                if receipt is None:
+                    receipt = waiting
+                else:
+                    receipt.carried.append(waiting)
+
         async def stream():
             _msg = "\n\n".join([combined_msg] + [r["content"] for r in carried])
             entry = _TurnRecord()
@@ -2950,6 +3022,7 @@ Max 300 kelime. Türkçe yaz.
             tap = turn_events.TurnTap(turn.conversation_id, _turn_agent, model_name,
                                       "wake" if ticketed_wake else ("user" if turn.http else turn.origin))
             runner_events = None
+            receipt_sent = False
             try:
                 tap.start()
                 # Labels the answer being streamed with the agent that runs it,
@@ -2960,7 +3033,21 @@ Max 300 kelime. Türkçe yaz.
                     # stored one, so the screen shows what the chat really got.
                     yield f"data: {json.dumps({'type': 'wake_message', 'content': mail_note})}\n\n"
                 runner_events = runner.run(_msg)
+                if receipt:
+                    runner_events = _queued_events(runner_events, receipt)
                 async for event in runner_events:
+                    if receipt and not receipt_sent:
+                        if event.type in ("done", "error") and not receipt.deferred:
+                            receipt.settle(False)
+                        if receipt.frame:
+                            for item in [receipt, *receipt.carried]:
+                                yield f"data: {json.dumps(item.frame)}\n\n"
+                            receipt_sent = True
+                    if event.type in ("queued_consumed", "queued_returned"):
+                        # A provider already published this receipt to wake
+                        # listeners. Preserve its exact place in the turn too.
+                        yield event.to_sse()
+                        continue
                     if event.type == "user_injected":
                         # A message sent into this turn reached the agent:
                         # the text so far, then that message, then the rest.
@@ -3085,6 +3172,9 @@ Max 300 kelime. Türkçe yaz.
                 # ve kütüphane detayları taşıyabiliyor. Tanı için tam traceback
                 # log'a yazılır, istemci sabit/anlaşılır bir mesaj görür.
                 logger.exception("Streaming hatası")
+                if receipt and not receipt_sent and not receipt.deferred:
+                    receipt.settle(False)
+                    yield f"data: {json.dumps(receipt.frame)}\n\n"
                 tap.end("error")
                 if not turn.http and not _bg_error_stored:
                     _store_background_error(turn)
@@ -3139,6 +3229,8 @@ Max 300 kelime. Türkçe yaz.
                         _turn_reply_detached[turn.conversation_id] = _turn_user_row
                 if runner_events is not None:
                     await runner_events.aclose()
+                if receipt and not receipt.deferred and not turn.detached:
+                    receipt.settle(False)
 
         return stream
 
@@ -3184,9 +3276,14 @@ Max 300 kelime. Türkçe yaz.
 
     @router.get("/conversations/{conv_id}/turn-events")
     async def get_turn_events(conv_id: int, since: int = Query(0, ge=0),
+                              queue_only: bool = False,
                               x_session_token: str = Header(alias="X-Session-Token")):
         """The chat's turn events after `since` (docs/remote-control.md)."""
         require_conversation_owner(db, x_session_token, conv_id)
+        if queue_only:
+            return {"queue_events": list(queue_history.get(conv_id, ())),
+                    "queue_pending": [item.client_id for item in pending_receipts.get(conv_id, ())
+                                      if item.frame is None]}
         return turn_events.since(conv_id, since)
 
     @router.post("/command-approval/{gate_id}")
@@ -3258,19 +3355,23 @@ Max 300 kelime. Türkçe yaz.
         _check_chat_rate_limit(user_id)
         from providers.claude_sdk_session import peek_session as _peek_claude
         from providers.codex_session import peek_session as _peek_codex
-        if not body.message.strip():
-            return {"status": "not_running"}
+        receipt = new_receipt(conversation_id, body) if body.queue_id else None
         sess = _peek_claude(conversation_id)
         # Codex: turn/steer into the running turn, never turn/interrupt.
-        codex = None if sess is not None else _peek_codex(conversation_id)
-        if sess is None and codex is None:
-            return {"status": "not_running"}
+        codex = _peek_codex(conversation_id)
+        if codex and getattr(codex, "turn_live", False):
+            sess = None
+        ok = False
         try:
-            ok = await (sess.inject(body.message, body.client_id) if sess is not None
-                        else codex.steer(body.message, body.client_id))
+            if (sess or codex) and body.message.strip():
+                deliver = sess.inject if sess else codex.steer
+                kwargs = {"receipt": receipt} if receipt else {}
+                ok = await deliver(body.message, body.client_id, **kwargs)
         except Exception:
             logger.exception("[chat-inject] conv=%s inject failed", conversation_id)
-            ok = False
+        if receipt and not ok:
+            receipt.settle(False)
+            ok = receipt.consumed
         return {"status": "injected" if ok else "not_running"}
 
     def _is_ordinary_chat(conversation_id: int) -> bool | None:

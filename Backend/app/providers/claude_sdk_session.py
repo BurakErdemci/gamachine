@@ -59,6 +59,7 @@ import process_tree
 import unity_file_guard
 from path_containment import is_within
 from providers.text_blocks import block_break
+from providers.cli_base import QueueReceipt, queued_turn
 from providers.unity_script_tools import batch_carries_script_write
 
 logger = logging.getLogger(__name__)
@@ -1142,6 +1143,7 @@ class ClaudeSDKSession:
         self._pending_injects: List[Dict[str, Any]] = []
         # The opening query of the stream's turn: its echo is not an injection.
         self._opening_echo: Optional[str] = None
+        self._opening_receipt = None
         self._early_result_ok = False  # the first Result before the echo may be an earlier turn's
         # The turn's text was split at an injected message: the Result text
         # (the whole turn's last block) is no fallback for the rest.
@@ -1265,6 +1267,9 @@ class ClaudeSDKSession:
         if reason:
             self.close_reason = reason
         self._cancel_grace()
+        if getattr(self, "_opening_receipt", None):
+            self._opening_receipt[1].settle(False)
+            self._opening_receipt = None
         await self._drop_pending_injects()
         # Closing the session ends every card it opened. Without this the gate
         # and its owner outlived the session: the waiter sat out the full
@@ -1691,7 +1696,7 @@ class ClaudeSDKSession:
             except Exception:
                 logger.exception("[ClaudeSDKSession] inject listener failed")
 
-    async def inject(self, text: str, client_id: str) -> bool:
+    async def inject(self, text: str, client_id: str, receipt: Optional[QueueReceipt] = None) -> bool:
         """Send a message into the running turn, as terminal Claude Code does
         with a message typed while it works: the CLI reads it at the next tool
         boundary of the same turn. Never interrupts, never takes `_turn_lock`
@@ -1700,7 +1705,7 @@ class ClaudeSDKSession:
                 or self._cancel_requested or self._broken):
             return False
         # getattr: a session built without __init__ (tests) has no list yet.
-        return await self._send_inject(text, client_id)
+        return await self._send_inject(text, client_id, receipt)
 
     async def _refresh_context_reading(self, after_compact: bool = False) -> bool:
         """Read the CLI's context usage into `context_reading`. False (old value
@@ -1800,6 +1805,11 @@ class ClaudeSDKSession:
         runs it as its own turn after the stop (measured 7 Nov 2026)."""
         if not self._turn_active or self._broken or self._client is None:
             return False
+        receipt = queued_turn.get()
+        if receipt and receipt.conversation_id == self.conversation_id:
+            # On refusal the runner still tries a normal opening under the lock.
+            receipt.deferred = await self._send_inject(text, None, receipt)
+            return receipt.deferred
         return await self._send_inject(text, None)
 
     def _bg_subagents_running(self) -> bool:
@@ -1810,7 +1820,16 @@ class ClaudeSDKSession:
                 return True
         return False
 
-    async def _send_inject(self, text: str, client_id: Optional[str]) -> bool:
+    async def _query_with_id(self, text, message_id):
+        # The SDK accepts a stream of user envelopes and exposes their UUIDs
+        # on replay, even when the CLI rewrites the message content.
+        async def messages():
+            yield {"type": "user", "uuid": message_id, "parent_tool_use_id": None,
+                   "message": {"role": "user", "content": text}}
+        await self._client.query(messages())
+
+    async def _send_inject(self, text: str, client_id: Optional[str],
+                           receipt: Optional[QueueReceipt] = None) -> bool:
         """Queue `text` into the CLI's running turn, with the owed-Result
         accounting of a mid-turn message. client_id None: the app's own note
         (Stop), never shown or stored as the user's message."""
@@ -1818,15 +1837,22 @@ class ClaudeSDKSession:
         if pending is None:
             pending = self._pending_injects = []
         entry = {"client_id": client_id, "text": text, "answered": False, "at": time.time()}
+        if receipt:
+            entry.update(receipt=receipt, uuid=str(uuid.uuid4()))
         pending.append(entry)
         self._owed_results += 1
         try:
-            await self._client.query(text)
+            if receipt:
+                await self._query_with_id(text, entry["uuid"])
+            else:
+                await self._client.query(text)
         except Exception as e:
             logger.warning(f"[ClaudeSDKSession:{self.conversation_id}] inject failed: {e}")
-            if entry in pending:
-                pending.remove(entry)
-            self._owed_results = max(0, self._owed_results - 1)
+            if entry in self._pending_injects:
+                self._pending_injects.remove(entry)
+                self._owed_results = max(0, self._owed_results - 1)
+                if receipt and client_id is not None:
+                    receipt.settle(False, self._out_q)
             return False
         return True
 
@@ -1847,6 +1873,9 @@ class ClaudeSDKSession:
             self._pending_injects = []
         if not pending:
             return
+        for entry in pending:
+            if entry.get("receipt"):
+                entry["receipt"].settle(False, self._out_q)
         ids = [e["client_id"] for e in pending if e["client_id"] is not None]
         if not ids:
             return
@@ -1856,20 +1885,30 @@ class ClaudeSDKSession:
         else:
             self._notify_inject(frame)
 
-    async def _on_user_echo(self, text: str) -> None:
+    async def _on_user_echo(self, text: str, message_id=None) -> None:
         """The CLI took in a plain user message (replay-user-messages)."""
-        key = text.strip()
-        if self._opening_echo is not None and key == self._opening_echo.strip():
+        opening = getattr(self, "_opening_receipt", None)
+        if opening and message_id == opening[0]:
+            opening[1].settle(True)
+            self._opening_receipt = None
             self._opening_echo = None
             return
         pending = self._pending_injects
-        if pending and pending[0]["text"].strip() != key:
-            # A head the CLI skipped must not block every later echo.
-            await self._drop_pending_injects(stale_only=True)
-            pending = self._pending_injects
-        if not pending or pending[0]["text"].strip() != key:
-            return
-        entry = pending.pop(0)
+        entry = next((e for e in pending if message_id and e.get("uuid") == message_id), None)
+        if entry is None:
+            # Legacy callers and internal notes use string queries. Never let
+            # an uncorrelated replay spend a UUID-bearing queue entry.
+            key = text.strip()
+            if self._opening_echo is not None and key == self._opening_echo.strip():
+                self._opening_echo = None
+                return
+            if pending and pending[0]["text"].strip() != key:
+                await self._drop_pending_injects(stale_only=True)
+                pending = self._pending_injects
+            if not pending or pending[0].get("uuid") or pending[0]["text"].strip() != key:
+                return
+            entry = pending[0]
+        pending.remove(entry)
         if not self._turn_active:
             # A Stop ended the turn it was sent into: the CLI runs it as its
             # own turn (measured 7 Nov 2026), whose Result pays the inject.
@@ -1880,6 +1919,8 @@ class ClaudeSDKSession:
             # Same turn: the CLI answers both with one Result.
             self._owed_results = max(0, self._owed_results - 1)
         if entry["client_id"] is None:
+            if entry.get("receipt"):
+                entry["receipt"].settle(True)
             return  # the Stop note: no user row, nothing for a queue
         await self._flush_deltas()
         before = self._final_text
@@ -1887,6 +1928,8 @@ class ClaudeSDKSession:
         self._stream_tail = ""
         self.last_reply_text = ""
         self._injected_this_turn = True
+        if entry.get("receipt"):
+            entry["receipt"].settle(True, self._out_q)
         frame = {"type": "user_injected", "client_id": entry["client_id"], "text": entry["text"]}
         if self._out_q is not None:
             await self._out_q.put(frame)
@@ -2098,6 +2141,9 @@ class ClaudeSDKSession:
         self._turn_active = False
         self._cancel_grace()
         await self._flush_deltas()
+        if getattr(self, "_opening_receipt", None):
+            self._opening_receipt[1].settle(False)
+            self._opening_receipt = None
         if self._owed_results == 0:
             # The turn ended owing nothing: a message sent into it and never
             # echoed was not read, and must not wait into a later turn (audit
@@ -2468,8 +2514,11 @@ class ClaudeSDKSession:
             if getattr(msg, "parent_tool_use_id", None):
                 return
             content = getattr(msg, "content", None)
-            if isinstance(content, str):
-                await self._on_user_echo(content)
+            message_id = getattr(msg, "uuid", None)
+            if isinstance(content, str) or (message_id and (
+                    (getattr(self, "_opening_receipt", None) and self._opening_receipt[0] == message_id)
+                    or any(e.get("uuid") == message_id for e in getattr(self, "_pending_injects", ())))):
+                await self._on_user_echo(content if isinstance(content, str) else "", message_id)
                 return
             if not isinstance(content, list):
                 return
@@ -2654,8 +2703,14 @@ class ClaudeSDKSession:
                 self._owed_results += 1
                 self._opening_echo = message
                 self._early_result_ok = self._owed_results == 1
-                await self._client.query(message)
+                receipt = queued_turn.get()
+                if receipt and receipt.conversation_id == self.conversation_id:
+                    self._opening_receipt = (str(uuid.uuid4()), receipt)
+                    await self._query_with_id(message, self._opening_receipt[0])
+                else:
+                    await self._client.query(message)
             except BaseException:
+                self._opening_receipt = None
                 self._owed_results = max(0, self._owed_results - 1)
                 raise
             while True:

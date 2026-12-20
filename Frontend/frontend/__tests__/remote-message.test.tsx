@@ -76,6 +76,7 @@ const installFetch = () => {
     if (u.endsWith('/chat-stream')) {
       const body = JSON.parse(init.body)
       const stream = makeStream()
+      if (body.queue_id) stream.push({ type: 'queued_consumed', queue_id: body.queue_id, client_id: body.client_id })
       turns.push({ convId: body.conversation_id, message: body.message, origin: body.origin, effort: body.effort_level, stream })
       init.signal?.addEventListener('abort', () => {
         const e = new Error('aborted'); (e as any).name = 'AbortError'; stream.fail(e)

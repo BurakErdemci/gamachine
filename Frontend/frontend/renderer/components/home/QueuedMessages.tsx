@@ -43,7 +43,7 @@ export const QueuedMessages = ({ items, onRemove, paused, onResume }: {
               <div className="msg-user-text"><p>{stripBidi(item.text) || t('queue.attachmentsOnly')}</p></div>
             </div>
           </article>
-          <div className="queued-tag" data-testid="queued-tag">
+          <div className="queued-tag" data-testid="queued-tag" data-queue-sent={item.sent ? '' : undefined}>
             <ClockIc />
             {item.sent
               ? <span>{t('queue.sent')}</span>

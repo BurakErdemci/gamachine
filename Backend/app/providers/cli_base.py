@@ -7,12 +7,53 @@ import asyncio
 import subprocess
 import json
 import process_tree
+from contextvars import ContextVar
 from typing import Dict, Any, Optional, List, AsyncGenerator
 
 from providers.agy_model_ids import normalize_model
 from .base import AIProvider, ThinkingResult, _strip_ansi
 
 logger = logging.getLogger(__name__)
+
+
+class QueueReceipt:
+    """One delivery attempt. A retry keeps queue_id but gets a new client_id."""
+
+    def __init__(self, conversation_id, queue_id, client_id, publish):
+        self.conversation_id = conversation_id
+        self.queue_id = queue_id
+        self.client_id = client_id
+        self.publish = publish
+        self.frame = None
+        self.deferred = False
+        self.carried = []
+
+    @property
+    def consumed(self):
+        return self.frame is not None and self.frame["type"] == "queued_consumed"
+
+    def settle(self, consumed: bool, stream=None):
+        if self.frame is not None:
+            return
+        self.frame = {"type": "queued_consumed" if consumed else "queued_returned",
+                      "queue_id": self.queue_id, "client_id": self.client_id}
+        self.publish(self.conversation_id, self.frame)
+        for item in self.carried:
+            item.settle(consumed)
+        if stream is not None:
+            # AgentRunner pops type from session events.
+            stream.put_nowait(dict(self.frame))
+
+
+# Only the runner opening a queued turn owns this receipt. Concurrent turns
+# (including those of the same conversation) cannot accept each other's input.
+queued_turn: ContextVar[Optional[QueueReceipt]] = ContextVar("queued_turn", default=None)
+
+
+def accept_queued_turn(conversation_id):
+    receipt = queued_turn.get()
+    if receipt is not None and receipt.conversation_id == conversation_id:
+        receipt.settle(True)
 
 # Windows: konsol subprocess'i (özellikle agy — her tur ephemeral spawn) açılınca kısa bir
 # konsol penceresi yanıp söner. CREATE_NO_WINDOW ile gizlenir (non-Windows'ta 0 = etkisiz).
@@ -791,6 +832,8 @@ class BaseCLIProvider(AIProvider):
                         "⚠️ İstek CLI'a iletilemedi (süreç girdi kanalını erken kapattı). "
                         "Mesajınız işlenmedi — lütfen tekrar deneyin.")}
                     return
+            # argv is delivered at spawn, stdin only after a successful close.
+            accept_queued_turn(getattr(self, "_conversation_id", None))
             _stdout_reader = process.stdout
             logger.info(f"[CLIProvider:{self.binary_name}] PID={process.pid} başlatıldı")
 

@@ -1,0 +1,395 @@
+"""Provider handoff, drop and reconnect with in-process transports only."""
+import asyncio
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+from claude_agent_sdk import UserMessage
+
+from agentic import agent_runner as ar
+from agentic.agent_runner import AgentEvent
+from providers import agy_session, claude_sdk_session as claude, cli_base
+from routes import conversation_routes as routes
+from tests.test_api_loop_core import Client, STREAMS, responses_stream
+from tests.test_agy_stream_session import FakeProcess
+from tests.test_claude_midturn_inject import (
+    H, _assistant, _echo, _open_stream, _result, _session, client, db,  # noqa: F401
+)
+from tests.test_codex_session_caps import drain, live_session, running_turn
+
+
+def receipt(log, key="first", cid=7):
+    return cli_base.QueueReceipt(cid, key, "attempt-" + key,
+                                lambda conv, frame: log.append((conv, frame)))
+
+
+def frame(key="first", consumed=True):
+    return {"type": "queued_consumed" if consumed else "queued_returned",
+            "queue_id": key, "client_id": "attempt-" + key}
+
+
+async def test_claude_replayed_uuid_handles_rewrites_out_of_order_and_an_unread_duplicate():
+    session = _session(7)
+    task, events = await _open_stream(session)
+    log = []
+    try:
+        for key in ("first", "second"):
+            assert await session.inject("same", "attempt-" + key, receipt(log, key))
+        envelopes = [await anext(it) for it in session._client.queries[1:]]
+        assert envelopes[0]["uuid"] != envelopes[1]["uuid"]
+        await session._on_message(_echo("first"))
+        await session._on_message(_assistant("answer to original"))
+        await session._on_message(UserMessage(content="same", uuid="unrelated"))
+        assert not log
+        replay = UserMessage(content="rewritten", uuid=envelopes[1]["uuid"])
+        await session._on_message(replay)
+        await session._on_message(replay)
+        assert log == [(7, frame("second"))]
+        await session._on_message(_result())
+        await session._on_message(_result())
+        await asyncio.wait_for(task, 2)
+        assert log == [(7, frame("second")), (7, frame(consumed=False))]
+        assert [e for e in events if e["type"].startswith("queued_")] == [e for _, e in log]
+        assert [e["text"] for e in events if e["type"] == "user_injected"] == ["same"]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_claude_queued_opening_needs_its_own_uuid_even_for_a_rewritten_echo():
+    log = []
+    session = _session(7)
+    token = cli_base.queued_turn.set(receipt(log))
+    try:
+        task, _ = await _open_stream(session)
+    finally:
+        cli_base.queued_turn.reset(token)
+    try:
+        envelope = await anext(session._client.queries[0])
+        assert not log
+        await session._on_message(UserMessage(content="edited", uuid=envelope["uuid"]))
+        assert log == [(7, frame())]
+        await session._on_message(_result())
+        await asyncio.wait_for(task, 2)
+        assert len(log) == 1
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_claude_busy_handoff_failure_leaves_the_attempt_for_the_runner_retry():
+    session = _session(7)
+    session._turn_active = True
+    log = []
+    attempt = receipt(log)
+    token = cli_base.queued_turn.set(attempt)
+    try:
+        query = session._client.query
+        session._client.query = AsyncMock(side_effect=RuntimeError("busy"))
+        assert not await session.hand_to_running_turn("next")
+        assert not log and not attempt.deferred
+        session._client.query = query
+        session._turn_active = False
+        task, _ = await _open_stream(session, "next")
+    finally:
+        cli_base.queued_turn.reset(token)
+    try:
+        envelope = await anext(session._client.queries[0])
+        await session._on_message(UserMessage(content="next", uuid=envelope["uuid"]))
+        await session._on_message(_result())
+        await asyncio.wait_for(task, 2)
+        assert log == [(7, frame())]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("outcome", ["ack", "echo-first", "refused", "closed"])
+async def test_codex_steer_has_one_outcome_even_when_notifications_race(outcome):
+    session, _ = live_session()
+    running_turn(session)
+    log = []
+
+    async def request(method, params, **kwargs):
+        assert method == "turn/steer" and params["clientUserMessageId"] == "attempt-first"
+        assert not log
+        if outcome == "echo-first":
+            await session._emit_user_injected(params["clientUserMessageId"])
+            assert log == [(7, frame())]
+        if outcome == "closed":
+            await session.close()
+        return {"error": {"code": -1}} if outcome == "refused" else {"result": {}}
+
+    session._request = request
+    result = await session.steer("hello", "attempt-first", receipt(log))
+    await session._emit_user_injected("attempt-first")
+    accepted = outcome in ("ack", "echo-first")
+    assert result is accepted
+    assert log == [(7, frame(consumed=accepted))]
+    events = drain(session._out_q)
+    assert [e for e in events if e["type"].startswith("queued_")] == [log[0][1]]
+    assert sum(e["type"] == "user_injected" for e in events) == int(accepted)
+
+
+def replay(client, cid):
+    response = client.get(f"/conversations/{cid}/turn-events?queue_only=true", headers=H)
+    assert response.status_code == 200
+    return response.json()["queue_events"]
+
+
+async def test_wake_receipt_is_owner_scoped_and_does_not_repeat_the_message(db, monkeypatch):
+    from remote import desktop_channel
+
+    mine = db.create_conversation(1, "mine")
+    other = db.create_conversation(2, "other")
+    router = routes.create_conversation_router(db, {})
+    endpoints = {r.path: r.endpoint for r in router.routes}
+    connected = asyncio.Event()
+    original = desktop_channel.next_frame
+
+    async def waiting(*args):
+        connected.set()
+        return await original(*args)
+
+    monkeypatch.setattr(desktop_channel, "next_frame", waiting)
+    monkeypatch.setattr(claude, "peek_session", lambda _: None)
+    response = await endpoints["/wake-stream-all"]("", None, "")
+    stream = response.body_iterator
+    task = asyncio.create_task(anext(stream))
+    try:
+        await asyncio.wait_for(connected.wait(), 2)
+        desktop_channel.CHANNEL.publish({**frame("other"), "conversation_id": other})
+        body = routes.ChatInjectRequest(message="private", client_id="attempt-first", queue_id="first")
+        await endpoints["/chat-inject/{conversation_id}"](mine, body, "")
+        received = await asyncio.wait_for(task, 2)
+        assert json.loads(received[6:]) == {**frame(consumed=False), "conversation_id": mine}
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await stream.aclose()
+
+
+async def test_disconnected_waiting_inputs_keep_ids_when_carried_by_one_turn(db, monkeypatch):
+    cid = db.create_conversation(1, "mine")
+    db.save_ai_config(1, "subscription", "cursor-auto", "")
+    delivered = []
+
+    class Runner:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self, message):
+            delivered.append(message)
+            cli_base.accept_queued_turn(cid)
+            yield AgentEvent("done", {"stop_reason": "complete"})
+
+    monkeypatch.setattr(routes, "AgentRunner", Runner)
+    router = routes.create_conversation_router(db, {})
+    send = next(r.endpoint for r in router.routes if r.path == "/chat-stream")
+    for key in ("first", "second"):
+        request = routes.StreamChatRequest(conversation_id=cid, user_id=1, message=key,
+                                           queue_id=key, client_id="attempt-" + key)
+        response = await send(request, "", None)
+        response._turn.on_abandon()
+    current = await send(routes.StreamChatRequest(conversation_id=cid, user_id=1, message="third"), "", None)
+    events = [json.loads(line[6:]) async for line in current.body_iterator if line.startswith("data: ")]
+    assert len(delivered) == 1 and all(s in delivered[0] for s in ("first", "second", "third"))
+    assert [e["queue_id"] for e in events if e["type"] == "queued_consumed"] == ["first", "second"]
+
+
+def test_route_records_only_provider_decisions_and_checks_replay_ownership(db, client, monkeypatch):
+    cid = db.create_conversation(1, "mine")
+    other = db.create_conversation(2, "other")
+    db.save_ai_config(1, "subscription", "claude-opus-5", "")
+    session = _session(cid)
+    session._turn_active = True
+    session._out_q = asyncio.Queue()
+    monkeypatch.setattr(claude, "peek_session", lambda conv: session)
+
+    class OriginalAnswer:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self, message):
+            yield AgentEvent("tool_result", {"tool": "Read", "success": True})
+            yield AgentEvent("response", {"content": "original answer"})
+            yield AgentEvent("done", {"stop_reason": "complete"})
+
+    monkeypatch.setattr(routes, "AgentRunner", OriginalAnswer)
+    for key in ("first", "second"):
+        res = client.post(f"/chat-inject/{cid}", headers=H,
+                          json={"message": "queued", "queue_id": key, "client_id": "attempt-" + key})
+        assert res.json()["status"] == "injected"
+    result = client.post("/chat-stream", headers=H,
+                         json={"conversation_id": cid, "user_id": 1, "message": "original"})
+    assert "original answer" in result.text and "queued_consumed" not in result.text
+    assert not replay(client, cid)
+    pending = client.get(f"/conversations/{cid}/turn-events?queue_only=true", headers=H).json()
+    assert sorted(pending["queue_pending"]) == ["attempt-first", "attempt-second"]
+    assert all(row["content"] != "queued" for row in db.get_conversation_messages(cid))
+
+    async def settle():
+        envelope = await anext(session._client.queries[1])
+        await session._on_message(UserMessage(content="changed", uuid=envelope["uuid"]))
+        await session._drop_pending_injects()
+
+    asyncio.run(settle())
+    assert client.get(f"/conversations/{cid}/turn-events?queue_only=true", headers=H).json()["queue_pending"] == []
+    assert replay(client, cid) == [frame("second"), frame(consumed=False)]
+    assert replay(client, cid) == [frame("second"), frame(consumed=False)]
+    assert client.get(f"/conversations/{other}/turn-events?queue_only=true", headers=H).status_code == 403
+
+
+def test_unclaimed_opening_returns_on_done_instead_of_becoming_a_read(db, client, monkeypatch):
+    cid = db.create_conversation(1, "idle")
+    db.save_ai_config(1, "subscription", "claude-opus-5", "")
+
+    class IdleRunner:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self, message):
+            yield AgentEvent("done", {"stop_reason": "complete"})
+
+    monkeypatch.setattr(routes, "AgentRunner", IdleRunner)
+    result = client.post("/chat-stream", headers=H, json={
+        "conversation_id": cid, "user_id": 1, "message": "unread",
+        "queue_id": "first", "client_id": "attempt-first",
+    })
+    assert replay(client, cid) == [frame(consumed=False)]
+    assert "queued_returned" in result.text and "queued_consumed" not in result.text
+
+
+@pytest.mark.parametrize("provider", ["google", "anthropic", "openai", "responses"])
+@pytest.mark.parametrize("accepted", [False, True])
+def test_api_turn_settles_when_sdk_opens_or_refuses_the_request(db, client, monkeypatch, provider, accepted):
+    cid = db.create_conversation(1, "test")
+    db.save_ai_config(1, "subscription", "claude-opus-5", "")
+    observed = []
+
+    def reply():
+        attempt = cli_base.queued_turn.get()
+        observed.append(attempt.frame)
+        if not accepted:
+            raise RuntimeError("request refused")
+        stream = (responses_stream if provider == "responses" else STREAMS[provider])(["answer"])()
+        original = stream._run
+
+        async def events():
+            observed.append(attempt.frame)
+            async for event in original():
+                yield event
+
+        stream._run = events
+        return stream
+
+    sdk = Client([reply])
+    monkeypatch.setattr(ar.genai, "Client", lambda **kw: sdk)
+    monkeypatch.setattr(ar.anthropic, "AsyncAnthropic", lambda **kw: sdk)
+    monkeypatch.setattr(ar.openai, "AsyncOpenAI", lambda **kw: sdk)
+    monkeypatch.setattr(ar.AgentRunner, "_get_architect_wisdom", lambda self: "")
+
+    class Runner:
+        def __init__(self, **kwargs):
+            api, model = ("openai", "gpt-6-sol") if provider == "responses" else (provider, "m")
+            self.run = ar.AgentRunner(api, "fake", model, None, conversation_id=cid, read_only=True)._run_inner
+
+    monkeypatch.setattr(routes, "AgentRunner", Runner)
+    result = client.post("/chat-stream", headers=H, json={
+        "conversation_id": cid, "user_id": 1, "message": "queued",
+        "queue_id": "first", "client_id": "attempt-first",
+    })
+    assert observed == ([None, frame()] if accepted else [None]), result.text
+    expected = frame(consumed=accepted)
+    assert replay(client, cid) == [expected]
+    frames = [json.loads(line[6:]) for line in result.text.splitlines() if line.startswith("data: ")]
+    assert [event for event in frames if event["type"].startswith("queued_")] == [
+        {**expected, "conversation_id": cid}]
+    kinds = [event["type"] for event in frames]
+    assert kinds.index(expected["type"]) < kinds.index("text" if accepted else "error")
+
+
+@pytest.mark.parametrize("provider", ["cursor", "copilot", "opencode", "kimi", "agy", "codex"])
+@pytest.mark.parametrize("accepted", [False, True])
+def test_queued_turn_reports_actual_handoff_or_failure(db, client, monkeypatch, provider, accepted):
+    cid = db.create_conversation(1, "test")
+    db.save_ai_config(1, "subscription", "claude-opus-5", "")
+    monkeypatch.setattr(agy_session, "workspace_state", lambda path: None)
+    monkeypatch.setattr(cli_base.process_tree, "end_tree", AsyncMock())
+    handoffs = []
+
+    class FakeRunner:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self, message):
+            attempt = cli_base.queued_turn.get()
+            assert attempt.conversation_id == cid and attempt.frame is None
+            if provider == "codex":
+                session, _ = live_session()
+                session.conversation_id = cid
+
+                async def request(method, params, **kwargs):
+                    assert method == "turn/start" and attempt.frame is None
+                    if not accepted:
+                        return {"error": {"code": -1}}
+                    await session._emit_terminal({"type": "done"})
+                    return {"result": {"turn": {"id": "turn"}}}
+
+                session._request = request
+                stream = session.stream(message)
+            elif provider == "agy":
+                session = agy_session.AgyStreamSession(cid)
+                process = FakeProcess()
+                session._active_process = process
+                session._start = AsyncMock(return_value="")
+                if not accepted:
+                    process.stdin.drain = AsyncMock(side_effect=BrokenPipeError())
+                stream = session.stream(message)
+            else:
+                cli = cli_base.BaseCLIProvider(provider)
+                cli._conversation_id = cid
+                cli._write_mcp_config = lambda *_: None
+                cli._cli_installed = lambda _: True
+                cli._resolve_exec = lambda cmd: cmd
+                via_stdin = provider in ("opencode", "copilot")
+
+                def build(prompt, *args):
+                    if via_stdin:
+                        cli._stdin_payload = prompt
+                        return [provider]
+                    return [provider, prompt]
+
+                async def spawn(*args, **kwargs):
+                    assert attempt.frame is None
+                    if not via_stdin and not accepted:
+                        raise OSError("spawn refused")
+                    process = FakeProcess(turns=[])
+                    process.pid = 1
+                    process.stdin.wait_closed = AsyncMock(side_effect=None if accepted else BrokenPipeError())
+                    if not via_stdin:
+                        process.finish(0)
+                    return process
+
+                cli._build_cmd = build
+                monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+                stream = cli.analyze_code(message)
+            events = [event async for event in stream]
+            handoffs.append(attempt.frame)
+            if not accepted:
+                assert any(event["type"] == "error" for event in events)
+                yield AgentEvent("error", {"message": "refused"})
+            else:
+                yield AgentEvent("done", {"stop_reason": "complete"})
+
+    monkeypatch.setattr(routes, "AgentRunner", FakeRunner)
+    result = client.post("/chat-stream", headers=H, json={
+        "conversation_id": cid, "user_id": 1, "message": "queued",
+        "queue_id": "first", "client_id": "attempt-first",
+    })
+    assert handoffs == [frame() if accepted else None]
+    expected = frame(consumed=accepted)
+    assert replay(client, cid) == [expected]
+    frames = [json.loads(line[6:]) for line in result.text.splitlines() if line.startswith("data: ")]
+    assert [event for event in frames if event["type"].startswith("queued_")] == [
+        {**expected, "conversation_id": cid}]

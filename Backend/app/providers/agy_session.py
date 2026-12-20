@@ -15,7 +15,7 @@ from typing import AsyncGenerator, Dict, Optional
 
 from agy_step_gate import BALANCED_MODE, SIDE_MODE
 from .agy_provider import AgyProvider, AgyStepGateError, _gate_write_failed, chat_profile_home, gate_state_path
-from .cli_base import BaseCLIProvider, _CREATE_NO_WINDOW, build_spawn_env, cli_job
+from .cli_base import BaseCLIProvider, _CREATE_NO_WINDOW, accept_queued_turn, build_spawn_env, cli_job
 from .saglayici_sahipligi import SaglayiciSahipligi, oturumu_kapat
 from .text_blocks import block_break
 from secret_redaction import redact_secrets
@@ -1537,6 +1537,7 @@ class AgyStreamSession(SaglayiciSahipligi):
                 # A child that stops reading its stdin is as silent as one
                 # that stops writing: the same idle limit covers both.
                 await _within_idle(process.stdin.drain(), idle_limit)
+                accept_queued_turn(self.conversation_id)
                 while True:
                     # A turn is cut for silence, not for length: the two
                     # measured 1800 s cuts were turns streaming steps the

@@ -102,13 +102,13 @@ export type QueuedMessage = {
   remote?: RemoteOrigin;
   /** The browser notes and pages the composer held when it was queued; they join the message (text, tab, picture) only when it is sent. */
   chips?: readonly BrowserChip[];
-  /** 'sent': handed to the running Claude turn (/chat-inject); it leaves the
-   *  queue when the agent takes it in (`user_injected`). */
+  /** Stable through retries. clientId names just the current attempt. */
+  queueId: string;
   state?: 'sent';
-  /** Names the message to the backend while it is 'sent'. */
   clientId?: string;
-  /** When it was handed to the turn (ms). */
   sentAt?: number;
+  submitted?: boolean;
+  opening?: { user: Message; assistantId: number };
   /** The turn it was handed to ended without taking it in: it may be deleted. */
   turnEnded?: boolean;
 };
@@ -116,11 +116,13 @@ export type QueuedMessage = {
 /** Messages a running turn has not taken in: what drains and what blocks a wake. */
 const unsentOf = (queue: QueuedMessage[]) => queue.filter(q => q.state !== 'sent');
 
-/** A 'sent' message the agent never took in turns back into an ordinary queued
- *  one this long after it was sent, once no turn runs (audit FE-1). */
+const queueKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
 const SENT_REVERT_MS = 120_000;
+const revertAt = (q: QueuedMessage) =>
+  q.sentAt != null && (q.turnEnded || !q.submitted) ? q.sentAt + SENT_REVERT_MS : Infinity;
 const unsend = (q: QueuedMessage): QueuedMessage =>
-  ({ ...q, state: undefined, clientId: undefined, sentAt: undefined, turnEnded: undefined });
+  ({ ...q, state: undefined, clientId: undefined, sentAt: undefined, submitted: undefined,
+    opening: undefined, turnEnded: undefined });
 
 /** A message that came from a paired phone or a terminal agent (`remote_message` frame); no kind = phone. */
 export type RemoteOrigin = { device: string; kind?: 'phone' | 'agent' };
@@ -299,32 +301,37 @@ export const useChat = (
     runtimesRef.current = { ...runtimesRef.current, [id]: { ...cur, ...fn(cur) } };
     setRuntimes(runtimesRef.current);
   }, []);
-  // The turn a message was handed to ended without `user_injected`. It stays
-  // 'sent' (after a Stop the CLI may still run it), but it can be deleted now,
-  // and once old enough with no turn running it is an ordinary queued message
-  // again. Nothing here sends it: only the normal drain does, once.
-  const sentRevertTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  // A wake receipt can arrive before earlier frames on our own stream.
+  // Remove the tag now, but split that stream only at its ordered receipt.
+  const earlySplits = useRef(new Map<number, Map<string, QueuedMessage>>());
+  const restoreUnknown = useCallback((convId: number, attempts: Set<string>) => {
+    if (!rt(convId).queue.some(q => q.clientId && attempts.has(q.clientId))) return;
+    // An unknown delivery is editable again. Automatic retry could send it twice.
+    patchConv(convId, r => ({
+      queue: r.queue.map(q => q.clientId && attempts.has(q.clientId) ? unsend(q) : q),
+      queuePaused: true,
+    }));
+  }, [patchConv, rt]);
+  // A later turn must neither renew the deadline nor retry the old submission.
+  const nextExpiry = Object.values(runtimes).reduce((earliest, r) =>
+    r.queue.reduce((t, q) => Math.min(t, revertAt(q)), earliest), Infinity);
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    const timer = setTimeout(() => {
+      const cutoff = Math.max(nextExpiry, Date.now());
+      for (const [id, r] of Object.entries(runtimesRef.current)) {
+        const expired = r.queue.flatMap(q => revertAt(q) <= cutoff && q.clientId ? [q.clientId] : []);
+        if (expired.length) restoreUnknown(Number(id), new Set(expired));
+      }
+    }, Math.max(0, nextExpiry - Date.now()));
+    return () => clearTimeout(timer);
+  }, [nextExpiry, restoreUnknown]);
   const endSentTurn = useCallback((convId: number) => {
-    const sent = (runtimesRef.current[convId] ?? EMPTY_RUNTIME).queue.filter(q => q.state === 'sent');
-    if (!sent.length) return;
-    patchConv(convId, r => ({ queue: r.queue.map(q => (q.state === 'sent' ? { ...q, turnEnded: true } : q)) }));
-    for (const item of sent) {
-      const wait = Math.max(0, (item.sentAt ?? Date.now()) + SENT_REVERT_MS - Date.now());
-      const timer = setTimeout(() => {
-        sentRevertTimersRef.current.delete(timer);
-        // A turn runs again: its end calls this once more.
-        if ((runtimesRef.current[convId] ?? EMPTY_RUNTIME).loading) return;
-        patchConv(convId, r => ({
-          queue: r.queue.map(q => (q.id === item.id && q.state === 'sent' && q.clientId === item.clientId ? unsend(q) : q)),
-        }));
-      }, wait);
-      sentRevertTimersRef.current.add(timer);
-    }
+    earlySplits.current.delete(convId);
+    patchConv(convId, r => ({
+      queue: r.queue.map(q => q.state === 'sent' ? { ...q, turnEnded: true } : q),
+    }));
   }, [patchConv]);
-  useEffect(() => () => {
-    for (const timer of sentRevertTimersRef.current) clearTimeout(timer);
-    sentRevertTimersRef.current.clear();
-  }, []);
   const dropConv = useCallback((id: number) => {
     const { [id]: _gone, ...rest } = runtimesRef.current;
     runtimesRef.current = rest;
@@ -528,6 +535,79 @@ export const useChat = (
   // writing, so a late chunk of an old turn cannot touch the next turn's cards
   // or loading flag.
   const turnRef = useRef<Map<number, number>>(new Map());
+  const drainQueueRef = useRef<(convId: number) => boolean>(() => false);
+  const applyReceipt = useCallback((convId: number, frame: any, ordered = false) => {
+    if (frame?.conversation_id != null && Number(frame.conversation_id) !== convId) return null;
+    // Older sessions explicitly return a batch of unread injection attempts.
+    if (frame?.type === 'user_injected_dropped' && Array.isArray(frame.client_ids)) {
+      const dropped = new Set(frame.client_ids);
+      if (!rt(convId).queue.some(q => !q.opening && q.clientId && dropped.has(q.clientId))) return null;
+      patchConv(convId, r => ({
+        queue: r.queue.map(q => !q.opening && q.clientId && dropped.has(q.clientId) ? unsend(q) : q),
+      }));
+      drainQueueRef.current(convId);
+      return null;
+    }
+    if (frame?.type !== 'queued_consumed' && frame?.type !== 'queued_returned') return null;
+    const item = rt(convId).queue.find(q => q.state === 'sent' &&
+      q.queueId === frame.queue_id && q.clientId === frame.client_id);
+    const early = earlySplits.current.get(convId);
+    if (!item) {
+      const split = early?.get(frame.client_id);
+      if (!ordered || frame.type !== 'queued_consumed' || !split || split.queueId !== frame.queue_id) return null;
+      early!.delete(frame.client_id);
+      return split;
+    }
+    if (frame.type === 'queued_returned') {
+      patchConv(convId, r => ({
+        queue: r.queue.map(q => q.id === item.id ? unsend(q) : q),
+        // A refused opening turn needs explicit retry, never a drain loop.
+        queuePaused: r.queuePaused || !!item.opening,
+      }));
+      if (!item.opening) drainQueueRef.current(convId);
+      return null;
+    }
+    const opening = item.opening;
+    patchConv(convId, r => ({
+      queue: r.queue.filter(q => q.id !== item.id),
+      ...(opening ? { messages: r.messages.flatMap(m =>
+        m.id === opening.assistantId ? [opening.user, m] : [m]) } : {}),
+    }));
+    if (opening || item.turnEnded) return null;
+    if (ordered) return item;
+    if (turnRef.current.has(convId)) {
+      const splits = early ?? new Map<string, QueuedMessage>();
+      splits.set(frame.client_id, item);
+      earlySplits.current.set(convId, splits);
+    }
+    return null;
+  }, [patchConv, rt]);
+
+  const replayQueue = useCallback(async (convId: number) => {
+    const sent = rt(convId).queue.filter(q => q.state === 'sent');
+    if (!API || !sent.length) return;
+    try {
+      const { data } = await axios.get(`${API}/conversations/${convId}/turn-events?queue_only=true`);
+      if (Array.isArray(data?.queue_events)) {
+        for (const frame of data.queue_events) applyReceipt(convId, frame);
+        if (Array.isArray(data.queue_pending)) {
+          // A restart loses both ledgers. Exclude POSTs still in flight at
+          // snapshot time and never apply an old snapshot to a new retry.
+          const pending = new Set(data.queue_pending);
+          restoreUnknown(convId, new Set(sent.flatMap(q =>
+            q.submitted && q.clientId && !pending.has(q.clientId) ? [q.clientId] : [])));
+        }
+      }
+    } catch { /* Keep outstanding items for the next reconnect. */ }
+  }, [API, applyReceipt, restoreUnknown, rt]);
+  const markSubmitted = useCallback((convId: number, clientId: string) => {
+    const item = rt(convId).queue.find(q => q.clientId === clientId);
+    if (!item) return;
+    patchConv(convId, r => ({
+      queue: r.queue.map(q => q.clientId === clientId ? { ...q, submitted: true } : q),
+    }));
+    if (item.turnEnded) void replayQueue(convId);
+  }, [patchConv, replayQueue, rt]);
   const eventSeqRef = useRef(0);
   // AUTO-WAKE: arguments needed to start a turn that this hook does NOT own
   // (language, generation mode, thinking level, and two card setters live in
@@ -657,9 +737,10 @@ export const useChat = (
       // A turn that started while this request was out owns the list now: the
       // server copy has neither its placeholder nor its streamed text yet.
       if (!rt(convId).loading) patchConv(convId, () => ({ messages: res.data, loaded: true, unsynced: false, clientOnly: false }));
+      await replayQueue(convId);
       await refreshContextUsage(convId);
     } catch (err) { console.error("Mesaj hatası:", err); }
-  }, [API, patchConv, refreshContextUsage, rt]);
+  }, [API, patchConv, refreshContextUsage, replayQueue, rt]);
 
   // Optimistic: the tab moves at once and moves back if the server refuses.
   // Either way the list is read again afterwards, so the server's state wins.
@@ -752,6 +833,7 @@ export const useChat = (
         // Clearing the turn first makes a still-running loop stop writing, so
         // the deleted chat's entry is not recreated by a late chunk.
         turnRef.current.delete(id);
+        earlySplits.current.delete(id);
         controllersRef.current.get(id)?.abort();
         controllersRef.current.delete(id);
         dropConv(id);
@@ -922,13 +1004,8 @@ export const useChat = (
     }
   }, [API, patchConv, refreshContextUsage, rt]);
 
-  // Set once `drainQueue` exists; a finishing turn hands its chat on through it.
-  const drainQueueRef = useRef<(convId: number) => boolean>(() => false);
   // Set once `injectQueued` exists: hands a queued message to the running turn.
   const injectQueuedRef = useRef<(convId: number, itemId: number) => Promise<boolean>>(async () => false);
-  // Set once `applyInjectFrame` exists: a `user_injected(_dropped)` frame's effect on the queue.
-  const applyInjectFrameRef = useRef<(convId: number, data: any) => QueuedMessage | null>(() => null);
-
   const sendMessage = useCallback(async (
     messageContent: string, 
     code: string, 
@@ -954,6 +1031,7 @@ export const useChat = (
     queuedChips?: readonly BrowserChip[],
     files?: UserFileAttachment[],
     onDispatch?: (sizeError?: PhoneChatSizeError) => void,
+    queued?: QueuedMessage,
   ) => {
     if (!user || !API) return;
     if (files && files.length > 10) {
@@ -972,6 +1050,7 @@ export const useChat = (
         ? thinkingLevel : 'medium',
       generation_mode: genMode, generation_confirmed: false, effort_level: thinkingLevel,
       ultracode: !!ultracode, origin,
+      ...(queued ? { queue_id: queued.queueId, client_id: queued.clientId } : {}),
     });
     const browserContext = formatBrowserContext(chips);
     const messageWithContext = browserContext
@@ -994,7 +1073,7 @@ export const useChat = (
           }
         }
         const item: QueuedMessage = {
-          id: ++eventSeqRef.current, text: messageContent, draft: draft ?? messageContent,
+          id: ++eventSeqRef.current, queueId: queueKey(), text: messageContent, draft: draft ?? messageContent,
           code, lang, genMode, thinkingLevel, setPendingGenFiles, setPendingDelete,
           images, videos, files, ultracode, remote, ...(chips.length > 0 ? { chips } : {}),
         };
@@ -1079,7 +1158,7 @@ export const useChat = (
       images: images,
       ...(remote ? { source: remote.kind ?? 'phone', sourceDevice: remote.device } : {}),
     };
-    updateMessages(prev => [...prev, userMsg]);
+    if (!queued?.clientId) updateMessages(prev => [...prev, userMsg]);
     // The message box holds the user's draft for the chat on screen; a wake
     // turn (possibly of a chat in the background) never typed into it.
     if (origin === 'user' && targetOverride == null && !onPhone) setChatInput('');
@@ -1097,8 +1176,11 @@ export const useChat = (
     if (_trimmed === '/usage' && (_isClaude || _isCodex)) slashCard = 'usage';
     else if (_trimmed === '/context' && _isClaude) slashCard = 'context';
 
-    // `let`: a message taken in mid-turn (`user_injected`) starts a new bubble.
+    // A message taken in mid-turn starts a new bubble.
     let aiMsgId = nextClientMsgId();
+    if (queued?.clientId) patchConv(targetConvId, r => ({
+      queue: r.queue.map(q => q.id === queued.id ? { ...q, opening: { user: userMsg, assistantId: aiMsgId } } : q),
+    }));
     let currentAiMsg: Message = { id: aiMsgId, role: 'assistant', content: '', smells: [], timestamp: new Date().toISOString(), thinking: null, tool_calls: [], slashCommand: slashCard };
     updateMessages(prev => [...prev, currentAiMsg]);
     if (slashCard) lossy = true;
@@ -1149,7 +1231,7 @@ export const useChat = (
       if (chipsSettled) return;
       chipsSettled = true;
       if (accepted) clearBrowserPins(targetConvId, chips);
-      else addBrowserChips(targetConvId, chips);
+      else if (!queued?.clientId) addBrowserChips(targetConvId, chips);
     };
     try {
       const filesToSend: UserFileAttachment[] = [];
@@ -1192,6 +1274,10 @@ export const useChat = (
       });
 
       settleChips(response.ok);
+      if (queued?.clientId) {
+        if (response.ok) markSubmitted(targetConvId, queued.clientId);
+        else applyReceipt(targetConvId, { type: 'queued_returned', queue_id: queued.queueId, client_id: queued.clientId });
+      }
       const reader = response.body?.getReader();
       const decoder = new TextDecoder('utf-8');
       if (reader) {
@@ -1218,17 +1304,14 @@ export const useChat = (
                 updateMessages(prev => prev.map(msg => (msg.id === userMsg.id ? { ...msg, content: data.content } : msg)));
                 continue;
               }
-              if (data.type === 'user_injected_dropped') {
-                applyInjectFrameRef.current(targetConvId, data);
-                continue;
-              }
-              if (data.type === 'user_injected') {
+              if (data.type === 'user_injected') continue;
+              if (data.type === 'queued_consumed' || data.type === 'queued_returned' || data.type === 'user_injected_dropped') {
                 // The agent took in a message sent mid-turn: it joins the
                 // thread here and the answer after it is a new bubble.
-                const taken = applyInjectFrameRef.current(targetConvId, data);
+                const taken = applyReceipt(targetConvId, data, true);
                 if (taken) {
                   const injected: Message = {
-                    id: nextClientMsgId(), role: 'user', content: typeof data.text === 'string' ? data.text : taken.text,
+                    id: nextClientMsgId(), role: 'user', content: taken.text,
                     smells: [], timestamp: new Date().toISOString(),
                   };
                   const prevAi = currentAiMsg;
@@ -1506,13 +1589,14 @@ export const useChat = (
           queuePaused: r.queuePaused || (failed && r.queue.length > 0),
         }));
         endSentTurn(targetConvId);
+        void replayQueue(targetConvId);
         // Synchronously, before this task yields: a wake frame handled after
         // this point finds the chat busy with the queued message.
         if (!failed) drainQueueRef.current(targetConvId);
         if (!visible && finishedCleanly && !lossy) void syncFinished(targetConvId);
       }
     }
-  }, [API, aiConfig.provider_type, aiConfig.model_name, createNewConversation, endSentTurn, fetchConversations, patchConv, rt, suggestFilePath, syncFinished, user, workspacePath]);
+  }, [API, aiConfig.provider_type, aiConfig.model_name, applyReceipt, createNewConversation, endSentTurn, fetchConversations, markSubmitted, patchConv, replayQueue, rt, suggestFilePath, syncFinished, user, workspacePath]);
 
   // ── AUTO-WAKE channel ────────────────────────────────────────────────────
   // Once a background task finishes (or a note arrives), the backend sends ONE
@@ -1542,17 +1626,20 @@ export const useChat = (
     // A 'sent' message is the running agent's already; it never goes out again.
     const next = r.queue.find(q => q.state !== 'sent');
     if (r.loading || r.queuePaused || !next) return false;
-    patchConv(convId, rr => ({ queue: rr.queue.filter(q => q.id !== next.id) }));
+    const opening: QueuedMessage = { ...next, state: 'sent', clientId: queueKey(), sentAt: Date.now() };
+    patchConv(convId, rr => ({
+      queue: rr.queue.map(q => q.id === next.id ? opening : q),
+    }));
     const reportPhoneDispatch = (sizeError?: PhoneChatSizeError) => {
       if (!sizeError) return;
-      patchConv(convId, rr => ({ queue: [next, ...rr.queue], queuePaused: true }));
+      patchConv(convId, rr => ({ queue: [next, ...rr.queue.filter(q => q.id !== next.id)], queuePaused: true }));
       showToast(cevir(sizeError), 'warning');
     };
     void sendMessageRef.current(
       next.text, next.code, next.lang, next.genMode, next.thinkingLevel,
       next.setPendingGenFiles, next.setPendingDelete,
       next.images, next.ultracode, next.videos, 'user', convId, undefined, next.remote, next.chips ?? [],
-      next.files, isRemotePage() ? reportPhoneDispatch : undefined,
+      next.files, isRemotePage() ? reportPhoneDispatch : undefined, opening,
     );
     return true;
   }, [patchConv, rt, showToast]);
@@ -1570,13 +1657,11 @@ export const useChat = (
       && !item.chips?.length && !/\[File Attached: /.test(item.draft) && !!item.text.trim();
   }, [aiConfig?.provider_type, aiConfig?.model_name]);
 
-  // Hands a queued message to the chat's running Claude turn. It stays in the
-  // strip as 'sent' until the agent takes it in; `not_running` or a failed
-  // request makes it an ordinary queued message again.
+  // An HTTP acceptance leaves the message sent until the provider's receipt.
   const injectQueued = useCallback(async (convId: number, itemId: number) => {
     const item = rt(convId).queue.find(q => q.id === itemId);
     if (!user || !API || !convId || !item || item.state === 'sent' || !canInject(item)) return false;
-    const clientId = `inj-${nextClientMsgId()}`;
+    const clientId = queueKey();
     const mark = (state: 'sent' | undefined) => patchConv(convId, r => ({
       queue: r.queue.map(q => (q.id !== itemId ? q
         : state ? { ...q, state, clientId, sentAt: Date.now(), turnEnded: undefined } : unsend(q))),
@@ -1587,11 +1672,21 @@ export const useChat = (
       const res = await fetch(`${API}/chat-inject/${convId}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Session-Token': user.sessionToken },
-        body: JSON.stringify({ message: item.text, client_id: clientId }),
+        body: JSON.stringify({ message: item.text, queue_id: item.queueId, client_id: clientId }),
       });
       const body = await res.json().catch(() => null);
+      if (res.ok && body?.status !== 'injected' && body?.status !== 'not_running') {
+        void replayQueue(convId);
+        return false;
+      }
       injected = !!res.ok && body?.status === 'injected';
-    } catch { injected = false; }
+      if (injected) markSubmitted(convId, clientId);
+    } catch {
+      // A lost HTTP response is not a refusal. The provider might already
+      // have the input, so never resubmit it on a transport error.
+      void replayQueue(convId);
+      return false;
+    }
     const now = rt(convId).queue.find(q => q.id === itemId);
     if (!injected && now?.clientId === clientId) {
       mark(undefined);
@@ -1599,25 +1694,8 @@ export const useChat = (
       drainQueueRef.current(convId);
     }
     return injected;
-  }, [API, canInject, patchConv, rt, user]);
+  }, [API, canInject, markSubmitted, patchConv, replayQueue, rt, user]);
   injectQueuedRef.current = injectQueued;
-
-  const applyInjectFrame = useCallback((convId: number, data: any): QueuedMessage | null => {
-    if (data?.type === 'user_injected_dropped') {
-      const ids = new Set<string>(Array.isArray(data.client_ids) ? data.client_ids.map(String) : []);
-      if (ids.size === 0) return null;
-      patchConv(convId, r => ({
-        queue: r.queue.map(q => (q.clientId && ids.has(q.clientId) ? unsend(q) : q)),
-      }));
-      drainQueueRef.current(convId);
-      return null;
-    }
-    const clientId = typeof data?.client_id === 'string' ? data.client_id : '';
-    const taken = clientId ? rt(convId).queue.find(q => q.clientId === clientId) ?? null : null;
-    if (taken) patchConv(convId, r => ({ queue: r.queue.filter(q => q.id !== taken.id) }));
-    return taken;
-  }, [patchConv, rt]);
-  applyInjectFrameRef.current = applyInjectFrame;
 
   const fetchMessagesRef = useRef(fetchMessages);
   fetchMessagesRef.current = fetchMessages;
@@ -1788,6 +1866,8 @@ export const useChat = (
         ? { queuePaused: r.queuePaused || r.queue.length > 0 }
         : { turnEnd: { seq: ++eventSeqRef.current, failed }, queuePaused: r.queuePaused || (failed && r.queue.length > 0) }),
     }));
+    endSentTurn(convId);
+    void replayQueue(convId);
     if (status === 'done') drainQueueRef.current(convId);
     void refreshContextUsage(convId);
   };
@@ -2008,6 +2088,7 @@ export const useChat = (
             // The backend re-sends the chats that still run tasks on connect;
             // ones that ended while the stream was down must not linger.
             clearAllBgTasks();
+            for (const id of Object.keys(runtimesRef.current)) void replayQueue(Number(id));
             // A turn_end sent while the stream was down would leave a
             // followed chat loading for good: read those chats' rings again.
             for (const [id, f] of followsRef.current) if (f.start !== null) void turnLiveRef.current.pull(id);
@@ -2043,12 +2124,9 @@ export const useChat = (
                   if (Number.isSafeInteger(bgId) && bgId > 0 && !iptal) setBgTasks(bgId, data.tasks);
                   continue;
                 }
-                if (data?.type === 'user_injected' || data?.type === 'user_injected_dropped') {
-                  // A turn no stream of ours listens to (the CLI's own turn
-                  // after a Stop) took in, or dropped, a message we sent; the
-                  // followed turn re-reads the stored thread itself.
+                if (data?.type === 'queued_consumed' || data?.type === 'queued_returned' || data?.type === 'user_injected_dropped') {
                   const injId = Number(data.conversation_id);
-                  if (Number.isSafeInteger(injId) && injId > 0 && !iptal) applyInjectFrameRef.current(injId, data);
+                  if (Number.isSafeInteger(injId) && injId > 0 && !iptal) applyReceipt(injId, data);
                   continue;
                 }
                 if (data?.type === 'turn_live') {
@@ -2127,7 +2205,7 @@ export const useChat = (
       }
     })();
     return () => { iptal = true; ac.abort(); };
-  }, [API, userId, sessionToken, rt, patchConv, applyServerTitle]);
+  }, [API, userId, sessionToken, rt, patchConv, applyServerTitle, applyReceipt, replayQueue]);
 
   // `convId` is a phone's `/compact` naming its chat; the desktop button and
   // composer pass nothing and mean the chat on screen.
@@ -2145,6 +2223,7 @@ export const useChat = (
         headers: { 'X-Session-Token': user.sessionToken }, timeout: 150000,
       });
       if (res.data.status === 'success') {
+        await replayQueue(target);
         // First: the context shrank whatever happens to the message reload below, and an in-place
         // compact of a short chat answers without a summary but shrank it too.
         await refreshContextUsage(target);
@@ -2162,7 +2241,7 @@ export const useChat = (
         }
       }
     } catch { showToast(cevir('compact.error'), 'error'); } finally { if (marksButton) setIsCompacting(false); }
-  }, [API, activeConvId, patchConv, showToast, user, refreshContextUsage]);
+  }, [API, activeConvId, patchConv, showToast, user, refreshContextUsage, replayQueue]);
   compactRef.current = compactConversation;
 
   // Stop acts on the chat on screen and nothing else: its own stream, its own
@@ -2199,7 +2278,7 @@ export const useChat = (
     endSentTurn(key);
     // Claude Code's Stop: "If you have messages queued, Claude Code sends them
     // next" - once the backend has cancelled the turn. 'sent' ones wait for
-    // their `user_injected` (the CLI runs them itself after the interrupt).
+    // their provider receipt (the CLI may run them after the interrupt).
     if (drainAfter) stopped = stopped.then(() => { drainQueueRef.current(key); });
     return stopped;
   }, [API, endSentTurn, patchConv, user]);

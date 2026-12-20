@@ -98,6 +98,9 @@ const installFetch = () => {
     }
     const stop = u.match(/\/chat-stop\/(\d+)$/)
     if (stop) stops.push(Number(stop[1]))
+    if (u.includes('/chat-inject/')) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ status: 'not_running' }) })
+    }
     return Promise.resolve({ ok: true, status: 200, json: async () => ({ status: 'ok' }) })
   }))
 }

@@ -41,6 +41,7 @@ from computer_use import registration
 from browser_use import registration as browser_registration
 from connectors import registration as connectors_registration
 from providers.text_blocks import block_break
+from providers.cli_base import QueueReceipt, accept_queued_turn
 from agentic.command_gates import APPROVAL_GATES, APPROVAL_RESULTS, APPROVAL_TIMEOUT_S
 from agentic.command_gates import cancel_gate, mark_timed_out, register_gate, release_gate
 
@@ -975,8 +976,8 @@ class CodexSession:
         self._turn_effort: Optional[str] = None
         # cwd the thread was started with; a different self.cwd is sent per turn.
         self._thread_cwd: Optional[str] = None
-        # steered client_id -> text, until its user_injected event is emitted (once).
-        self._steer_pending: Dict[str, str] = {}
+        # The first steer reply or client-id echo spends this entry.
+        self._steer_pending: Dict[str, tuple[str, Optional[QueueReceipt]]] = {}
         # Set by thread/compacted (or a contextCompaction item) while compact() waits.
         self._compacted_event = asyncio.Event()
         # Ids of started, not yet completed commandExecution / collabAgentToolCall
@@ -1172,7 +1173,7 @@ class CodexSession:
             if not fut.done():
                 fut.cancel()
         self._pending.clear()
-        self._steer_pending.clear()
+        self._return_steers()
         self._running_work.clear()
         self._open_tools.clear()
         self._open_turns.clear()
@@ -1752,10 +1753,21 @@ class CodexSession:
         userMessage echo and the steer response arrives first spends the entry."""
         if not isinstance(client_id, str):
             return
-        text = self._steer_pending.pop(client_id, None)
+        pending = self._steer_pending.pop(client_id, None)
+        if pending is None:
+            return
+        text, receipt = pending
         q = self._out_q
-        if text is not None and q is not None:
+        if receipt:
+            receipt.settle(True, q)
+        if q is not None:
             await q.put({"type": "user_injected", "client_id": client_id, "text": text})
+
+    def _return_steers(self):
+        for _, receipt in self._steer_pending.values():
+            if receipt:
+                receipt.settle(False, self._out_q)
+        self._steer_pending.clear()
 
     @staticmethod
     def _item_summary(item: dict) -> str:
@@ -1830,7 +1842,7 @@ class CodexSession:
         logger.info(f"[CodexSession:{self.conversation_id}] tur iptal edildi (cancel_turn)")
 
     # ── Canlı turda kullanıcı mesajı (turn/steer) ────────────────────────
-    async def steer(self, text: str, client_id: str) -> bool:
+    async def steer(self, text: str, client_id: str, receipt: Optional[QueueReceipt] = None) -> bool:
         """Deliver `text` into the RUNNING turn without interrupting it. _turn_lock ALMAZ.
 
         False (nothing sent or the server refused: unsupported method, turn
@@ -1839,7 +1851,7 @@ class CodexSession:
         if not (self._started and self.thread_id and turn_id and self._out_q is not None
                 and not self._terminal_sent):
             return False
-        self._steer_pending[client_id] = text
+        self._steer_pending[client_id] = (text, receipt)
         try:
             resp = await self._request("turn/steer", {
                 "threadId": self.thread_id,
@@ -1847,18 +1859,18 @@ class CodexSession:
                 "input": [{"type": "text", "text": text}],
                 "clientUserMessageId": client_id,
             }, timeout=10)
-        except Exception as e:
-            self._steer_pending.pop(client_id, None)
+            if (resp or {}).get("error") or "result" not in (resp or {}):
+                raise RuntimeError("turn/steer refused")
+        except (Exception, asyncio.CancelledError) as e:
+            if self._steer_pending.pop(client_id, None) and receipt:
+                receipt.settle(False, self._out_q)
+            if isinstance(e, asyncio.CancelledError):
+                raise
             logger.warning(f"[CodexSession:{self.conversation_id}] steer hatası: {e}")
-            return False
-        error = (resp or {}).get("error")
-        if error:
-            self._steer_pending.pop(client_id, None)
-            logger.info(f"[CodexSession:{self.conversation_id}] steer reddedildi: {error}")
-            return False
+            return bool(receipt and receipt.consumed)
         # No echo yet means the server may not send one; the response is the ack.
         await self._emit_user_injected(client_id)
-        return True
+        return receipt is None or receipt.consumed
 
     # ── Yerinde sıkıştırma (thread/compact/start) ────────────────────────
     async def compact(self) -> bool:
@@ -1999,11 +2011,15 @@ class CodexSession:
                 turn_params["effort"] = turn_effort
             if turn_cwd:
                 turn_params["cwd"] = turn_cwd
-            self._steer_pending.clear()
+            self._return_steers()
 
             try:
                 resp = await self._request("turn/start", turn_params, timeout=60)
+                if (resp or {}).get("error"):
+                    raise RuntimeError("turn/start refused")
                 self._current_turn_id = (((resp or {}).get("result") or {}).get("turn") or {}).get("id")
+                if self._current_turn_id:
+                    accept_queued_turn(self.conversation_id)
             except Exception as e:
                 logger.exception(f"[CodexSession:{self.conversation_id}] turn/start hatası")
                 self._out_q = None

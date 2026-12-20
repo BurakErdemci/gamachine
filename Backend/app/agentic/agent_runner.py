@@ -74,6 +74,7 @@ import agent_guide
 import harness_notes
 import scene_mode
 from agent_guide import compose as compose_agent_guide, get_addendum
+from providers.cli_base import accept_queued_turn
 from providers.unity_script_tools import DISALLOWED_UNITY_TOOLS
 
 logger = logging.getLogger(__name__)
@@ -1282,14 +1283,17 @@ class _GeminiAdapter(_APIHistory):
 
     async def _send(self, runner):
         if not self.streaming:
-            return await asyncio.to_thread(self.client.models.generate_content,
-                                           model=runner.model_name, contents=self.contents,
-                                           config=self.config)
+            result = await asyncio.to_thread(self.client.models.generate_content,
+                                             model=runner.model_name, contents=self.contents,
+                                             config=self.config)
+            accept_queued_turn(runner.conversation_id)
+            return result
         return await self._stream(runner)
 
     async def _stream(self, runner):
         stream = await self.client.aio.models.generate_content_stream(
             model=runner.model_name, contents=self.contents, config=self.config)
+        accept_queued_turn(runner.conversation_id)
         parts, usage, reason, seen = [], None, None, False
         try:
             async for chunk in stream:
@@ -1465,6 +1469,7 @@ class _AnthropicAdapter(_APIHistory):
             system=self.system, messages=self._marked(), tools=self.tools,
             timeout=_SAGLAYICI_ZAMAN_ASIMI, stream=True,
             **({"extra_body": self.effort} if self.effort else {}))
+        accept_queued_turn(runner.conversation_id)
         if not _is_stream(result):
             return result
         return await self._collect(result)
@@ -1642,6 +1647,7 @@ class _OpenAIAdapter(_APIHistory):
             stream=True, stream_options={"include_usage": True},
             **self.effort.get("request_params", {}),
             **({"extra_body": extra} if extra else {}))
+        accept_queued_turn(runner.conversation_id)
         if not _is_stream(result):
             return result
         return await self._collect(result)
@@ -1801,6 +1807,7 @@ class _OpenAIResponsesAdapter(_APIHistory):
             tools=self.tools, stream=True, store=False,
             include=["reasoning.encrypted_content"], timeout=_SAGLAYICI_ZAMAN_ASIMI,
             **({"reasoning": self.reasoning} if self.reasoning else {}))
+        accept_queued_turn(runner.conversation_id)
         if not _is_stream(result):
             return result
         final = None
@@ -3007,11 +3014,13 @@ class AgentRunner:
                         text, thinking, duration = await asyncio.to_thread(
                             provider.analyze_code_with_thinking, prompt, thinking_level=self.thinking_level, cwd=self.workspace_path
                         )
+                        accept_queued_turn(self.conversation_id)
                         if thinking:
                             yield AgentEvent("thinking", {"text": thinking, "duration_ms": duration})
                     else:
                         logger.info(f"[AgentRunner] Requesting standard analysis from {self.provider_type} at {self.workspace_path}")
                         text = await asyncio.to_thread(provider.analyze_code, prompt, thinking_level=self.thinking_level, cwd=self.workspace_path)
+                        accept_queued_turn(self.conversation_id)
 
                     logger.info(f"[AgentRunner] Response received ({len(text) if text else 0} chars).")
                     yield AgentEvent("response", {"content": text})
@@ -3913,6 +3922,7 @@ class AgentRunner:
         if getattr(self, "side_turn", None) is None and user_message.strip().lower() == "/usage":
             try:
                 text = await session.usage_card_text()
+                accept_queued_turn(self.conversation_id)
             except Exception as e:
                 text = f"Codex kullanım bilgisi alınamadı: {e}"
             yield AgentEvent("text", {"content": text})

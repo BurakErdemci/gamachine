@@ -78,7 +78,7 @@ let stops: number[]
 let fetchMock: ReturnType<typeof vi.fn>
 let pushWake: (frame: object) => void
 /** Bodies of /chat-inject requests, and what the backend answers them. */
-let injects: Array<{ convId: number; message: string; client_id: string }>
+let injects: Array<{ convId: number; message: string; client_id: string; queue_id: string }>
 let injectStatus: string
 
 const installFetch = () => {
@@ -98,6 +98,7 @@ const installFetch = () => {
     if (u.endsWith('/chat-stream')) {
       const body = JSON.parse(init.body)
       const stream = makeStream()
+      if (body.queue_id) stream.push({ type: 'queued_consumed', queue_id: body.queue_id, client_id: body.client_id })
       turns.push({ convId: body.conversation_id, message: body.message, origin: body.origin, stream })
       init.signal?.addEventListener('abort', () => {
         const e = new Error('aborted'); (e as any).name = 'AbortError'; stream.fail(e)
@@ -601,7 +602,7 @@ describe('message queue · mid-turn send on a Claude chat', () => {
     expect(userTurns()).toEqual(['first'])
   })
 
-  it('user_injected moves the message into the thread; the answer after it is a new bubble', async () => {
+  it('the ordered receipt moves the message into the thread; the answer after it is a new bubble', async () => {
     injectStatus = 'injected'
     const { result } = hook()
     await open(result, 1)
@@ -614,6 +615,7 @@ describe('message queue · mid-turn send on a Claude chat', () => {
     const clientId = injects[0].client_id
     expect(clientId).toBeTruthy()
 
+    turns[0].stream.push({ type: 'queued_consumed', queue_id: injects[0].queue_id, client_id: clientId })
     turns[0].stream.push({ type: 'user_injected', client_id: clientId, text: 'use the red cube' })
     turns[0].stream.push({ type: 'text', content: 'red cube placed' })
     await flush()
@@ -644,7 +646,7 @@ describe('message queue · mid-turn send on a Claude chat', () => {
     expect(userTurns()).toEqual(['first', 'second'])
   })
 
-  it('a user_injected frame on the wake channel takes the message out of the queue', async () => {
+  it('a queued_consumed frame on the wake channel takes the message out of the queue', async () => {
     injectStatus = 'injected'
     const { result } = hook()
     await open(result, 1)
@@ -652,7 +654,8 @@ describe('message queue · mid-turn send on a Claude chat', () => {
     await flush()
     send(result, 'after the stop')
     await flush()
-    act(() => { pushWake({ type: 'user_injected', conversation_id: 1, client_id: injects[0].client_id, text: 'after the stop' }) })
+    act(() => { pushWake({ type: 'queued_consumed', conversation_id: 1,
+      queue_id: injects[0].queue_id, client_id: injects[0].client_id }) })
     await flush()
     expect(result.current.queue).toEqual([])
   })

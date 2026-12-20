@@ -8,7 +8,7 @@ export type QueueItemView = {
     draft: string;
     images?: string[];
     videos?: any[];
-    /** 'sent': already handed to the running turn; read at its next step. */
+    /** 'sent' waits for the provider's receipt, even after turn end. */
     state?: 'sent';
     /** That turn ended without reading it: it can be deleted. */
     turnEnded?: boolean;
@@ -39,7 +39,7 @@ export function MessageQueue({
                 <span className="queue-k">
                     {paused ? t('queue.paused') : t('queue.title')} · {items.length}
                 </span>
-                {paused && (
+                {paused && items.some(item => item.state !== 'sent') && (
                     <button
                         type="button"
                         data-queue-resume
