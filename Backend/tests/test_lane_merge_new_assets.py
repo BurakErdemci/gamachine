@@ -33,6 +33,34 @@ def import_script(project):
     return {"verdict": "clean"}
 
 
+@pytest.mark.parametrize("restart", [False, True])
+def test_interrupt_immediately_after_index_install(project, monkeypatch, restart):
+    rec = new_lane(project)
+    index = Path(project, ".git/index")
+    replace = ul.os.replace
+    installed = []
+
+    def stop(src, dst):
+        replace(src, dst)
+        if Path(dst) == index and not installed:
+            installed.append(ul._git_out(project, "show", ":" + META))
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ul.os, "replace", stop)
+        if restart:
+            patch.setattr(ul, "_recover_pending", lambda *a, **kw: [])
+        with pytest.raises(KeyboardInterrupt):
+            ul.merge_lane(project, rec, operation_id="install", refresh=lambda: import_script(project))
+    assert installed == [GUID.strip()]
+    if restart:
+        assert Path(ul._apply_marker(project)).exists()
+        ul._recover_pending(project)
+    assert ul._git_out(project, "status", "--porcelain") == ""
+    retry = ul.merge_lane(project, rec, operation_id="install", refresh=lambda: import_script(project))
+    assert retry["result"] == "merged", retry
+
+
 def test_initial_marker_short_write_allows_clean_retry(project, monkeypatch):
     rec = new_lane(project)
     marker = Path(ul._apply_marker(project))

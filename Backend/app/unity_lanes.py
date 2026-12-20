@@ -88,7 +88,7 @@ def lane_dir(project: str, name: str) -> str:
 
 
 @contextmanager
-def _locked_index(project, *, write):
+def _locked_index(project, *, write, before_install=None):
     """Keep the check and the update under the same Git index lock."""
     index = _git_out(project, "rev-parse", "--path-format=absolute", "--git-path", "index")
     if not index:
@@ -101,16 +101,19 @@ def _locked_index(project, *, write):
             shutil.copyfile(index, lock)
         yield lock
         if write:
+            if before_install:
+                before_install(os.stat(lock).st_ino)
             os.replace(lock, index)
             lock = None
     finally:
-        if lock:
+        if lock and os.path.exists(lock):
             os.unlink(lock)
 
 
 def _git(project: str, *args: str, timeout: int = _GIT_TIMEOUT_S,
          utf8: bool = False, index_file: Optional[str] = None,
-         expected_branch: Optional[str] = None, work_tree: Optional[str] = None) -> "subprocess.CompletedProcess":
+         expected_branch: Optional[str] = None, work_tree: Optional[str] = None,
+         before_install=None) -> "subprocess.CompletedProcess":
     """`git`; `utf8`: its output decoded as UTF-8 whatever the console's code page is."""
     if expected_branch and _git_out(project, "symbolic-ref", "--quiet", "HEAD") != expected_branch:
         raise LaneError(f"The active branch changed before publication to {expected_branch}.")
@@ -131,7 +134,7 @@ def _git(project: str, *args: str, timeout: int = _GIT_TIMEOUT_S,
     # An index-only two-tree merge accepts an identical user stage. Once
     # accepted it would be indistinguishable from our own entry on rollback.
     if not index_file and args[:2] == ("read-tree", "-m") and len(args) == 4:
-        with _locked_index(project, write=True) as lock:
+        with _locked_index(project, write=True, before_install=before_install) as lock:
             staged = _git_names(project, "diff", "--cached", "--name-only", "--no-renames", args[2])
             incoming = _git_names(project, "diff", "--name-only", "--no-renames", *args[2:])
             if staged is None or incoming is None or claim_overlap(incoming, staged):
@@ -1615,7 +1618,16 @@ def _recover_pending(project: str, observed=None) -> List[str]:
     retained = []
     if not recover_apply(project, pending["lane"], pending["operation_id"]):
         generated = pending.get("generated", observed)
-        retained = _restore_apply(project, base, tree, generated, pending.get("indexed", False))
+        indexed = pending.get("indexed", False)
+        if pending.get("install_inode"):
+            index = _git_out(project, "rev-parse", "--path-format=absolute", "--git-path", "index")
+            if not index:
+                raise LaneError("Cannot locate the pending index.")
+            # A rename preserves the file identity. Tree equality alone would
+            # also match a user who staged the same bytes before installation.
+            if os.stat(index).st_ino == pending["install_inode"]:
+                tree, indexed = pending["tree"], True
+        retained = _restore_apply(project, base, tree, generated, indexed)
     os.unlink(marker)
     return retained
 
@@ -1820,7 +1832,11 @@ def _verify_apply(project, record, ctx, base, head, tree, files, deleted, missin
                 marker = _apply_marker(project)
                 _write_apply_marker(marker, record, ctx, base, verified, replace=True,
                                     checkout=tree, generated=generated)
-                if _git(project, "read-tree", "-m", tree, verified).returncode:
+                def installing(inode):
+                    _write_apply_marker(marker, record, ctx, base, verified, replace=True,
+                                        checkout=tree, generated=generated, install_inode=inode)
+
+                if _git(project, "read-tree", "-m", tree, verified, before_install=installing).returncode:
                     return interrupted()
                 tree = verified
                 _write_apply_marker(marker, record, ctx, base, tree, replace=True,
