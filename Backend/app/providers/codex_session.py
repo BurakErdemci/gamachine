@@ -56,6 +56,7 @@ _COMPACT_TIMEOUT_S = 120.0
 
 # conversation_id → CodexSession (canlı, isteklerin ötesinde yaşar)
 _SESSIONS: Dict[int, "CodexSession"] = {}
+_RESUME_IDS: Dict[int, tuple[str, Optional[str]]] = {}
 
 # Server→Client onay/etkileşim request method'ları (id + method ile gelir → cevaplanmalı)
 _APPROVAL_METHODS = {
@@ -1046,9 +1047,7 @@ class CodexSession:
         }, timeout=30)
         await self._notify("initialized")
 
-        # 2) thread/start — the persistent thread. The policy pair comes from
-        #    `_thread_policy`; this is the only place a thread is created
-        #    (there is no thread/resume or thread/fork call).
+        # Apply the current approval and MCP policy on both startup paths.
         params: Dict[str, Any] = {
             "cwd": self.cwd or os.getcwd(),
             **_thread_policy(self.read_only),
@@ -1083,16 +1082,26 @@ class CodexSession:
         if self.model:
             params["model"] = self.model
         self._thread_cwd = params["cwd"]
-        resp = await self._request("thread/start", params, timeout=30)
+        resume_id = self.thread_id
+        if resume_id:
+            resp = await self._request("thread/resume", {**params, "threadId": resume_id}, timeout=30)
+            if (resp or {}).get("error"):
+                # Only an explicit refusal permits a fresh thread. The runner
+                # already included the first-turn transcript for this process.
+                logger.info("Codex refused thread resume for chat %s", self.conversation_id)
+                resume_id = None
+        if not resume_id:
+            resp = await self._request("thread/start", params, timeout=30)
         if (resp or {}).get("error"):
             error = (resp or {}).get("error") or {}
             raise RuntimeError(
                 f"Codex thread/start başarısız: {error.get('message') or error}"
             )
         _result = (resp or {}).get("result") or {}
-        self.thread_id = (_result.get("thread") or {}).get("id")
-        if not self.thread_id:
-            raise RuntimeError("Codex thread/start yanıtında thread id bulunamadı.")
+        thread_id = (_result.get("thread") or {}).get("id")
+        if not thread_id or (resume_id and thread_id != resume_id):
+            raise RuntimeError("Codex returned a missing or unexpected thread id.")
+        self.thread_id = thread_id
 
         # ⚠️ İSTEDİĞİMİZİ ALDIK MI? Yanıt AKTİF reviewer'ı geri veriyor, yani
         # doğrulama bize ek bir tur ya da tek bir token'a mal olmuyor. Bunu
@@ -2006,8 +2015,10 @@ async def release_idle_session(conversation_id: int, idle_s: float = 0.0):
     session = peek_session(conversation_id)
     if session is None or not session.idle_for_release(idle_s):
         return False
-    # A replacement must get its own reader, thread and first-turn handoff.
+    # Keep only the thread identity, never the transport or the old policy.
     _SESSIONS.pop(conversation_id)
+    if session.thread_id:
+        _RESUME_IDS[conversation_id] = (session.thread_id, session.cwd)
     process = session._proc
 
     async def stop():
@@ -2023,6 +2034,9 @@ def get_session(conversation_id: int, *, computer_use: bool = False, browser_use
     sess = _SESSIONS.get(conversation_id)
     if sess is None:
         sess = CodexSession(conversation_id, computer_use=computer_use, browser_use=browser_use, **kwargs)
+        saved = _RESUME_IDS.pop(conversation_id, None)
+        if saved and (not saved[1] or os.path.abspath(saved[1]) == os.path.abspath(sess.cwd or ".")):
+            sess.thread_id = saved[0]
         _SESSIONS[conversation_id] = sess
     return sess
 
@@ -2041,11 +2055,13 @@ def peek_session(conversation_id: int) -> "CodexSession | None":
 
 
 async def close_session(conversation_id: int):
+    _RESUME_IDS.pop(conversation_id, None)
     sess = _SESSIONS.pop(conversation_id, None)
     if sess is not None:
         await sess.close()
 
 
 async def close_all_sessions():
+    _RESUME_IDS.clear()
     for cid in list(_SESSIONS.keys()):
         await close_session(cid)

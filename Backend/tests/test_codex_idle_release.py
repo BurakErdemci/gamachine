@@ -2,6 +2,7 @@
 import asyncio
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -55,6 +56,7 @@ class Tree:
 def tree(monkeypatch):
     tree = Tree()
     monkeypatch.setattr(cx, "_SESSIONS", {})
+    monkeypatch.setattr(cx, "_RESUME_IDS", {})
     monkeypatch.setattr(cli_base, "UNREAPED", {})
     monkeypatch.setattr(claude, "_SESSIONS", {})
     monkeypatch.setattr(claude, "_CLOSE_TASKS", {})
@@ -184,7 +186,8 @@ async def test_queue_arriving_during_tree_snapshot_blocks_close(env, tree, monke
     assert cx.peek_session(cid) is session and not tree.events
 
 
-async def test_close_ends_tree_and_next_message_reaches_new_thread_with_history(env, tree, monkeypatch):
+@pytest.mark.parametrize("refused", [False, True])
+async def test_close_resumes_thread_or_falls_back_with_history(env, tree, monkeypatch, refused):
     parent, agent, old = await _finished(env, tree)
     child = old.conversation_id
     assert "session open" in subagents.list_text(parent)
@@ -199,12 +202,16 @@ async def test_close_ends_tree_and_next_message_reaches_new_thread_with_history(
     monkeypatch.setattr(CodexProvider, "_write_mcp_config", lambda *args: None)
     servers = []
 
-    async def start(session):
-        server = FakeAppServer(session)
-        servers.append(server)
-        session._request = server.request
-        session._started = True
-        session.thread_id = "fresh"
+    def reply(thread):
+        return {"result": {"thread": {"id": thread}, "approvalsReviewer": "user"}}
+
+    async def request(session, method, params, timeout=60):
+        if not servers:
+            servers.append(FakeAppServer(session, {
+                "thread/resume": {"error": {"message": "missing thread"}} if refused else reply("old"),
+                "thread/start": reply("fresh"),
+            }))
+        return await servers[0].request(method, params, timeout)
 
     original = _Runner.run
 
@@ -216,17 +223,37 @@ async def test_close_ends_tree_and_next_message_reaches_new_thread_with_history(
         async for event in stream:
             yield event
 
-    monkeypatch.setattr(cx.CodexSession, "start", start)
+    monkeypatch.setattr(cx, "_resolve_codex_appserver_cmd", lambda: ["fake-codex"])
+    monkeypatch.setattr(cx, "_trusted_mcp_config", lambda **kwargs: {"mcp_servers": {}})
+    monkeypatch.setattr(cx.CodexSession, "_request", request)
+    for method in ("_notify", "_read_loop", "_wait_for_unity_mcp"):
+        monkeypatch.setattr(cx.CodexSession, method, AsyncMock())
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=Tree()))
     monkeypatch.setattr(_Runner, "run", run)
     await _post(env, "/subagents/message", conversation_id=parent, agent_id=agent, text="Continue here.")
     await _idle(parent, child)
     assert child not in subagents._RELEASED
     assert len(servers) == 1 and servers[0].session is not old
-    [(method, params)] = servers[0].calls
-    assert method == "turn/start" and params["threadId"] == "fresh"
+    assert servers[0].methods() == (["initialize", "thread/resume"]
+                                    + (["thread/start"] if refused else []) + ["turn/start"])
+    resume = servers[0].calls[1][1]
+    assert resume["threadId"] == "old" and resume["approvalsReviewer"] == "user"
+    method, params = servers[0].calls[-1]
+    assert method == "turn/start" and params["threadId"] == ("fresh" if refused else "old")
     message = params["input"][0]["text"]
     assert "Find the violet key." in message and f"RAPOR {child}" in message
     assert message.count("Continue here.") == 1
+
+
+async def test_explicit_close_forgets_released_thread(tree):
+    cid = 17
+    session = cx.get_session(cid)
+    session._proc = tree
+    session._started = True
+    session.thread_id = "old"
+    assert await (await cx.release_idle_session(cid))
+    await cx.close_session(cid)
+    assert cx.get_session(cid).thread_id is None
 
 
 def _agy_helper(env, tree):
