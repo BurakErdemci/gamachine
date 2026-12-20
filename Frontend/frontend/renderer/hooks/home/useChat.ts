@@ -106,6 +106,8 @@ export type QueuedMessage = {
   queueId: string;
   state?: 'sent';
   clientId?: string;
+  /** The last undecided attempt can still be confirmed before a retry. */
+  restoredId?: string;
   sentAt?: number;
   submitted?: boolean;
   opening?: { user: Message; assistantId: number };
@@ -308,24 +310,11 @@ export const useChat = (
     if (!rt(convId).queue.some(q => q.clientId && attempts.has(q.clientId))) return;
     // An unknown delivery is editable again. Automatic retry could send it twice.
     patchConv(convId, r => ({
-      queue: r.queue.map(q => q.clientId && attempts.has(q.clientId) ? unsend(q) : q),
+      queue: r.queue.map(q => q.clientId && attempts.has(q.clientId)
+        ? { ...unsend(q), restoredId: q.clientId } : q),
       queuePaused: true,
     }));
   }, [patchConv, rt]);
-  // A later turn must neither renew the deadline nor retry the old submission.
-  const nextExpiry = Object.values(runtimes).reduce((earliest, r) =>
-    r.queue.reduce((t, q) => Math.min(t, revertAt(q)), earliest), Infinity);
-  useEffect(() => {
-    if (!Number.isFinite(nextExpiry)) return;
-    const timer = setTimeout(() => {
-      const cutoff = Math.max(nextExpiry, Date.now());
-      for (const [id, r] of Object.entries(runtimesRef.current)) {
-        const expired = r.queue.flatMap(q => revertAt(q) <= cutoff && q.clientId ? [q.clientId] : []);
-        if (expired.length) restoreUnknown(Number(id), new Set(expired));
-      }
-    }, Math.max(0, nextExpiry - Date.now()));
-    return () => clearTimeout(timer);
-  }, [nextExpiry, restoreUnknown]);
   const endSentTurn = useCallback((convId: number) => {
     earlySplits.current.delete(convId);
     patchConv(convId, r => ({
@@ -549,6 +538,13 @@ export const useChat = (
       return null;
     }
     if (frame?.type !== 'queued_consumed' && frame?.type !== 'queued_returned') return null;
+    if (frame.type === 'queued_consumed' && frame.client_id && rt(convId).queue.some(q =>
+      !q.state && q.queueId === frame.queue_id && q.restoredId === frame.client_id)) {
+      patchConv(convId, r => ({
+        queue: r.queue.filter(q => q.queueId !== frame.queue_id || q.restoredId !== frame.client_id),
+      }));
+      return null;
+    }
     const item = rt(convId).queue.find(q => q.state === 'sent' &&
       q.queueId === frame.queue_id && q.clientId === frame.client_id);
     const early = earlySplits.current.get(convId);
@@ -583,23 +579,46 @@ export const useChat = (
     return null;
   }, [patchConv, rt]);
 
-  const replayQueue = useCallback(async (convId: number) => {
-    const sent = rt(convId).queue.filter(q => q.state === 'sent');
-    if (!API || !sent.length) return;
+  const replayQueue = useCallback(async (convId: number, expired?: Set<string>) => {
+    const sent = rt(convId).queue.filter(q => q.state === 'sent' || q.restoredId);
+    if (!sent.length) return;
     try {
-      const { data } = await axios.get(`${API}/conversations/${convId}/turn-events?queue_only=true`);
+      const { data } = await axios.get(`${API}/conversations/${convId}/turn-events?queue_only=true`, { timeout: 10000 });
       if (Array.isArray(data?.queue_events)) {
         for (const frame of data.queue_events) applyReceipt(convId, frame);
         if (Array.isArray(data.queue_pending)) {
           // A restart loses both ledgers. Exclude POSTs still in flight at
           // snapshot time and never apply an old snapshot to a new retry.
-          const pending = new Set(data.queue_pending);
+          const pending = new Set<string>(data.queue_pending);
           restoreUnknown(convId, new Set(sent.flatMap(q =>
-            q.submitted && q.clientId && !pending.has(q.clientId) ? [q.clientId] : [])));
+            q.clientId && (q.submitted || expired?.has(q.clientId)) && !pending.has(q.clientId) ? [q.clientId] : [])));
+          if (expired && rt(convId).queue.some(q => q.clientId && expired.has(q.clientId) && pending.has(q.clientId))) {
+            const now = Date.now();
+            patchConv(convId, r => ({
+              queue: r.queue.map(q => q.clientId && expired.has(q.clientId) && pending.has(q.clientId)
+                ? { ...q, sentAt: now } : q),
+            }));
+          }
+          return;
         }
       }
     } catch { /* Keep outstanding items for the next reconnect. */ }
-  }, [API, applyReceipt, restoreUnknown, rt]);
+    if (expired) restoreUnknown(convId, expired);
+  }, [API, applyReceipt, patchConv, restoreUnknown, rt]);
+  // Only an outstanding provider decision can renew the deadline.
+  const nextExpiry = Object.values(runtimes).reduce((earliest, r) =>
+    r.queue.reduce((t, q) => Math.min(t, revertAt(q)), earliest), Infinity);
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    const timer = setTimeout(() => {
+      const cutoff = Math.max(nextExpiry, Date.now());
+      for (const [id, r] of Object.entries(runtimesRef.current)) {
+        const expired = r.queue.flatMap(q => revertAt(q) <= cutoff && q.clientId ? [q.clientId] : []);
+        if (expired.length) void replayQueue(Number(id), new Set(expired));
+      }
+    }, Math.max(0, nextExpiry - Date.now()));
+    return () => clearTimeout(timer);
+  }, [nextExpiry, replayQueue]);
   const markSubmitted = useCallback((convId: number, clientId: string) => {
     const item = rt(convId).queue.find(q => q.clientId === clientId);
     if (!item) return;
@@ -1626,7 +1645,7 @@ export const useChat = (
     // A 'sent' message is the running agent's already; it never goes out again.
     const next = r.queue.find(q => q.state !== 'sent');
     if (r.loading || r.queuePaused || !next) return false;
-    const opening: QueuedMessage = { ...next, state: 'sent', clientId: queueKey(), sentAt: Date.now() };
+    const opening: QueuedMessage = { ...next, state: 'sent', restoredId: undefined, clientId: queueKey(), sentAt: Date.now() };
     patchConv(convId, rr => ({
       queue: rr.queue.map(q => q.id === next.id ? opening : q),
     }));
@@ -1664,7 +1683,7 @@ export const useChat = (
     const clientId = queueKey();
     const mark = (state: 'sent' | undefined) => patchConv(convId, r => ({
       queue: r.queue.map(q => (q.id !== itemId ? q
-        : state ? { ...q, state, clientId, sentAt: Date.now(), turnEnded: undefined } : unsend(q))),
+        : state ? { ...q, state, clientId, restoredId: undefined, sentAt: Date.now(), turnEnded: undefined } : unsend(q))),
     }));
     mark('sent');
     let injected = false;

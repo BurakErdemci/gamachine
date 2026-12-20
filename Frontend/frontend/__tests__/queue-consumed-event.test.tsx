@@ -174,7 +174,9 @@ it('a missing decision expires even if another provider starts a long turn', asy
   await finish()
   rerender('agy-gemini-3-pro')
   await send('next')
+  pending = []
   act(() => vi.advanceTimersByTime(121000))
+  await flush()
   expect(chat().queue[0]).toMatchObject({ queueId: submissions[0].queue_id, draft: 'recover', state: undefined })
   await finish(turns[1])
   expect(turns).toHaveLength(2)
@@ -186,10 +188,50 @@ it('a lost POST cannot strand a draft when the original connection also hangs', 
   inject = async () => { throw new Error('lost response') }
   await send('unknown delivery')
   expect(chat().queue[0].state).toBe('sent')
+  pending = []
   act(() => vi.advanceTimersByTime(120000))
+  await flush()
   expect(chat().queue[0]).toMatchObject({ queueId: submissions[0].queue_id, state: undefined })
   expect(chat().queuePaused).toBe(true)
   await finish()
+  expect(turns).toHaveLength(1)
+})
+
+it('rechecks an outstanding attempt after Stop until the provider confirms it', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  const { chat, send } = await open()
+  await send('note')
+  await act(async () => { await chat().stopMessage() })
+  act(() => vi.advanceTimersByTime(121000))
+  await flush()
+  expect(chat().queue[0].state).toBe('sent')
+  history = [consumed(submissions[0])]
+  pending = []
+  act(() => vi.advanceTimersByTime(121000))
+  await flush()
+  expect(chat().queue).toEqual([])
+  act(() => { chat().resumeQueue() })
+  await flush()
+  expect(turns).toHaveLength(1)
+})
+
+it('honours a late matching receipt even after a missing attempt was restored', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  const { chat, send } = await open()
+  await send('note')
+  await finish()
+  pending = []
+  act(() => vi.advanceTimersByTime(121000))
+  await flush()
+  expect(chat().queue[0].state).toBeUndefined()
+  wakes[0].push({ ...consumed(submissions[0]), client_id: 'other' })
+  await flush()
+  expect(chat().queue).toHaveLength(1)
+  wakes[0].push(consumed(submissions[0]))
+  await flush()
+  expect(chat().queue).toEqual([])
+  act(() => { chat().resumeQueue() })
+  await flush()
   expect(turns).toHaveLength(1)
 })
 

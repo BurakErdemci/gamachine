@@ -36,10 +36,17 @@ The owner-checked response contains `queue_events`, a list of up to 512 recent
 decisions for that conversation, oldest first, and `queue_pending`, the
 attempt IDs still awaiting a decision. The endpoint supplies the conversation
 ID through the path. Both records survive compaction and stream replacement.
-They expire on backend restart or conversation deletion.
+Decisions expire on backend restart or conversation deletion. A parked
+opening also has its queue ID and attempt ID linked to the stored input
+row in SQLite. Restart restores these pending attempts before another turn
+can carry them. A returned draft stays out of the transcript and provider
+history. A retry replaces that draft by queue ID.
 
 After replay, a submitted attempt missing from both records returns to the
 editable queue with automatic sending paused. Requests still in flight when
 the snapshot was taken are exempt. If a turn ends without a decision or the
-POST never returns, the same safety rule applies 120 seconds after dispatch.
+POST never returns, the renderer checks again 120 seconds after dispatch.
+A pending attempt gets another check in 120 seconds. A missing or unavailable
+decision restores the draft paused. A late matching consumption still removes
+the restored draft until a new attempt starts.
 An explicit refusal of a mid-turn injection allows the normal queue to drain.

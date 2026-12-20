@@ -216,6 +216,7 @@ describe('a sent message whose turn ends without the agent taking it in', () => 
       act(() => { vi.advanceTimersByTime(119_000) })
       expect(queueOf(result)).toEqual([['second', 'sent', true]])
       act(() => { vi.advanceTimersByTime(2_000) })
+      await flush()
       expect(queueOf(result)).toEqual([['second', null, false]])
       expect(userTurns()).toEqual(['first'])
     } finally {
