@@ -104,6 +104,49 @@ describe('agent popup downloads', () => {
     expect((await f.host.handle(scroll)).popup_blocked).toBeUndefined()
   })
 
+  it('retires a popup even when its opener is already destroyed', async () => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    f.open()
+    await vi.advanceTimersByTimeAsync(0)
+    const [opener, popup] = f.contents
+    opener.close()
+    expect(opener.isDestroyed()).toBe(true)
+    opener.emit('destroyed')
+    expect(popup.close).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+    expect(f.download(popup).cancel).toHaveBeenCalledOnce()
+  })
+
+  it.each(['close-tab', 'destroyed', 'render-process-gone'])('cancels a paused popup approval immediately on %s', async event => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    f.open()
+    await vi.advanceTimersByTimeAsync(0)
+    const [opener, popup] = f.contents
+    const item = f.download(popup)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(popup.close).toHaveBeenCalledOnce()
+    const { download } = await f.host.handle(scroll)
+    expect(download).toMatchObject({ state: 'awaiting_approval' })
+    expect(vi.getTimerCount()).toBe(1)
+    if (event === 'close-tab') await f.host.invoke({ op: event, conversationId: 4, tabId: 1 })
+    else {
+      if (event === 'destroyed') opener.close()
+      opener.emit(event)
+    }
+    expect(item.cancel).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+    item.emit('updated', {}, 'progressing')
+    item.emit('done', {}, 'interrupted')
+    const args = { id: (download as any).id }
+    expect(await f.host.handle({ op: 'download_resume', conversation_id: 4, args }))
+      .toMatchObject({ ok: false, download: { state: 'cancelled' } })
+    await vi.advanceTimersByTimeAsync(180_000)
+    expect(item.cancel).toHaveBeenCalledOnce()
+    expect(item.resume).not.toHaveBeenCalled()
+  })
+
   it('reserves a refusal across internal describe for the next visible reply', async () => {
     const f = await fixture()
     const probe = await f.start()

@@ -202,6 +202,7 @@ interface DownloadEntry {
   conversationId: number
   /** The tab whose page started it. */
   tabId: number
+  fromPopup: boolean
   origin: 'agent' | 'user'
   filename: string
   savePath: string
@@ -1554,7 +1555,7 @@ export class BrowserHost {
     try { host = new URL(url).hostname } catch { /* a data: or blob: download has no host */ }
     const entry: DownloadEntry = { id: `d${randomBytes(6).toString('hex')}`, conversationId: tab.conversationId, tabId: tab.id, origin, filename,
       savePath: '', totalBytes: total > 0 ? total : 0, receivedBytes: 0, host, mime, state: 'progressing', startedAt: now,
-      item, timer: null, lastEmit: 0 }
+      item, fromPopup: !!popup, timer: null, lastEmit: 0 }
     const blocked = origin === 'agent' ? agentBlockedType(filename) : null
     if (blocked) {
       refuse()
@@ -2114,9 +2115,9 @@ export class BrowserHost {
       }
       this.emitLive(tab.conversationId)
     })
-    wc.on('destroyed', () => this.downloadPopups.get(tab)?.finish())
+    wc.on('destroyed', () => this.retireOpener(tab))
     wc.on('render-process-gone', () => {
-      this.downloadPopups.get(tab)?.finish()
+      this.retireOpener(tab)
       this.settleLoad(tab, { ok: false, error: 'page_crashed' })
     })
     for (const name of ['did-start-loading', 'page-title-updated', 'did-navigate-in-page'] as const) {
@@ -2307,9 +2308,19 @@ export class BrowserHost {
     this.emitLive(tab.conversationId)
   }
 
+  private retireOpener(tab: Tab): void {
+    this.downloadPopups.get(tab)?.finish()
+    // will-download has already retired the popup view while its approval can still be pending.
+    for (const entry of this.downloads.values()) {
+      if (entry.fromPopup && entry.tabId === tab.id && entry.state === 'awaiting_approval') {
+        this.cancelDownload(entry, 'the popup opener is gone')
+      }
+    }
+  }
+
   private closeTab(tab: Tab): void {
     if (tab.dialogs?.hide) this.clear(tab.dialogs.hide)
-    this.downloadPopups.get(tab)?.finish()
+    this.retireOpener(tab)
     // The mode, the pick and the overlay go without a live event of their own (the close sends one); so do the notes.
     tab.annotating = false
     this.endAnnotate(tab)
