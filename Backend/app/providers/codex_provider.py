@@ -126,10 +126,17 @@ class CodexProvider(BaseCLIProvider):
         """
         import subprocess as sp
         from .cli_base import build_spawn_env, env_family
-        # codex CLI Windows'ta .cmd shim → çıplak isimle CreateProcess patlar (WinError 2).
-        if not self._cli_installed("codex"):
+        from .codex_session import _resolve_managed_codex_cmd
+
+        managed = _resolve_managed_codex_cmd()
+        if not managed and not self._cli_installed("codex"):
             logger.warning("[CLIProvider] codex CLI bulunamadı, MCP kaydı atlandı.")
             return
+
+        def mcp_cmd(*args: str) -> list[str]:
+            if managed:
+                return [*managed, "mcp", *args]
+            return self._resolve_exec(["codex", "mcp", *args])
 
         # İZİN LİSTESİ — gerekçe claude_provider._register_mcp ile aynı ve aynı
         # gün aynı canary'lerle ölçüldü: bu yol her turda koşuyordu ve `env=`
@@ -143,12 +150,12 @@ class CodexProvider(BaseCLIProvider):
 
             # Önce var olan kayıtları sil (URL güncel olmayabilir, eski isim kalmış olabilir)
             for old_name in ("unityai", "antigravity"):
-                sp.run(self._resolve_exec(["codex", "mcp", "remove", old_name]),
+                sp.run(mcp_cmd("remove", old_name),
                        capture_output=True, timeout=5, env=_env)
             # unityMCP global config'te stale kalırsa Codex kapalı 8080'e bağlanmaya
             # çalışıp tüm run'ı "Transport channel closed" ile düşürebiliyor.
             sp.run(
-                self._resolve_exec(["codex", "mcp", "remove", "unityMCP"]),
+                mcp_cmd("remove", "unityMCP"),
                 capture_output=True, timeout=5, env=_env,
             )
 
@@ -164,11 +171,7 @@ class CodexProvider(BaseCLIProvider):
 
             # Yeni kaydı ekle
             sp.run(
-                self._resolve_exec([
-                    "codex", "mcp", "add", "unityai",
-                    *env_args,
-                    "--", launcher, "--workspace", workspace,
-                ]),
+                mcp_cmd("add", "unityai", *env_args, "--", launcher, "--workspace", workspace),
                 capture_output=True, timeout=5, check=True, env=_env,
             )
             unity_mcp_url = unity_mcp_manager.mcp_url(host="127.0.0.1")
@@ -186,11 +189,7 @@ class CodexProvider(BaseCLIProvider):
                 from .codex_unitymcp_bridge import bridge_argv as _bridge_argv
                 bridge_argv = _bridge_argv()
                 sp.run(
-                    self._resolve_exec([
-                        "codex", "mcp", "add", "unityMCP",
-                        "--env", f"UNITY_MCP_URL={unity_mcp_url}",
-                        "--", *bridge_argv,
-                    ]),
+                    mcp_cmd("add", "unityMCP", "--env", f"UNITY_MCP_URL={unity_mcp_url}", "--", *bridge_argv),
                     capture_output=True, timeout=10, check=True, env=_env,
                 )
         except Exception as e:

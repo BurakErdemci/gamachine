@@ -83,19 +83,32 @@ def fetch(platform: str, arch: str, out: Path, archive: Path | None = None) -> P
         # the rename succeeds. Staging lives beside the destination.
         if _is_current(dest, stamp, windows):
             return dest
-        previous = staging / "previous"
+        backup = Path(tempfile.mkdtemp(prefix=".node-previous-", dir=out))
+        previous = backup / "node"
+        published = False
         try:
-            dest.rename(previous)
-        except FileNotFoundError:
-            pass
-        try:
-            runtime.rename(dest)
-        except OSError:
-            if _is_current(dest, stamp, windows):
-                return dest
-            if previous.exists() and not dest.exists():
-                previous.rename(dest)
-            raise
+            try:
+                dest.rename(previous)
+            except FileNotFoundError:
+                pass
+            try:
+                runtime.rename(dest)
+            except OSError as publish_error:
+                if not _is_current(dest, stamp, windows):
+                    if previous.exists():
+                        try:
+                            previous.rename(dest)
+                        except OSError as rollback_error:
+                            raise OSError(
+                                f"{publish_error}; rollback failed ({rollback_error}). "
+                                f"Previous runtime preserved at {previous}"
+                            ) from publish_error
+                    raise
+            published = True
+        finally:
+            # A blocked rollback must leave the previous tree recoverable.
+            if published or not previous.exists():
+                shutil.rmtree(backup, ignore_errors=True)
     return dest
 
 

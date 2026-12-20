@@ -137,7 +137,24 @@ async function signMacNested(context, deps = {}) {
   codesign(['--verify'], appPath)
 }
 
+function beforePack({ electronPlatformName, packager }, deps = {}) {
+  if (electronPlatformName !== 'win32' && electronPlatformName !== 'darwin') return
+  const fsApi = deps.fs ?? fs
+  const windows = electronPlatformName === 'win32'
+  const runtime = path.resolve(packager.projectDir, '../../Backend/vendor/node')
+  const binary = windows ? 'node.exe' : 'bin/node'
+  const npm = windows ? 'node_modules/npm/bin/npm-cli.js' : 'lib/node_modules/npm/bin/npm-cli.js'
+  const missing = [binary, npm, 'LICENSE']
+    .filter(file => !fsApi.statSync(path.join(runtime, file), { throwIfNoEntry: false })?.isFile())
+  if (missing.length) {
+    const command = windows ? 'python scripts/fetch_node.py --platform win32 --arch x64'
+      : 'python3 scripts/fetch_node.py --platform darwin --arch arm64'
+    throw new Error(`Bundled Node.js is incomplete in ${runtime} (missing ${missing.join(', ')}). Run from the repository root: ${command}`)
+  }
+}
+
 module.exports = signMacNested
+module.exports.beforePack = beforePack
 module.exports.signMacNested = signMacNested
 module.exports.isMachO = isMachO
 module.exports.deepestFirst = deepestFirst

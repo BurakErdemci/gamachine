@@ -280,9 +280,21 @@ function withManagedNodeEnv(env: Record<string, string>): Record<string, string>
   }
 
   const prefix = path.resolve(app.getPath('userData'), 'cli', 'prefix')
-  // The backend adds only existing directories to PATH at startup.
-  fs.mkdirSync(isWin ? prefix : path.join(prefix, 'bin'), { recursive: true })
+  const cliBin = isWin ? prefix : path.join(prefix, 'bin')
+  fs.mkdirSync(cliBin, { recursive: true })
   env.GAMACHINE_CLI_PREFIX = prefix
+
+  const pathKeys = isWin ? Object.keys(env).filter(key => key.toUpperCase() === 'PATH') : ['PATH']
+  const pathKey = pathKeys[0] ?? 'PATH'
+  const runtimeDir = env.GAMACHINE_NODE_DIR
+  const normalize = (entry: string) => isWin ? path.resolve(entry).toLowerCase() : path.resolve(entry)
+  const managed = new Set([cliBin, ...(runtimeDir ? [runtimeDir] : [])].map(normalize))
+  const inherited = (env[pathKey] || '').split(path.delimiter)
+    .filter(entry => entry && !managed.has(normalize(entry)))
+  env[pathKey] = [cliBin, ...inherited,
+    ...(runtimeDir && normalize(runtimeDir) !== normalize(cliBin) ? [runtimeDir] : []),
+  ].join(path.delimiter)
+  for (const duplicate of pathKeys.slice(1)) delete env[duplicate]
   return env
 }
 

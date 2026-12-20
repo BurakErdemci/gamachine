@@ -3,7 +3,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -71,17 +71,19 @@ def test_missing_environment_has_no_managed_paths():
 
 
 @pytest.mark.parametrize("platform", ["win32", "darwin"])
-def test_startup_path_moves_managed_paths_ahead_of_fallbacks(platform, install_layout, monkeypatch):
+def test_startup_path_prioritizes_cli_prefix_and_falls_back_to_bundled_node(platform, install_layout, monkeypatch):
     node, _, _, cli_bin = install_layout(platform)
-    monkeypatch.setattr(cli_path, "sys", type("Platform", (), {"platform": platform}))
+    simulated = type("Platform", (), {"platform": platform})
+    monkeypatch.setattr(cli_path, "sys", simulated)
+    monkeypatch.setattr(managed_node, "sys", simulated)
     system = str(cli_bin.parent / "system-tools")
     monkeypatch.setenv("PATH", os.pathsep.join([system, str(cli_bin), str(node.parent)]))
     cli_path.add_startup_paths()
     once = os.environ["PATH"]
     cli_path.add_startup_paths()
     paths = os.environ["PATH"].split(os.pathsep)
-    assert paths[:2] == [str(node.parent), str(cli_bin)]
-    assert paths[-1] == system
+    assert paths[0] == str(cli_bin)
+    assert paths[-2:] == [system, str(node.parent)]
     assert paths.count(str(cli_bin)) == paths.count(str(node.parent)) == 1
     assert os.environ["PATH"] == once
     assert spawn_env.build_spawn_env("codex")["PATH"] == once
@@ -167,7 +169,8 @@ def test_mac_install_uses_quoted_managed_runtime_and_finds_it_for_login(install_
         str(node), str(npm), "install", "--global", "--prefix", str(prefix),
         "--cache", str(prefix.parent / "npm-cache"), "@openai/codex",
     ]) in command
-    assert shlex.quote(f"{node.parent}:{cli_bin}") in command
+    assert shlex.quote(str(cli_bin)) in command
+    assert shlex.quote(str(node.parent)) in command
     assert "command -v npm" not in command
     assert "codex login" in command
 
@@ -224,3 +227,156 @@ def test_terminal_reports_success_only_on_exit_zero(platform, exit_code, monkeyp
     assert ("Kurulum basarisiz" in result.stdout) == (exit_code != 0), result.stdout
     if not windows:
         assert ("LOGIN_STARTED" in result.stdout) == (exit_code == 0)
+
+
+def test_child_path_applies_managed_order_after_overrides(install_layout, monkeypatch):
+    node, _, _, cli_bin = install_layout(sys.platform)
+    system = "system-tools"
+    path = os.pathsep.join([str(node.parent), system, str(cli_bin)])
+    env = spawn_env.build_spawn_env("codex", overrides={"PATH": path})
+    assert env["PATH"].split(os.pathsep) == [str(cli_bin), system, str(node.parent)]
+
+
+@pytest.mark.parametrize("system_installed", [True, False])
+def test_windows_opencode_prefers_managed_shim(
+    system_installed, install_layout, monkeypatch, tmp_path,
+):
+    node, _, prefix, _ = install_layout("win32")
+    monkeypatch.setattr(oneshot_cli, "sys", type("Platform", (), {"platform": "win32"}))
+    roaming = tmp_path / "Roaming"
+    monkeypatch.setenv("APPDATA", str(roaming))
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    _file(prefix / "opencode.cmd")
+    package = prefix / "node_modules/opencode-ai"
+    entry = _file(package / "bin/opencode")
+    (package / "package.json").write_text('{"bin": {"opencode": "./bin/opencode"}}', encoding="utf-8")
+    if system_installed:
+        _file(roaming / "npm/node_modules/opencode-ai/bin/opencode.exe")
+
+    assert oneshot_cli.resolve_opencode_cmd() == [str(node), str(entry)]
+
+
+def test_windows_managed_codex_mcp_registration_without_shim(install_layout, monkeypatch):
+    from providers.codex_provider import CodexProvider
+    from unity_ai_mcp.unity_mcp_manager import unity_mcp_manager
+
+    node, _, prefix, _ = install_layout("win32")
+    entry = _file(prefix / "node_modules/@openai/codex/bin/codex.js")
+    monkeypatch.setattr(codex_session, "sys", type("Platform", (), {"platform": "win32"}))
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    monkeypatch.setattr(CodexProvider, "_cli_installed", lambda *_: False)
+    monkeypatch.setattr(unity_mcp_manager, "mcp_url", lambda **_: None)
+    seen = []
+    monkeypatch.setattr(subprocess, "run", lambda argv, **_: seen.append(argv))
+    provider = CodexProvider.__new__(CodexProvider)
+    provider.binary_name = "codex"
+
+    provider._register_mcp("launcher", "workspace", "http://127.0.0.1:1")
+
+    assert len(seen) == 4
+    assert all(argv[:2] == [str(node), str(entry)] for argv in seen)
+    assert seen[-1][2:5] == ["mcp", "add", "unityai"]
+
+
+@pytest.mark.parametrize("installer,success", [
+    (". { exit 0 }", True),
+    (". { exit 3 }", False),
+    (". { Write-Error 'Installer failed'; Write-Output 'Continued' }", False),
+    ("function Get-FixtureInstaller { Write-Error 'Download failed' }; Get-FixtureInstaller | iex", False),
+])
+def test_windows_native_installer_reports_its_result(installer, success):
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    if not shell:
+        pytest.skip("PowerShell is required")
+    command = config_routes._install_terminal_command("claude", installer, False, "win32")
+    result = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True, text=True, timeout=15,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert ("Kurulum basarisiz" in result.stdout) != success, (result.stdout, result.stderr)
+    assert ("=== Bitti." in result.stdout) == success
+
+
+@pytest.mark.parametrize("download_status, installer_status", [(0, 0), (22, 0), (0, 3)])
+def test_mac_native_installer_checks_both_pipeline_stages(download_status, installer_status):
+    shell = _posix_shell()
+    if not shell:
+        pytest.skip("No shell for macOS command")
+    install_cmd, needs_npm = config_routes._MAC_INSTALL_CMDS["claude"]
+    command = config_routes._install_terminal_command("claude", install_cmd, needs_npm, "darwin")
+    stubs = (
+        f"curl() {{ return {download_status}; }}; "
+        f"bash() {{ cat >/dev/null; return {installer_status}; }}; "
+        "claude() { printf 'LOGIN_STARTED\\n'; }; "
+    )
+    result = subprocess.run([shell, "-c", stubs + command], capture_output=True, text=True, timeout=15)
+    success = download_status == installer_status == 0
+    assert ("LOGIN_STARTED" in result.stdout) == success, result.stdout
+    assert ("=== Kurulum tamamlandi." in result.stdout) == success, result.stdout
+    assert ("Kurulum basarisiz" in result.stdout) != success, result.stdout
+
+
+def test_windows_install_preserves_all_powershell_single_quotes(install_layout, monkeypatch):
+    _, _, prefix, _ = install_layout("win32")
+    quoted_prefix = prefix.with_name("O'Brien\u2019\u2018\u201a\u201b prefix")
+    monkeypatch.setenv("GAMACHINE_CLI_PREFIX", str(quoted_prefix))
+    command = config_routes._install_terminal_command("codex", *config_routes._WINDOWS_INSTALL_CMDS["codex"], "win32")
+    assert str(quoted_prefix.parent / "O''Brien\u2019\u2019\u2018\u2018\u201a\u201a\u201b\u201b prefix") in command
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    if shell and sys.platform == "win32":
+        monkeypatch.setattr(managed_node, "managed_npm_install_cmd", lambda *_: [
+            sys.executable, "-B", "-c", "import sys; print(ascii(sys.argv[1]))", str(quoted_prefix),
+        ])
+        command = config_routes._install_terminal_command("codex", *config_routes._WINDOWS_INSTALL_CMDS["codex"], "win32")
+        result = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, text=True, timeout=15,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        assert ascii(str(quoted_prefix)) in result.stdout, (result.stdout, result.stderr)
+        assert "=== Bitti." in result.stdout
+
+
+def test_mac_login_route_exports_managed_cli_first_and_node_last(monkeypatch):
+    import asyncio
+    from unittest.mock import Mock
+
+    class ShellPath(PurePosixPath):
+        def is_dir(self):
+            return True
+
+    node_dir = ShellPath("/test resources/node/bin")
+    cli_bin = ShellPath("/test user data/cli/prefix/bin")
+    monkeypatch.setattr(managed_node, "node_dir", lambda: node_dir)
+    monkeypatch.setattr(managed_node, "cli_bin_dir", lambda _: cli_bin)
+    monkeypatch.setattr(config_routes, "sys", type("Platform", (), {"platform": "darwin"}))
+    monkeypatch.setattr(config_routes, "bind_settings_store", Mock())
+    monkeypatch.setattr(config_routes, "_check_token", Mock())
+    terminal = Mock()
+    monkeypatch.setattr(config_routes, "_open_visible_terminal", terminal)
+    login = next(
+        route.endpoint for route in config_routes.create_config_router(Mock()).routes
+        if route.path == "/cli-login/{cli}"
+    )
+    asyncio.run(login("codex", x_session_token="", x_ui_lang=None))
+    command = terminal.call_args.args[0]
+    shell = _posix_shell()
+    if not shell:
+        pytest.skip("No shell for macOS command")
+    command = "codex() { printf 'LOGIN_PATH=%s\\n' \"$PATH\"; }; " + command
+    env = dict(os.environ, PATH=f"{node_dir}:/system-node:{cli_bin}")
+    result = subprocess.run([shell, "-c", command], env=env, capture_output=True, text=True, timeout=15)
+    line = next(line for line in result.stdout.splitlines() if line.startswith("LOGIN_PATH="))
+    login_path = line.removeprefix("LOGIN_PATH=")
+    assert login_path.startswith(cli_bin.as_posix() + ":")
+    assert login_path.endswith(f":/system-node:{node_dir}")
+    assert login_path.count(str(cli_bin)) == login_path.count(str(node_dir)) == 1
+
+
+@pytest.mark.parametrize("name, license_text", [("Node.js", "MIT"), ("npm", "Artistic-2.0")])
+def test_bundled_runtime_notices(name, license_text):
+    path = Path(__file__).resolve().parents[2] / "THIRD-PARTY-NOTICES.md"
+    sections = path.read_text(encoding="utf-8").split("\n### ")
+    section = next(part for part in sections if part.startswith(f"{name} — **[bundled]**"))
+    assert license_text in section

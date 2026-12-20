@@ -155,3 +155,19 @@ def test_cli_install_refreshes_path_after_launch(monkeypatch):
 
     assert result["status"] == "started"
     assert [call[0] for call in actions.mock_calls] == ["launch", "refresh"]
+
+
+def test_registry_refresh_keeps_bundled_node_after_new_system_paths(monkeypatch, registry, tmp_path):
+    prefix = tmp_path / "prefix"
+    node_dir = tmp_path / "bundled-node"
+    prefix.mkdir()
+    node_dir.mkdir()
+    monkeypatch.setenv("GAMACHINE_CLI_PREFIX", str(prefix))
+    monkeypatch.setenv("GAMACHINE_NODE_DIR", str(node_dir))
+    monkeypatch.setenv("PATH", f"{prefix};C:\\First;{node_dir}")
+
+    cli_path.refresh_path_from_registry()
+
+    paths = os.environ["PATH"].split(";")
+    assert paths[0] == str(prefix)
+    assert paths[-2:] == [r"C:\Tools\Other", str(node_dir)]

@@ -72,8 +72,18 @@ _APPROVAL_METHODS = {
 }
 
 
-def _resolve_codex_appserver_cmd() -> List[str]:
-    """`codex app-server` için spawn listesi.
+def _resolve_managed_codex_cmd() -> List[str] | None:
+    prefix = managed_node.cli_prefix()
+    node = managed_node.node_executable(sys.platform)
+    if prefix is None or node is None or not node.is_file():
+        return None
+    modules = prefix if sys.platform == "win32" else prefix / "lib"
+    entry = modules / "node_modules/@openai/codex/bin/codex.js"
+    return [str(node), str(entry)] if entry.is_file() else None
+
+
+def resolve_codex_cmd() -> List[str] | None:
+    """Resolve a Codex executable and any launcher arguments.
 
     Tercih: `node <codex.js> app-server` — kalıcı stdio JSON-RPC için cmd.exe
     sarmalayıcısından daha güvenilir VE doğrudan öldürülebilir (cmd /c, node alt
@@ -82,13 +92,9 @@ def _resolve_codex_appserver_cmd() -> List[str]:
     """
     import shutil
 
-    prefix = managed_node.cli_prefix()
-    managed_exe = managed_node.node_executable(sys.platform)
-    if prefix is not None and managed_exe is not None and managed_exe.is_file():
-        modules = prefix if sys.platform == "win32" else prefix / "lib"
-        entry = modules / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
-        if entry.is_file():
-            return [str(managed_exe), str(entry), "app-server"]
+    managed = _resolve_managed_codex_cmd()
+    if managed:
+        return managed
 
     node = shutil.which("node")
     codex_bin = shutil.which("codex")
@@ -100,10 +106,15 @@ def _resolve_codex_appserver_cmd() -> List[str]:
         ]
         for js in candidates:
             if os.path.isfile(js):
-                return [node, js, "app-server"]
+                return [node, js]
     # Fallback: .cmd shim'i cmd.exe ile sar (Windows WinError 2 fix)
     from providers.cli_base import BaseCLIProvider
-    return BaseCLIProvider._resolve_exec(["codex", "app-server"])
+    resolved = BaseCLIProvider._resolve_exec(["codex"])
+    return resolved if codex_bin or resolved != ["codex"] else None
+
+
+def _resolve_codex_appserver_cmd() -> List[str]:
+    return [*(resolve_codex_cmd() or ["codex"]), "app-server"]
 
 
 # ── Codex skill kataloğu (Skills galerisi için) ──────────────────────────────

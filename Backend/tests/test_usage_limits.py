@@ -371,11 +371,28 @@ class FakeStdin:
         pass
 
 
-@pytest.mark.parametrize("mode", ["ok", "rpc_error", "eof", "timeout", "cancel"])
-async def test_codex_protocol_and_cleanup(monkeypatch, mode):
+@pytest.mark.parametrize("mode", ["ok", "managed_without_shim", "rpc_error", "eof", "timeout", "cancel"])
+async def test_codex_protocol_and_cleanup(monkeypatch, tmp_path, mode):
     from providers import cli_base, codex_session
-    monkeypatch.setattr(ul.shutil, "which", lambda name: name)
-    monkeypatch.setattr(codex_session, "_resolve_codex_appserver_cmd", lambda: ["fake-codex", "app-server"])
+
+    if mode == "managed_without_shim":
+        root = tmp_path / "runtime"
+        root.mkdir()
+        node = root / "node.exe"
+        node.touch()
+        prefix = tmp_path / "prefix"
+        entry = prefix / "node_modules/@openai/codex/bin/codex.js"
+        entry.parent.mkdir(parents=True)
+        entry.touch()
+        monkeypatch.setenv("GAMACHINE_NODE_DIR", str(root))
+        monkeypatch.setenv("GAMACHINE_CLI_PREFIX", str(prefix))
+        monkeypatch.setattr(codex_session, "sys", SimpleNamespace(platform="win32"))
+        monkeypatch.setattr(ul.shutil, "which", lambda _: None)
+        expected = (str(node), str(entry), "app-server")
+    else:
+        monkeypatch.delenv("GAMACHINE_NODE_DIR", raising=False)
+        monkeypatch.setattr(ul.shutil, "which", lambda name: "fake-codex" if name == "codex" else None)
+        expected = ("fake-codex", "app-server")
     monkeypatch.setattr(cli_base, "build_spawn_env", lambda **kw: {"family": kw["family"]})
     if mode == "timeout":
         monkeypatch.setattr(ul, "FETCH_TIMEOUT_S", 0.01)
@@ -400,7 +417,7 @@ async def test_codex_protocol_and_cleanup(monkeypatch, mode):
     killed = []
 
     async def spawn(*args, **kwargs):
-        assert args == ("fake-codex", "app-server")
+        assert args == expected
         assert kwargs["env"] == {"family": "codex"}
         return proc
 
@@ -410,7 +427,7 @@ async def test_codex_protocol_and_cleanup(monkeypatch, mode):
 
     monkeypatch.setattr(ul.asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(ul, "_kill_probe", kill)
-    if mode == "ok":
+    if mode in ("ok", "managed_without_shim"):
         result = await ul.fetch_codex_usage()
         assert result["plan"] == "plus" and len(result["windows"]) == 2
         assert [m["method"] for m in proc.stdin.messages] == [

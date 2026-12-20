@@ -19,6 +19,7 @@ productName: Gamachine
 # Signs every nested Mach-O under Contents/Resources (backend, uv, cua-driver,
 # OmniSharp/.NET) deepest-first: with the Developer ID when one is available, else
 # ad-hoc together with the frameworks, helpers and the app. See the mac block below.
+beforePack: scripts/sign-mac-nested.js
 afterPack: scripts/sign-mac-nested.js
 copyright: Copyright © 2026 Burak Emre Erdemci
 directories:

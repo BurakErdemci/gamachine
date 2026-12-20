@@ -344,15 +344,17 @@ async def _kill_probe(proc):
 
 
 async def fetch_codex_usage():
-    if not shutil.which("codex"):
-        raise CLIUnavailable("Codex CLI is not installed")
     from providers.cli_base import build_spawn_env
-    from providers.codex_session import _APP_SERVER_STREAM_LIMIT, _resolve_codex_appserver_cmd
+    from providers.codex_session import _APP_SERVER_STREAM_LIMIT, resolve_codex_cmd
+
+    cmd = resolve_codex_cmd()
+    if not cmd:
+        raise CLIUnavailable("Codex CLI is not installed")
     proc = None
     try:
         async with asyncio.timeout(FETCH_TIMEOUT_S):
             proc = await asyncio.create_subprocess_exec(
-                *_resolve_codex_appserver_cmd(), stdin=asyncio.subprocess.PIPE,
+                *cmd, "app-server", stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
                 env=build_spawn_env(family="codex", overrides={"NO_COLOR": "1"}),
                 cwd=_neutral_cwd(), limit=_APP_SERVER_STREAM_LIMIT,

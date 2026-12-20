@@ -139,6 +139,17 @@ Copyright (c) Electron contributors / OpenJS Foundation — **MIT License** — 
 Chromium: BSD-3-Clause and others. Node.js: MIT.
 Full notices are included in the Electron distribution.
 
+### Node.js — **[bundled]**
+The standalone Node.js runtime used for in-app CLI installs is distributed under
+the **MIT License**. The license and notices for bundled components are shipped
+in `resources/node/LICENSE`. Source: https://github.com/nodejs/node
+
+### npm — **[bundled]**
+The npm CLI included in the standalone Node.js distribution is licensed under
+the **Artistic-2.0** license. Its license is shipped as `LICENSE` in the npm
+package under `resources/node/node_modules/npm/` on Windows and
+`resources/node/lib/node_modules/npm/` on macOS. Source: https://github.com/npm/cli
+
 ### Mannequin model (Universal Animation Library) — **[bundled]**
 Models by @Quaternius — **CC0 1.0 (public domain dedication)** — https://quaternius.com
 The Mannequin from the Universal Animation Library [Standard], trimmed to mesh and

@@ -49,7 +49,7 @@ API_KEY_ENCRYPTION_KEY=        # if empty, a file-based key is generated
 
 ## 📦 Packaging (dmg / exe)
 
-A distributable app is produced in four steps (none of the bundled binaries are committed to git; they are fetched before each build):
+Run these commands from the repository root to build a distributable app. The bundled binaries are fetched before packaging.
 
 ```bash
 # 1) Download the uv toolchain for Unity MCP
@@ -69,10 +69,19 @@ bash Backend/vendor/fetch_video_bins.sh
 #    macOS:   bash Backend/vendor/build_whisper.sh
 #    Windows: powershell -File Backend/vendor/build_whisper.ps1
 
-# 5) Compile the backend with PyInstaller, then package the Electron app
-cd Backend && ./build_backend.sh        # Windows: build_backend.bat
+# 5) Fetch the pinned Node.js runtime used by in-app npm installs
+#    macOS (Apple silicon):
+python3 scripts/fetch_node.py --platform darwin --arch arm64
+#    Windows (x64): python scripts/fetch_node.py --platform win32 --arch x64
+
+# 6) Compile the backend with PyInstaller, then package the Electron app
+(cd Backend && ./build_backend.sh)      # Windows: run build_backend.bat from Backend
 cd Frontend/frontend && npm install && npm run build
 ```
+
+The fetch step verifies the pinned archive and prepares `Backend/vendor/node`.
+Electron Builder stops packaging with the platform's fetch command if the Node executable,
+npm entry point, or Node license is missing from that directory.
 
 Outputs land under `Frontend/frontend/build/`:
 - macOS: `Gamachine-<version>-arm64.dmg` (Apple Silicon) and a `Gamachine-<version>…-mac.zip` (what in-app updates download) + `latest-mac.yml`

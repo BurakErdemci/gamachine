@@ -30,6 +30,7 @@ import glob
 import re
 import shutil
 import logging
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import managed_node
@@ -213,21 +214,50 @@ def resolve_copilot_cmd() -> Optional[List[str]]:
 
 
 def resolve_opencode_cmd() -> Optional[List[str]]:
-    """OpenCode komutu veya None. Windows'ta npm paketi NATIVE exe taşır."""
+    """Resolve OpenCode from the managed prefix or a user installation."""
+    managed_bin = managed_node.cli_bin_dir(sys.platform)
     if sys.platform == "win32":
         exe_path = ("node_modules", "opencode-ai", "bin", "opencode.exe")
-        managed_bin = managed_node.cli_bin_dir(sys.platform)
         if managed_bin is not None:
             exe = managed_bin.joinpath(*exe_path)
             if exe.is_file():
                 return [str(exe)]
+            if (managed_bin / "opencode.cmd").is_file():
+                launcher = _managed_opencode_launcher(managed_bin)
+                if launcher:
+                    return launcher
         exe = os.path.join(_npm_global_root(), *exe_path)
         if os.path.exists(exe):
             return [exe]
+    elif managed_bin is not None:
+        shim = managed_bin / "opencode"
+        if shim.is_file() and os.access(shim, os.X_OK):
+            return [str(shim)]
     p = resolve_posix_cli("opencode")
     if p:
         return [p]
     return None
+
+
+def _managed_opencode_launcher(bin_dir: Path) -> Optional[List[str]]:
+    # Resolve the entry behind npm's shim so cmd.exe never reparses provider arguments.
+    package = (bin_dir / "node_modules" / "opencode-ai").resolve()
+    try:
+        bin_entry = json.loads((package / "package.json").read_text(encoding="utf-8"))["bin"]
+        if isinstance(bin_entry, dict):
+            bin_entry = bin_entry["opencode"]
+        entry = (package / bin_entry).resolve()
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not entry.is_relative_to(package) or not entry.is_file():
+        return None
+    if entry.suffix.lower() == ".exe":
+        return [str(entry)]
+    node = managed_node.node_executable("win32")
+    if node is not None and node.is_file():
+        return [str(node), str(entry)]
+    system_node = shutil.which("node")
+    return [system_node, str(entry)] if system_node else None
 
 
 _RESOLVERS = {

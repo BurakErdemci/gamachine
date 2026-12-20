@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -112,11 +113,19 @@ _MAC_CLI_PATH = 'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.claude
 def _mac_cli_path() -> str:
     # Terminal.app is launched via LaunchServices and may already be running.
     # Embed the managed paths in the command so it can find Node and its CLIs.
-    managed_paths = managed_node.path_dirs("darwin")
-    if not managed_paths:
+    prefix, runtime = managed_node.path_dirs("darwin")
+    if not prefix and not runtime:
         return _MAC_CLI_PATH
-    prefix = shlex.quote(":".join(managed_paths))
-    return f'{_MAC_CLI_PATH}; export PATH={prefix}:"$PATH"'
+    return (
+        f'{_MAC_CLI_PATH}; managed_cli={shlex.quote(prefix)}; managed_node={shlex.quote(runtime)}; '
+        'remaining="$PATH:"; PATH="$managed_cli"; '
+        'while [ -n "$remaining" ]; do '
+        'entry=${remaining%%:*}; remaining=${remaining#*:}; '
+        'if [ -n "$entry" ] && [ "$entry" != "$managed_cli" ] && [ "$entry" != "$managed_node" ]; then '
+        'PATH="${PATH:+$PATH:}$entry"; fi; done; '
+        'if [ -n "$managed_node" ] && [ "$managed_node" != "$managed_cli" ]; then '
+        'PATH="${PATH:+$PATH:}$managed_node"; fi; export PATH'
+    )
 
 
 async def _run_cli_capture(cmd: list, family: str | None, timeout: float = 20.0) -> str:
@@ -239,24 +248,48 @@ def _open_visible_terminal(shell_command: str, platform: str | None = None) -> N
     raise HTTPException(501, "Otomatik kurulum şu anda Windows ve macOS'ta destekleniyor.")
 
 
+def _ps_literal(value: str) -> str:
+    escaped = re.sub("['\u2018\u2019\u201a\u201b]", lambda match: match[0] * 2, value)
+    return f"'{escaped}'"
+
+
 def _install_terminal_command(cli: str, install_cmd: str, needs_npm: bool, platform: str) -> str:
     """Platform kabuğuna uygun kurulum + başarılıysa giriş komutunu üret."""
     # npm entries are fixed "npm install -g <package>" commands in both tables.
     managed_cmd = managed_node.managed_npm_install_cmd(install_cmd.rsplit(" ", 1)[-1], platform) if needs_npm else None
     if platform == "win32":
         if managed_cmd:
-            quoted = ["'" + arg.replace("'", "''") + "'" for arg in managed_cmd]
-            install_cmd = "& " + " ".join(quoted)
-        # Read $? before the next command overwrites it. Reset the native exit
-        # code so a PowerShell installer cannot inherit a prior command's status.
+            install_cmd = "& " + " ".join(map(_ps_literal, managed_cmd))
+        if not needs_npm:
+            # An installer can call exit itself. Keep the visible terminal alive
+            # so it can report that exit code, including download errors.
+            script = (
+                "$ErrorActionPreference = 'Stop'; $LASTEXITCODE = 0; "
+                f"{install_cmd}; if ($? -and ($LASTEXITCODE -eq 0)) {{ exit 0 }}; exit 1"
+            )
+            install_cmd = (
+                f"$script = {_ps_literal(script)}; "
+                "$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script)); "
+                "& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
+            )
         install_step = f"$LASTEXITCODE = 0; {install_cmd}; $installOk = $? -and ($LASTEXITCODE -eq 0)"
         if needs_npm and not managed_cmd:
+            prefix, runtime = managed_node.path_dirs(platform)
+            restore_managed_path = ""
+            if prefix or runtime:
+                restore_managed_path = (
+                    f"$managedCli = {_ps_literal(prefix)}; $managedNode = {_ps_literal(runtime)}; "
+                    "$paths = $env:Path -split ';' | Where-Object { $_ -and "
+                    "$_ -ne $managedCli -and $_ -ne $managedNode }; "
+                    "$env:Path = (@($managedCli) + @($paths) + @($managedNode) | Where-Object { $_ }) -join ';'; "
+                )
             install_step = (
                 "if ((-not (Get-Command npm -ErrorAction SilentlyContinue)) -and "
                 "(Get-Command winget -ErrorAction SilentlyContinue)) { "
                 "winget install -e --id OpenJS.NodeJS.LTS --accept-source-agreements --accept-package-agreements; "
                 "$env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + "
-                "[Environment]::GetEnvironmentVariable('Path', 'User'); }; "
+                "[Environment]::GetEnvironmentVariable('Path', 'User'); "
+                f"{restore_managed_path}}}; "
                 f"if (Get-Command npm -ErrorAction SilentlyContinue) {{ {install_step} }} "
                 "else { Write-Host 'Node.js/npm bulunamadi. https://nodejs.org adresinden Node.js kurun.' "
                 "-ForegroundColor Yellow; $installOk = $false }"
@@ -275,6 +308,8 @@ def _install_terminal_command(cli: str, install_cmd: str, needs_npm: bool, platf
     cli_path = _mac_cli_path()
     if managed_cmd:
         install_cmd = shlex.join(managed_cmd)
+    elif not needs_npm:
+        install_cmd = f"(set -o pipefail; {install_cmd})"
     if needs_npm and not managed_cmd:
         npm_guard = (
             "if ! command -v npm >/dev/null 2>&1; then "

@@ -15,6 +15,8 @@ aynen çalışmaya devam ediyor.
 import os
 from typing import Dict, Optional
 
+from managed_node import order_path
+
 # ── Alt sürece geçen ortamın İZİN LİSTESİ ────────────────────────────────────
 #
 # Neden allow-list, neden `{**os.environ}` değil (ölçüm 2026-07-28): altı canary
@@ -49,7 +51,7 @@ _BASE_ENV_ALLOWLIST = (
     # PATH'i npm/nvm/homebrew dizinlerini taşımıyor). HOME her CLI'ın oturum ve
     # config dizini için zorunlu — ~/.claude, ~/.codex, ~/.gemini, ~/.kimi-code
     # hepsi oradan çözülüyor; HOME düşerse kullanıcı her turda "giriş yapın" alır.
-    # PATH already includes the managed Node and CLI directories added at startup.
+    # Startup and child overrides use the same managed CLI and Node ordering.
     "PATH", "HOME", "TMPDIR", "TMP", "TEMP",
     # Yerel ayar. Sohbet Türkçe: UTF-8 olmayan bir çocukta CLI'ın kendi çıktısı
     # ve dosya adları bozuluyor, JSONL parse'ı da bundan etkileniyor.
@@ -238,6 +240,9 @@ def build_spawn_env(family: Optional[str] = None,
     env.update(script_tool_env())
     if overrides:
         env.update(overrides)
+    path = order_path(env.get("PATH", ""))
+    if path or "PATH" in env:
+        env["PATH"] = path
     return env
 
 

@@ -179,3 +179,25 @@ class TestKapiGercektenIsKosuyor:
         )
         for beklenen in ("pytest", "vitest", "tsc"):
             assert beklenen in komutlar, f"kalite kapısında '{beklenen}' koşmuyor"
+
+
+@pytest.mark.parametrize("runner, platform, arch", [
+    ("Windows", "win32", "x64"),
+    ("macOS", "darwin", "arm64"),
+])
+def test_release_fetches_node_before_packaging(release_wf, runner, platform, arch):
+    steps = _jobs(release_wf)["build"]["steps"]
+    runner_steps = [step for step in steps if step.get("if") == f"runner.os == '{runner}'"]
+    fetch = [i for i, step in enumerate(runner_steps)
+             if f"python scripts/fetch_node.py --platform {platform} --arch {arch}" in step.get("run", "")]
+    package = [i for i, step in enumerate(runner_steps) if "npm run build" in step.get("run", "")]
+    assert len(fetch) == len(package) == 1
+    assert fetch[0] < package[0]
+    assert runner_steps[fetch[0]].get("continue-on-error", False) is False
+
+
+def test_package_copies_the_bundled_node_runtime():
+    path = os.path.join(_ROOT, "Frontend", "frontend", "electron-builder.yml")
+    with open(path, encoding="utf-8") as handle:
+        config = yaml.safe_load(handle)
+    assert {"from": "../../Backend/vendor/node", "to": "node", "filter": ["**/*"]} in config["extraResources"]

@@ -118,3 +118,35 @@ def test_layout_failure_preserves_previous_runtime(fake_archive, fetch_node, tmp
     original.write_text("usable by the previous build", encoding="utf-8")
     assert fetch_node.main(["--platform", "win32", "--arch", "x64", "--out", str(out), "--archive", str(archive)]) == 1
     assert original.read_text(encoding="utf-8") == "usable by the previous build"
+
+
+@pytest.mark.parametrize("rollback_allowed", [True, False])
+def test_publish_failure_preserves_previous_runtime(
+    rollback_allowed, fake_archive, fetch_node, monkeypatch, tmp_path, capsys,
+):
+    archive, node, _ = fake_archive("win32")
+    out = tmp_path / "out"
+    dest = out / "node"
+    dest.mkdir(parents=True)
+    (dest / node).write_text("previous executable", encoding="utf-8")
+
+    rename = Path.rename
+
+    def fail_publish(source, target):
+        if target == dest and (source.name.startswith("node-v") or not rollback_allowed):
+            raise PermissionError("fixture blocks the rename")
+        return rename(source, target)
+
+    monkeypatch.setattr(Path, "rename", fail_publish)
+    argv = ["--platform", "win32", "--arch", "x64", "--out", str(out), "--archive", str(archive)]
+    assert fetch_node.main(argv) == 1
+    error = capsys.readouterr().err
+    assert "fixture blocks the rename" in error
+    if rollback_allowed:
+        assert (dest / node).read_text(encoding="utf-8") == "previous executable"
+        assert list(out.iterdir()) == [dest]
+    else:
+        backups = list(out.glob(".node-previous-*/node"))
+        assert len(backups) == 1
+        assert (backups[0] / node).read_text(encoding="utf-8") == "previous executable"
+        assert str(backups[0]) in error

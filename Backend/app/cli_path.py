@@ -1,9 +1,8 @@
 import logging
-import ntpath
 import os
 import sys
 
-from managed_node import path_dirs
+from managed_node import order_path, windows_path_key
 
 
 _logger = logging.getLogger(__name__)
@@ -41,19 +40,8 @@ def add_startup_paths() -> None:
             os.path.expanduser("~/bin"),
         ]
     current_paths = os.environ.get("PATH", "").split(os.pathsep)
-    preferred = path_dirs(sys.platform)
-    if preferred:
-        key = _path_key if sys.platform == "win32" else os.path.normpath
-        managed_keys = {key(path) for path in preferred}
-        extra_paths = [path for path in extra_paths if key(path) not in managed_keys]
-        current_paths = [path for path in current_paths if key(path) not in managed_keys]
-    os.environ["PATH"] = os.pathsep.join(
-        preferred + [path for path in extra_paths if path and path not in current_paths] + current_paths
-    )
-
-
-def _path_key(path: str) -> str:
-    return ntpath.normcase(ntpath.normpath(path.strip().strip('"')))
+    paths = [path for path in extra_paths if path and path not in current_paths] + current_paths
+    os.environ["PATH"] = order_path(os.pathsep.join(paths), sys.platform)
 
 
 def refresh_path_from_registry() -> None:
@@ -65,7 +53,7 @@ def refresh_path_from_registry() -> None:
         import winreg
 
         current = os.environ.get("PATH", "")
-        seen = {_path_key(path) for path in current.split(";")}
+        seen = {windows_path_key(path) for path in current.split(";")}
         additions = []
         for hive, subkey in (
             (winreg.HKEY_CURRENT_USER, "Environment"),
@@ -78,7 +66,7 @@ def refresh_path_from_registry() -> None:
                     value = winreg.ExpandEnvironmentStrings(value)
                 for path in value.split(";"):
                     path = path.strip().strip('"')
-                    if path and (path_key := _path_key(path)) not in seen:
+                    if path and (path_key := windows_path_key(path)) not in seen:
                         additions.append(path)
                         seen.add(path_key)
             except FileNotFoundError:
@@ -87,6 +75,7 @@ def refresh_path_from_registry() -> None:
                 _logger.warning("Could not read Windows PATH from %s\\%s", hive, subkey, exc_info=True)
 
         if additions:
-            os.environ["PATH"] = ";".join([current, *additions] if current else additions)
+            updated = ";".join([current, *additions] if current else additions)
+            os.environ["PATH"] = order_path(updated, "win32", separator=";")
     except Exception:
         _logger.warning("Could not refresh Windows PATH", exc_info=True)
