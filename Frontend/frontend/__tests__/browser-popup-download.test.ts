@@ -1,6 +1,6 @@
 import { EventEmitter } from 'events'
 import path from 'path'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BrowserHost } from '../main/helpers/browser-host'
 
 const url = 'https://files.example/export?id=42'
@@ -53,6 +53,108 @@ async function fixture() {
 }
 
 describe('agent popup downloads', () => {
+  afterEach(() => { vi.useRealTimers() })
+
+  it('closes exactly once at 30 seconds and frees the popup slot', async () => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    f.open()
+    await vi.advanceTimersByTimeAsync(29_999)
+    const probe = f.contents[1]
+    expect(probe.close).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(probe.close).toHaveBeenCalledOnce()
+    expect((await f.host.handle(scroll)).popup_blocked).toBe(url)
+    f.open()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.contents[2].loadURL).toHaveBeenCalled()
+    probe.finish()
+    f.contents[2].finish()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(probe.close).toHaveBeenCalledOnce()
+  })
+
+  it.each(['render-process-gone', 'destroyed', 'take-over'])('retires a popup immediately on %s', async event => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    const before = vi.getTimerCount()
+    f.open()
+    await vi.advanceTimersByTimeAsync(0)
+    const probe = f.contents[1]
+    if (event === 'take-over') await f.host.invoke({ op: event, conversationId: 4 })
+    else f.contents[0].emit(event)
+    expect(probe.close).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(before)
+    expect(f.download(probe).cancel).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(probe.close).toHaveBeenCalledOnce()
+    if (event !== 'take-over') {
+      expect((await f.host.handle(scroll)).popup_blocked).toBe(url)
+      expect((await f.host.handle(scroll)).popup_blocked).toBeUndefined()
+    }
+  })
+
+  it('keeps both overlapping refusals in completion order', async () => {
+    const f = await fixture()
+    const probe = await f.start()
+    expect(f.open(url + '&second')).toEqual({ action: 'deny' })
+    probe.finish()
+    expect((await f.host.handle(scroll)).popup_blocked).toBe(url + '&second')
+    expect((await f.host.handle(scroll)).popup_blocked).toBe(url)
+    expect((await f.host.handle(scroll)).popup_blocked).toBeUndefined()
+  })
+
+  it('reserves a refusal across internal describe for the next visible reply', async () => {
+    const f = await fixture()
+    const probe = await f.start()
+    probe.finish()
+    expect((await f.host.handle({ op: 'describe', conversation_id: 4, args: { focused: true } })).popup_blocked).toBeUndefined()
+    expect((await f.host.handle(scroll)).popup_blocked).toBe(url)
+    expect((await f.host.handle(scroll)).popup_blocked).toBeUndefined()
+  })
+
+  it('reports a refusal in the waiting downloads reply', async () => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    f.open()
+    await vi.advanceTimersByTimeAsync(0)
+    const reply = f.host.handle({ op: 'downloads', conversation_id: 4, args: { wait_ms: 1000 } })
+    f.contents[1].finish()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(await reply).toMatchObject({ downloads: [], popup_blocked: url })
+    expect((await f.host.handle(scroll)).popup_blocked).toBeUndefined()
+  })
+
+  it('drops old refusals when a former agent tab commits a new document', async () => {
+    const f = await fixture()
+    const probe = await f.start()
+    await f.host.invoke({ op: 'open', conversationId: 4 })
+    const move = (tab_id: number) => f.host.handle({ op: 'use_tab', conversation_id: 4, args: { tab_id } })
+    expect((await move(2)).ok).toBe(true)
+    expect(probe.close).toHaveBeenCalledOnce()
+    f.contents[0].emit('did-navigate', {}, 'https://music.example/next')
+    expect((await move(1)).ok).toBe(true)
+    expect((await f.host.handle(scroll)).popup_blocked).toBeUndefined()
+  })
+
+  it('deletes pending approvals, timers and notices before chat id reuse', async () => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    f.open()
+    await vi.advanceTimersByTimeAsync(0)
+    const item = f.download(f.contents[1])
+    expect(item.pause).toHaveBeenCalledOnce()
+    expect(await f.host.invoke({ op: 'close', conversationId: 4 })).not.toHaveProperty('downloads')
+    expect(item.cancel).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+    item.emit('done', {}, 'cancelled')
+    expect(await f.host.handle(scroll)).not.toHaveProperty('download')
+    expect(f.host.livePayload(4).downloads).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(180_000)
+    expect(item.cancel).toHaveBeenCalledOnce()
+    expect(item.resume).not.toHaveBeenCalled()
+  })
+
   it('routes an extensionless attachment to the opener through approval and download_info', async () => {
     const f = await fixture()
     const wc = await f.start()

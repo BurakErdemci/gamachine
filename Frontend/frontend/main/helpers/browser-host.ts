@@ -1075,7 +1075,7 @@ interface Tab {
   /** The id of the newest snapshot taken in this tab; element commands carrying any other id are stale. */
   snapshotId: string
   loadWaiter: ((result: LoadResult) => void) | null
-  popupBlocked: string | null
+  popupBlocked: string[]
   fileBlock?: { origins: string[]; reported: boolean }
   dialogs?: {
     pending: PageMessage[]
@@ -1217,6 +1217,8 @@ export class BrowserHost {
   private readonly downloadPopups = new Map<Tab, DownloadPopup>()
   /** Every download of this run, by id; an entry names its chat. */
   private readonly downloads = new Map<string, DownloadEntry>()
+  /** Already running transfers keep their destination reserved after their chat is deleted. */
+  private readonly detachedPaths = new Map<string, string>()
   /** Per chat: the agent downloads its next agent reply reports, oldest first. */
   private readonly downloadNotices = new Map<number, string[]>()
   private clock = 0
@@ -1463,9 +1465,14 @@ export class BrowserHost {
   private async downloadPopup(tab: Tab, { url, referrer, postBody }: HandlerDetails): Promise<void> {
     const origin = this.openerOrigin(tab)
     const roots = tab.fileRoots
+    const refused = tab.popupBlocked
+    const report = () => {
+      if (refused.length === 8) refused.shift()
+      refused.push(url)
+    }
     // Never replay a form submission to find out whether its response would have been a download.
-    if (postBody || !this.deps.downloadsDir || this.stopped || this.clearing || this.downloadPopups.has(tab)) {
-      tab.popupBlocked = url
+    if (postBody || !this.deps.downloadsDir || this.stopped || this.clearing || tab.userControl || this.downloadPopups.has(tab)) {
+      report()
       return
     }
     let resolve!: () => void
@@ -1474,7 +1481,7 @@ export class BrowserHost {
       if (this.downloadPopups.get(tab) !== popup) return
       this.downloadPopups.delete(tab)
       this.clear(timer)
-      if (!download) tab.popupBlocked = url
+      if (!download) report()
       resolve()
       // Do not destroy the initiating WebContents inside Electron's will-download callback.
       const close = () => {
@@ -1579,6 +1586,10 @@ export class BrowserHost {
         if (this.now() - entry.lastEmit >= DOWNLOAD_EMIT_MS) this.emitDownloads(entry)
       })
       item.on('done', (_event, state) => {
+        if (this.downloads.get(entry.id) !== entry) {
+          this.detachedPaths.delete(entry.id)
+          return
+        }
         if (entry.timer) this.clear(entry.timer)
         entry.timer = null
         if (entry.state !== 'cancelled') entry.state = state
@@ -1611,6 +1622,7 @@ export class BrowserHost {
   /** A file on disk, or the save path of a download still being written (its file may not exist yet). */
   private pathTaken(file: string): boolean {
     const key = file.toLowerCase()
+    for (const reserved of this.detachedPaths.values()) if (reserved === key) return true
     for (const entry of this.downloads.values()) {
       if (entry.savePath.toLowerCase() === key && (entry.state === 'awaiting_approval' || entry.state === 'progressing')) return true
     }
@@ -1864,7 +1876,7 @@ export class BrowserHost {
     let markGone = () => {}
     const gone = new Promise<void>((resolve) => { markGone = resolve })
     const tab: Tab = { id: ++this.nextTabId, conversationId, agent, view, favicon: '', snapshotId: '', loadWaiter: null,
-      popupBlocked: null, userControl: false, lastGesture: null, userTouched: false, annotating: false, overlay: null, pick: null, notes: [], pinSeq: 0, frameSeq: 0, navGen: 0, waiting: 0, refreshing: false, refreshTimer: null, shows: null, faviconSeq: 0, target: null, hops: new Map(), hostNav: null, hopGen: 0, fileRoots: null, fileRootsByUrl: new Map(), gone, markGone, expected: [], busy: 0, lastAgentCommandAt: null, lastUserNavigationAt: null, lastUsed: 0 }
+      popupBlocked: [], userControl: false, lastGesture: null, userTouched: false, annotating: false, overlay: null, pick: null, notes: [], pinSeq: 0, frameSeq: 0, navGen: 0, waiting: 0, refreshing: false, refreshTimer: null, shows: null, faviconSeq: 0, target: null, hops: new Map(), hostNav: null, hopGen: 0, fileRoots: null, fileRootsByUrl: new Map(), gone, markGone, expected: [], busy: 0, lastAgentCommandAt: null, lastUserNavigationAt: null, lastUsed: 0 }
     this.wire(tab)
     if (agent) this.handleAgentDialogs(tab)
     win.contentView.addChildView(view)
@@ -2050,7 +2062,11 @@ export class BrowserHost {
       }
       this.emitLive(tab.conversationId)
     })
-    wc.on('render-process-gone', () => this.settleLoad(tab, { ok: false, error: 'page_crashed' }))
+    wc.on('destroyed', () => this.downloadPopups.get(tab)?.finish())
+    wc.on('render-process-gone', () => {
+      this.downloadPopups.get(tab)?.finish()
+      this.settleLoad(tab, { ok: false, error: 'page_crashed' })
+    })
     for (const name of ['did-start-loading', 'page-title-updated', 'did-navigate-in-page'] as const) {
       wc.on(name as 'did-start-loading', () => this.emitLive(tab.conversationId))
     }
@@ -2062,6 +2078,7 @@ export class BrowserHost {
       if (this.tabs.get(tab.id) !== tab) return
       // Only a committed document replaces the old one. Hash changes and cancelled loads keep its notice.
       tab.fileBlock = undefined
+      tab.popupBlocked = []
       tab.favicon = ''
       tab.faviconSeq++
       // The host's own load committed: its page gets the roots it was opened with (none for a web page).
@@ -2229,6 +2246,7 @@ export class BrowserHost {
     if (tab.userControl === on) return
     tab.userControl = on
     if (on) {
+      this.downloadPopups.get(tab)?.finish()
       for (const entry of this.downloads.values()) {
         if (entry.tabId === tab.id && entry.origin === 'agent' && entry.state === 'awaiting_approval') this.handToUser(entry)
       }
@@ -3490,6 +3508,12 @@ export class BrowserHost {
         // Like a Stop: the chat's running and queued agent commands end without making a new tab.
         this.stopLocal(conversationId)
         for (const tab of [...this.tabs.values()]) if (tab.conversationId === conversationId) this.closeTab(tab)
+        this.downloadNotices.delete(conversationId)
+        for (const entry of this.chatDownloads(conversationId)) {
+          this.downloads.delete(entry.id)
+          if (entry.state === 'awaiting_approval') this.cancelDownload(entry, 'chat deleted')
+          else if (entry.state === 'progressing') this.detachedPaths.set(entry.id, entry.savePath.toLowerCase())
+        }
         this.pageOpens.delete(conversationId)
         this.forgetClosed((_tab, chat) => chat === conversationId)
         this.closed.delete(conversationId)
@@ -3674,6 +3698,8 @@ export class BrowserHost {
     const id = this.commandConversation(cmd)
     if (id !== null && cmd.op !== 'halt' && cmd.op !== 'describe' && reply.error !== 'user_control'
         && (cmd.op === 'downloads' || !DOWNLOAD_OPS.has(cmd.op))) {
+      const blocked = this.agentTab(id)?.popupBlocked.shift()
+      if (blocked) reply.popup_blocked = blocked
       const [first, ...rest] = this.takeDownloadNotices(id)
       if (first) reply.download = first
       if (rest.length) reply.downloadsPending = rest
@@ -3741,10 +3767,6 @@ export class BrowserHost {
     }
     if (cmd.op !== 'describe' && tab.dialogs?.pending.length) {
       reply.page_messages = tab.dialogs.pending.splice(0)
-    }
-    if (tab.popupBlocked) {
-      reply.popup_blocked = tab.popupBlocked
-      tab.popupBlocked = null
     }
     const block = tab.fileBlock
     if (reply.ok && block && !block.reported && ['navigate', 'back', 'forward', 'reload', 'snapshot'].includes(cmd.op)) {
