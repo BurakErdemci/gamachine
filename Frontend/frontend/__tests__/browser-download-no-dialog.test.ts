@@ -58,6 +58,19 @@ async function fixture() {
   return { start, item, event, list, send, host, wc, createView }
 }
 
+it('publishes interrupted updates with the last known byte counts when getters throw', async () => {
+  const f = await fixture()
+  f.start()
+  const { id } = (await f.list()).download as { id: string }
+  await f.host.handle({ op: 'download_resume', conversation_id: 4, args: { id } })
+  f.item.emit('updated', {}, 'progressing')
+  f.item.getReceivedBytes = f.item.getTotalBytes = () => { throw new Error('unavailable') }
+  expect(() => f.item.emit('updated', {}, 'interrupted')).not.toThrow()
+  const progress = { received: 12, bytes: 100, state: 'interrupted' }
+  expect(f.send.mock.lastCall?.[1].downloads).toMatchObject([progress])
+  expect((await f.list()).downloads).toMatchObject([progress])
+})
+
 it('shows an interruption in the panel and agent reply without a native dialog', async () => {
   const f = await fixture()
   f.start()

@@ -1579,11 +1579,16 @@ export class BrowserHost {
         })().catch(() => { /* stays paused for the gateway */ })
       }
       item.on('updated', (_event, state) => {
-        entry.receivedBytes = item.getReceivedBytes()
-        if (item.getTotalBytes() > 0) entry.totalBytes = item.getTotalBytes()
+        if (this.downloads.get(entry.id) !== entry || entry.state === 'cancelled') return
+        try { entry.receivedBytes = item.getReceivedBytes() } catch { /* retain the last count */ }
+        try {
+          const total = item.getTotalBytes()
+          if (total > 0) entry.totalBytes = total
+        } catch { /* retain the last size */ }
         if (entry.state === 'awaiting_approval') return
-        entry.state = state === 'interrupted' ? 'interrupted' : 'progressing'
-        if (this.now() - entry.lastEmit >= DOWNLOAD_EMIT_MS) this.emitDownloads(entry)
+        const changed = entry.state !== state
+        entry.state = state
+        if (changed || this.now() - entry.lastEmit >= DOWNLOAD_EMIT_MS) this.emitDownloads(entry)
       })
       item.on('done', (_event, state) => {
         if (this.downloads.get(entry.id) !== entry) {
