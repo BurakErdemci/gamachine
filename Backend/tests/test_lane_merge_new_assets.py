@@ -32,6 +32,25 @@ def import_script(project):
     return {"verdict": "clean"}
 
 
+def test_initial_marker_short_write_allows_clean_retry(project, monkeypatch):
+    rec = new_lane(project)
+    marker = Path(ul._apply_marker(project))
+
+    def short_write(data, stream):
+        stream.write('{"base":')
+        stream.flush()
+        assert not marker.exists()
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ul.json, "dump", short_write)
+        with pytest.raises(OSError, match="disk full"):
+            ul.merge_lane(project, rec, refresh=lambda: import_script(project), operation_id="short")
+    assert not marker.exists() and not Path(project, SCRIPT).exists()
+    retry = ul.merge_lane(project, rec, refresh=lambda: import_script(project), operation_id="short")
+    assert retry["result"] == "merged", retry
+
+
 def test_branch_change_at_publication_leaves_both_branches_untouched(project, monkeypatch):
     rec = new_lane(project)
     before = ul._git_out(project, "rev-parse", "HEAD")

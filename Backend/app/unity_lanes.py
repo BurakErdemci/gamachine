@@ -1555,12 +1555,21 @@ def _tree_with_metas(project, tree, generated):
         return run("write-tree")
 
 
-def _write_apply_marker(path, record, ctx, base, tree):
-    with open(path, "x", encoding="utf-8") as fh:
-        json.dump({"base": base, "tree": tree, "lane": record.name,
-                   "operation_id": ctx["operation_id"]}, fh)
-        fh.flush()
-        os.fsync(fh.fileno())
+def _write_apply_marker(path, record, ctx, base, tree, *, replace=False, **extra):
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as directory:
+        pending = os.path.join(directory, "pending")
+        # Keep the logical filename for diagnostics, but write privately
+        # until the complete record is durable.
+        with open(path, "x", encoding="utf-8", opener=lambda _, flags: os.open(pending, flags, 0o600)) as fh:
+            json.dump({"base": base, "tree": tree, "lane": record.name,
+                       "operation_id": ctx["operation_id"], **extra}, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if replace:
+            os.replace(pending, path)
+        else:
+            # Publish exclusively so we cannot clobber another pending apply.
+            os.link(pending, path)
 
 
 def _apply_editorless(project, record, ctx, base, head, timeout_s):
@@ -1666,10 +1675,7 @@ def _verify_apply(project, record, ctx, base, head, tree, files, deleted, missin
                 # Publish the new rollback coordinates before touching the index.
                 # Without -u the two-tree merge never writes working files.
                 marker = _apply_marker(project)
-                with tempfile.TemporaryDirectory(dir=os.path.dirname(marker)) as directory:
-                    pending = os.path.join(directory, "pending")
-                    _write_apply_marker(pending, record, ctx, base, verified)
-                    os.replace(pending, marker)
+                _write_apply_marker(marker, record, ctx, base, verified, replace=True)
                 if _git(project, "read-tree", "-m", tree, verified).returncode:
                     return interrupted()
                 tree = verified
