@@ -892,6 +892,27 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         pending_receipts[conv_id].add(receipt)
         return receipt
 
+    def recover_openings():
+        path = getattr(db, "db_path", None)
+        if not isinstance(path, (str, os.PathLike)) or not os.path.isfile(path):
+            return
+        with closing(sqlite3.connect(path)) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='queued_openings'").fetchone():
+                return
+            # Only parked rows can run on their own after restart. Other rows
+            # stay hidden drafts until the sender explicitly retries them.
+            for conv, key, attempt, row, parked in conn.execute(
+                "SELECT q.conversation_id, q.queue_id, q.client_id, q.message_id, t.id "
+                "FROM queued_openings q LEFT JOIN turn_inputs t ON t.message_id = q.message_id"
+            ):
+                draft_rows[conv][key] = row
+                if parked is not None:
+                    receipt = QueueReceipt(conv, key, attempt, publish_queue)
+                    pending_receipts[conv].add(receipt)
+                    waiting_receipts[conv][row] = receipt
+
+    recover_openings()
+
     _mcp_pending: dict = {}   # gate_id → {tool, params, workspace_path}
     _computer_session_grants: set[tuple[int, str]] = set()
     _computer_runtime = {"running": False, "driver_path": None, "socket_path": None}

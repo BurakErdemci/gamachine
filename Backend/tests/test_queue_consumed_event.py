@@ -266,6 +266,42 @@ async def test_abandoned_opening_with_attachment_returns_instead_of_carrying_onl
     assert (await endpoints["get_turn_events"](cid, 0, True, ""))["queue_events"] == [frame(consumed=False)]
 
 
+async def test_router_restart_recovers_parked_attempt_without_duplicating_prompt(db, monkeypatch):
+    from database import DatabaseManager
+
+    cid = db.create_conversation(1, "restart")
+    db.save_ai_config(1, "subscription", "cursor-auto", "")
+    delivered = []
+
+    class Runner:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self, message):
+            delivered.append(message)
+            cli_base.accept_queued_turn(cid)
+            yield AgentEvent("done", {"stop_reason": "complete"})
+
+    monkeypatch.setattr(routes, "AgentRunner", Runner)
+    endpoints = {r.name: r.endpoint for r in routes.create_conversation_router(db).routes}
+    request = routes.StreamChatRequest(conversation_id=cid, user_id=1, message="unique prompt",
+                                       queue_id="first", client_id="attempt-first")
+    response = await endpoints["chat_stream"](request, "", None)
+    response._turn.on_abandon()
+    assert db.pending_turn_input_ids(cid) and not delivered
+    fresh = routes.create_conversation_router(DatabaseManager(db.db_path))
+    endpoints = {r.name: r.endpoint for r in fresh.routes}
+    assert (await endpoints["get_turn_events"](cid, 0, True, ""))["queue_pending"] == ["attempt-first"]
+    following = routes.StreamChatRequest(conversation_id=cid, user_id=1, message="continue")
+    response = await endpoints["chat_stream"](following, "", None)
+    async for _ in response.body_iterator:
+        pass
+    assert delivered == ["continue\n\nunique prompt"]
+    assert await endpoints["get_turn_events"](cid, 0, True, "") == {
+        "queue_events": [frame()], "queue_pending": []}
+    assert not db.pending_turn_input_ids(cid)
+
+
 async def test_disconnected_waiting_inputs_keep_ids_when_carried_by_one_turn(db, monkeypatch):
     cid = db.create_conversation(1, "mine")
     db.save_ai_config(1, "subscription", "cursor-auto", "")
