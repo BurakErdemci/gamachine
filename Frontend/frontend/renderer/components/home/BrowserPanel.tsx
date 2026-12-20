@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useAppearance } from '../../lib/appearance';
 import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { addressToUrl, displayAddress } from '../../lib/browserAddress';
@@ -169,6 +170,7 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
   onToggleChat?: () => void;
 }) {
   const { t } = useLang();
+  const { appearance } = useAppearance();
   const remote = isRemotePage();
   const state = useBrowserLive(conversationId);
   // The web remote only watches: the newest picture of this chat's agent tab (null: none yet or no agent tab).
@@ -221,6 +223,18 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
 
   // A new chat has its own tab, so its bounds are sent again.
   useEffect(() => { lastBounds.current = ''; measure(); }, [conversationId, measure]);
+
+  // Text size changes zoom the window asynchronously over IPC: drop the cached rect so the next
+  // measure re-sends set-bounds with the new zoom factor even if the CSS box is unchanged.
+  const textSizeRef = useRef(appearance.textSize);
+  useEffect(() => {
+    if (textSizeRef.current === appearance.textSize) return;
+    textSizeRef.current = appearance.textSize;
+    lastBounds.current = '';
+    const frame = requestAnimationFrame(() => measure());
+    const timer = window.setTimeout(() => { lastBounds.current = ''; measure(); }, 100);
+    return () => { cancelAnimationFrame(frame); window.clearTimeout(timer); };
+  }, [appearance.textSize, measure]);
 
   useEffect(() => {
     const el = hostRef.current;

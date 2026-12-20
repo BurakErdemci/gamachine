@@ -218,7 +218,7 @@ interface DownloadEntry {
 export interface BrowserHostWindow {
   isDestroyed(): boolean
   contentView: { addChildView(view: WebContentsView): void; removeChildView(view: WebContentsView): void }
-  webContents: { send(channel: string, payload: unknown): void }
+  webContents: { send(channel: string, payload: unknown): void; getZoomFactor?: () => number }
 }
 
 // Second-level labels under a two-letter country code (co.uk, com.tr): refused as a site on their own.
@@ -2995,6 +2995,18 @@ export class BrowserHost {
     this.startHostNav(tab, url, (url && tab.fileRootsByUrl.get(fileKey(url))) || null)
   }
 
+  /** Renderer bounds arrive in CSS px; WebContentsView.setBounds expects window DIP px. */
+  private zoomFactor(): number {
+    const win = this.deps.window()
+    if (!win || win.isDestroyed()) return 1
+    try {
+      const raw = typeof win.webContents.getZoomFactor === 'function' ? win.webContents.getZoomFactor() : 1
+      return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 1
+    } catch {
+      return 1
+    }
+  }
+
   async invoke(req: unknown): Promise<unknown> {
     if (!req || typeof req !== 'object' || Array.isArray(req)) return { error: 'Invalid browser-live request.' }
     const { op, conversationId: id, bounds, visible, url, gateId, approved, tabId, on, ids } = req as Record<string, unknown>
@@ -3017,9 +3029,10 @@ export class BrowserHost {
       case 'set-bounds': {
         const b = bounds as Record<string, unknown> | null
         if (!b || typeof b !== 'object' || ![b.x, b.y, b.width, b.height].every(finiteNonNegative)) break
+        const zoom = this.zoomFactor()
         const before = this.bounds
-        this.bounds = { x: Math.round(b.x as number), y: Math.round(b.y as number),
-          width: Math.round(b.width as number), height: Math.round(b.height as number) }
+        this.bounds = { x: Math.round((b.x as number) * zoom), y: Math.round((b.y as number) * zoom),
+          width: Math.round((b.width as number) * zoom), height: Math.round((b.height as number) * zoom) }
         for (const tab of this.tabsOf(conversationId)) tab.view.setBounds(this.bounds)
         // The panel moved or resized (full screen, a side panel): the overlays follow, the box is placed again and the boxes read again.
         if (before.x !== this.bounds.x || before.y !== this.bounds.y || before.width !== this.bounds.width || before.height !== this.bounds.height) {
