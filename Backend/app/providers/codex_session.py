@@ -982,7 +982,7 @@ class CodexSession:
         # items (see `_track_running_work`). The protocol has no background-task
         # list, so this is the only "work still running" signal.
         self._running_work: Set[str] = set()
-        self._open_tools: Set[str] = set()
+        self._open_tools: Dict[str, Optional[str]] = {}
         self._open_turns: Set[str] = set()
         self._server_requests: Set[asyncio.Task] = set()
         self._last_cli_msg_at = time.time()
@@ -1260,6 +1260,13 @@ class CodexSession:
                     self._open_turns.add(turn_id)
                 else:
                     self._open_turns.discard(turn_id)
+                    # An interrupted turn can omit its final item/completed.
+                    # Commands and subagents have separate lifetimes below.
+                    turn = params.get("turn")
+                    if isinstance(turn, dict) and turn.get("status") == "interrupted":
+                        for item_id, owner in list(self._open_tools.items()):
+                            if owner == turn_id:
+                                del self._open_tools[item_id]
             if (self.thread_id and isinstance(thread, str) and thread
                     and thread != self.thread_id):
                 # A subagent's own thread: running work until its turn completes.
@@ -1289,9 +1296,9 @@ class CodexSession:
         # subagents reported to the compaction and model-switch paths.
         if item.get("type") in ("mcpToolCall", "dynamicToolCall", "fileChange", "webSearch"):
             if method == "item/started":
-                self._open_tools.add(item_id)
+                self._open_tools[item_id] = _notification_turn_id(params) or self._current_turn_id
             else:
-                self._open_tools.discard(item_id)
+                self._open_tools.pop(item_id, None)
         if item.get("type") not in _RUNNING_WORK_TYPES:
             return
         if method == "item/started":
