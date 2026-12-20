@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from typing import Literal
 from agent_guide import (ADDENDUM_MAX_CHARS, ADDENDUM_SETTING_KEY, bind_settings_store, sections,
                          script_tool_enabled, set_script_tool_enabled)
 
+import managed_node
 from agentic import chat_model
 from auth_utils import _check_token, get_current_user, require_conversation_owner, require_user
 from cli_path import refresh_path_from_registry
@@ -105,6 +107,16 @@ _MAC_LOGIN_CMDS = {
 # Native installer'ların yaygın hedefleri. Script login aşamasına geçtiğinde
 # yeni shell açmaya gerek kalmadan kurulan binary bulunabilsin.
 _MAC_CLI_PATH = 'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.claude/bin:$HOME/.volta/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"'
+
+
+def _mac_cli_path() -> str:
+    # Terminal.app is launched via LaunchServices and may already be running.
+    # Embed the managed paths in the command so it can find Node and its CLIs.
+    managed_paths = managed_node.path_dirs("darwin")
+    if not managed_paths:
+        return _MAC_CLI_PATH
+    prefix = shlex.quote(":".join(managed_paths))
+    return f'{_MAC_CLI_PATH}; export PATH={prefix}:"$PATH"'
 
 
 async def _run_cli_capture(cmd: list, family: str | None, timeout: float = 20.0) -> str:
@@ -229,27 +241,41 @@ def _open_visible_terminal(shell_command: str, platform: str | None = None) -> N
 
 def _install_terminal_command(cli: str, install_cmd: str, needs_npm: bool, platform: str) -> str:
     """Platform kabuğuna uygun kurulum + başarılıysa giriş komutunu üret."""
+    # npm entries are fixed "npm install -g <package>" commands in both tables.
+    managed_cmd = managed_node.managed_npm_install_cmd(install_cmd.rsplit(" ", 1)[-1], platform) if needs_npm else None
     if platform == "win32":
-        if needs_npm:
-            install_cmd = (
+        if managed_cmd:
+            quoted = ["'" + arg.replace("'", "''") + "'" for arg in managed_cmd]
+            install_cmd = "& " + " ".join(quoted)
+        # Read $? before the next command overwrites it. Reset the native exit
+        # code so a PowerShell installer cannot inherit a prior command's status.
+        install_step = f"$LASTEXITCODE = 0; {install_cmd}; $installOk = $? -and ($LASTEXITCODE -eq 0)"
+        if needs_npm and not managed_cmd:
+            install_step = (
                 "if ((-not (Get-Command npm -ErrorAction SilentlyContinue)) -and "
                 "(Get-Command winget -ErrorAction SilentlyContinue)) { "
                 "winget install -e --id OpenJS.NodeJS.LTS --accept-source-agreements --accept-package-agreements; "
                 "$env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + "
                 "[Environment]::GetEnvironmentVariable('Path', 'User'); }; "
-                "if (Get-Command npm -ErrorAction SilentlyContinue) { "
-                f"{install_cmd}; "
-                "} else { Write-Host 'Node.js/npm bulunamadi. https://nodejs.org adresinden Node.js kurun.' "
-                "-ForegroundColor Yellow; }"
+                f"if (Get-Command npm -ErrorAction SilentlyContinue) {{ {install_step} }} "
+                "else { Write-Host 'Node.js/npm bulunamadi. https://nodejs.org adresinden Node.js kurun.' "
+                "-ForegroundColor Yellow; $installOk = $false }"
             )
         return (
-            f"Write-Host '=== {cli} kurulumu basliyor ===' -ForegroundColor Cyan; {install_cmd}; "
-            f"Write-Host ''; Write-Host '=== Bitti. Bu pencereyi kapatip uygulamada Yenile''ye basabilirsiniz. ===' "
-            f"-ForegroundColor Green"
+            f"Write-Host '=== {cli} kurulumu basliyor ===' -ForegroundColor Cyan; "
+            "$installOk = $false; "
+            f"try {{ {install_step} }} catch {{ Write-Host $_ -ForegroundColor Red }}; "
+            "Write-Host ''; if ($installOk) { "
+            "Write-Host '=== Bitti. Bu pencereyi kapatip uygulamada Yenile''ye basabilirsiniz. ===' "
+            "-ForegroundColor Green } else { "
+            "Write-Host '=== Kurulum basarisiz. Yukaridaki hatayi kontrol edin. ===' -ForegroundColor Red }"
         )
 
     npm_guard = ""
-    if needs_npm:
+    cli_path = _mac_cli_path()
+    if managed_cmd:
+        install_cmd = shlex.join(managed_cmd)
+    if needs_npm and not managed_cmd:
         npm_guard = (
             "if ! command -v npm >/dev/null 2>&1; then "
             "echo 'Node.js/npm bulunamadi. Once https://nodejs.org adresinden Node.js kurun.'; "
@@ -262,12 +288,12 @@ def _install_terminal_command(cli: str, install_cmd: str, needs_npm: bool, platf
     login_cmd = _MAC_LOGIN_CMDS.get(cli, "")
     login_step = (
         f"echo; echo '=== Kurulum tamamlandi. Simdi hesap girisi aciliyor. ==='; "
-        f"{_MAC_CLI_PATH}; {login_cmd}; "
+        f"{login_cmd}; "
         if login_cmd else ""
     )
     return (
         f"echo '=== {cli} kurulumu basliyor ==='; "
-        f"{npm_guard}{install_cmd}{install_tail}; "
+        f"{cli_path}; {npm_guard}{install_cmd}{install_tail}; "
         "if [ \"$install_status\" -eq 0 ]; then "
         f"{login_step}"
         "echo; echo '=== Kurulum tamamlandi. Uygulamada Yenile butonuna basin. ==='; "
@@ -909,8 +935,7 @@ def create_config_router(db):
         if not entry:
             raise HTTPException(404, f"'{cli}' için otomatik kurulum desteklenmiyor.")
         cmd, needs_npm = entry
-        # Check for npm in the terminal so Windows can bootstrap it and macOS
-        # can find it through interactive shell setup such as nvm or fnm.
+        # Without a managed runtime, check for npm inside the user's terminal.
         _open_visible_terminal(_install_terminal_command(cli, cmd, needs_npm, sys.platform))
         refresh_path_from_registry()
         invalidate_doctor()
@@ -927,7 +952,7 @@ def create_config_router(db):
         if sys.platform == "darwin":
             visible_cmd = (
                 f"echo '=== {cli} girisi: acilan tarayicida hesabinizla giris yapin ==='; "
-                f"{_MAC_CLI_PATH}; {cmd}"
+                f"{_mac_cli_path()}; {cmd}"
             )
         else:
             visible_cmd = (

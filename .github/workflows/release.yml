@@ -83,6 +83,14 @@ jobs:
         continue-on-error: true
         run: bash Backend/vendor/fetch_video_bins.sh
 
+      - name: Bundled Node.js (Windows)
+        if: runner.os == 'Windows'
+        run: python scripts/fetch_node.py --platform win32 --arch x64
+
+      - name: Bundled Node.js (macOS)
+        if: runner.os == 'macOS'
+        run: python scripts/fetch_node.py --platform darwin --arch arm64
+
       # Dictation engine: whisper.cpp built from source at the pinned commit (Vulkan
       # on Windows, Metal on macOS), plus the pinned model; electron-builder ships
       # it via extraResources. NOT best-effort on either OS: the installer must

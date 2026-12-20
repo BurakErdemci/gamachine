@@ -3,6 +3,8 @@ import ntpath
 import os
 import sys
 
+from managed_node import path_dirs
+
 
 _logger = logging.getLogger(__name__)
 
@@ -39,8 +41,14 @@ def add_startup_paths() -> None:
             os.path.expanduser("~/bin"),
         ]
     current_paths = os.environ.get("PATH", "").split(os.pathsep)
+    preferred = path_dirs(sys.platform)
+    if preferred:
+        key = _path_key if sys.platform == "win32" else os.path.normpath
+        managed_keys = {key(path) for path in preferred}
+        extra_paths = [path for path in extra_paths if key(path) not in managed_keys]
+        current_paths = [path for path in current_paths if key(path) not in managed_keys]
     os.environ["PATH"] = os.pathsep.join(
-        [path for path in extra_paths if path and path not in current_paths] + current_paths
+        preferred + [path for path in extra_paths if path and path not in current_paths] + current_paths
     )
 
 

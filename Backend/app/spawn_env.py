@@ -49,6 +49,7 @@ _BASE_ENV_ALLOWLIST = (
     # PATH'i npm/nvm/homebrew dizinlerini taşımıyor). HOME her CLI'ın oturum ve
     # config dizini için zorunlu — ~/.claude, ~/.codex, ~/.gemini, ~/.kimi-code
     # hepsi oradan çözülüyor; HOME düşerse kullanıcı her turda "giriş yapın" alır.
+    # PATH already includes the managed Node and CLI directories added at startup.
     "PATH", "HOME", "TMPDIR", "TMP", "TEMP",
     # Yerel ayar. Sohbet Türkçe: UTF-8 olmayan bir çocukta CLI'ın kendi çıktısı
     # ve dosya adları bozuluyor, JSONL parse'ı da bundan etkileniyor.

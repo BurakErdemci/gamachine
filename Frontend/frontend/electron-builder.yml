@@ -93,6 +93,10 @@ extraResources:
       # Intel Macs are not supported (29 Oct 2026); a darwin-x64 folder left over
       # from an older fetch_uv.sh must not ship.
       - "!darwin-x64{,/**}"
+  - from: ../../Backend/vendor/node
+    to: node
+    filter:
+      - "**/*"
   # OmniSharp-Roslyn sidecar (C# diagnostics + IntelliSense).
   # Ana klasörü kopyalarız → build hangi OS'te koşuyorsa prebuild yalnız o
   # platformun alt-klasörünü (win-x64 / osx-arm64) indirir; diğer platformun

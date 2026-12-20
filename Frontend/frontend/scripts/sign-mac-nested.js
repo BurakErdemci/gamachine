@@ -4,6 +4,8 @@ const { execFileSync } = require('node:child_process')
 
 // Mach-O is detected by its first bytes, not by extension: the bundled backend,
 // uv, cua-driver and the .NET host have no extension at all.
+// Contents/Resources/node/bin/node is discovered by the same recursive scan
+// and receives the same identity and inherited entitlements as the other Mach-O files.
 const THIN_MAGICS = new Set([0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe])
 const FAT_MAGIC = 0xcafebabe
 const FAT_MAGIC_64 = 0xcafebabf

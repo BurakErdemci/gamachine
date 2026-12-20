@@ -32,6 +32,8 @@ import shutil
 import logging
 from typing import Dict, List, Optional, Tuple
 
+import managed_node
+
 from .saglayici_sahipligi import SaglayiciSahipligi, oturumu_kapat
 
 logger = logging.getLogger(__name__)
@@ -191,7 +193,16 @@ def resolve_cursor_cmd() -> Optional[List[str]]:
 def resolve_copilot_cmd() -> Optional[List[str]]:
     """GitHub Copilot CLI komutu veya None."""
     if sys.platform == "win32":
-        loader = os.path.join(_npm_global_root(), "node_modules", "@github", "copilot", "npm-loader.js")
+        loader_path = ("node_modules", "@github", "copilot", "npm-loader.js")
+        managed_bin = managed_node.cli_bin_dir(sys.platform)
+        if managed_bin is not None:
+            loader = managed_bin.joinpath(*loader_path)
+            if loader.is_file():
+                managed_exe = managed_node.node_executable(sys.platform)
+                node = str(managed_exe) if managed_exe and managed_exe.is_file() else shutil.which("node")
+                if node:
+                    return [node, str(loader)]
+        loader = os.path.join(_npm_global_root(), *loader_path)
         node = shutil.which("node")
         if node and os.path.exists(loader):
             return [node, loader]
@@ -204,7 +215,13 @@ def resolve_copilot_cmd() -> Optional[List[str]]:
 def resolve_opencode_cmd() -> Optional[List[str]]:
     """OpenCode komutu veya None. Windows'ta npm paketi NATIVE exe taşır."""
     if sys.platform == "win32":
-        exe = os.path.join(_npm_global_root(), "node_modules", "opencode-ai", "bin", "opencode.exe")
+        exe_path = ("node_modules", "opencode-ai", "bin", "opencode.exe")
+        managed_bin = managed_node.cli_bin_dir(sys.platform)
+        if managed_bin is not None:
+            exe = managed_bin.joinpath(*exe_path)
+            if exe.is_file():
+                return [str(exe)]
+        exe = os.path.join(_npm_global_root(), *exe_path)
         if os.path.exists(exe):
             return [exe]
     p = resolve_posix_cli("opencode")

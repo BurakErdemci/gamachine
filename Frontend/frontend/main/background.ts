@@ -267,6 +267,25 @@ handleSecure('cli-login-kill', (event, { id } = {}) => {
   return { success: true };
 });
 
+function withManagedNodeEnv(env: Record<string, string>): Record<string, string> {
+  const isWin = process.platform === 'win32'
+  const runtime = app.isPackaged
+    ? path.resolve(process.resourcesPath, 'node')
+    : path.resolve(app.getAppPath(), '..', '..', 'Backend', 'vendor', 'node')
+  const nodeDir = isWin ? runtime : path.join(runtime, 'bin')
+  if (fs.existsSync(path.join(nodeDir, isWin ? 'node.exe' : 'node'))) {
+    env.GAMACHINE_NODE_DIR = nodeDir
+  } else {
+    delete env.GAMACHINE_NODE_DIR
+  }
+
+  const prefix = path.resolve(app.getPath('userData'), 'cli', 'prefix')
+  // The backend adds only existing directories to PATH at startup.
+  fs.mkdirSync(isWin ? prefix : path.join(prefix, 'bin'), { recursive: true })
+  env.GAMACHINE_CLI_PREFIX = prefix
+  return env
+}
+
 handleSecure('terminal-spawn', (event, { id, cwd }) => {
   if (typeof id !== 'string' || id.startsWith('cli-login.')) return { success: false };
   const isWin = process.platform === 'win32';
@@ -312,7 +331,7 @@ handleSecure('terminal-spawn', (event, { id, cwd }) => {
       cols: 80,
       rows: 24,
       cwd: finalCwd,
-      env: ptyEnv,
+      env: withManagedNodeEnv(ptyEnv),
     });
 
     ptyProcesses.set(id, ptyProcess);
@@ -1549,9 +1568,12 @@ async function startPythonBackend() {
     // started (measured 29 Oct 2026: with false a descendant outlived the quit). Windows uses
     // taskkill /T instead, and detached there would open a console window.
     detached: process.platform !== 'win32',
-    // GAMACHINE_NODE_PATH: run_script's sandbox runner runs on this Electron binary with
-    // ELECTRON_RUN_AS_NODE=1 (Backend/app/script_tool.py), so the app needs no Node of its own.
-    env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', PORT: String(selectedPort), LOCAL_APP_TOKEN: localAppToken, GAMACHINE_UI_SECRET_STDIN: '1', GAMACHINE_NODE_PATH: process.execPath },
+    // GAMACHINE_NODE_PATH serves run_script's Electron runner. npm uses the vendored runtime.
+    env: withManagedNodeEnv({
+      ...process.env, PYTHONUNBUFFERED: '1', PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8',
+      PORT: String(selectedPort), LOCAL_APP_TOKEN: localAppToken, GAMACHINE_UI_SECRET_STDIN: '1',
+      GAMACHINE_NODE_PATH: process.execPath,
+    }),
   });
   pyBackendProcess.stdin?.on('error', (err) => console.error('[approval-mode] UI secret not delivered:', err))
   pyBackendProcess.stdin?.end(`${uiSecret}\n`)

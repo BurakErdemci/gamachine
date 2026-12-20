@@ -35,6 +35,7 @@ import uuid
 from datetime import datetime
 from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence, Set
 
+import managed_node
 import process_tree
 import unity_file_guard
 from computer_use import registration
@@ -80,6 +81,15 @@ def _resolve_codex_appserver_cmd() -> List[str]:
     node_modules/@openai/codex/bin/codex.js'ten türetilir. Bulunamazsa cmd shim'e düşülür.
     """
     import shutil
+
+    prefix = managed_node.cli_prefix()
+    managed_exe = managed_node.node_executable(sys.platform)
+    if prefix is not None and managed_exe is not None and managed_exe.is_file():
+        modules = prefix if sys.platform == "win32" else prefix / "lib"
+        entry = modules / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+        if entry.is_file():
+            return [str(managed_exe), str(entry), "app-server"]
+
     node = shutil.which("node")
     codex_bin = shutil.which("codex")
     if node and codex_bin:
