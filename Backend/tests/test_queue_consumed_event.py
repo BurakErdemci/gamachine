@@ -266,6 +266,30 @@ async def test_abandoned_opening_with_attachment_returns_instead_of_carrying_onl
     assert (await endpoints["get_turn_events"](cid, 0, True, ""))["queue_events"] == [frame(consumed=False)]
 
 
+async def test_withdraw_returns_the_attempt_then_deletion_clears_its_history(db, monkeypatch):
+    from agentic import shell_jobs
+    from providers import codex_session, oneshot_cli
+
+    cid = db.create_conversation(1, "withdraw")
+    endpoints = {r.name: r.endpoint for r in routes.create_conversation_router(db).routes}
+    request = routes.StreamChatRequest(conversation_id=cid, user_id=1, message="withdraw me",
+                                       queue_id="first", client_id="attempt-first")
+    response = await endpoints["chat_stream"](request, "", None)
+    response._turn.on_abandon()
+    row, = db.pending_turn_input_ids(cid)
+    assert (await endpoints["withdraw_turn_input"](cid, row, ""))["queue"] == []
+    assert await endpoints["get_turn_events"](cid, 0, True, "") == {
+        "queue_events": [frame(consumed=False)], "queue_pending": []}
+    for provider in (claude, codex_session, agy_session):
+        monkeypatch.setattr(provider, "close_session", AsyncMock())
+    monkeypatch.setattr(oneshot_cli, "close_conversation_sessions", AsyncMock())
+    monkeypatch.setattr(shell_jobs, "stop_conversation", lambda _: None)
+    # Simulate immediate ID reuse so the ownership check cannot mask a leak.
+    monkeypatch.setattr(db, "delete_conversation_family_and_sides", lambda key: ([key], []))
+    await endpoints["delete_conversation"](cid, "")
+    assert await endpoints["get_turn_events"](cid, 0, True, "") == {"queue_events": [], "queue_pending": []}
+
+
 async def test_router_restart_recovers_parked_attempt_without_duplicating_prompt(db, monkeypatch):
     from database import DatabaseManager
 

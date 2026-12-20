@@ -279,6 +279,47 @@ it('returns a duplicate without losing it, retries with a fresh attempt and igno
   expect(chat().messages.filter(m => m.content === 'same')).toHaveLength(2)
 })
 
+it('drains once when a mid-turn refusal arrives after its turn ended', async () => {
+  const { chat, send } = await open()
+  await send('later')
+  await finish()
+  expect(turns).toHaveLength(1)
+  wakes[0].push(returned(submissions[0]))
+  await flush()
+  expect(turns).toHaveLength(2)
+  expect(turns[1].queue_id).toBe(submissions[0].queue_id)
+  turns[1].push(consumed(turns[1]))
+  await flush()
+  expect(chat().queue).toEqual([])
+})
+
+it('an old receipt on a newer stream never splits its assistant bubble', async () => {
+  const { chat, send } = await open()
+  await send('previous note')
+  await finish()
+  await send('next question')
+  turns[1].push({ type: 'text', content: 'one' })
+  turns[1].push(consumed(submissions[0]))
+  turns[1].push({ type: 'text', content: 'two' })
+  await flush()
+  expect(chat().queue).toEqual([])
+  expect(chat().messages.map(m => m.content).slice(-2)).toEqual(['next question', 'onetwo'])
+})
+
+it('replays the decision when POST succeeds after the turn ended', async () => {
+  const { chat, send } = await open()
+  let confirm!: (body: { status: string }) => void
+  inject = () => new Promise(resolve => { confirm = resolve })
+  await send('late response')
+  await finish()
+  expect(chat().queue[0].state).toBe('sent')
+  history = [consumed(submissions[0])]
+  confirm({ status: 'injected' })
+  await flush()
+  expect(chat().queue).toEqual([])
+  expect(turns).toHaveLength(1)
+})
+
 it('a faster wake copy cannot put an earlier tool card after the injected row', async () => {
   const { chat, send } = await open()
   turns[0].push({ type: 'text', content: 'before' })
