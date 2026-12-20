@@ -652,16 +652,28 @@ def wait_ready(record: LaneRecord, list_instances: Callable[[], list], timeout_s
                poll_s: float = 2, *, sleep: Callable[[float], None] = time.sleep,
                clock: Callable[[], float] = time.monotonic,
                probe: Optional[Callable[[dict], bool]] = None) -> LaneRecord:
+    """Allow timeout_s of silence between signs of startup progress, even during the probe."""
     if record.editorless:
         record.state = "ready"
         return record
     want = expected_instance_hash(record.dir)
-    deadline = clock() + timeout_s
+    log = lane_log_path(record.dir)
+
+    def log_size(previous):
+        try:
+            return os.path.getsize(log)
+        except OSError:
+            return previous
+
+    size = log_size(0)
+    last_progress = clock()
     matched: Optional[dict] = None
+    proc = record.proc
     while True:
-        proc = record.proc
-        if proc is not None and proc.poll() is not None:
-            rc = proc.poll()
+        if proc is None or proc is not record.proc:
+            raise LaneError("Lane editor is no longer running.")
+        rc = proc.poll()
+        if rc is not None:
             record.state = "failed"
             if rc == 198 or _has_license_error(record.dir):
                 raise LaneError(
@@ -675,6 +687,8 @@ def wait_ready(record: LaneRecord, list_instances: Callable[[], list], timeout_s
             except Exception:
                 instances = []
             matched = next((i for i in instances if isinstance(i, dict) and i.get("hash") == want), None)
+            if matched is not None:
+                last_progress = clock()
         if matched is not None:
             ready = probe is None
             if not ready:
@@ -689,9 +703,14 @@ def wait_ready(record: LaneRecord, list_instances: Callable[[], list], timeout_s
                 except Exception as exc:
                     logger.warning("Unity Hub son proje yolu geri yüklenemedi: %s", exc)
                 return record
-        if clock() >= deadline:
+        now = clock()
+        current = log_size(size)
+        if current > size:
+            last_progress = now
+        size = current
+        if now - last_progress >= timeout_s:
             record.state = "failed"
-            raise LaneError(_failure(record, f"Şerit editörü {int(timeout_s)} sn içinde MCP'ye bağlanmadı."))
+            raise LaneError(_failure(record, f"Lane editor made no startup progress for {int(timeout_s)}s."))
         sleep(poll_s)
 
 

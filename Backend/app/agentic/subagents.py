@@ -643,6 +643,8 @@ async def _run_lane_and_turn(row: dict, lane_key: tuple, main_project: Optional[
                 unity_lanes.wait_ready,
                 record,
                 _list_instances,
+                # A single large import can be silent for minutes. Each sign
+                # of progress renews this allowance, with no overall deadline.
                 timeout_s=900,
                 probe=_probe_instance,
             )
