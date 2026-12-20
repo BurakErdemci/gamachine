@@ -324,27 +324,37 @@ export interface BrowserLivePayload {
   /** This chat's last few downloads, oldest first; left out while it has none. */
   downloads?: Omit<DownloadView, 'host' | 'reason'>[]
   pageMessage?: PageMessage
+  promptUnavailable?: true
 }
 
 type PageMessage = {
+  source: 'page'
+  tab_id: number
+  frame_id: number | string | null
   kind: 'alert' | 'confirm' | 'prompt' | 'beforeunload'
   message: string
   answer?: string
 }
 
-// Electron 34 replaces prompt with a throwing function before page scripts run. Override it in
-// the page world only. The console carries untrusted text, never a command or the default value.
-const PROMPT_PREFIX = 'gamachine:page-prompt:'
-const PROMPT_SCRIPT = `(() => {
-  const original = window.prompt
-  const info = console.info.bind(console)
-  const prompt = function (message = '') {
-    info('${PROMPT_PREFIX}' + String(message).trim().slice(0, 300))
-    return null
-  }
-  prompt.restoreUserPrompt = () => { if (window.prompt === prompt) window.prompt = original }
-  window.prompt = prompt
-})()`
+const PAGE_MESSAGE_LIMIT = 300
+const PROMPT_REGISTRATION_WAIT_MS = 500
+
+// Electron replaces prompt with a throwing function. Capture the per-session debugger
+// binding before page scripts run. Only the message crosses it, never the default value.
+function promptScript(binding: string): string {
+  return `(() => {
+    const report = window['${binding}']
+    if (typeof report !== 'function') return
+    delete window['${binding}']
+    const original = window.prompt
+    const prompt = function (message = '') {
+      report(String(message).trim().slice(0, ${PAGE_MESSAGE_LIMIT}))
+      return null
+    }
+    prompt.restoreUserPrompt = () => { if (window.prompt === prompt) window.prompt = original }
+    window.prompt = prompt
+  })()`
+}
 
 type Reply = { ok: boolean; error?: string; url: string; title: string; [key: string]: unknown }
 type LoadResult = { ok: true } | { ok: false; error: string }
@@ -1080,6 +1090,8 @@ interface Tab {
   fileBlock?: { origins: string[]; reported: number }
   dialogs?: {
     pending: PageMessage[]
+    registration?: Promise<void>
+    promptUnavailable?: boolean
     notice?: PageMessage
     hide?: ReturnType<typeof setTimeout>
     restore: () => void
@@ -1908,13 +1920,13 @@ export class BrowserHost {
     return oldest !== null
   }
 
-  private handleAgentDialogs(tab: Tab): void {
+  private handleAgentDialogs(tab: Tab, pending: PageMessage[] = []): void {
     const wc = tab.view.webContents
-    const report = (kind: PageMessage['kind'], text: string) => {
+    const report = (kind: PageMessage['kind'], text: string, frame: PageMessage['frame_id']) => {
       const dialogs = tab.dialogs
       if (!tab.agent || !dialogs || !this.isLive(tab)) return
-      const message = text.trim().slice(0, 300)
-      const notice: PageMessage = { kind, message }
+      const message = text.trim().slice(0, PAGE_MESSAGE_LIMIT)
+      const notice: PageMessage = { source: 'page', tab_id: tab.id, frame_id: frame, kind, message }
       if (kind === 'confirm') notice.answer = 'cancel (false)'
       if (kind === 'prompt') notice.answer = 'cancel (null)'
       if (kind === 'beforeunload') notice.answer = 'leave'
@@ -1935,36 +1947,36 @@ export class BrowserHost {
     // with safeDialogs. It does not check preventDefault. Swap it only while this tab is the agent's.
     const events: NodeJS.EventEmitter = wc
     const native = events.rawListeners('-run-dialog')
-    const answer = (event: { dialogType: PageMessage['kind']; messageText: string }, done: (ok: boolean, input: string) => void) => {
+    const answer = (event: { dialogType: PageMessage['kind']; messageText: string; frame?: { frameTreeNodeId: number } }, done: (ok: boolean, input: string) => void) => {
       done(event.dialogType === 'alert', '')
-      report(event.dialogType, event.messageText)
+      report(event.dialogType, event.messageText, event.frame?.frameTreeNodeId ?? null)
     }
     const leave = (event: { preventDefault(): void; messageText?: string }) => {
       event.preventDefault()
       // Electron 34 forwards no site-supplied message for beforeunload.
-      report('beforeunload', event.messageText || 'The page asked whether to leave.')
-    }
-    const prompt = (_event: unknown, _level: number, text: string) => {
-      if (text.startsWith(PROMPT_PREFIX)) report('prompt', text.slice(PROMPT_PREFIX.length))
+      report('beforeunload', event.messageText || 'The page asked whether to leave.', wc.mainFrame?.frameTreeNodeId ?? null)
     }
     events.removeAllListeners('-run-dialog')
     events.on('-run-dialog', answer)
     wc.on('will-prevent-unload', leave)
-    wc.on('console-message', prompt)
 
     const client = wc.debugger
     let attached = false
-    try {
-      if (client && !client.isAttached()) {
-        client.attach()
-        attached = true
-        // Queue both before loadURL. A fresh view has no renderer to answer until its first load.
-        void Promise.all([
-          client.sendCommand('Page.enable'),
-          client.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: PROMPT_SCRIPT, runImmediately: true }),
-        ]).catch(() => { if (attached && this.isLive(tab)) this.log('[browser] prompt override failed') })
+    let scriptId: string | undefined
+    const binding = 'gmPrompt_' + randomBytes(16).toString('hex')
+    const frames = new Map<number, string>()
+    const onMessage = (_event: unknown, method: string, params: any) => {
+      if (!attached) return
+      if (method === 'Runtime.executionContextCreated') {
+        const { id, auxData } = params.context
+        if (auxData?.isDefault && auxData.frameId) frames.set(id, auxData.frameId)
+      } else if (method === 'Runtime.executionContextDestroyed') frames.delete(params.executionContextId)
+      else if (method === 'Runtime.executionContextsCleared') frames.clear()
+      else if (method === 'Runtime.bindingCalled' && params.name === binding) {
+        const frame = frames.get(params.executionContextId)
+        if (frame && typeof params.payload === 'string') report('prompt', params.payload, frame)
       }
-    } catch { this.log('[browser] prompt override unavailable') }
+    }
 
     const restore = () => {
       if (tab.dialogs?.hide) this.clear(tab.dialogs.hide)
@@ -1972,18 +1984,52 @@ export class BrowserHost {
       events.off('-run-dialog', answer)
       for (const listener of native) events.on('-run-dialog', listener as typeof answer)
       wc.off('will-prevent-unload', leave)
-      wc.off('console-message', prompt)
+      client?.off?.('message', onMessage)
+      client?.off?.('detach', unavailable)
       if (!attached) return
       attached = false
-      // Detach drops the new-document script. Restore the current documents without a reload.
-      if (client.isAttached()) client.detach()
+      // If detach fails, explicitly remove the hooks before this becomes a user tab.
+      try {
+        if (client.isAttached()) client.detach()
+      } catch {
+        this.log('[browser] debugger detach failed')
+        const remove = async (method: string, params: object) => {
+          try { await client.sendCommand(method, params) } catch { /* debugger already gone */ }
+        }
+        if (scriptId) void remove('Page.removeScriptToEvaluateOnNewDocument', { identifier: scriptId })
+        void remove('Runtime.removeBinding', { name: binding })
+      }
       try {
         for (const frame of wc.mainFrame.framesInSubtree) {
           void frame.executeJavaScript('window.prompt?.restoreUserPrompt?.()').catch(() => { /* frame gone */ })
         }
       } catch { /* renderer exited during handoff */ }
     }
-    tab.dialogs = { pending: [], restore }
+    const dialogs: NonNullable<Tab['dialogs']> = { pending, restore }
+    tab.dialogs = dialogs
+    const unavailable = () => {
+      if (tab.dialogs !== dialogs || !this.isLive(tab)) return
+      dialogs.promptUnavailable = true
+      this.emitLive(tab.conversationId)
+    }
+    if (!client) return
+    dialogs.registration = (async () => {
+      if (client.isAttached()) return unavailable()
+      client.attach()
+      attached = true
+      client.on('message', onMessage)
+      client.on('detach', unavailable)
+      const [, , , script] = await Promise.all([
+        client.sendCommand('Runtime.enable'),
+        client.sendCommand('Runtime.addBinding', { name: binding }),
+        client.sendCommand('Page.enable'),
+        client.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: promptScript(binding), runImmediately: true }),
+      ])
+      scriptId = script?.identifier
+    })().catch(() => {
+      this.log('[browser] prompt override failed')
+      unavailable()
+    }).finally(() => { delete dialogs.registration })
   }
 
   private wire(tab: Tab): void {
@@ -2202,13 +2248,14 @@ export class BrowserHost {
 
   /** `next` becomes the chat's single agent tab; the old one turns into a user tab. */
   private moveAgent(old: Tab | null, next: Tab): void {
+    const pending = old?.dialogs?.pending
     if (old) {
       this.downloadPopups.get(old)?.finish()
       old.agent = false
       old.dialogs?.restore()
     }
     next.agent = true
-    this.handleAgentDialogs(next)
+    this.handleAgentDialogs(next, pending)
     next.expected = []
   }
 
@@ -3089,6 +3136,7 @@ export class BrowserHost {
       loading: wc ? wc.isLoading() : false,
       userControl: agent?.userControl ?? false,
       ...(agent?.dialogs?.notice ? { pageMessage: agent.dialogs.notice } : {}),
+      ...(agent?.dialogs?.promptUnavailable ? { promptUnavailable: true as const } : {}),
       tabs: tabs.map((tab) => ({ id: tab.id, url: tab.view.webContents.getURL(), title: tab.view.webContents.getTitle(),
         loading: tab.view.webContents.isLoading(), favicon: tab.favicon, agent: tab.agent })),
       activeTabId: shown ? shown.id : null,
@@ -3704,7 +3752,10 @@ export class BrowserHost {
     const id = this.commandConversation(cmd)
     if (id !== null && cmd.op !== 'halt' && cmd.op !== 'describe' && reply.error !== 'user_control'
         && (cmd.op === 'downloads' || !DOWNLOAD_OPS.has(cmd.op))) {
-      const blocked = this.agentTab(id)?.popupBlocked.shift()
+      const tab = this.agentTab(id)
+      if (tab?.dialogs?.promptUnavailable) reply.prompt_unavailable = true
+      if (cmd.op !== 'downloads' && tab?.dialogs?.pending.length) reply.page_messages = tab.dialogs.pending.splice(0)
+      const blocked = tab?.popupBlocked.shift()
       if (blocked) reply.popup_blocked = blocked
       const [first, ...rest] = this.takeDownloadNotices(id)
       if (first) reply.download = first
@@ -3771,9 +3822,6 @@ export class BrowserHost {
       tab.busy--
       tab.lastAgentCommandAt = this.now()
     }
-    if (cmd.op !== 'describe' && tab.dialogs?.pending.length) {
-      reply.page_messages = tab.dialogs.pending.splice(0)
-    }
     const block = tab.fileBlock
     if (reply.ok && block && block.reported < Math.min(FILE_ORIGIN_LIMIT, block.origins.length) && ['navigate', 'back', 'forward', 'reload', 'snapshot'].includes(cmd.op)) {
       reply.notice = `Local file pages cannot load resources from the internet. Blocked: ${block.origins.slice(block.reported).join(', ')}`
@@ -3838,7 +3886,19 @@ export class BrowserHost {
         const allowed = await this.untilHalted(tab, this.navigationAllowed(url, fileRoots))
         if (allowed === 'halted') return { error: 'halted' }
         if (!allowed) return { error: 'url_not_allowed' }
+        // A fresh renderer may not answer debugger commands until its first load.
+        // Bound the wait and disclose that first-page prompts may have been missed.
+        const dialogs = tab.dialogs
+        if (dialogs?.registration && !dialogs.promptUnavailable) {
+          let timer!: ReturnType<typeof setTimeout>
+          const deadline = new Promise<void>(resolve => { timer = this.later(resolve, PROMPT_REGISTRATION_WAIT_MS) })
+          const status = await this.untilHalted(tab, Promise.race([dialogs.registration, deadline]))
+          this.clear(timer)
+          if (status === 'halted') return { error: 'halted' }
+          if (dialogs.registration) dialogs.promptUnavailable = true
+        }
         if (halted()) return { error: 'halted' }
+        if (tab.userControl) return { error: 'user_control' }
         if (this.clearing) return { error: 'clearing' }
         if (!this.isLive(tab)) return { error: 'tab_closed' }
         return this.loadResult(await this.waitForLoad(tab, () => this.load(tab, url as string, fileRoots)))

@@ -294,6 +294,6 @@ describe('agent popup downloads', () => {
     expect(answer).toHaveBeenCalledExactlyOnceWith(true, '')
     expect((await f.host.handle({ op: 'downloads', conversation_id: 4 })).downloads)
       .toMatchObject([{ state: 'interrupted', reason: expect.stringMatching(/interrupt/i) }])
-    expect((await f.host.handle(scroll)).page_messages).toEqual([{ kind: 'alert', message: 'Download failed' }])
+    expect((await f.host.handle(scroll)).page_messages).toEqual([{ source: 'page', tab_id: 1, frame_id: null, kind: 'alert', message: 'Download failed' }])
   })
 })
