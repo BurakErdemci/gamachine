@@ -2513,6 +2513,13 @@ Max 300 kelime. Türkçe yaz.
                 # turn answers it instead of it going unanswered (nothing is
                 # marked when the chat was deleted meanwhile).
                 db.queue_turn_input(conv, accepted.user_row, "user")
+                if accepted.receipt and (turn.files or turn.images or turn.videos or turn.editor_code):
+                    # The parked row contains only text. Leave the complete
+                    # prompt with its sender instead of running a partial copy.
+                    db.withdraw_turn_input(conv, accepted.user_row)
+                    accepted.receipt.settle(False)
+                    _end_turn_reply(conv, accepted.user_row, None, "stopped")
+                    return
                 if accepted.receipt:
                     waiting_receipts[conv][accepted.user_row] = accepted.receipt
                 if turn.files and accepted.user_row in db.pending_turn_input_ids(conv):

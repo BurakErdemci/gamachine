@@ -208,6 +208,36 @@ async def test_wake_receipt_is_owner_scoped_and_does_not_repeat_the_message(db, 
         await stream.aclose()
 
 
+async def test_abandoned_opening_with_attachment_returns_instead_of_carrying_only_text(db, monkeypatch):
+    cid = db.create_conversation(1, "mine")
+    db.save_ai_config(1, "subscription", "cursor-auto", "")
+    delivered = []
+
+    class Runner:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self, message):
+            delivered.append(message)
+            cli_base.accept_queued_turn(cid)
+            yield AgentEvent("done", {"stop_reason": "complete"})
+
+    monkeypatch.setattr(routes, "AgentRunner", Runner)
+    endpoints = {r.name: r.endpoint for r in routes.create_conversation_router(db, {}).routes}
+    request = routes.StreamChatRequest(conversation_id=cid, user_id=1, message="read file",
+                                       files=[{"name": "queued.txt", "data": "data:text/plain;base64,ZmlsZQ=="}],
+                                       queue_id="first", client_id="attempt-first")
+    response = await endpoints["chat_stream"](request, "", None)
+    response._turn.on_abandon()
+    assert not db.pending_turn_input_ids(cid)
+    following = routes.StreamChatRequest(conversation_id=cid, user_id=1, message="follow-up")
+    response = await endpoints["chat_stream"](following, "", None)
+    async for _ in response.body_iterator:
+        pass
+    assert delivered == ["follow-up"]
+    assert (await endpoints["get_turn_events"](cid, 0, True, ""))["queue_events"] == [frame(consumed=False)]
+
+
 async def test_disconnected_waiting_inputs_keep_ids_when_carried_by_one_turn(db, monkeypatch):
     cid = db.create_conversation(1, "mine")
     db.save_ai_config(1, "subscription", "cursor-auto", "")
