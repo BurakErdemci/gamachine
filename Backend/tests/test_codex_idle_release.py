@@ -428,22 +428,24 @@ async def test_agy_busy_survives_both_sweeps_and_close(env, tree, monkeypatch, b
     (manager.CursorProvider, "cursor-auto"), (manager.CopilotProvider, "copilot-auto"),
     (manager.OpenCodeProvider, "opencode:auto"), (manager.KimiProvider, "kimi-code/k3"),
 ])
-@pytest.mark.parametrize("retry", [False, True, "background"])
-async def test_one_shot_normal_exit_leaves_no_mcp_children(env, tree, monkeypatch, provider, model, retry):
+@pytest.mark.parametrize("mode", ["normal", "retry", "background", "fast", "late"])
+async def test_one_shot_normal_exit_leaves_no_mcp_children(env, tree, monkeypatch, provider, model, mode):
     parent = _main(env)
     row = env.db.create_subagent(parent, 1, "one-shot", "subscription", model, "high", subagents.DONE)
     cid = row["child_conv"]
     cli = provider(binary_name=model)
     cli._conversation_id = cid
-    if retry == "background":
+    if mode == "background":
         monkeypatch.setattr(process_tree, "has_running_shell_work", lambda pid: True)
         monkeypatch.setattr(cli_base, "cli_job", lambda proc: SimpleNamespace(
             close=lambda: tree.events.append("job closed")))
-    elif retry:
+    elif mode == "retry":
         tree.stubborn.add(12)
     tree.stdout = asyncio.StreamReader()
     tree.stderr = asyncio.StreamReader()
     tree.stdout.feed_data(b"hello\n")
+    if mode == "late":
+        tree.stdout.feed_data(b"second\n")
     tree.stdout.feed_eof()
     tree.stderr.feed_eof()
 
@@ -452,10 +454,33 @@ async def test_one_shot_normal_exit_leaves_no_mcp_children(env, tree, monkeypatc
 
     async def exit_normally():
         tree.events.append("wait")
+        if tree.returncode is not None:
+            return tree.returncode
         tree.parents.pop(tree.pid)
         tree.parents[11] = 1  # no longer discoverable after exit
         tree.returncode = 0
         return 0
+
+    if mode in ("fast", "late"):
+        monkeypatch.setattr(cli_base, "cli_job", lambda proc: None)
+        read = tree.stdout.readline
+        if mode == "late":
+            tree.parents.clear()
+            tree.parents.update({10: 1, 20: 1})
+
+        async def read_at_exit():
+            if mode == "late":
+                line = await read()
+                if line == b"second\n":
+                    tree.parents[11] = 10
+                    await asyncio.sleep(0.3)
+                if line:
+                    return line
+            if tree.returncode is None:
+                await exit_normally()
+            return await read()
+
+        tree.stdout.readline = read_at_exit
 
     monkeypatch.setattr(cli, "_write_mcp_config", lambda *args: "")
     monkeypatch.setattr(cli, "_build_cmd", lambda *args: ["fake-cli"])
@@ -466,7 +491,7 @@ async def test_one_shot_normal_exit_leaves_no_mcp_children(env, tree, monkeypatc
     events = [event async for event in cli.analyze_code("hello")]
     assert events[-1]["type"] == "final", events
     assert tree.returncode == 0 and cli._active_process is None
-    if retry == "background":
+    if mode == "background":
         assert tree.events == ["wait"] and 11 in tree.parents
         assert not (await _close(env, parent, row["id"]))["released"]
         assert tree.events == ["wait"]
@@ -474,7 +499,7 @@ async def test_one_shot_normal_exit_leaves_no_mcp_children(env, tree, monkeypatc
         tree.parents[20] = 1
         assert (await _close(env, parent, row["id"]))["released"]
         assert "job closed" in tree.events
-    elif retry:
+    elif mode == "retry":
         assert tree.parents == {12: 11, 20: 1}
         assert cid in manager.live_session_ids()
         tree.stubborn.clear()

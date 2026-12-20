@@ -747,6 +747,9 @@ class BaseCLIProvider(AIProvider):
                 descendants = CliDescendants()
                 descendants.job = cli_job(process)
                 descendants.detached_root = process
+                # Reading even one buffered line can observe an exited
+                # launcher whose children have already been reparented.
+                await asyncio.to_thread(descendants.sample_turn, process.pid)
                 next_snapshot = 0.0
             if _stdin_prompt is not None:
                 try:
@@ -855,7 +858,9 @@ class BaseCLIProvider(AIProvider):
                 if (descendants is not None and process.returncode is None
                         and (not line or _loop.time() >= next_snapshot)):
                     await asyncio.to_thread(descendants.sample_turn, process.pid)
-                    next_snapshot = _loop.time() + 5
+                    # Without job containment, a server may start between
+                    # stdout bursts and lose its parent before EOF.
+                    next_snapshot = _loop.time() + (5 if descendants.job else 0.25)
                 if not line:
                     logger.info(f"[CLIProvider:{self.binary_name}] stdout EOF (toplam {line_count} satır)")
                     break
