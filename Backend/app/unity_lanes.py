@@ -565,6 +565,9 @@ def _windows_editor_version(exe: str) -> Optional[tuple[int, int, int]]:
     return major, high & 0xFFFF, (low >> 16) & 0xFFFF
 
 
+_EDITOR_LOCK = threading.Lock()
+
+
 def start_editor(record: LaneRecord, *, free_bytes: Optional[int] = None, running: int = 0,
                  starting: int = 0, popen: Callable = subprocess.Popen) -> LaneRecord:
     if record.editorless:
@@ -620,10 +623,11 @@ def start_editor(record: LaneRecord, *, free_bytes: Optional[int] = None, runnin
     if scope is not None:
         with _HUB_LOCK:
             _ACTIVE_HUB_LANES.setdefault(scope[0], set()).add(record.name)
-    record.proc = proc
-    record.pid = getattr(proc, "pid", None)
-    record.job = process_tree.new_job_object_for(proc)
-    record.state = "starting"
+    with _EDITOR_LOCK:
+        record.proc = proc
+        record.pid = getattr(proc, "pid", None)
+        record.job = process_tree.new_job_object_for(proc)
+        record.state = "starting"
     return record
 
 
@@ -669,7 +673,8 @@ def wait_ready(record: LaneRecord, list_instances: Callable[[], list], timeout_s
     last_progress = clock()
     matched: Optional[dict] = None
     proc = record.proc
-    while True:
+
+    def check_editor():
         if proc is None or proc is not record.proc:
             raise LaneError("Lane editor is no longer running.")
         rc = proc.poll()
@@ -681,6 +686,10 @@ def wait_ready(record: LaneRecord, list_instances: Callable[[], list], timeout_s
                     "lisansın etkin olduğunu kontrol edin, sonra tekrar deneyin."
                 )
             raise LaneError(_failure(record, f"Unity süreci beklenmedik biçimde kapandı (kod {rc})."))
+
+    while True:
+        with _EDITOR_LOCK:
+            check_editor()
         if matched is None:
             try:
                 instances = list_instances() or []
@@ -697,7 +706,10 @@ def wait_ready(record: LaneRecord, list_instances: Callable[[], list], timeout_s
                 except Exception:
                     ready = False
             if ready:
-                record.state = "ready"
+                # Discovery and probes run outside the lock and can outlive Stop.
+                with _EDITOR_LOCK:
+                    check_editor()
+                    record.state = "ready"
                 try:
                     restore_hub_values(record)
                 except Exception as exc:
@@ -709,7 +721,9 @@ def wait_ready(record: LaneRecord, list_instances: Callable[[], list], timeout_s
             last_progress = now
         size = current
         if now - last_progress >= timeout_s:
-            record.state = "failed"
+            with _EDITOR_LOCK:
+                check_editor()
+                record.state = "failed"
             raise LaneError(_failure(record, f"Lane editor made no startup progress for {int(timeout_s)}s."))
         sleep(poll_s)
 
@@ -748,9 +762,12 @@ def stop_editor(record: LaneRecord, *, sleep: Callable[[float], None] = time.sle
             job.close()
         except Exception:
             pass
-    record.job = None
-    record.proc = None
-    record.pid = None
+    with _EDITOR_LOCK:
+        if record.proc is not proc:
+            return record
+        record.job = None
+        record.proc = None
+        record.pid = None
     try:
         restore_hub_values(record)
     except Exception as exc:
@@ -777,7 +794,9 @@ def stop_editor(record: LaneRecord, *, sleep: Callable[[float], None] = time.sle
         except OSError:
             if attempt < 9:
                 sleep(0.5)
-    record.state = "stopped"
+    with _EDITOR_LOCK:
+        if record.proc is None:
+            record.state = "stopped"
     return record
 
 

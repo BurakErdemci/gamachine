@@ -60,3 +60,41 @@ def test_process_exit_wins_over_log_growth(editor):
     with pytest.raises(ul.LaneError, match="42"):
         ul.wait_ready(record, lambda: [], sleep=exit_editor, clock=lambda: 0)
     assert record.state == "failed"
+
+
+def test_discovery_alone_gives_the_probe_a_fresh_quiet_period(editor):
+    record, _ = editor
+    instance = {"hash": ul.expected_instance_hash(record.dir)}
+    now = 0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+        assert now <= 1200
+
+    ul.wait_ready(record, lambda: [instance] if now >= 800 else [], timeout_s=900,
+                  poll_s=100, sleep=advance, clock=lambda: now, probe=lambda _: now == 1200)
+    assert record.state == "ready" and now == 1200
+
+
+@pytest.mark.parametrize("event", ["exit", "stop", "replace"])
+@pytest.mark.parametrize("during_probe", [False, True])
+def test_late_success_requires_the_same_live_editor(editor, event, during_probe):
+    record, _ = editor
+    instance = {"hash": ul.expected_instance_hash(record.dir)}
+
+    def change_editor(*_):
+        if event == "exit":
+            record.proc.poll.return_value = 42
+        elif event == "stop":
+            record.proc = None
+            record.state = "stopped"
+        else:
+            record.proc = Mock()
+            record.proc.poll.return_value = None
+        return True if during_probe else [instance]
+
+    with pytest.raises(ul.LaneError):
+        ul.wait_ready(record, (lambda: [instance]) if during_probe else change_editor,
+                      probe=change_editor if during_probe else None)
+    assert record.state == {"exit": "failed", "stop": "stopped", "replace": "starting"}[event]
