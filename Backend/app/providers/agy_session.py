@@ -1037,12 +1037,12 @@ class AgyStreamSession(SaglayiciSahipligi):
                 break
             self._stderr_tail = (self._stderr_tail + chunk)[-8192:]
 
-    async def _stop_process(self, *, force: bool = False) -> None:
+    async def _stop_process(self, *, force: bool = False, idle_release: bool = False) -> None:
         # Stop and the stdout EOF path can arrive together; reap each child once.
         async with self._stop_lock:
-            await self._reap_process(force=force)
+            await self._reap_process(force=force, idle_release=idle_release)
 
-    async def _reap_process(self, *, force: bool) -> None:
+    async def _reap_process(self, *, force: bool, idle_release: bool = False) -> None:
         process = self._active_process
         if process is None:
             return
@@ -1051,6 +1051,13 @@ class AgyStreamSession(SaglayiciSahipligi):
         kill_retry_failed = False
 
         async def _kill_with_retry() -> bool:
+            if idle_release:
+                # The coordinator checks the captured descendants after exit.
+                try:
+                    process.kill()
+                    return True
+                except OSError:
+                    return process.returncode is not None
             if await process_tree.end_tree(process):
                 return True
             if process.returncode is not None:
@@ -1822,7 +1829,7 @@ async def release_idle_session(conversation_id: int, idle_s: float = 0.0):
 
     async def stop():
         try:
-            await session._stop_process(force=True)
+            await session._stop_process(force=True, idle_release=True)
             if process.returncode is None:
                 session._active_process = process
                 return False

@@ -167,6 +167,27 @@ async def test_retry_never_kills_a_reused_pid(env, tree, monkeypatch):
     assert tree.parents == {13: 20, 20: 1}
 
 
+@pytest.mark.parametrize("family", ["codex", "agy"])
+async def test_pid_reused_during_first_close_is_never_targeted(env, tree, monkeypatch, family):
+    if family == "codex":
+        parent, agent, _ = await _finished(env, tree)
+    else:
+        parent, agent, _ = _agy_helper(env, tree)
+    stamps = {pid: pid for pid in tree.parents}
+    monkeypatch.setattr(process_tree, "creation_time", stamps.get)
+    wait = tree.wait
+
+    async def reuse_pid():
+        stamps[13] = 99
+        tree.parents[13] = 20
+        return await wait()
+
+    tree.wait = reuse_pid
+    assert (await _close(env, parent, agent))["released"]
+    assert tree.parents == {13: 20, 20: 1}
+    assert tree.events == ["kill", "wait", {11, 12}]
+
+
 async def test_queue_arriving_during_tree_snapshot_blocks_close(env, tree, monkeypatch):
     parent, agent, session = await _finished(env, tree)
     cid = session.conversation_id

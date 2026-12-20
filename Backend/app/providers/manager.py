@@ -77,16 +77,16 @@ async def release_idle_session(cid, idle_s, blocked):
         return False
     processes = {p: _process(s) for p, s in sessions.items()}
     trees = list(cli_base.UNREAPED.get(cid, ()))
+    codex_tree = None
     for provider, process in processes.items():
         if process is not None:
             tree = await asyncio.to_thread(_snapshot, process, sessions[provider])
             if tree is None:
                 return False
-            # Claude holds its detached transport for retry. Antigravity
-            # keeps the session. Codex evicts its thread and drops the handle.
             if provider is codex_session:
-                tree.detached_root = process
-            trees.append(tree)
+                codex_tree = tree
+            else:
+                trees.append(tree)
 
     # Snapshotting can yield to an incoming turn. Recheck identity, queued
     # rows, approvals and locks before the providers synchronously retire.
@@ -98,7 +98,10 @@ async def release_idle_session(cid, idle_s, blocked):
 
     tasks = []
     for provider in _persistent_providers():
-        attempt = await provider.release_idle_session(cid, idle_s)
+        if provider is codex_session:
+            attempt = await provider.release_idle_session(cid, idle_s, tree=codex_tree)
+        else:
+            attempt = await provider.release_idle_session(cid, idle_s)
         if not attempt and provider in sessions:
             return False
         if isinstance(attempt, asyncio.Task):

@@ -1116,7 +1116,7 @@ class CodexSession:
         self._started = True
         logger.info(f"[CodexSession:{self.conversation_id}] başlatıldı (model={self.model or 'default'}, thread={self.thread_id}, mcp_wait={time.monotonic() - _mcp_t0:.2f}s)")
 
-    async def close(self):
+    async def close(self, *, idle_release=False):
         # Önce okuma görevini durdur (kill'DEN ÖNCE — Windows Proactor'da kill + bekleyen
         # readline yarışı proc.wait()'i kilitleyebiliyor), SONRA süreci öldür.
         rt = self._read_task
@@ -1129,12 +1129,13 @@ class CodexSession:
                 pass
         orphans: List[int] = []
         if self._proc is not None:
-            # Descendants are collected while the app-server still lives: once it
-            # is dead they are orphans no tree walk can find (see process_tree).
-            try:
-                orphans = await asyncio.to_thread(process_tree.collect_descendants, self._proc.pid)
-            except Exception as e:
-                logger.debug(f"[CodexSession:{self.conversation_id}] süreç ağacı okunamadı: {e}")
+            # Idle release owns a stamped snapshot. Never issue a second,
+            # bare-PID tree kill after waiting for the launcher.
+            if not idle_release:
+                try:
+                    orphans = await asyncio.to_thread(process_tree.collect_descendants, self._proc.pid)
+                except Exception as e:
+                    logger.debug(f"[CodexSession:{self.conversation_id}] süreç ağacı okunamadı: {e}")
             try:
                 self._proc.kill()
             except ProcessLookupError:
@@ -2011,7 +2012,7 @@ def live_session_ids() -> list:
     return list(_SESSIONS)
 
 
-async def release_idle_session(conversation_id: int, idle_s: float = 0.0):
+async def release_idle_session(conversation_id: int, idle_s: float = 0.0, *, tree=None):
     session = peek_session(conversation_id)
     if session is None or not session.idle_for_release(idle_s):
         return False
@@ -2022,8 +2023,14 @@ async def release_idle_session(conversation_id: int, idle_s: float = 0.0):
     process = session._proc
 
     async def stop():
-        await session.close()
-        return process.returncode is not None
+        from .cli_base import CliDescendants
+        descendants = tree
+        if descendants is None:
+            descendants = CliDescendants()
+            await asyncio.to_thread(descendants.capture, process.pid)
+        descendants.detached_root = process
+        await session.close(idle_release=True)
+        return await descendants.confirm(conversation_id)
 
     return asyncio.create_task(stop())
 

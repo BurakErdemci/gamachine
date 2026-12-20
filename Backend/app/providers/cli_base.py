@@ -1260,7 +1260,10 @@ class BaseCLIProvider(AIProvider):
             if (process is not None and process.returncode is None
                     and not (descendants and descendants.shell_work)):
                 try:
-                    await process_tree.end_tree(process)
+                    if descendants is not None:
+                        process.kill()
+                    else:
+                        await process_tree.end_tree(process)
                     await asyncio.wait_for(process.wait(), timeout=3.0)
                 except (ProcessLookupError, asyncio.TimeoutError):
                     pass
