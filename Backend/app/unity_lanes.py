@@ -1731,6 +1731,13 @@ def _asset_meta_candidates(project, added, files):
     return candidates.difference(files)
 
 
+_SCRIPT_IMPORT_DEFAULTS = {
+    "externalObjects": "{}", "serializedVersion": "2", "defaultReferences": "[]",
+    "executionOrder": "0", "icon": "{instanceID: 0}", "userData": "",
+    "assetBundleName": "", "assetBundleVariant": "",
+}
+
+
 def _generated_meta_stamp(full):
     """Recognize fresh Unity metadata conservatively and pin its exact bytes."""
     try:
@@ -1746,16 +1753,26 @@ def _generated_meta_stamp(full):
             or not re.fullmatch(r"guid: [0-9a-f]{32}", lines[1])):
         return None
     # A GUID alone does not establish ownership of notes or custom settings.
-    importer = False
+    importer = None
+    script = full.casefold().endswith(".cs.meta")
+    seen = set()
     for line in lines[2:]:
-        if not line.strip() or line == "folderAsset: yes":
+        if not line.strip() or (not script and line == "folderAsset: yes"):
             continue
         if not importer and re.fullmatch(r"\w+Importer:", line):
-            importer = True
+            if script and line != "MonoImporter:":
+                return None
+            importer = line
             continue
         if not importer or not line.startswith("  ") or line.lstrip().startswith("#"):
             return None
-        key, _, value = line.strip().partition(":")
+        key, separator, value = line.strip().partition(":")
+        if importer == "MonoImporter:":
+            # A first observation can already contain a user's settings.
+            if (not separator or key in seen or not line.startswith("  " + key + ":")
+                    or _SCRIPT_IMPORT_DEFAULTS.get(key) != value.strip()):
+                return None
+            seen.add(key)
         if key in {"userData", "assetBundleName", "assetBundleVariant"} and value.strip():
             return None
     return [info.st_ino, info.st_mtime_ns, hashlib.sha256(data).hexdigest()]

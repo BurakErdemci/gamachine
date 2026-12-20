@@ -197,6 +197,42 @@ def test_identical_stage_at_checkout_stays_with_user(project, monkeypatch, verdi
     assert not Path(ul._apply_marker(project)).exists()
 
 
+@pytest.mark.parametrize("verdict", ["clean", "errors"])
+@pytest.mark.parametrize("setting", ["executionOrder: 317", "icon: {instanceID: 42}",
+                                     "defaultReferences: [custom]", "customField: edited"])
+def test_preserve_first_importer_settings(project, verdict, setting):
+    rec = new_lane(project)
+    meta = Path(project, META)
+    mine = GUID + f"MonoImporter:\n  serializedVersion: 2\n  {setting}\n  userData: \n"
+    before = ul._git_out(project, "rev-parse", "HEAD")
+
+    def refresh():
+        if Path(project, SCRIPT).exists():
+            meta.write_bytes(mine.encode())
+        return {"verdict": verdict}
+
+    result = ul.merge_lane(project, rec, operation_id="settings", refresh=refresh)
+    assert result["result"] == "refused" and META in result["message"]
+    assert meta.read_bytes() == mine.encode()
+    assert ul._git_out(project, "rev-parse", "HEAD") == before
+    assert ul._git_out(project, "show", ":" + META) is None
+
+
+def test_default_script_importer_remains_mergeable(project):
+    rec = new_lane(project)
+    default = (GUID + "MonoImporter:\n  externalObjects: {}\n  serializedVersion: 2\n"
+               "  defaultReferences: []\n  executionOrder: 0\n  icon: {instanceID: 0}\n"
+               "  userData: \n  assetBundleName: \n  assetBundleVariant: \n")
+
+    def refresh():
+        Path(project, META).write_text(default)
+        return {"verdict": "clean"}
+
+    result = ul.merge_lane(project, rec, operation_id="default", refresh=refresh)
+    assert result["result"] == "merged", result
+    assert ul._git_out(project, "show", "HEAD:" + META) == default.strip()
+
+
 def test_initial_marker_short_write_allows_clean_retry(project, monkeypatch):
     rec = new_lane(project)
     marker = Path(ul._apply_marker(project))
