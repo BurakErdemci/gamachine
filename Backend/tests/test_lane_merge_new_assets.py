@@ -233,6 +233,27 @@ def test_default_script_importer_remains_mergeable(project):
     assert ul._git_out(project, "show", "HEAD:" + META) == default.strip()
 
 
+def test_replay_receipt_preserves_retained_draft_warning(project):
+    from agentic import subagents
+
+    rec = new_lane(project)
+    draft = Path(rec.dir, "Assets/draft.txt")
+
+    def refresh():
+        draft.write_text("new work")
+        return import_script(project)
+
+    op = {"operation_id": "lost"}
+    first = ul.merge_lane(project, rec, refresh=refresh, **op)
+    assert first["retained_for_review"]
+    replay = ul.merge_lane(project, rec, refresh=lambda: pytest.fail("second import"), **op)
+    receipt = subagents._merge_response(rec.name, op, replay)
+    assert draft.read_text() == "new work"
+    assert receipt["result"] == "merged" and receipt["retained_for_review"]
+    assert "removed the lane" not in receipt["text"]
+    assert "still exists" in receipt["text"] and receipt["recovered_commit"] in receipt["text"]
+
+
 def test_initial_marker_short_write_allows_clean_retry(project, monkeypatch):
     rec = new_lane(project)
     marker = Path(ul._apply_marker(project))

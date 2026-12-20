@@ -1485,10 +1485,13 @@ def recover_apply(project: str, name: str, operation_id: str) -> Optional[dict]:
     if files is None:
         raise LaneError(f"Cannot read the files of recovered merge {sha}.")
     text = f"Operation {operation_id} already merged in {sha} after Unity confirmed a clean compile."
+    result = {"result": "merged", "operation_id": operation_id, "files": files,
+              "unity": {"verdict": "clean"}, "recovered_commit": sha}
     if os.path.lexists(lane_dir(project, name)):
-        text += " The lane directory still exists. Inspect it before reuse."
-    return {"result": "merged", "operation_id": operation_id, "files": files,
-            "unity": {"verdict": "clean"}, "recovered_commit": sha, "text": text}
+        warning = "The lane directory still exists. Inspect it before reuse."
+        result.update(retained_for_review=True, message=f"Already merged in {sha}. {warning}")
+        text += " " + warning
+    return {**result, "text": text}
 
 
 def _apply_marker(project: str) -> str:
