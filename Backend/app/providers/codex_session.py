@@ -1120,7 +1120,7 @@ class CodexSession:
         self._started = True
         logger.info(f"[CodexSession:{self.conversation_id}] başlatıldı (model={self.model or 'default'}, thread={self.thread_id}, mcp_wait={time.monotonic() - _mcp_t0:.2f}s)")
 
-    async def close(self, *, idle_release=False):
+    async def close(self, *, tree=None):
         # Önce okuma görevini durdur (kill'DEN ÖNCE — Windows Proactor'da kill + bekleyen
         # readline yarışı proc.wait()'i kilitleyebiliyor), SONRA süreci öldür.
         rt = self._read_task
@@ -1133,14 +1133,22 @@ class CodexSession:
                 pass
         orphans: List[int] = []
         if self._proc is not None:
-            # Idle release owns a stamped snapshot. Never issue a second,
-            # bare-PID tree kill after waiting for the launcher.
-            if not idle_release:
+            from agentic import subagents
+            from .cli_base import CliDescendants
+            # A direct helper close bypasses the coordinator. Capture its
+            # identities here while the original launcher is still alive.
+            if tree is None and (self._job is not None or subagents.is_child(self.conversation_id)):
+                tree = CliDescendants()
+                if self._proc.returncode is None:
+                    await asyncio.to_thread(tree.capture, self._proc.pid)
+            if tree is not None:
+                tree.detached_root = self._proc
+            else:
                 try:
                     orphans = await asyncio.to_thread(process_tree.collect_descendants, self._proc.pid)
                 except Exception as e:
                     logger.debug(f"[CodexSession:{self.conversation_id}] süreç ağacı okunamadı: {e}")
-            if not idle_release or self._proc.returncode is None:
+            if tree is None or self._proc.returncode is None:
                 try:
                     self._proc.kill()
                 except ProcessLookupError:
@@ -1169,6 +1177,8 @@ class CodexSession:
         self._open_tools.clear()
         self._open_turns.clear()
         self._collab_turns.clear()
+        if tree is not None:
+            return await tree.confirm(self.conversation_id)
 
     # ── Düşük seviye JSON-RPC (NDJSON) ───────────────────────────────────
     async def _send(self, obj: dict):
@@ -2050,9 +2060,7 @@ async def release_idle_session(conversation_id: int, idle_s: float = 0.0, *, tre
             descendants = CliDescendants()
             if process.returncode is None:
                 await asyncio.to_thread(descendants.capture, process.pid)
-        descendants.detached_root = process
-        await session.close(idle_release=True)
-        return await descendants.confirm(conversation_id)
+        return await session.close(tree=descendants)
 
     task = asyncio.create_task(stop())
     _CLOSING[conversation_id] = task

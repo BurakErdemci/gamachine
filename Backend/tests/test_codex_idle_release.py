@@ -175,12 +175,12 @@ async def test_stale_parent_id_does_not_claim_an_older_branch(env, tree, monkeyp
     assert tree.parents == {20: 1, 31: 10, 32: 31}
 
 
-@pytest.mark.parametrize("family", ["codex", "agy"])
+@pytest.mark.parametrize("family", ["codex", "agy", "direct"])
 async def test_pid_reused_during_first_close_is_never_targeted(env, tree, monkeypatch, family):
-    if family == "codex":
-        parent, agent, _ = await _finished(env, tree)
-    else:
+    if family == "agy":
         parent, agent, _ = _agy_helper(env, tree)
+    else:
+        parent, agent, session = await _finished(env, tree)
     stamps = {pid: pid for pid in tree.parents}
     monkeypatch.setattr(process_tree, "creation_time", stamps.get)
     wait = tree.wait
@@ -191,7 +191,10 @@ async def test_pid_reused_during_first_close_is_never_targeted(env, tree, monkey
         return await wait()
 
     tree.wait = reuse_pid
-    assert (await _close(env, parent, agent))["released"]
+    if family == "direct":
+        await session.close()
+    else:
+        assert (await _close(env, parent, agent))["released"]
     assert tree.parents == {13: 20, 20: 1}
     assert tree.events == ["kill", "wait", {11, 12}]
 
