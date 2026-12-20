@@ -83,7 +83,9 @@ def test_startup_path_prioritizes_cli_prefix_and_falls_back_to_bundled_node(plat
     cli_path.add_startup_paths()
     paths = os.environ["PATH"].split(os.pathsep)
     assert paths[0] == str(cli_bin)
-    assert paths[-2:] == [system, str(node.parent)]
+    assert paths[-1] == str(node.parent)
+    # Windows keeps the inherited PATH ahead of the added install dirs; macOS puts them first.
+    assert paths[1 if platform == "win32" else -2] == system
     assert paths.count(str(cli_bin)) == paths.count(str(node.parent)) == 1
     assert os.environ["PATH"] == once
     assert spawn_env.build_spawn_env("codex")["PATH"] == once

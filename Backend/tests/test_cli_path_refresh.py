@@ -100,7 +100,23 @@ def test_windows_startup_keeps_existing_order_and_adds_both_agy_dirs(monkeypatch
 
     cli_path.add_startup_paths()
 
-    assert os.environ["PATH"].split(os.pathsep) == list(map(str, install_paths[1:] + existing))
+    assert os.environ["PATH"].split(os.pathsep) == list(map(str, existing + install_paths[1:]))
+
+
+def test_windows_startup_never_puts_stale_agy_ahead_of_the_one_on_path(monkeypatch, tmp_path):
+    monkeypatch.setattr(cli_path, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    current_agy = str(tmp_path / "Local" / "agy" / "bin")
+    stale_agy = str(tmp_path / ".gemini" / "bin")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tmp_path / "system"), current_agy]))
+
+    cli_path.add_startup_paths()
+
+    paths = os.environ["PATH"].split(os.pathsep)
+    assert paths.index(current_agy) < paths.index(stale_agy)
 
 
 @pytest.mark.parametrize("install_dir", [("Local", "agy", "bin"), (".gemini", "bin")])

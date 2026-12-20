@@ -40,7 +40,12 @@ def add_startup_paths() -> None:
             os.path.expanduser("~/bin"),
         ]
     current_paths = os.environ.get("PATH", "").split(os.pathsep)
-    paths = [path for path in extra_paths if path and path not in current_paths] + current_paths
+    missing = [path for path in extra_paths if path and path not in current_paths]
+    # Windows hands GUI apps the user's full PATH, so its order stays first: a missing
+    # directory put in front shadowed a newer CLI further down (measured 20 Dec 2026: a
+    # stale ~/.gemini/bin/agy 1.5.9 beat LocalAppData/agy/bin 1.6.1 and broke sign-in).
+    # macOS GUI apps get a bare PATH, where the Homebrew directories must win.
+    paths = current_paths + missing if sys.platform == "win32" else missing + current_paths
     os.environ["PATH"] = order_path(os.pathsep.join(paths), sys.platform)
 
 
