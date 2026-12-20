@@ -1010,9 +1010,11 @@ class AgyStreamSession(SaglayiciSahipligi):
                 and self._active_process.returncode is None)
 
     def idle_for_release(self, idle_s: float) -> bool:
-        return (self.is_live and not self._open_tools and not self._stop_lock.locked()
+        exited = (self._job is not None and self._active_process is not None
+                  and self._active_process.returncode is not None)
+        return ((self.is_live or exited) and not self._open_tools and not self._stop_lock.locked()
                 and _turn_key(self) not in _TURN_LOCKS
-                and time.monotonic() - self._last_used >= idle_s)
+                and (exited or time.monotonic() - self._last_used >= idle_s))
 
     @property
     def _resume_key(self) -> tuple:
@@ -1815,13 +1817,17 @@ def peek_session(conversation_id: int) -> Optional[AgyStreamSession]:
 
 
 def live_session_ids() -> list:
-    return [cid for cid, session in _SESSIONS.items() if cid >= 0 and session.is_live]
+    return [cid for cid, session in _SESSIONS.items()
+            if cid >= 0 and (session.is_live or session._job is not None)]
 
 
 async def release_idle_session(conversation_id: int, idle_s: float = 0.0):
     session = peek_session(conversation_id)
     if session is None or not session.idle_for_release(idle_s):
         return False
+    if session._active_process.returncode is not None and session._job is not None:
+        session._job.close()
+        session._job = None
     # Reserve the chat before returning. A follow-up waits here and then
     # _start uses the same profile, workspace and --conversation id.
     key = _turn_key(session)

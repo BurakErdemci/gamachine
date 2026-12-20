@@ -29,8 +29,8 @@ def live_session_ids():
 def _live_sessions(cid):
     sessions = {}
     for provider in _persistent_providers():
-        session = provider.peek_session(cid)
-        if session is not None and session.is_live:
+        session = getattr(provider, "release_candidate", provider.peek_session)(cid)
+        if session is not None and (session.is_live or getattr(session, "_job", None) is not None):
             sessions[provider] = session
     return sessions
 
@@ -50,6 +50,10 @@ def _snapshot(process, session):
     if pid and process_tree.has_running_shell_work(pid) is not False:
         return None
     descendants = cli_base.CliDescendants()
+    if getattr(process, "returncode", None) is not None:
+        # An exited launcher's job is still ours. Its PID may already
+        # belong to a new process, so never walk that PID's descendants.
+        return descendants
     # Claude runs with strict MCP config. Without a stdio registration,
     # its children are user work, even when no shell is left to report it.
     from . import claude_sdk_session

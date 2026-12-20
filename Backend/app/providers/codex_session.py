@@ -1140,10 +1140,11 @@ class CodexSession:
                     orphans = await asyncio.to_thread(process_tree.collect_descendants, self._proc.pid)
                 except Exception as e:
                     logger.debug(f"[CodexSession:{self.conversation_id}] süreç ağacı okunamadı: {e}")
-            try:
-                self._proc.kill()
-            except ProcessLookupError:
-                pass
+            if not idle_release or self._proc.returncode is None:
+                try:
+                    self._proc.kill()
+                except ProcessLookupError:
+                    pass
             if self._job is not None:
                 self._job.close()
                 self._job = None
@@ -2012,19 +2013,25 @@ class CodexSession:
                 self._last_cli_msg_at = time.time()
 
     def idle_for_release(self, idle_s: float) -> bool:
-        return (self.is_live and self._proc is not None and self._proc.returncode is None
+        exited = self._proc is not None and self._proc.returncode is not None
+        return (self._proc is not None and (self._job is not None if exited else self.is_live)
                 and not self._turn_lock.locked() and self._out_q is None
                 and not self._running_work and not self._open_tools and not self._open_turns
                 and not self._pending and not self._server_requests and not self._active_gate_ids
-                and (not idle_s or time.time() - self._last_cli_msg_at >= idle_s))
+                and (exited or not idle_s or time.time() - self._last_cli_msg_at >= idle_s))
 
 
 def live_session_ids() -> list:
     return list(_SESSIONS)
 
 
+def release_candidate(conversation_id: int):
+    # EOF clears is_live before the launcher job is necessarily empty.
+    return _SESSIONS.get(conversation_id)
+
+
 async def release_idle_session(conversation_id: int, idle_s: float = 0.0, *, tree=None):
-    session = peek_session(conversation_id)
+    session = release_candidate(conversation_id)
     if session is None or not session.idle_for_release(idle_s):
         return False
     # Keep only the thread identity, never the transport or the old policy.
@@ -2032,13 +2039,17 @@ async def release_idle_session(conversation_id: int, idle_s: float = 0.0, *, tre
     if session.thread_id:
         _RESUME_IDS[conversation_id] = (session.thread_id, session.cwd)
     process = session._proc
+    if process.returncode is not None and session._job is not None:
+        session._job.close()
+        session._job = None
 
     async def stop():
         from .cli_base import CliDescendants
         descendants = tree
         if descendants is None:
             descendants = CliDescendants()
-            await asyncio.to_thread(descendants.capture, process.pid)
+            if process.returncode is None:
+                await asyncio.to_thread(descendants.capture, process.pid)
         descendants.detached_root = process
         await session.close(idle_release=True)
         return await descendants.confirm(conversation_id)
