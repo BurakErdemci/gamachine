@@ -143,6 +143,21 @@ async def test_claude_busy_handoff_failure_leaves_the_attempt_for_the_runner_ret
         await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.parametrize("echo", [True, False])
+async def test_timed_out_steer_waits_for_echo_without_signalling_refusal(echo):
+    session, _ = live_session()
+    running_turn(session)
+    log = []
+    session._request = AsyncMock(side_effect=asyncio.TimeoutError())
+    assert await session.steer("queued", "attempt-first", receipt(log))
+    assert not log
+    if echo:
+        await session._emit_user_injected("attempt-first")
+    await session._emit_terminal({"type": "done"})
+    assert not session._steer_pending
+    assert log == ([(7, frame())] if echo else [])
+
+
 @pytest.mark.parametrize("outcome", ["ack", "echo-first", "refused", "closed"])
 async def test_codex_steer_has_one_outcome_even_when_notifications_race(outcome):
     session, _ = live_session()

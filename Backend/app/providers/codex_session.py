@@ -1559,6 +1559,11 @@ class CodexSession:
         if q is None or self._terminal_sent:
             return False
         self._terminal_sent = True
+        # An unanswered steer may already have run. Release it as unknown,
+        # so replay can restore a paused draft without an automatic resend.
+        for key, (_, receipt) in list(self._steer_pending.items()):
+            if receipt and receipt.deferred:
+                self._steer_pending.pop(key)
         # The turn is over, so its id is stale from here on. Recorded at the one
         # gate every ending goes through, which is why no ending can forget to.
         if self._current_turn_id:
@@ -1765,7 +1770,7 @@ class CodexSession:
 
     def _return_steers(self):
         for _, receipt in self._steer_pending.values():
-            if receipt:
+            if receipt and not receipt.deferred:
                 receipt.settle(False, self._out_q)
         self._steer_pending.clear()
 
@@ -1862,6 +1867,15 @@ class CodexSession:
             if (resp or {}).get("error") or "result" not in (resp or {}):
                 raise RuntimeError("turn/steer refused")
         except (Exception, asyncio.CancelledError) as e:
+            if receipt and isinstance(e, (asyncio.TimeoutError, asyncio.CancelledError)):
+                # The server may have read the request before we stopped
+                # waiting. Its userMessage can still confirm this attempt.
+                receipt.deferred = True
+                if self._terminal_sent:
+                    self._steer_pending.pop(client_id, None)
+                if isinstance(e, asyncio.CancelledError):
+                    raise
+                return True
             if self._steer_pending.pop(client_id, None) and receipt:
                 receipt.settle(False, self._out_q)
             if isinstance(e, asyncio.CancelledError):
