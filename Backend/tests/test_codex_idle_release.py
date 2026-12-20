@@ -239,26 +239,48 @@ def _agy_helper(env, tree):
     return parent, row["id"], session
 
 
+def _claude_helper(env, tree, *, mcp=True):
+    parent = _main(env)
+    row = env.db.create_subagent(parent, 1, "claude", "subscription", "claude-sonnet-5",
+                                 "high", subagents.DONE)
+    session = claude.get_session(row["child_conv"])
+
+    class Client:
+        _transport = SimpleNamespace(_process=tree)
+
+        async def __aexit__(self, *args):
+            tree.kill()
+
+    session._client = Client()
+    session._started = session._resumable = True
+    session.session_id = "claude-resume"
+    if mcp:
+        session.mcp_servers = {"unity": {"command": "fake-bridge"}}
+    return parent, row["id"], session
+
+
+async def test_claude_without_stdio_servers_leaves_untracked_work(env, tree):
+    parent, agent, _ = _claude_helper(env, tree, mcp=False)
+    tree.parents[30] = 10
+    assert (await _close(env, parent, agent))["released"]
+    assert 30 in tree.parents and tree.events == ["kill"]
+
+
+@pytest.mark.parametrize("helper", [_claude_helper, _finished, _agy_helper])
+async def test_shell_work_defers_close_for_each_provider(env, tree, monkeypatch, helper):
+    result = helper(env, tree)
+    parent, agent, session = await result if asyncio.iscoroutine(result) else result
+    monkeypatch.setattr(process_tree, "has_running_shell_work", lambda pid: True)
+    assert not (await _close(env, parent, agent))["released"]
+    assert session.is_live and not tree.events
+
+
 @pytest.mark.parametrize("family", ["claude", "agy"])
 async def test_sweep_retries_detached_mcp_after_provider_root_exited(env, tree, monkeypatch, family):
     if family == "agy":
         parent, agent, session = _agy_helper(env, tree)
     else:
-        parent = _main(env)
-        row = env.db.create_subagent(parent, 1, "claude", "subscription", "claude-sonnet-5",
-                                     "high", subagents.DONE)
-        agent = row["id"]
-        session = claude.get_session(row["child_conv"])
-
-        class Client:
-            _transport = SimpleNamespace(_process=tree)
-
-            async def __aexit__(self, *args):
-                tree.kill()
-
-        session._client = Client()
-        session._started = session._resumable = True
-        session.session_id = "claude-resume"
+        parent, agent, session = _claude_helper(env, tree)
     cid = session.conversation_id
     tree.stubborn.add(12)
     assert not (await _close(env, parent, agent))["released"]
@@ -349,14 +371,18 @@ async def test_agy_busy_survives_both_sweeps_and_close(env, tree, monkeypatch, b
     (manager.CursorProvider, "cursor-auto"), (manager.CopilotProvider, "copilot-auto"),
     (manager.OpenCodeProvider, "opencode:auto"), (manager.KimiProvider, "kimi-code/k3"),
 ])
-@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("retry", [False, True, "background"])
 async def test_one_shot_normal_exit_leaves_no_mcp_children(env, tree, monkeypatch, provider, model, retry):
     parent = _main(env)
     row = env.db.create_subagent(parent, 1, "one-shot", "subscription", model, "high", subagents.DONE)
     cid = row["child_conv"]
     cli = provider(binary_name=model)
     cli._conversation_id = cid
-    if retry:
+    if retry == "background":
+        monkeypatch.setattr(process_tree, "has_running_shell_work", lambda pid: True)
+        monkeypatch.setattr(cli_base, "cli_job", lambda proc: SimpleNamespace(
+            close=lambda: tree.events.append("job closed")))
+    elif retry:
         tree.stubborn.add(12)
     tree.stdout = asyncio.StreamReader()
     tree.stderr = asyncio.StreamReader()
@@ -383,7 +409,15 @@ async def test_one_shot_normal_exit_leaves_no_mcp_children(env, tree, monkeypatc
     events = [event async for event in cli.analyze_code("hello")]
     assert events[-1]["type"] == "final", events
     assert tree.returncode == 0 and cli._active_process is None
-    if retry:
+    if retry == "background":
+        assert tree.events == ["wait"] and 11 in tree.parents
+        assert not (await _close(env, parent, row["id"]))["released"]
+        assert tree.events == ["wait"]
+        tree.parents.clear()
+        tree.parents[20] = 1
+        assert (await _close(env, parent, row["id"]))["released"]
+        assert "job closed" in tree.events
+    elif retry:
         assert tree.parents == {12: 11, 20: 1}
         assert cid in manager.live_session_ids()
         tree.stubborn.clear()

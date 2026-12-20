@@ -59,6 +59,17 @@ class CliDescendants:
     def __init__(self):
         self.stamps = {}
         self.detached_root = None
+        self.job = None
+        self.shell_work = False
+
+    def sample_turn(self, pid):
+        # Once the launcher exits the shells may be reparented. Keep the
+        # last live observation, including across retries of job closure.
+        busy = process_tree.has_running_shell_work(pid) is not False
+        if self.capture(pid):
+            self.shell_work = busy
+        elif busy:
+            self.shell_work = True
 
     def capture(self, pid):
         if not pid:
@@ -96,6 +107,13 @@ class CliDescendants:
         return remaining
 
     async def _finish(self):
+        if self.shell_work:
+            await asyncio.to_thread(self._remaining)
+            if self.stamps:
+                return False
+        if self.job is not None:
+            self.job.close()
+            self.job = None
         if not self.stamps:
             return True
         remaining = await asyncio.to_thread(self._remaining)
@@ -115,9 +133,12 @@ class CliDescendants:
         root = self.detached_root
         try:
             if self in UNREAPED.get(cid, ()) and root is not None and root.returncode is None:
-                if await asyncio.to_thread(self.capture, root.pid):
+                if (await asyncio.to_thread(process_tree.has_running_shell_work, root.pid) is False
+                        and await asyncio.to_thread(self.capture, root.pid)):
                     root.kill()
                     await asyncio.wait_for(root.wait(), process_tree.KILL_WAIT_S)
+                else:
+                    return False
             exited = await self._finish() and (root is None or root.returncode is not None)
         except Exception:
             logger.exception("Could not verify CLI tree exit for chat %s", cid)
@@ -589,7 +610,7 @@ class BaseCLIProvider(AIProvider):
                            interactive: bool = False) -> AsyncGenerator[Dict[str, Any], None]:
         process = None
         stderr_task = None
-        descendants = job = None
+        descendants = None
         _pty_master_fd = None
         self._cancel_requested = False
         try:
@@ -711,8 +732,8 @@ class BaseCLIProvider(AIProvider):
             # süreç var olduğu andan itibaren iptal edilebilir.
             self._active_process = process
             if one_shot_helper and getattr(process, "pid", None):
-                job = cli_job(process)
                 descendants = CliDescendants()
+                descendants.job = cli_job(process)
                 descendants.detached_root = process
                 next_snapshot = 0.0
             if _stdin_prompt is not None:
@@ -821,7 +842,7 @@ class BaseCLIProvider(AIProvider):
 
                 if (descendants is not None and process.returncode is None
                         and (not line or _loop.time() >= next_snapshot)):
-                    await asyncio.to_thread(descendants.capture, process.pid)
+                    await asyncio.to_thread(descendants.sample_turn, process.pid)
                     next_snapshot = _loop.time() + 5
                 if not line:
                     logger.info(f"[CLIProvider:{self.binary_name}] stdout EOF (toplam {line_count} satır)")
@@ -1128,9 +1149,9 @@ class BaseCLIProvider(AIProvider):
                 yield {"type": "delta", "text": raw + "\n"}
 
             await process.wait()
-            if job is not None:
-                job.close()
-                job = None
+            if descendants is not None:
+                await descendants.confirm(cid)
+                descendants = None
             await stderr_task
             # PTY master fd cleanup
             if _pty_master_fd is not None:
@@ -1222,14 +1243,15 @@ class BaseCLIProvider(AIProvider):
             logger.exception(f"[CLIProvider:{self.binary_name}] Exception in analyze_code")
             yield {"type": "error", "content": f"❌ CLI Bridge Hatası: {str(e)}"}
         finally:
-            if process is not None and process.returncode is None:
+            if descendants is not None and process.returncode is None:
+                await asyncio.to_thread(descendants.sample_turn, process.pid)
+            if (process is not None and process.returncode is None
+                    and not (descendants and descendants.shell_work)):
                 try:
                     await process_tree.end_tree(process)
                     await asyncio.wait_for(process.wait(), timeout=3.0)
                 except (ProcessLookupError, asyncio.TimeoutError):
                     pass
-            if job is not None:
-                job.close()
             if descendants is not None:
                 await descendants.confirm(cid)
             if stderr_task is not None and not stderr_task.done():

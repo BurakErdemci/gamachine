@@ -45,11 +45,17 @@ def _process(session):
             or getattr(session, "_active_process", None))
 
 
-def _snapshot(process, check_shell):
+def _snapshot(process, session):
     pid = getattr(process, "pid", None)
-    if check_shell and process_tree.has_running_shell_work(pid) is not False:
+    if pid and process_tree.has_running_shell_work(pid) is not False:
         return None
     descendants = cli_base.CliDescendants()
+    # Claude runs with strict MCP config. Without a stdio registration,
+    # its children are user work, even when no shell is left to report it.
+    if hasattr(session, "mcp_servers") and not any(
+        isinstance(entry, dict) and entry.get("command") for entry in session.mcp_servers.values()
+    ):
+        return descendants
     return descendants if descendants.capture(pid) else None
 
 
@@ -62,7 +68,7 @@ def _busy(session, idle_s):
 async def release_idle_session(cid, idle_s, blocked):
     """Check all the chat's providers before detaching any of them. The
     returned task, shared by sweep and agent_close, confirms tree exit."""
-    from . import agy_session, codex_session
+    from . import codex_session
 
     sessions = _live_sessions(cid)
     if any(_busy(s, idle_s) for s in sessions.values()):
@@ -71,7 +77,7 @@ async def release_idle_session(cid, idle_s, blocked):
     trees = list(cli_base.UNREAPED.get(cid, ()))
     for provider, process in processes.items():
         if process is not None:
-            tree = await asyncio.to_thread(_snapshot, process, provider is agy_session)
+            tree = await asyncio.to_thread(_snapshot, process, sessions[provider])
             if tree is None:
                 return False
             # Claude holds its detached transport for retry. Antigravity
