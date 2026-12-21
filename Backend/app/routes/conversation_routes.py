@@ -4480,9 +4480,11 @@ Max 300 kelime. Türkçe yaz.
         _check_token(x_session_token)
         _sweep_mcp_gates()
         # A sub-agent's card stays its own chat's; the tag lets the parent show it.
-        return {"pending": {gid: {**entry, **_cards.agent_tag(entry.get("conversation_id"))}
-                            if isinstance(entry, dict) else entry
-                            for gid, entry in _mcp_pending.items()}}
+        pending = {gid: {**entry, **_cards.agent_tag(entry.get("conversation_id"))}
+                   if isinstance(entry, dict) else entry
+                   for gid, entry in _mcp_pending.items()}
+        pending.update(_cards.list_desktop_helper_gates())
+        return {"pending": pending}
 
     # ── Chat mailbox routes ──────────────────────────────────────────────────
     # The unityai server and the Claude mail server call these with the app

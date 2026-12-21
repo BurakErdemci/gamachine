@@ -253,7 +253,8 @@ export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onO
 
   const hasFinished = visible.some(h => h.status !== 'running');
   if (!open) {
-    const pillText = !hasFinished
+    const waiting = count('asks');
+    const pillText = waiting > 0 ? t('helper.pill.waiting', { n: waiting }) : !hasFinished
       ? t('helper.pill.working', { n: visible.length })
       : (visible.length === 1 ? t('helper.pill.countOne') : t('helper.pill.count', { n: visible.length }));
     const needsAttn = problem.length > 0;

@@ -111,6 +111,18 @@ describe('helper strip collapse', () => {
     expect(document.activeElement).toBe(screen.getByTestId('helper-strip'))
   })
 
+  it.each([['en', '2 waiting for you'], ['tr', '2 yardımcı sizi bekliyor']] as const)
+    ('counts helpers waiting in the collapsed pill in %s', (lang, label) => {
+      aktifDilAyarla(lang)
+      const waiting = helper({ name: 'builder', chat_id: 42 })
+      const fromProgress = helper({ name: 'reviewer', chat_id: 43 })
+      fromProgress.progress = { ...fromProgress.progress!, phase: 'waiting_approval' }
+      strip([waiting, fromProgress, helper({ name: 'reader', chat_id: 44 })], { asking: new Set([42]) })
+      const pill = screen.getByTestId('helper-strip')
+      expect(pill.textContent).toBe(label)
+      expect(pill.getAttribute('data-attn')).toBe('1')
+    })
+
   it('renders and still toggles when storage throws', () => {
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied') })
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('denied') })

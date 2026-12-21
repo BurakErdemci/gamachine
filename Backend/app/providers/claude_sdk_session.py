@@ -379,10 +379,14 @@ _AUTO_ALLOW_TOOLS = {
 from agentic.mailbox import CLAUDE_TOOL_NAMES as _MAIL_TOOLS  # noqa: E402
 from agentic.subagents import CLAUDE_TOOL_NAMES as _AGENT_TOOLS  # noqa: E402
 # The harness-notes server's tools, allowed without a card, read-only sessions included.
-from harness_notes import CLAUDE_TOOL_NAMES as _HARNESS_TOOLS  # noqa: E402
+from harness_notes import CLAUDE_SERVER_NAME, CLAUDE_TOOL_NAMES  # noqa: E402
 # The in-process run_script server's tool (see `_can_use_tool`).
 from unity_ai_mcp.script_server import CLAUDE_TOOL_NAME as _SCRIPT_TOOL  # noqa: E402
-from unity_ai_mcp.chat_tools import claude_servers, family_tool  # noqa: E402
+from unity_ai_mcp.chat_tools import PREFIX as _PACKED_TOOL_PREFIX, claude_servers, family_tool  # noqa: E402
+
+_HARNESS_TOOLS = CLAUDE_TOOL_NAMES | {
+    f"mcp__{CLAUDE_SERVER_NAME}__compile_check", f"{_PACKED_TOOL_PREFIX}compile_check",
+}
 # A user's "no" on an approval card; run_script ends a script on exactly this refusal.
 USER_DENIED_MESSAGE = "Kullanıcı işlemi reddetti."
 from computer_use import registration  # noqa: E402
@@ -1459,13 +1463,14 @@ class ClaudeSDKSession:
             # gate'i emit'ten ÖNCE kaydet (yarış önleme)
             _questions = input_data.get("questions", [])
             _first = _questions[0] if isinstance(_questions, list) and _questions else {}
+            payload = {"gate_id": gate_id, "questions": _questions}
             ev = register_gate(gate_id, self.conversation_id, kind="question",
-                               tool=tool_name, params=input_data, questions=_questions,
-                               summary=_first.get("question") if isinstance(_first, dict) else None)
+                               tool=tool_name, params=input_data,
+                               summary=_first.get("question") if isinstance(_first, dict) else None,
+                               display_payload=payload, timeout_s=self.approval_timeout)
             self._active_gate_ids.add(gate_id)
             if out_q is not None:
-                await out_q.put({"type": "question_needed", "gate_id": gate_id,
-                                 "questions": input_data.get("questions", [])})
+                await out_q.put({"type": "question_needed", **payload})
             answers = await self._wait_gate(ev, QUESTION_GATES, QUESTION_RESULTS, gate_id, "soru")
             if answers is None:
                 return PermissionResultDeny(message="Kullanıcı soruyu yanıtlamadı (zaman aşımı).")
@@ -1507,21 +1512,22 @@ class ClaudeSDKSession:
 
         # A call that needs a card -> approval card
         # gate'i emit'ten ÖNCE kaydet
+        payload = {
+            "gate_id": gate_id,
+            "tool": tool_name,
+            "title": getattr(context, "title", None) or getattr(context, "display_name", None),
+            # Kart = kullanıcının karar verdiği yer → gövde TAM gider.
+            "command": _describe_tool(tool_name, input_data, tam_govde=True),
+            **({"risk_reason": decision.reason, "risk_detail": decision.detail}
+               if decision.reason else {}),
+        }
         ev = register_gate(gate_id, self.conversation_id, tool=tool_name,
                            summary=_describe_tool(tool_name, input_data),
-                           params=input_data, risk=decision.reason)
+                           params=input_data, risk=decision.reason,
+                           display_payload=payload, timeout_s=self.approval_timeout)
         self._active_gate_ids.add(gate_id)
         if out_q is not None:
-            await out_q.put({
-                "type": "command_approval_needed",
-                "gate_id": gate_id,
-                "tool": tool_name,
-                "title": getattr(context, "title", None) or getattr(context, "display_name", None),
-                # Kart = kullanıcının karar verdiği yer → gövde TAM gider.
-                "command": _describe_tool(tool_name, input_data, tam_govde=True),
-                **({"risk_reason": decision.reason, "risk_detail": decision.detail}
-                   if decision.reason else {}),
-            })
+            await out_q.put({"type": "command_approval_needed", **payload})
         res = await self._wait_gate(ev, APPROVAL_GATES, APPROVAL_RESULTS, gate_id, "onay")
         if bool(res):
             return PermissionResultAllow(updated_input=input_data)

@@ -49,8 +49,7 @@ def _valid_id(card_id: Any) -> bool:
 
 
 def params_hash(params: Any) -> Optional[str]:
-    """sha256 of the params in a canonical JSON form; the params themselves
-    are never kept (a command line or a file body can hold secrets)."""
+    """sha256 of the raw params in a canonical JSON form for the ledger."""
     if params is None:
         return None
     try:
@@ -97,6 +96,9 @@ class Card:
     # so the parent chat can show the card (the card stays the child's).
     parent_conversation_id: Optional[int] = None
     agent_label: Optional[str] = None
+    # In-stream display data lives only as long as a helper card is open.
+    desktop_payload: Optional[dict] = field(default=None, repr=False)
+    desktop_deadline: Optional[float] = None
 
     def agent_tag(self) -> dict:
         if self.parent_conversation_id is None:
@@ -196,7 +198,8 @@ def _question_list(questions: Any) -> Optional[List[dict]]:
 def open_card(card_id: str, *, conversation_id: Optional[int], kind: str,
               tool: Optional[str] = None, summary: Any = None, risk: Optional[str] = None,
               params: Any = None, resolver: Optional[Callable[[Any], None]] = None,
-              questions: Any = None) -> Optional[Card]:
+              questions: Any = None, desktop_payload: Optional[dict] = None,
+              timeout_s: Optional[float] = None) -> Optional[Card]:
     """Register an open card. Never raises: a card that cannot be registered
     still works the old way, it only misses the list and the ledger."""
     if not _valid_id(card_id):
@@ -212,6 +215,10 @@ def open_card(card_id: str, *, conversation_id: Optional[int], kind: str,
                     resolver=resolver,
                     questions=_question_list(questions) if kind == "question" else None,
                     **agent_tag(conversation_id))
+        if card.parent_conversation_id is not None and kind in ("command", "question"):
+            card.desktop_payload = desktop_payload
+            if timeout_s is not None:
+                card.desktop_deadline = time.monotonic() + timeout_s
         with _LOCK:
             _CLOSED.pop(card_id, None)
             _OPEN[card_id] = card
@@ -254,12 +261,31 @@ def list_pending(conversation_id: Optional[int] = None) -> List[dict]:
             if conversation_id is None or c.conversation_id == conversation_id]
 
 
+def list_desktop_helper_gates() -> Dict[str, dict]:
+    """In-stream helper cards for the desktop poll. The remote list stays on public()."""
+    now = time.monotonic()
+    with _LOCK:
+        pending = {}
+        for card in _OPEN.values():
+            if card.desktop_payload is None:
+                continue
+            entry = {**card.desktop_payload, "kind": card.kind, "tool": card.tool,
+                     "summary": card.summary, "conversation_id": card.conversation_id,
+                     **card.agent_tag()}
+            if card.desktop_deadline is not None:
+                entry["remaining_s"] = max(0.0, card.desktop_deadline - now)
+            pending[card.card_id] = entry
+        return pending
+
+
 def _claim(card_id: str, outcome: str, decision: Optional[str], device: str) -> Optional[Card]:
     with _LOCK:
         card = _OPEN.pop(card_id, None)
         if card is None:
             return None
         card.open = False
+        card.desktop_payload = None
+        card.desktop_deadline = None
         card.outcome = outcome
         card.decision = decision
         card.by = device

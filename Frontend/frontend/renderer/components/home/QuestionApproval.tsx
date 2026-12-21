@@ -5,7 +5,7 @@ import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 
 interface QuestionOption { label: string; description?: string; }
-interface QuestionItem {
+export interface QuestionItem {
   question: string;
   header?: string;
   multiSelect?: boolean;

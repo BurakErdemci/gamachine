@@ -1055,6 +1055,9 @@ export default function Home() {
                 workspaceCheckPending={mcp.gateWorkspaceCheckPending}
                 openWorkspacePath={mcp.openWorkspacePath}
                 onResolved={mcp.resolveActiveGate}
+                onApproveCommand={chat.approveCommand}
+                onAnswerQuestion={chat.answerQuestion}
+                onOpenHelper={showHelper}
                 apiBase={API}
                 sessionToken={auth.user?.sessionToken ?? ''}
                 showToast={showToast as any}
@@ -1669,7 +1672,12 @@ export default function Home() {
             ) } : {}),
             ...(openHelper ? { yardimci: (
               <HelperPane API={API} helper={openHelper} parentId={chat.activeConvId} asking={helperAsking}
-                fetchedAt={helpers.fetchedAt} onStop={id => { void helpers.stop(id); }} />
+                fetchedAt={helpers.fetchedAt} onStop={id => { void helpers.stop(id); }}
+                onShowApproval={() => {
+                  void mcp.poll(openHelper.chat_id);
+                  chatScroll.scrollToBottom();
+                  setHasUnreadBelow(false);
+                }} />
             ) } : {}),
           }}
           drawer={(

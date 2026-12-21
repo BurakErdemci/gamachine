@@ -61,7 +61,7 @@ def _in_process_resolver(gate_id: str, kind: str):
 def register_gate(
     gate_id: str, owner: Optional[int], kind: str = "approval", *,
     tool: Optional[str] = None, summary=None, params=None, risk: Optional[str] = None,
-    questions=None,
+    questions=None, display_payload: Optional[dict] = None, timeout_s: Optional[float] = None,
 ) -> Optional[asyncio.Event]:
     """Create a gate and record its owner together; returns the event to wait on.
 
@@ -71,7 +71,7 @@ def register_gate(
     that module registers their card itself.
 
     tool / summary / params / risk describe the card for the all-cards list
-    (`agentic.cards`); params are only hashed there.
+    (`agentic.cards`). Helpers reuse the presentation already built for the stream.
     """
     event: Optional[asyncio.Event] = None
     if kind == "question":
@@ -91,7 +91,9 @@ def register_gate(
         cards.open_card(gate_id, conversation_id=owner,
                         kind="question" if kind == "question" else "command",
                         tool=tool, summary=summary, params=params, risk=risk,
-                        resolver=_in_process_resolver(gate_id, kind), questions=questions)
+                        resolver=_in_process_resolver(gate_id, kind),
+                        questions=(display_payload or {}).get("questions", questions),
+                        desktop_payload=display_payload, timeout_s=timeout_s)
     return event
 
 

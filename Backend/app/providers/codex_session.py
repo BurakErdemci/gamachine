@@ -1546,19 +1546,19 @@ class CodexSession:
         out_q = self._out_q
         gate_id = uuid.uuid4().hex
         # gate'i emit'ten ÖNCE kaydet
+        payload = {
+            "gate_id": gate_id,
+            "tool": method,
+            "command": _describe_approval(method, params),
+            **({"risk_reason": decision.reason, "risk_detail": decision.detail}
+               if decision.reason else {}),
+        }
         ev = register_gate(gate_id, self.conversation_id, tool=method,
-                           summary=_describe_approval(method, params), params=params,
-                           risk=decision.reason)
+                           summary=payload["command"], params=params, risk=decision.reason,
+                           display_payload=payload, timeout_s=self.approval_timeout)
         self._active_gate_ids.add(gate_id)
         if out_q is not None:
-            await out_q.put({
-                "type": "command_approval_needed",
-                "gate_id": gate_id,
-                "tool": method,
-                "command": _describe_approval(method, params),
-                **({"risk_reason": decision.reason, "risk_detail": decision.detail}
-                   if decision.reason else {}),
-            })
+            await out_q.put({"type": "command_approval_needed", **payload})
         res = await self._wait_gate(ev, APPROVAL_GATES, APPROVAL_RESULTS, gate_id)
         return "accept" if bool(res) else "decline"
 

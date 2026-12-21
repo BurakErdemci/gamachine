@@ -34,6 +34,7 @@ import { TEAM_CHATS_TOOL, TEAM_SEND_TOOL } from '../../components/home/CommandAp
 import { cevir } from '../../lib/i18n';
 import { backendWorkspacePath } from '../../lib/backendWorkspacePath';
 import { onCardClosed } from '../../lib/remoteControl';
+import type { QuestionItem } from '../../components/home/QuestionApproval';
 
 /**
  * Ekranda karar bekleyen MCP isteği. Kartı çizen taraf gate kimliğini ve
@@ -72,6 +73,7 @@ export interface McpActiveGate {
    * drawn in that parent chat, naming who asks (`agent_label`, "tester (Codex GPT-6.2 Sol)").
    */
   helper?: GateHelper;
+  helperCard?: { kind: 'command'; command: string } | { kind: 'question'; questions: QuestionItem[] };
   /** The call's number inside a run_script program, when the backend says so. */
   scriptCall?: number;
 }
@@ -403,6 +405,8 @@ export const useMCPApproval = ({
   const activeGateRef = useRef<McpActiveGate | null>(null);
   /** Açık kartın state'ini geri alan fonksiyon. Bkz `dismissActive`. */
   const clearActiveCardRef = useRef<(() => void) | null>(null);
+  const pollSequence = useRef(0);
+  const appliedPoll = useRef(0);
   const failStreakRef = useRef(0);
   const alertedRef = useRef(false);
 
@@ -427,6 +431,7 @@ export const useMCPApproval = ({
   useEffect(() => onCardClosed(gateId => {
     let held = false;
     if (activeGateRef.current?.gateId === gateId) {
+      appliedPoll.current = pollSequence.current;
       dismissActive();
       held = true;
     }
@@ -437,12 +442,15 @@ export const useMCPApproval = ({
     return held;
   }), [dismissActive]);
 
-  const poll = useCallback(async () => {
+  const poll = useCallback(async (preferredHelperId?: number) => {
     if (!API) return;
+    const sequence = ++pollSequence.current;
 
     let pending: Record<string, any>;
     try {
       const res = await axios.get(`${API}/mcp-pending`);
+      if (sequence <= appliedPoll.current) return;
+      appliedPoll.current = sequence;
       pending = res.data?.pending ?? {};
       failStreakRef.current = 0;
       alertedRef.current = false;
@@ -468,11 +476,17 @@ export const useMCPApproval = ({
     // what keeps one gate from ever being drawn twice.
     const gatesByConv: Record<number, string[]> = {};
     const unknown: McpTrayGate[] = [];
-    const asking: number[] = [];
-    for (const [gateId, req] of Object.entries(pending)) {
+    const asking = new Set<number>();
+    const entries = Object.entries(pending).filter(([, req]) =>
+      (req?.kind !== 'command' && req?.kind !== 'question') || gateHelper(req) !== null);
+    const preferred = preferredHelperId == null ? undefined : entries.find(([, req]) => {
+      const helper = gateHelper(req);
+      return helper?.chatId === preferredHelperId && helper.parentId === screenConvRef.current;
+    });
+    for (const [gateId, req] of entries) {
       const owner = gateRoute(req);
       const helper = gateHelper(req);
-      if (helper?.chatId != null) asking.push(helper.chatId);
+      if (helper?.chatId != null) asking.add(helper.chatId);
       if (typeof owner === 'number') (gatesByConv[owner] ||= []).push(gateId);
       else if (owner === null) {
         const r = req as { tool?: string; params?: any; workspace_path?: string };
@@ -480,10 +494,10 @@ export const useMCPApproval = ({
       }
     }
     onOwnersChangeRef.current?.(gatesByConv);
-    asking.sort((a, b) => a - b);
-    if (asking.join(',') !== lastAskingRef.current) {
-      lastAskingRef.current = asking.join(',');
-      onHelperAskingRef.current?.(asking);
+    const askingIds = [...asking].sort((a, b) => a - b);
+    if (askingIds.join(',') !== lastAskingRef.current) {
+      lastAskingRef.current = askingIds.join(',');
+      onHelperAskingRef.current?.(askingIds);
     }
     // Same ids, same entries: keep the old array so the tray does not
     // re-render on every poll.
@@ -500,7 +514,9 @@ export const useMCPApproval = ({
       // whose chat is no longer on screen: it leaves the slot undecided and is
       // drawn again when its chat is opened, since it is still pending.
       const open = activeGateRef.current;
-      if (open.gateId in pending && belongsOnScreen(open.conversationId, screenConvRef.current)) {
+      if (entries.some(([id]) => id === open.gateId)
+          && (!preferred || preferred[0] === open.gateId)
+          && belongsOnScreen(open.conversationId, screenConvRef.current)) {
         // A card opened before a switch to balanced may gain its risk reason
         // while it stays open (the backend keeps the critical ones pending).
         const risk = gateRisk(pending[open.gateId]);
@@ -514,7 +530,7 @@ export const useMCPApproval = ({
       dismissActive();
     }
 
-    for (const [gateId, req] of Object.entries(pending)) {
+    for (const [gateId, req] of preferred ? [preferred, ...entries] : entries) {
       const owner = gateRoute(req);
       if (!belongsOnScreen(owner, screenConvRef.current)) continue;
       const { tool, params, workspace_path: gateWorkspace } = req as {
@@ -533,8 +549,14 @@ export const useMCPApproval = ({
         gateId, tool, workspacePath: gateWorkspace || '', conversationId: owner, ...gateRisk(req),
         ...(helper ? { helper } : {}), ...(scriptCall ? { scriptCall } : {}),
       };
+      if (req?.kind === 'command') {
+        gate.helperCard = { kind: 'command', command: req.command ?? req.summary ?? '' };
+      } else if (req?.kind === 'question') {
+        gate.helperCard = { kind: 'question', questions: Array.isArray(req.questions) ? req.questions : [] };
+      }
       activeGateRef.current = gate;
       setActiveGate(gate);
+      if (gate.helperCard) return;
 
       // Eski üç kart PARAMETRE ŞEKLİNE bağlı: `params` bir nesne değilse
       // destructuring, `path` dize değilse `path.split` istisna atıyor. Ve
@@ -695,7 +717,11 @@ export const useMCPApproval = ({
    * ve sıradaki isteğin gösterilmesine izin verir. Kararı GÖNDERMEZ — gönderme
    * kartın kendi handler'ında, çünkü her kartın toast metni farklı.
    */
-  const resolveActiveGate = useCallback(() => { dismissActive(); }, [dismissActive]);
+  const resolveActiveGate = useCallback(() => {
+    if (activeGateRef.current?.gateId !== activeGate?.gateId) return;
+    appliedPoll.current = pollSequence.current;
+    dismissActive();
+  }, [activeGate?.gateId, dismissActive]);
 
   /*
    * ⚠️ BURADA ESKİDEN DÖRT RESPONDER + `respond` VARDI, SİLİNDİLER (2026-07-29).

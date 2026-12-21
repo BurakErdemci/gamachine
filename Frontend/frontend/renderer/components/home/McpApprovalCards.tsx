@@ -23,6 +23,7 @@ import { DiffViewer } from './DiffViewer';
 import { FileCreationApproval, PendingFile } from './FileCreationApproval';
 import { FileDeleteApproval } from './FileDeleteApproval';
 import { CommandApproval } from './CommandApproval';
+import { QuestionApproval } from './QuestionApproval';
 import { ComputerUseApproval } from './ComputerUseApproval';
 import { BrowserApproval } from './BrowserApproval';
 import { BlenderApproval } from './BlenderApproval';
@@ -85,6 +86,8 @@ interface McpApprovalCardsProps {
   openWorkspacePath: string | null;
   /** Karar verildi/kart kapandı → sıradaki isteğin gösterilmesine izin ver. */
   onResolved: () => void;
+  onApproveCommand?: (gateId: string, approved: boolean) => Promise<GateFailure | null>;
+  onAnswerQuestion?: (gateId: string, answers: Record<string, string>) => Promise<void>;
 
   apiBase: string;
   sessionToken: string;
@@ -184,6 +187,8 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
   workspaceCheckPending = false,
   openWorkspacePath,
   onResolved,
+  onApproveCommand,
+  onAnswerQuestion,
   apiBase,
   sessionToken,
   showToast,
@@ -221,9 +226,9 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
    */
   const decidedRef = useRef<string | null>(null);
   /** POST'u şu an uçuşta olan gate. Senkron yazılır: iki tıklama arasında await yok. */
-  const inFlightRef = useRef<string | null>(null);
+  const inFlightRef = useRef(new Set<string>());
   /** Uçuş sırasında kartı kilitlemek için — ref değil state, çünkü çizimi etkiliyor. */
-  const [busy, setBusy] = useState(false);
+  const [inFlight, setInFlight] = useState<ReadonlySet<string>>(inFlightRef.current);
 
   /**
    * Kart ekrandan kalkınca bayrak düşer.
@@ -246,27 +251,31 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
   if (!gate) return null;
 
   const gateId = gate.gateId;
+  const busy = inFlight.has(gateId);
 
   /** Kararı gönderir; uçuşta ya da sonuçlanmış bir karar varsa GÖNDERMEZ ve bunu söyler. */
-  const decide = async (approved: boolean, remember = false): Promise<DecisionResult> => {
-    if (inFlightRef.current === gateId) return { sent: false, reason: 'in-flight' };
+  const sendDecision = async (send: () => Promise<GateFailure | null>): Promise<DecisionResult> => {
+    if (inFlightRef.current.has(gateId)) return { sent: false, reason: 'in-flight' };
     if (decidedRef.current === gateId) return { sent: false, reason: 'already-decided' };
-    inFlightRef.current = gateId;
-    setBusy(true);
+    inFlightRef.current.add(gateId);
+    setInFlight(new Set(inFlightRef.current));
     try {
-      // computer_* cards answer through Electron with the UI secret and "Always".
-      const failure = gate.computer
-        ? await postComputerDecision(apiBase, gateId, approved, remember, sessionToken)
-        : gate.browser
-          ? await postBrowserDecision(gateId, approved)
-          : await postMcpDecision(apiBase, gateId, approved, sessionToken);
+      const failure = await send();
       decidedRef.current = gateId;
       return { sent: true, failure };
     } finally {
-      inFlightRef.current = null;
-      setBusy(false);
+      inFlightRef.current.delete(gateId);
+      setInFlight(new Set(inFlightRef.current));
     }
   };
+
+  // computer_* cards answer through Electron with the UI secret and "Always".
+  const decide = (approved: boolean, remember = false) => sendDecision(() =>
+    gate.computer
+      ? postComputerDecision(apiBase, gateId, approved, remember, sessionToken)
+      : gate.browser
+        ? postBrowserDecision(gateId, approved)
+        : postMcpDecision(apiBase, gateId, approved, sessionToken));
 
   /**
    * Kararın sonucunu kullanıcıya bildirir.
@@ -389,6 +398,32 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
         {t('script.fromScript', { n: gate.scriptCall })}
       </>,
     };
+  }
+
+  const helperCard = gate.helperCard;
+  if (helperCard) {
+    const approve = async (approved: boolean) => {
+      if (!onApproveCommand) return;
+      const result = await sendDecision(() => onApproveCommand(gateId, approved));
+      if (!result.sent) return;
+      if (!result.failure) showToast(t(approved ? 'mcp.sentCommand' : 'mcp.commandCancelled'), 'info');
+      onResolved();
+    };
+    const answer = async (answers: Record<string, string>) => {
+      if (!onAnswerQuestion) return;
+      const result = await sendDecision(async () => { await onAnswerQuestion(gateId, answers); return null; });
+      if (result.sent) onResolved();
+    };
+    return (
+      <ApprovalSourceContext.Provider value={source}>
+        <div key={gateId} className="approval-slot">
+          {lock(helperCard.kind === 'command'
+            ? <CommandApproval command={helperCard.command} {...risk}
+                onConfirm={() => void approve(true)} onCancel={() => void approve(false)} />
+            : <QuestionApproval questions={helperCard.questions} phonePaired={phonePaired} onSubmit={answer} />)}
+        </div>
+      </ApprovalSourceContext.Provider>
+    );
   }
 
   return (

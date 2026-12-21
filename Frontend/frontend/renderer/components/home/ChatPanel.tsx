@@ -821,6 +821,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           setCode={setCode}
           phonePaired={phonePaired}
           onOpenHelper={onOpenHelper}
+          onApproveCommand={onApproveCommand}
+          onAnswerQuestion={onAnswerQuestion}
         />
 
         <div ref={messagesEndRef} className="thread-end" aria-hidden="true" />

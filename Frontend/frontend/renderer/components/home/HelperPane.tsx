@@ -27,7 +27,7 @@ const withName = (sentence: string, name: string) => {
  * reach it, its state and Stop. No composer: the helper is steered through the main agent.
  * Re-read every 2 s while the helper works, so the two conversations can be watched side by side.
  */
-export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unknown as Http, asking, fetchedAt }: {
+export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unknown as Http, asking, fetchedAt, onShowApproval }: {
   API?: string;
   helper: Helper;
   parentId: number | null;
@@ -35,6 +35,7 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
   http?: Http;
   asking?: ReadonlySet<number>;
   fetchedAt?: number;
+  onShowApproval?: () => void;
 }) => {
   const { t } = useLang();
   const [messages, setMessages] = useState<Message[] | null>(null);
@@ -82,6 +83,9 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
           {withName(t('helper.readOnly', { name: '\u0000', n: parentId ?? '' }), stripBidi(helper.name))}
         </span>
         <StatusLamp status={status} t={t} />
+        {status === 'asks' && asking?.has(helper.chat_id) && onShowApproval && (
+          <button type="button" className="ev-link" onClick={onShowApproval}>{t('helper.showApproval')}</button>
+        )}
         {running && (
           <button type="button" className="ro-stop" data-testid="helper-pane-stop" onClick={() => onStop(helper.agent_id)}>
             {t('helper.stop')}

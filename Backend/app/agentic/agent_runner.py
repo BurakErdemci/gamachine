@@ -2188,11 +2188,12 @@ class AgentRunner:
         self._approval_risk = None
         subject_tool, subject_args = getattr(self, "_approval_subject", None) or (None, None)
         self._approval_subject = None
-        _register_gate(gate_id, self.conversation_id, tool=subject_tool, summary=command_text,
-                       params=subject_args, risk=risk[0] if risk else None)
         payload = {"command": command_text, "gate_id": gate_id}
         if risk:
             payload["risk_reason"], payload["risk_detail"] = risk
+        _register_gate(gate_id, self.conversation_id, tool=subject_tool, summary=command_text,
+                       params=subject_args, risk=risk[0] if risk else None,
+                       display_payload=payload, timeout_s=APPROVAL_TIMEOUT_S)
         try:
             yield (AgentEvent("command_approval_needed", payload), gate_id)
         finally:
@@ -2711,9 +2712,30 @@ class AgentRunner:
             finally:
                 self._api_file_blocks = ()
 
+    def _lane_compile_server(self):
+        from agentic import subagents
+
+        lane = subagents.editorless_workspace(self.conversation_id)
+        if lane is None or getattr(self, "read_only", False):
+            return None
+        from mcp.server.mcpserver import MCPServer
+        from unity_ai_mcp.tools.compile_check_tools import register_compile_check_tools
+
+        server = MCPServer(name="lane-compile")
+        register_compile_check_tools(server, lambda: lane)
+        return server
+
     async def _api_turns_inner(self, adapter, user_message, toolset):
         from secret_redaction import redact_secrets
         from providers import model_catalog
+
+        compile_server = self._lane_compile_server()
+        compile_defs = {}
+        if compile_server is not None:
+            compile_defs = {tool.name: {
+                "name": tool.name, "description": tool.description,
+                "parameters": tool.input_schema,
+            } for tool in await compile_server.list_tools()}
 
         images = []
         for image in self.images or []:
@@ -2746,7 +2768,8 @@ class AgentRunner:
             if toolset is not None:
                 # A switch flipped since the last request takes effect on this one.
                 await toolset.sync()
-            with run_tool_definitions(toolset.definitions() if toolset is not None else ()):
+            definitions = toolset.definitions() if toolset is not None else []
+            with run_tool_definitions([*definitions, *compile_defs.values()]):
                 adapter.refresh_tools(self)
             response = None
             last_error = ""
@@ -2888,7 +2911,15 @@ class AgentRunner:
                     result = {"success": False, "summary": decision.summary}
                     summary = decision.summary
                 else:
-                    if toolset is not None and toolset.owns(name):
+                    if name in compile_defs:
+                        from mcp.server.mcpserver.exceptions import ToolError
+                        from tools.unity_mcp_tools import _result_to_dict
+
+                        try:
+                            result = _result_to_dict(await compile_server.call_tool(name, args))
+                        except ToolError as exc:
+                            result = {"success": False, "error": str(exc)}
+                    elif toolset is not None and toolset.owns(name):
                         result = await toolset.call(name, args)
                     else:
                         result, _ = await self._execute_tool_with_approval(name, args)
