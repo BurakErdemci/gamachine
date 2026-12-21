@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useCallback, useEffect, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import axios from "axios";
 import {
+  Box,
   Check,
   Copy,
   Download,
@@ -15,12 +16,15 @@ import {
   FileVideo,
   Loader2,
   Play,
-  X,
 } from "lucide-react";
 
 import { useLang } from "../../lib/i18n";
 import { backendBase, fileFailure, getMediaBlob, hasChatMedia, REMOTE_BASE, useChatMedia } from "../../lib/chatMedia";
+import { routeForFile } from "../model-viewer/extensions";
+import { ChatFileDialog } from "./ChatFileDialog";
 import { ZoomableImage } from "./ZoomableImage";
+
+const ModelPreviewPanel = dynamic(() => import("../model-viewer/ModelPreviewPanel"), { ssr: false });
 
 /**
  * A file card in a message (the agent's `send_file` tool).
@@ -192,9 +196,11 @@ function isSafeAudio(mime: string, name: string): boolean {
   return audioTypes.get(fileExtension(name)) === m;
 }
 
-type FileCategory = "code" | "audio" | "video" | "archive" | "text" | "image" | "generic";
+type FileCategory = "code" | "audio" | "video" | "archive" | "text" | "image" | "model" | "blocked-model" | "generic";
 
 export function fileCategory(mime: string, name: string): FileCategory {
+  const route = routeForFile(name);
+  if (route === "model" || route === "blocked-model") return route;
   const m = mime.toLowerCase().split(";")[0].trim();
   const ext = fileExtension(name);
   if (isSafeAudio(m, name)) return "audio";
@@ -239,6 +245,9 @@ function inlineMediaKind(category: FileCategory, mime: string, name: string) {
 function FileTypeIcon({ category }: { category: FileCategory }) {
   const props = { size: 18, "aria-hidden": true as const };
   switch (category) {
+    case "model":
+    case "blocked-model":
+      return <Box {...props} />;
     case "code":
       return <FileCode2 {...props} />;
     case "audio":
@@ -280,20 +289,7 @@ const TextPreviewModal = ({
   onClose: () => void;
 }) => {
   const { t } = useLang();
-  const closeRef = useRef<HTMLButtonElement>(null);
   const [copied, setCopied] = useState(false);
-
-  useEffect(() => {
-    closeRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
 
   const handleCopy = () => {
     navigator.clipboard?.writeText?.(text);
@@ -301,140 +297,20 @@ const TextPreviewModal = ({
     setTimeout(() => setCopied(false), 1800);
   };
 
-  return createPortal(
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={name}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 9000,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        padding: "24px",
-        background: "color-mix(in srgb, var(--shell-bg, #111) 82%, transparent)",
-      }}
+  return (
+    <ChatFileDialog
+      name={name}
+      onSave={onSave}
+      onClose={onClose}
+      actions={
+        <button type="button" onClick={handleCopy}>
+          {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+          {copied ? t("chat.file.copied") : t("chat.file.copy")}
+        </button>
+      }
     >
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          width: "min(760px, 94vw)",
-          maxHeight: "82vh",
-          borderRadius: "var(--radius-lg, 10px)",
-          background: "var(--paper, #1e1e1e)",
-          color: "var(--ink, #eee)",
-          boxShadow: "0 18px 48px rgba(0,0,0,0.35), inset 0 0 0 1px var(--paper-line-strong, rgba(255,255,255,0.12))",
-          overflow: "hidden",
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "8px",
-            padding: "10px 14px",
-            borderBottom: "1px solid var(--paper-line, rgba(255,255,255,0.08))",
-            background: "var(--paper-sunk, rgba(0,0,0,0.12))",
-          }}
-        >
-          <span
-            style={{
-              fontFamily: "var(--font-mono, monospace)",
-              fontSize: "var(--fs-small, 13px)",
-              fontWeight: 600,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-            }}
-          >
-            {name}
-          </span>
-          <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
-            <button
-              type="button"
-              onClick={handleCopy}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "5px",
-                padding: "4px 9px",
-                borderRadius: "var(--radius-sm, 6px)",
-                border: "1px solid var(--paper-line-strong, rgba(255,255,255,0.14))",
-                background: "transparent",
-                color: "var(--ink, inherit)",
-                fontSize: "var(--fs-small, 12px)",
-                cursor: "pointer",
-              }}
-            >
-              {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-              {copied ? t("chat.file.copied") : t("chat.file.copy")}
-            </button>
-            <button
-              type="button"
-              onClick={onSave}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "5px",
-                padding: "4px 9px",
-                borderRadius: "var(--radius-sm, 6px)",
-                border: "1px solid var(--paper-line-strong, rgba(255,255,255,0.14))",
-                background: "transparent",
-                color: "var(--ink, inherit)",
-                fontSize: "var(--fs-small, 12px)",
-                cursor: "pointer",
-              }}
-            >
-              <Download size={13} aria-hidden="true" />
-              {t("chat.file.save")}
-            </button>
-            <button
-              ref={closeRef}
-              type="button"
-              aria-label={t("chat.file.close")}
-              onClick={onClose}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                width: "28px",
-                height: "28px",
-                borderRadius: "var(--radius-sm, 6px)",
-                border: 0,
-                background: "transparent",
-                color: "var(--ink-dim, inherit)",
-                cursor: "pointer",
-              }}
-            >
-              <X size={16} aria-hidden="true" />
-            </button>
-          </div>
-        </div>
-        <pre
-          className="custom-scrollbar"
-          style={{
-            margin: 0,
-            padding: "14px 16px",
-            overflow: "auto",
-            fontFamily: "var(--font-mono, monospace)",
-            fontSize: "12.5px",
-            lineHeight: 1.55,
-            whiteSpace: "pre-wrap",
-            wordBreak: "break-word",
-          }}
-        >
-          {text}
-        </pre>
-      </div>
-    </div>,
-    document.body,
+      <pre className="chat-file-dialog-text custom-scrollbar">{text}</pre>
+    </ChatFileDialog>
   );
 };
 
@@ -449,6 +325,7 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
   const [busy, setBusy] = useState<"open" | "save" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [previewText, setPreviewText] = useState<string | null>(null);
+  const [previewModel, setPreviewModel] = useState(false);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [mediaAttempt, setMediaAttempt] = useState(0);
   const [decodeFailed, setDecodeFailed] = useState(false);
@@ -482,6 +359,9 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
   const sizeLabel = meta?.size != null ? formatFileSize(meta.size) : "";
   const ext = fileExtension(name).toUpperCase();
   const category = fileCategory(mime, name);
+  const isModel = category === "model";
+  const openLabel = t(isModel ? "chat.file.preview" : "chat.file.open");
+  const OpenIcon = isModel ? Box : ExternalLink;
   const inlineKind = inlineMediaKind(category, mime, name);
   const needsClick = readyMeta?.remote && (meta?.size == null || meta.size > REMOTE_AUTO_LOAD_MAX);
   const mediaRequested = mediaAttempt > 0 || hasChatMedia(id);
@@ -509,12 +389,22 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
     return () => observer.disconnect();
   }, [inlineKind, needsClick, mediaRequested]);
 
+  const closeText = useCallback(() => {
+    setPreviewText(null);
+    openBtnRef.current?.focus();
+  }, []);
+  const closeModel = useCallback(() => {
+    setPreviewModel(false);
+    openBtnRef.current?.focus();
+  }, []);
+  const readModelBytes = async () => (await getMediaBlob(id, fetchFileBlob)).arrayBuffer();
+
   const handleSave = async () => {
     if (busy) return;
     setBusy("save");
     setActionError(null);
     try {
-      const blob = await (inlineKind ? getMediaBlob(id, fetchFileBlob) : fetchFileBlob(id));
+      const blob = await (inlineKind || isModel ? getMediaBlob(id, fetchFileBlob) : fetchFileBlob(id));
       triggerBlobDownload(blob, name);
     } catch (error) {
       setActionError(t(fileFailure(error) === "notFound" ? "chat.file.notFound" : "chat.file.failed"));
@@ -524,6 +414,11 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
   };
 
   const handleOpen = async () => {
+    if (isModel) {
+      setActionError(null);
+      setPreviewModel(true);
+      return;
+    }
     if (busy) return;
     if (inlineKind) {
       setActionError(null);
@@ -675,12 +570,13 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
-          {(!inlineKind || mediaError) && <button
+          {category !== "blocked-model" && (!inlineKind || mediaError) && <button
             ref={openBtnRef}
             type="button"
-            disabled={busy !== null}
+            disabled={!isModel && busy !== null}
             onClick={handleOpen}
-            aria-label={`${t("chat.file.open")}: ${name}`}
+            aria-haspopup={isModel ? "dialog" : undefined}
+            aria-label={`${openLabel}: ${name}`}
             style={{
               display: "inline-flex",
               alignItems: "center",
@@ -696,8 +592,8 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
               cursor: busy ? "wait" : "pointer",
             }}
           >
-            {busy === "open" ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <ExternalLink size={13} aria-hidden="true" />}
-            {busy === "open" ? t("chat.file.downloading") : t("chat.file.open")}
+            {busy === "open" ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <OpenIcon size={13} aria-hidden="true" />}
+            {busy === "open" ? t("chat.file.downloading") : openLabel}
           </button>}
           <button
             type="button"
@@ -761,7 +657,7 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
         />
       )}
 
-      {actionError && (
+      {actionError && !previewModel && (
         <div role="alert" style={{ fontSize: "var(--fs-meta, 11.5px)", color: "var(--ink-dim, inherit)" }}>
           {actionError}
         </div>
@@ -772,11 +668,17 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
           name={name}
           text={previewText}
           onSave={handleSave}
-          onClose={() => {
-            setPreviewText(null);
-            openBtnRef.current?.focus();
-          }}
+          onClose={closeText}
         />
+      )}
+
+      {previewModel && isModel && (
+        <ChatFileDialog name={name} model onSave={handleSave} onClose={closeModel} saveDisabled={busy !== null}>
+          <div className="chat-file-dialog-model">
+            {actionError && <div role="alert" className="chat-file-media-error">{actionError}</div>}
+            <ModelPreviewPanel file={{ path: id, name }} workspacePath={null} readBytes={readModelBytes} />
+          </div>
+        </ChatFileDialog>
       )}
     </div>
   );

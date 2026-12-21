@@ -4,6 +4,7 @@ import * as THREE from 'three';
 // The `.js` suffix is required by three's exports map under this tsconfig.
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { useLang, type TKey } from '../../lib/i18n';
+import { fileFailure } from '../../lib/chatMedia';
 import { onThemeChange, readColorTokens } from '../../lib/themeTokens';
 import { extensionOf, routeForFile } from './extensions';
 import {
@@ -32,6 +33,7 @@ import { DEFAULT_SPEED, timeAtFraction, type Speed } from './timeline';
 export interface ModelPreviewPanelProps {
   file: { path: string; name: string };
   workspacePath: string | null;
+  readBytes?: () => Promise<ArrayBuffer>;
   /** Drawn over the stage's corner (the workspace passes the orbit hint); nothing by default. */
   overlay?: React.ReactNode;
 }
@@ -398,7 +400,7 @@ export const mountParsedModel = (
   return stage.playback.duration;
 };
 
-export const ModelPreviewPanel: React.FC<ModelPreviewPanelProps> = ({ file, workspacePath, overlay }) => {
+export const ModelPreviewPanel: React.FC<ModelPreviewPanelProps> = ({ file, workspacePath, readBytes, overlay }) => {
   const { t } = useLang();
   const hostRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<Stage | null>(null);
@@ -414,6 +416,13 @@ export const ModelPreviewPanel: React.FC<ModelPreviewPanelProps> = ({ file, work
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState<Speed>(DEFAULT_SPEED);
+
+  // A new callback for the same file must leave the loaded stage and playback alone.
+  const readBytesRef = useRef(readBytes);
+  const hasByteSource = readBytes !== undefined;
+  useEffect(() => {
+    readBytesRef.current = readBytes;
+  }, [readBytes]);
 
   // Renderer lifetime is the PANEL's, not the file's: browsers cap live WebGL
   // contexts at ~16, and clicking through a model folder would burn one per
@@ -695,24 +704,31 @@ export const ModelPreviewPanel: React.FC<ModelPreviewPanelProps> = ({ file, work
     }
 
     void (async () => {
-      const ipc = (window as any).ipc;
-      const result = ipc ? await ipc.invoke('read-model-file', file.path, workspacePath) : null;
-      if (cancelled) return;
-      if (!result || result.error || !result.data) {
-        // A null result is the handler having thrown, which says nothing the
-        // user can act on: generic, same as a containment refusal.
-        fail((result?.error && CHANNEL_ERROR_KEYS[result.error]) || 'preview.loadError');
+      let data: ArrayBuffer;
+      const read = readBytesRef.current;
+      try {
+        if (read) {
+          data = await read();
+        } else {
+          const ipc = (window as any).ipc;
+          const result = ipc ? await ipc.invoke('read-model-file', file.path, workspacePath) : null;
+          if (!result || result.error || !result.data) {
+            fail((result?.error && CHANNEL_ERROR_KEYS[result.error]) || 'preview.loadError');
+            return;
+          }
+          data = result.data;
+        }
+      } catch (error) {
+        fail(read && fileFailure(error) === 'notFound' ? 'chat.file.notFound' : 'preview.loadError');
         return;
       }
 
-      // three's loaders parse synchronously, so nothing here can interrupt a
-      // parse already under way; this only avoids STARTING one for a file the
-      // user navigated away from while the channel read was in flight.
+      // Skip parsing if the user closed the viewer while the read was pending.
       if (cancelled) return;
 
       let parsed: ParsedModel;
       try {
-        parsed = await parseModel(extensionOf(file.name), result.data);
+        parsed = await parseModel(extensionOf(file.name), data);
       } catch (err) {
         if (err instanceof ModelParseError && err.code === 'external-resources') {
           fail('preview.gltfExternal');
@@ -789,7 +805,7 @@ export const ModelPreviewPanel: React.FC<ModelPreviewPanelProps> = ({ file, work
     })();
 
     return teardown;
-  }, [file.path, file.name, workspacePath]);
+  }, [file.path, file.name, workspacePath, hasByteSource]);
 
   const togglePlay = useCallback(() => {
     const stage = stageRef.current;

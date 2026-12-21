@@ -935,6 +935,7 @@ export const tr = {
   'chat.image.attachment': 'Görüntü {n}',
   // A file in a message (the agent's send_file tool)
   'chat.file.open': 'Aç',
+  'chat.file.preview': 'Önizle',
   'chat.file.save': 'Kaydet',
   'chat.file.downloading': 'İndiriliyor…',
   'chat.file.notFound': 'Dosya bulunamadı',
@@ -3303,6 +3304,7 @@ export const en: Record<keyof typeof tr, string> = {
   'chat.image.attachment': 'Image {n}',
   // A file in a message (the agent's send_file tool)
   'chat.file.open': 'Open',
+  'chat.file.preview': 'Preview',
   'chat.file.save': 'Save',
   'chat.file.downloading': 'Downloading…',
   'chat.file.notFound': 'File not found',
