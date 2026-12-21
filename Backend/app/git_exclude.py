@@ -2,6 +2,7 @@
 
 import os
 import stat
+import time
 import threading
 from typing import Iterable
 
@@ -174,6 +175,27 @@ def _exclude_update(exclude: str, patterns: tuple[bytes, ...]) -> tuple[bytes | 
     return existing + separator + marker + b"\n".join(missing) + b"\n", mode
 
 
+def _acquire_exclude_lock(path: str):
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            return open(path, "xb")
+        except FileExistsError:
+            try:
+                info = os.lstat(path)
+                if stat.S_ISREG(info.st_mode) and time.time() - info.st_mtime > 60:
+                    # Another writer may already have reclaimed the stale file.
+                    current = os.lstat(path)
+                    if (current.st_ino, current.st_mtime_ns) == (info.st_ino, info.st_mtime_ns):
+                        os.unlink(path)
+                        continue
+            except FileNotFoundError:
+                continue
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def append_git_excludes(exclude: str, patterns: Iterable[str]) -> None:
     """Atomically append missing patterns while preserving the user's existing bytes."""
     wanted = tuple(dict.fromkeys(pattern.encode("utf-8") for pattern in patterns))
@@ -184,7 +206,7 @@ def append_git_excludes(exclude: str, patterns: Iterable[str]) -> None:
         os.makedirs(os.path.dirname(exclude), exist_ok=True)
         # Re-read after taking the lock so a second process's updates are kept.
         lock_path = exclude + ".lock"
-        output = open(lock_path, "xb")
+        output = _acquire_exclude_lock(lock_path)
         try:
             with output:
                 content, mode = _exclude_update(exclude, wanted)

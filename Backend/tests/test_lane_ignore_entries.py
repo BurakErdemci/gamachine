@@ -165,3 +165,52 @@ def test_existing_local_patterns_need_no_write_lock(repo):
 
     assert exclude.read_bytes() == existing
     assert lock.read_bytes() == b"another writer"
+
+
+def test_reclaims_abandoned_exclude_lock(repo):
+    import os
+    import time
+
+    exclude = repo / ".git" / "info" / "exclude"
+    lock = exclude.with_suffix(".lock")
+    lock.write_bytes(b"old writer")
+    old = time.time() - 61
+    os.utime(lock, (old, old))
+    append_git_excludes(str(exclude), ["/.mcp.json"])
+    assert b"/.mcp.json" in exclude.read_bytes()
+    assert not lock.exists()
+
+
+def test_waits_for_live_exclude_writer(repo, monkeypatch):
+    import git_exclude
+
+    exclude = repo / ".git" / "info" / "exclude"
+    lock = exclude.with_suffix(".lock")
+    lock.write_bytes(b"/from-other-writer\n")
+    waited = []
+
+    def finish_writer(delay):
+        waited.append(delay)
+        lock.replace(exclude)
+
+    monkeypatch.setattr(git_exclude.time, "sleep", finish_writer)
+    append_git_excludes(str(exclude), ["/from-this-writer"])
+    assert waited and exclude.read_bytes().startswith(b"/from-other-writer\n")
+    assert b"/from-this-writer" in exclude.read_bytes()
+
+
+def test_install_even_when_excludes_are_unwritable(repo, monkeypatch, caplog):
+    from tests.test_unity_out_of_git import project_at
+    from unity_ai_mcp import unity_mcp_manager as module
+
+    project = project_at(repo / "Unity")
+    package = module.UnityMCPManager()
+    monkeypatch.setattr(package, "_ensure_writable_resources", lambda: None)
+    monkeypatch.setattr(package, "_ensure_package_copy", lambda workspace: None)
+
+    def unwritable(*args):
+        raise OSError("exclude is read-only")
+
+    monkeypatch.setattr(module, "append_git_excludes", unwritable)
+    assert package.install_package(str(project), write_autoconnect=False), package.last_install_error
+    assert "exclude is read-only" in caplog.text

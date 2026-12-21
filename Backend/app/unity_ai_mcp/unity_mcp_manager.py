@@ -1640,13 +1640,17 @@ class UnityMCPManager:
         """Lists our two folders in the repo's local info/exclude; no git process, never .gitignore."""
         if not _is_unity_project(workspace_path):
             return False
-        resolved = resolve_git_exclude(workspace_path, check_plain=_require_plain)
-        if resolved is None:
+        try:
+            resolved = resolve_git_exclude(workspace_path, check_plain=_require_plain)
+            if resolved is None:
+                return False
+            exclude, prefix = resolved
+            append_git_excludes(
+                exclude, [f"/{prefix}Packages/{_PACKAGE_NAME}/", f"/{prefix}UserSettings/Gamachine/"],
+            )
+        except OSError as error:
+            logger.warning("[UnityMCP] Could not update Git excludes for %s: %s", workspace_path, error)
             return False
-        exclude, prefix = resolved
-        append_git_excludes(
-            exclude, [f"/{prefix}Packages/{_PACKAGE_NAME}/", f"/{prefix}UserSettings/Gamachine/"],
-        )
         return True
 
     @staticmethod
