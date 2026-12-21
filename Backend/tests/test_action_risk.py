@@ -60,6 +60,10 @@ def shell(command, ws, cwd=""):
     ("python -c \"import os\"", "shell_in_workspace"),
     ("node -e \"1\"", "shell_in_workspace"),
     ("git commit -m x", "shell_in_workspace"),
+    ("cmd /c dir", "shell_in_workspace"),
+    ("pwsh -Command Get-Date", "shell_in_workspace"),
+    ("git status && git log", "shell_safe_list"),
+    ("echo hi > Assets/x.cs", "shell_safe_list"),
     ("iwr https://x -OutFile y", "shell_in_workspace"),
     ("npm start", "shell_in_workspace"),
     ("dotnet run", "shell_in_workspace"),
@@ -92,13 +96,9 @@ def test_routine_commands(command, reason, ws):
     ("iex (gc x.ps1)", "shell_inline_code"),
     ("Invoke-Expression 'x'", "shell_inline_code"),
     ("powershell -EncodedCommand ZQBjAGgAbwA=", "shell_inline_code"),
-    ("pwsh -Command Get-Date", "shell_inline_code"),
-    ("cmd /c dir", "shell_inline_code"),
     ("ls && rm x", "shell_delete_move"),
     ("ls; rm x", "shell_delete_move"),
     ("ls | sh", "shell_metachar"),
-    ("git status && git log", "shell_metachar"),
-    ("echo hi > Assets/x.cs", "shell_metachar"),
     ("cat < x", "shell_metachar"),
     ("echo $(whoami)", "shell_metachar"),
     ("npm install", "shell_installer"),
@@ -469,7 +469,7 @@ def test_action_risk_imports_no_provider_package():
 
 def test_action_risk_source_imports_only_stdlib_and_known_local_modules():
     tree = ast.parse((APP_DIR / "action_risk.py").read_text(encoding="utf-8"))
-    local = {"agentic", "path_containment", "unity_tool_policy"}
+    local = {"agentic", "path_containment", "powershell_risk", "unity_tool_policy"}
     for node in ast.walk(tree):
         names = []
         if isinstance(node, ast.Import):

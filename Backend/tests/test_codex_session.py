@@ -122,15 +122,7 @@ class TestTrustedMcpConfig(unittest.TestCase):
     def _manager_modules(self, running: bool):
         manager_module = MagicMock()
         manager_module.unity_mcp_manager.is_running.return_value = running
-        package = MagicMock()
-        package.unity_mcp_manager = manager_module.unity_mcp_manager
-        return patch.dict(
-            sys.modules,
-            {
-                "unity_ai_mcp": package,
-                "unity_ai_mcp.unity_mcp_manager": manager_module,
-            },
-        )
+        return patch.dict(sys.modules, {"unity_ai_mcp.unity_mcp_manager": manager_module})
 
     def test_unityai_is_approved_at_codex_layer(self):
         with self._manager_modules(running=False), patch(

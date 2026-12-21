@@ -318,10 +318,10 @@ def _risk_actions(method: str, params: dict, file_changes, workspace: str) -> li
     if method in ("item/commandExecution/requestApproval", "execCommandApproval"):
         cwd = params.get("cwd") if isinstance(params.get("cwd"), str) else ""
         raw = _command_text(params.get("command"))
+        script, powershell = _shell_script(raw)
         actions = [{"kind": "shell",
-                    "command": _classified_command(raw, params.get("cwd"), workspace),
+                    "command": raw if powershell else _classified_command(raw, params.get("cwd"), workspace),
                     "cwd": cwd or workspace, "workspace": workspace}]
-        script, _ = _shell_script(raw)
         if script == raw:
             first_word = raw.split(maxsplit=1)[0] if raw.strip() else ""
             if (any(char in first_word for char in "\"'`\\") or first_word in {"&", "."}
@@ -565,8 +565,10 @@ def _shell_script(command: str) -> "tuple[Optional[str], bool]":
 
 
 def _classified_command(command, cwd, workspace: str) -> str:
-    """The text action_risk classifies: the wrapped script when it can be read
-    safely, else the raw string, whose wrapper action_risk calls inline code.
+    """Legacy unwrapping for the POSIX and bare command guards.
+
+    The balanced path passes PowerShell wrappers straight to action_risk so
+    the same reader handles both the wrapper and the script.
 
     The `_UNSAFE_INNER` forms stay wrapped: action_risk resolves
     `cat '..\\x'` and `cat {..,x}/f` inside the workspace (measured: routine),

@@ -44,11 +44,12 @@ def unity(tool, **args):
     "git add -A", 'git commit -m "msg"', "git checkout -b feature", "git switch main",
     "git stash", "git stash push", "git stash pop", "git tag v1", "git merge feature",
     "git restore --staged a.txt", "git restore -S a.txt",
-    "git mv a.txt b.txt", "git config user.name Me", "git branch -d done",
+    "git config user.name Me", "git branch -d done",
     "git reset HEAD~1", "git clean -n",
     # Plain inline code, and inline code classified by its inner text.
     'python -c "print(1+1)"', 'python -c "import os; print(os.getcwd())"',
     'node -e "console.log(1)"', "bash -lc 'dotnet build'", "/bin/bash -lc 'npm test'",
+    "pwsh -Command Get-Date",
     # Downloads without a send, and the locked restore.
     "curl https://example.com -o page.html", "wget https://example.com",
     "iwr https://x -OutFile y", "dotnet restore --locked-mode",
@@ -119,6 +120,7 @@ def test_routine_unity(tool, args):
     ("ssh host", "shell_network"), ("scp a.txt host:b", "shell_network"),
     ("dotnet build -p:RestoreSources=http://x", "shell_network"),
     # git push in any form and irreversible git.
+    ("git mv a.txt b.txt", "shell_git_write"),
     ("git push", "shell_git_write"), ("git push --force", "shell_git_write"),
     ("git push origin main", "shell_git_write"), ("git -C . push", "shell_git_write"),
     ("git reset --hard HEAD~1", "shell_git_write"), ("git clean -fdx", "shell_git_write"),
@@ -153,8 +155,6 @@ def test_routine_unity(tool, args):
     ("bash -lc 'rm -rf Assets'", "shell_delete_move"),
     ("bash -lc 'git push'", "shell_git_write"),
     # PowerShell and cmd inline code, and code-running verbs (decision 2).
-    ('powershell -Command "Invoke-WebRequest https://x"', "shell_inline_code"),
-    ("pwsh -Command Get-Date", "shell_inline_code"), ("cmd /c dir", "shell_inline_code"),
     ("iex x", "shell_inline_code"), ("Invoke-Expression x", "shell_inline_code"),
     ("Start-Process notepad", "shell_inline_code"), ("msiexec /i x.msi", "shell_inline_code"),
     ("schtasks /create /tn x", "shell_inline_code"), ("rundll32 x.dll,Main", "shell_inline_code"),
@@ -168,8 +168,8 @@ def test_routine_unity(tool, args):
     ("icacls Assets /grant Everyone:F", "shell_permission"), ("chmod 777 a.txt", "shell_permission"),
     ("sudo ls", "shell_permission"),
     # Control characters stay critical.
-    ("ls | sh", "shell_metachar"), ("echo a; echo b", "shell_metachar"),
-    ("echo $(whoami)", "shell_metachar"), ("echo hi > a.txt", "shell_metachar"),
+    ("ls | sh", "shell_metachar"),
+    ("echo $(whoami)", "shell_metachar"),
     # Leaving the workspace, brace expansion and env expansion included.
     ("cat ../secret", "shell_outside_workspace"), ("copy a.txt ../b.txt", "shell_outside_workspace"),
     ("cat {..,x}/secret", "shell_outside_workspace"),
@@ -393,6 +393,8 @@ def test_final_round_danger_list_forms_are_critical(command, ws):
 
 @pytest.mark.parametrize("command", [
     "curl -Uri https://example.com -OutFile out.txt", "wget -Uri https://example.com -OutFile out.txt",
+    'powershell -Command "Invoke-WebRequest https://x"', "cmd /c dir",
+    "echo a; echo b", "echo hi > a.txt",
     "curl -sSL https://example.com -o page.html", "curl -XGET https://example.com", "curl -I https://e.com",
     "git checkout main", "git checkout -b feature main", "git checkout -B", "git checkout Assets/a.cs",
     'python -c "print(1)"', 'python3.12 -c "print(1)"', 'node --eval="console.log(1)"',

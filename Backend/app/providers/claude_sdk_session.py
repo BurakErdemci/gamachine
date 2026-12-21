@@ -346,7 +346,8 @@ def _risk_action(tool_name: str, inp: dict, workspace: str) -> dict:
         return {"kind": "file_write", "paths": paths, "workspace": workspace}
     if tool_name in _SHELL_TOOLS:
         return {"kind": "shell", "command": inp.get("command"), "cwd": workspace,
-                "workspace": workspace}
+                "workspace": workspace,
+                "dialect": "powershell" if tool_name == "PowerShell" else ""}
     if tool_name.startswith("mcp__unityMCP__"):
         return {"kind": "unity", "tool": tool_name, "args": inp}
     # Task, Skill and every other tool: action_risk tells its built-in list

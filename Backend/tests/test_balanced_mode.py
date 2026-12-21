@@ -663,6 +663,10 @@ async def test_codex_wrapped_quoted_or_invoked_verb_asks(balanced, ws, command, 
 
 @pytest.mark.parametrize("command", [
     _CODEX_PS + "'Get-ChildItem'",
+    _CODEX_PS + "'Get-ChildItem -Recurse -Name'",
+    _CODEX_PS + "'dir -Recurse'",
+    _CODEX_PS + "'Get-ChildItem Assets -Recurse -File'",
+    _CODEX_PS + "'GCI -RECURSE'",
     _CODEX_PS + "'Get-Content a.txt'",
     _CODEX_PS + "'rg -n pattern Assets'",
     _CODEX_PS + "'cat file'",
@@ -692,12 +696,7 @@ def test_first_verb_strips_quotes_and_backticks(script, expected):
 # Round 3 findings: each read went past the step grammar to action_risk,
 # which called it routine.
 @pytest.mark.parametrize("command", [
-    # PowerShell 5.1 recursion follows a workspace junction out (measured).
-    _CODEX_PS + "'Get-ChildItem -Recurse -Name'",
-    _CODEX_PS + "'dir -Recurse'",
-    _CODEX_PS + "'Get-ChildItem Assets -Recurse -File'",
     _CODEX_PS + "'Get-ChildItem -Depth 2'",
-    _CODEX_PS + "'GCI -RECURSE'",
     # An attached parameter value: action_risk reads one flag token.
     _CODEX_PS + "'cat -Path.\\link\\secret.txt'",
     _CODEX_PS + "'Get-Content -LiteralPath.\\link\\secret.txt'",
@@ -756,9 +755,19 @@ def test_classified_command_keeps_the_wrapper_unless_the_step_grammar_reads_it(w
     assert _classified_command(_CODEX_PS + "'dotnet build'", ws, ws) == "dotnet build"
 
 
+@pytest.mark.parametrize("command", [
+    _CODEX_PS + "'powershell -Command dotnet build'",
+    "cmd.exe /c dotnet build",
+    "powershell.exe -Command 'dotnet build'",
+    "pwsh -Command 'dotnet build'",
+])
+async def test_codex_balanced_wrapped_build_runs_without_a_card(balanced, ws, command):
+    assert await _codex_drive(_codex(ws), "item/commandExecution/requestApproval",
+                              {"command": command, "cwd": ws}) == ("accept", None)
+
+
 @pytest.mark.parametrize("command,reason", [
     (_CODEX_PS + "'Remove-Item -Recurse Assets'", "shell_delete_move"),
-    (_CODEX_PS + "'powershell -Command dotnet build'", "shell_inline_code"),
     (_CODEX_PS + "'iex x'", "shell_inline_code"),
     (_CODEX_PS + "'Invoke-Expression x'", "shell_inline_code"),
     (_CODEX_PS + "'dotnet build; Remove-Item x'", "shell_delete_move"),
@@ -766,7 +775,6 @@ def test_classified_command_keeps_the_wrapper_unless_the_step_grammar_reads_it(w
     # Unparseable or unsure wrappers keep the raw string, which reads as inline code.
     (_CODEX_PS + "'dotnet build\"", "shell_inline_code"),
     (_CODEX_PS + "\"dotnet build \\\"x\\\"\"", "shell_inline_code"),
-    ("cmd.exe /c dotnet build", "shell_inline_code"),
     # PowerShell reads a comma array and strips curly quotes; action_risk
     # would read one in-workspace name, so the raw wrapper is classified.
     (_CODEX_PS + "'cat inside.txt,..\\secret.txt'", "shell_inline_code"),
@@ -779,9 +787,6 @@ def test_classified_command_keeps_the_wrapper_unless_the_step_grammar_reads_it(w
                  marks=pytest.mark.skipif(os.name != "nt", reason="a POSIX shell reads the backslashes as escapes")),
     ("C:\\Users\\x\\evil\\pwsh.exe -Command 'ls'", "shell_inline_code"),
     ("/tmp/bash -lc 'dotnet build'", "shell_inline_code"),
-    # A bare name resolves through cwd and PATH.
-    ("powershell.exe -Command 'dotnet build'", "shell_inline_code"),
-    ("pwsh -Command 'dotnet build'", "shell_inline_code"),
     ('"C:\\Program Files\\PowerShell\\powershell.exe" -Command \'dotnet build\'',
      "shell_inline_code"),
     # PowerShell strips these quotes, so the read leaves the workspace.

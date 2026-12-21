@@ -11,14 +11,15 @@ text (the card shows "Kritik: <reason>"); `detail` names the program, path or
 Unity tool.action behind it. Pure and deterministic apart from resolving paths
 on the real file system (symlinks, 8.3 names), which is the point of it.
 
-Owner decision (Burak, 2 Nov 2026, "BALANCED ÖLÇÜTÜ"): like computer use and
-the browser, only irreversible or security-changing work gets a card. Shell
-commands are therefore judged by a list of dangerous forms (delete/move,
-network sends, installs, irreversible git, permissions, tool config paths,
-leaving the workspace, control characters); any other program inside the
-workspace is routine. Such a list was measured to be bypassable by spelling
-(5 of 11 PowerShell forms, 27 Sep 2026); the owner accepted that for
-balanced.
+Owner decision (Burak, 2 Nov and 21 Dec 2026): only irreversible or
+security-changing work gets a card. Shell lists, pipes and supported wrappers
+are judged one command at a time. Output redirections are workspace writes.
+The PowerShell reader recognizes a bounded set of commands, literal values,
+path variables, confined recursive reads and property filters. Recursive reads
+sample links for up to 50 ms and skip generated and dependency directories.
+Unsupported syntax is critical. Native
+commands still use the danger list, which checks known operations and paths,
+without proving the behavior of arbitrary executable code.
 
 The fixed Unity file rules (unity_file_guard: .meta files, raw writes to Unity
 YAML) run BEFORE this in every mode; nothing here relaxes them.
@@ -39,10 +40,18 @@ import shlex
 import socket
 import sys
 import unicodedata
+from time import monotonic
 from typing import Any, Iterable, Mapping, NamedTuple, Optional
 
 from agentic import command_safety
 from path_containment import parts_below
+from powershell_risk import (
+    Word, command_head, ps_arguments, ps_assignment, ps_filter, ps_join, ps_words,
+    split_commands, wrapper_script,
+    _DEFAULT_READ, _PATH_OPTIONS, _PS_ALIAS, _READS as _PS_READ_OPTIONS,
+    _WEB_OPTIONS, _WILDCARDS, _WRITES as _PS_WRITE_OPTIONS,
+)
+
 
 ROUTINE = "routine"
 CRITICAL = "critical"
@@ -103,7 +112,8 @@ def _classify(action: dict) -> Risk:
     cwd = action.get("cwd") or ""
     cwd = cwd if isinstance(cwd, str) else ""
     if kind == "shell":
-        return classify_shell(action.get("command"), cwd=cwd, workspace=workspace)
+        return classify_shell(action.get("command"), cwd=cwd, workspace=workspace,
+                              dialect=action.get("dialect") or "")
     if kind == "file_write":
         return _classify_write(action["paths"], cwd or workspace, workspace)
     if kind == "file_delete":
@@ -205,6 +215,10 @@ def _relative_parts(path: Any, base: str, workspace: str) -> Optional[list]:
         return None
     root = _real(os.path.abspath(os.path.expanduser(workspace)))
     target = _resolve(path, base or workspace)
+    return _resolved_parts(target, root)
+
+
+def _resolved_parts(target: Optional[str], root: str) -> Optional[list]:
     if target is None:
         return None
     if target == root:
@@ -916,43 +930,384 @@ def _confinement_root(cwd: str, workspace: str) -> "tuple[Optional[str], bool]":
         return (cwd or None), not cwd
     if not cwd:
         return workspace, True
+    if os.path.isabs(cwd) and os.path.normcase(cwd) == os.path.normcase(workspace):
+        root = _resolve(cwd, workspace)
+        return root, root is not None
     if _relative_parts(cwd, workspace, workspace) is None:
         return None, False
     return _resolve(cwd, workspace), True
 
 
-def classify_shell(command: Any, *, cwd: str = "", workspace: str = "", _depth: int = 0) -> Risk:
+def classify_shell(command: Any, *, cwd: str = "", workspace: str = "", _depth: int = 0,
+                   dialect: str = "") -> Risk:
     if not isinstance(command, str) or not command.strip():
         return _critical("shell_unparseable", "")
     if _depth > 3:
         return _critical("shell_inline_code", "nested too deep")
+    try:
+        return _classify_script(command.strip(), cwd, workspace, _depth, dialect)
+    except (OSError, ValueError):
+        return _critical("shell_unparseable", command)
+
+
+def _classify_script(raw: str, cwd: str, workspace: str, depth: int, dialect: str) -> Risk:
+    ps = dialect == "powershell"
+    syntax = dialect or ("plain" if command_safety._windows_kipi() else "posix")
+    try:
+        stages = split_commands(raw, syntax)
+    except ValueError as exc:
+        # Preserve the established reasons for a single unsupported form.
+        if not dialect or str(exc) == "background command":
+            risk = _trigger([w for w in _WORDS.split(raw) if w])
+            if risk is not None:
+                return risk
+        head = _verb(command_head(raw)[0])
+        if str(exc) in {"unbalanced shell syntax", "unbalanced group", "ambiguous shell punctuation"}:
+            if head in _POWERSHELLS | {"cmd"} or (ps and str(exc) == "ambiguous shell punctuation"):
+                return _critical("shell_inline_code", raw if ps else head)
+            if str(exc) != "ambiguous shell punctuation":
+                return _critical("shell_unparseable", raw)
+        return _critical("shell_metachar", raw)
     root, cwd_ok = _confinement_root(cwd, workspace)
-    raw = command.strip()
-    tokens = command_safety._tokenize(raw)
-    # Bash expands `{..,x}/secret` to `../secret`; the safe list reads one name.
+    states = [(root, {})]
+    downloaded = False
+    risk = _routine("shell_in_workspace")
+    for stage in stages:
+        exe, tail = command_head(stage.command)
+        head = _verb(exe)
+        if exe in {"&", "."}:
+            head = _verb(command_head(tail)[0])
+        runs_code = (head in _SHELL_INTERPRETERS or head in _INLINE_VERBS
+                     or _CODE_INTERPRETER.fullmatch(head) or head == "eval")
+        if stage.incoming == "|" and (runs_code or head in {"xargs", "parallel"}):
+            return _critical("shell_metachar", stage.command)
+        if downloaded and (runs_code or exe in {"&", "."} or _EXECUTABLE_PATH.search(exe)):
+            return _critical("shell_inline_code", stage.command)
+        downloaded |= head in _HTTP_CLIENTS
+        next_states = []
+        for base, variables in states:
+            if not cwd_ok:
+                return _critical("shell_outside_workspace", head)
+            try:
+                if ps and stage.command.startswith("$") and stage.command.lower() != "$psversiontable":
+                    assignment = ps_assignment(stage.command, variables, base or "")
+                    if (assignment is None or stage.incoming in {"|", "&&", "||"} or stage.output
+                            or assignment[0].endswith("preference")):
+                        return _critical("shell_inline_code", stage.command)
+                    name, value = assignment
+                    next_states.append((base, {**variables, name: value}))
+                    continue
+                for target in stage.output:
+                    risk = _output_risk(target, base, workspace, syntax, variables)
+                    if risk.critical:
+                        return risk
+                if ps or (not dialect and _EXPLICIT_PS.fullmatch(head)):
+                    risk, location = _powershell_stage(stage, base, workspace, variables, depth)
+                else:
+                    risk, location = _command_stage(stage.command, base, workspace, depth, dialect)
+            except ValueError:
+                return _critical("shell_inline_code" if ps else "shell_unparseable", stage.command)
+            except OSError:
+                return _critical("shell_unparseable", stage.command)
+            if risk.critical:
+                return risk
+            next_states.append((base, variables))
+            # A failing or skipped location change leaves the previous cwd in
+            # effect. Check subsequent relative operands in either location.
+            if location is not None and all(loc != location or bindings != variables
+                                            for loc, bindings in next_states):
+                next_states.append((location, variables))
+            if len(next_states) > 8:
+                return _critical("shell_unparseable", stage.command)
+        states = next_states
+    return risk
+
+
+def _path_risk(value: str, base: Optional[str], workspace: str, *, write: bool = False,
+               recursive: bool = False) -> Risk:
+    # On Unix, PowerShell also accepts backslashes as directory separators.
+    path = value if os.name == "nt" else value.replace("\\", "/")
+    if (not path or path != path.strip() or command_safety._names_a_provider(path)
+            or _DEVICE_PATH.search(path)
+            or any(ch in path for ch in _WILDCARDS)
+            or (os.name != "nt" and ntpath.splitdrive(path)[0])
+            or (os.name == "nt" and any(re.fullmatch(r"\.{2,}[ .]*", part) and part != ".."
+                                       for part in re.split(r"[\\/]", path)))):
+        return _critical("file_outside_workspace" if write else "read_outside_workspace", value)
+    if recursive:
+        return _recursive_read_risk(path, base or "", workspace)
+    result = (_classify_write if write else _classify_read)([path], base or "", workspace)
+    if write and (result.reason == "file_protected" or _GAMACHINE_CONFIG.search(path)):
+        return _critical("shell_tool_config", value)
+    return result
+
+
+def _output_risk(raw: str, base: Optional[str], workspace: str, syntax: str,
+                 variables: dict[str, str]) -> Risk:
+    if syntax == "powershell":
+        if raw.lower() == "$null":
+            return _routine("file_in_workspace")
+        words = ps_words(raw, variables, base or "")
+        if len(words) != 1:
+            return _critical("shell_unparseable", raw)
+        value = words[0].value
+    elif syntax == "posix":
+        words = shlex.split(raw)
+        if len(words) != 1 or any(ch in raw for ch in "$" + chr(96) + "{}"):
+            return _critical("shell_metachar", raw)
+        value = words[0]
+    else:
+        if any(ch in raw for ch in "$%" + chr(96) + "^{}!"):
+            return _critical("shell_metachar", raw)
+        value = raw[1:-1] if raw[0] in "'\"" and raw[-1] == raw[0] else raw
+    if value == "/dev/null" or (syntax != "posix" and value.lower() == "nul"):
+        return _routine("file_in_workspace")
+    return _path_risk(value, base, workspace, write=True)
+
+
+def _command_stage(raw: str, root: Optional[str], workspace: str, depth: int, dialect: str,
+                   words: Optional[list[str]] = None) -> tuple[Risk, Optional[str]]:
+    exe, tail = command_head(raw)
+    head = _verb(exe)
+    if head in _POWERSHELLS | {"cmd"}:
+        try:
+            script = wrapper_script(exe, head, tail)
+        except ValueError:
+            return _critical("shell_inline_code", head), None
+        syntax = "cmd" if head == "cmd" else "powershell"
+        risk = classify_shell(script, cwd=root or "", workspace=workspace, _depth=depth + 1,
+                              dialect=syntax)
+        if syntax == "powershell" and risk.reason == "read_outside_workspace" and "'" in script:
+            # Keep the wrapped-code reason for a quoted outside operand.
+            return _critical("shell_inline_code", risk.detail), None
+        return risk, None
+    tokens = words if words is not None else command_safety._tokenize(raw)
+    if dialect == "cmd":
+        # cmd has no single-quote strings or POSIX escapes. Its supported
+        # unquoted arguments and double-quoted paths keep backslashes.
+        tokens = _cmd_words(raw)
     if tokens and root and _brace_escapes(tokens, root):
-        return _critical("shell_outside_workspace", _verb(tokens[0]))
-    if cwd_ok and command_safety.is_auto_safe(command, root):
-        return _routine("shell_safe_list", raw.split()[0])
-    if cwd_ok and all(ch in _BUILD_CHARS for ch in raw):
-        if tokens:
-            form = _build_form(tokens)
-            # Build/test programs are native executables that take their
-            # arguments literally (`-p no:cacheprovider`, `test_x.py::name`);
-            # only PowerShell's own cmdlets read `Name:` as a provider.
-            if form and command_safety._stays_in_workspace(tokens, root, native=True):
-                return _routine("shell_build_allowlist", form)
-    return _shell_reason(raw, tokens, cwd_ok, root, cwd, workspace, _depth)
+        return _critical("shell_outside_workspace", _verb(tokens[0])), None
+    if dialect == "cmd" and head in {"dir", "type", "cd", "chdir", "copy", "md", "mkdir"}:
+        return _cmd_stage(head, tokens[1:], root, workspace)
+    if words is None and dialect != "cmd" and command_safety.is_auto_safe(raw, root):
+        return _routine("shell_safe_list", raw.split()[0]), None
+    if tokens and all(ch in _BUILD_CHARS for ch in raw):
+        form = _build_form(tokens)
+        if form and command_safety._stays_in_workspace(tokens, root, native=True):
+            return _routine("shell_build_allowlist", form), None
+    if tokens and (risk := _native_option_risk(head, tokens[1:])) is not None:
+        return risk, None
+    if tokens and head in {"cd", "chdir"}:
+        if len(tokens) != 2 or tokens[1].startswith("-"):
+            return _critical("shell_inline_code", raw), None
+        risk = _path_risk(tokens[1], root, workspace)
+        return risk, None if risk.critical else _resolve(tokens[1], root or "")
+    return _shell_reason(raw, tokens, True, root, root or "", workspace, depth,
+                         trusted_words=words is not None or dialect == "cmd"), None
 
 
-# Owner decision (Burak, 2 Nov 2026, "BALANCED ÖLÇÜTÜ"): like computer use and
-# the browser, a card only for irreversible or security-changing work. A shell
-# command is critical when it deletes or moves, sends over the network, installs,
-# rewrites git history or the remote, widens permissions, touches a tool config
-# path, leaves the workspace, or chains with control characters; any other
-# program inside the workspace runs. This is a danger list, so it can be
-# bypassed by spelling (measured 27 Sep 2026); the owner accepted that for
-# balanced.
+def _cmd_stage(head: str, args: list[str], root: Optional[str], workspace: str
+               ) -> tuple[Risk, Optional[str]]:
+    if head in {"cd", "chdir"} and args and args[0].lower() == "/d":
+        args = args[1:]
+    if head == "dir":
+        args = [a for a in args if not re.fullmatch(r"/(?:b|w|d|p|a(?::[-dhrsaiol]+)?)", a, re.I)]
+    if not args and head in {"dir", "cd", "chdir"}:
+        return _routine("shell_in_workspace", head), None
+    if (not args or any(a.startswith(("-", "/")) for a in args)
+            or (head in {"cd", "chdir"} and len(args) != 1)
+            or (head == "copy" and (len(args) != 2 or any("+" in a for a in args)))):
+        return _critical("shell_inline_code", head), None
+    for i, path in enumerate(args):
+        risk = _path_risk(path, root, workspace, write=head in {"md", "mkdir"} or
+                          (head == "copy" and i == 1))
+        if risk.critical:
+            return risk, None
+    return risk, _resolve(args[0], root or "") if head in {"cd", "chdir"} else None
+
+
+def _powershell_stage(stage, base: Optional[str], workspace: str, variables: dict[str, str],
+                      depth: int) -> tuple[Risk, Optional[str]]:
+    raw = stage.command
+    if raw.lower() == "$psversiontable":
+        return _routine("shell_in_workspace", "$PSVersionTable"), None
+    exe, tail = command_head(raw)
+    call = exe in {"&", "."}
+    if call:
+        raw = tail
+        exe, tail = command_head(raw)
+    head = _verb(exe)
+    verb = _PS_ALIAS.get(head, head)
+    if not exe or (not call and raw[0] in "'\"") or exe.startswith("$"):
+        return _critical("shell_inline_code", stage.command), None
+    if head in _POWERSHELLS | {"cmd"}:
+        return _command_stage(raw, base, workspace, depth, "powershell")
+    # Collect known cmdlets/aliases separately from native programs. A
+    # path-qualified spelling does not name the built-in cmdlet.
+    native = (head in _PS_NATIVE or _CODE_INTERPRETER.fullmatch(head)
+              or exe.lower().endswith((".exe", ".com", ".bat", ".cmd")))
+    qualified = exe != ntpath.basename(exe)
+    explicit_native = exe.lower().endswith((".exe", ".com", ".bat", ".cmd"))
+    if (call and (not native or (head in _PS_ALIAS and not explicit_native))
+            or qualified and not explicit_native
+            or qualified and _path_risk(exe, base, workspace).critical):
+        return _critical("shell_inline_code", stage.command), None
+    if verb in {"where-object", "foreach-object"} and not (call or explicit_native):
+        if ps_filter(verb, tail, variables, base or ""):
+            return _routine("shell_in_workspace", verb), None
+        return _critical("shell_inline_code", stage.command), None
+    if not call and not explicit_native:
+        if head in _DELETE_MOVE | _INLINE_VERBS | _PERMISSION | _SYSTEM_INSTALLERS | _REGISTRY_WRITES:
+            return _trigger([head]) or _critical("shell_inline_code", head), None
+    words = ps_words(tail, variables, base or "")
+    args = [w.value for w in words]
+    if not call and not explicit_native:
+        if head == "sc" and args and args[0].lower() in _SERVICE_CHANGES:
+            return _critical("shell_permission", "sc " + args[0].lower()), None
+        if verb in _PS_READ_OPTIONS or verb in _PS_WRITE_OPTIONS:
+            return _powershell_paths(verb, words, base, workspace, stage.incoming == "|")
+        if verb == "join-path":
+            ps_join(words, base or "")
+            return _routine("shell_in_workspace", verb), None
+        if verb in {"invoke-webrequest", "invoke-restmethod", "curl", "wget"}:
+            return _powershell_web(head, words, base, workspace)
+        if ps_filter(verb, tail, variables, base or ""):
+            return _routine("shell_in_workspace", verb), None
+    if not native or any(w == Word(",") or "%" in w.value or w.value == "--%" for w in words):
+        return _critical("shell_inline_code", stage.command), None
+    if any(a.startswith("@") or any(c in ntpath.dirname(a) for c in _WILDCARDS) for a in args):
+        return _critical("shell_inline_code", stage.command), None
+    if head == "git" and any(a.startswith("-O") and len(a) > 2 for a in args):
+        return _critical("shell_inline_code", stage.command), None
+    return _command_stage(raw, base, workspace, depth, "powershell", [exe, *args])
+
+
+def _powershell_paths(verb: str, words: list[Word], base: Optional[str], workspace: str,
+                      piped: bool) -> tuple[Risk, Optional[str]]:
+    write = verb in _PS_WRITE_OPTIONS
+    options = _PS_WRITE_OPTIONS[verb] if write else _PS_READ_OPTIONS[verb]
+    specs = {**_PATH_OPTIONS, **options}
+    if not write:
+        specs |= _DEFAULT_READ
+    args, positional = ps_arguments(words, specs)
+    path_keys = [key for key in ("path", "literalpath", "filepath") if key in args]
+    if len(path_keys) > 1:
+        return _critical("shell_inline_code", verb), None
+    paths = args[path_keys[0]] if path_keys else []
+    if verb == "select-string":
+        if "pattern" not in args:
+            positional = positional[1:]
+        paths = [*paths, *positional]
+    elif verb == "copy-item":
+        destination = args.get("destination") or positional[-1:]
+        remaining = positional if "destination" in args else positional[:-1]
+        paths = [*paths, *remaining]
+        if len(destination) != 1 or not paths:
+            return _critical("shell_inline_code", verb), None
+        for source in paths:
+            risk = _path_risk(source, base, workspace)
+            if risk.critical:
+                return risk, None
+        paths = destination
+    elif write:
+        if verb == "new-item" and any(t.lower() not in {"file", "directory"} for t in args.get("itemtype", [])):
+            return _critical("shell_inline_code", verb), None
+        if not paths:
+            paths = positional[:1]
+            positional = positional[1:]
+        if len(positional) > (1 if verb in {"set-content", "add-content", "new-item"} else 0):
+            return _critical("shell_inline_code", verb), None
+        if "name" in args:
+            names = args["name"]
+            if len(names) != 1 or re.search(r"[\\/:]", names[0]) or names[0] in {".", ".."}:
+                return _critical("shell_inline_code", verb), None
+            paths = [os.path.join(p, names[0]) for p in (paths or ["."])]
+    else:
+        paths = [*paths, *positional]
+    if not paths and (write or piped or verb not in {"get-location", "get-childitem", "get-item", "select-string"}):
+        return _critical("shell_inline_code", verb), None
+    if verb == "set-location" and len(paths) != 1:
+        return _critical("shell_inline_code", verb), None
+    recursive = verb == "get-childitem" and ("recurse" in args or "r" in args)
+    for path in paths or (["."] if recursive else []):
+        risk = _path_risk(path, base, workspace, write=write, recursive=recursive)
+        if risk.critical:
+            return risk, None
+    location = _resolve(paths[0].replace("\\", os.sep), base or "") if verb == "set-location" else None
+    return _routine("shell_in_workspace", verb), location
+
+
+_RECURSIVE_SCAN_SECONDS = 0.050
+_RECURSIVE_SKIP_DIRS = frozenset({"library", "temp", "logs", "obj", ".git", "node_modules"})
+
+
+def _recursive_read_risk(path: str, base: str, workspace: str) -> Risk:
+    deadline = monotonic() + _RECURSIVE_SCAN_SECONDS
+    if not workspace:
+        return _critical("read_outside_workspace", path)
+    root = _real(os.path.abspath(os.path.expanduser(workspace)))
+    target = _resolve(path, base or workspace)
+    home = _resolve("~", "")
+    parts = _resolved_parts(target, root)
+    if parts is None or target == home or target == os.path.dirname(target):
+        return _critical("read_outside_workspace", path)
+    if (_part(os.path.basename(os.path.normpath(path))) in _RECURSIVE_SKIP_DIRS
+            or any(_part(part) in _RECURSIVE_SKIP_DIRS for part in parts)):
+        return _routine("read_in_workspace")
+
+    # Windows PowerShell 5.1 can descend into junctions. Check links even
+    # at skipped directories and stop scanning when the time budget expires.
+    pending, visited = [target], set()
+    while pending and monotonic() < deadline:
+        directory = pending.pop()
+        if directory in visited:
+            continue
+        visited.add(directory)
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if monotonic() >= deadline:
+                        return _routine("read_in_workspace")
+                    if entry.is_symlink() or entry.is_junction():
+                        resolved = _real(entry.path)
+                        parts = _resolved_parts(resolved, root)
+                        if (parts is None or resolved == home
+                                or resolved == os.path.dirname(resolved)):
+                            return _critical("read_outside_workspace", entry.path)
+                        if (_part(entry.name) not in _RECURSIVE_SKIP_DIRS
+                                and not any(_part(part) in _RECURSIVE_SKIP_DIRS for part in parts)
+                                and entry.is_dir()):
+                            pending.append(resolved)
+                    elif entry.is_dir(follow_symlinks=False) and _part(entry.name) not in _RECURSIVE_SKIP_DIRS:
+                        pending.append(entry.path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return _critical("shell_unparseable", path)
+    return _routine("read_in_workspace")
+
+
+def _powershell_web(head: str, words: list[Word], base: Optional[str], workspace: str
+                    ) -> tuple[Risk, Optional[str]]:
+    args = [w.value for w in words]
+    if _sends(head, args) or any(a.lower().startswith(("-headers", "-websession", "-useragent"))
+                                for a in args):
+        return _critical("shell_network", head), None
+    options, positional = ps_arguments(words, _WEB_OPTIONS)
+    urls = options.get("uri") or positional
+    if len(urls) != 1 or not _URL.match(urls[0]):
+        return _critical("shell_network", head), None
+    if "outfile" in options:
+        paths = options["outfile"]
+        if len(paths) != 1:
+            return _critical("shell_unparseable", head), None
+        risk = _path_risk(paths[0], base, workspace, write=True)
+        if risk.critical:
+            return risk, None
+    return _routine("shell_in_workspace", head), None
+
+
 _WORDS = re.compile(r"[\s;|&(){}<>`,]+")
 _INNER_WORDS = re.compile(r"[\s;|&(){}<>`,\[\]=+:]+")
 _DELETE_MOVE = frozenset({
@@ -1070,6 +1425,51 @@ def _verb(word: str) -> str:
         if name.endswith(ext):
             return name[:-len(ext)]
     return name
+
+
+
+_EXECUTABLE_PATH = re.compile(r"[/\\]|\.(?:exe|com|cmd|bat|ps1|sh|py|js)$", re.I)
+_DEVICE_PATH = re.compile(r"(?:^|[/\\])(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:[ .]|$|[/\\])", re.I)
+_GAMACHINE_CONFIG = re.compile(r"(?:^|[/\\])(?:\.unity_architect_ai|\.unity-mcp|\.kimi-code)(?:[/\\]|$)", re.I)
+_EXPLICIT_PS = re.compile(r"(?:get-content|get-childitem|get-item|test-path|resolve-path|select-string|"
+                          r"select-object|where-object|foreach-object|sort-object|measure-object|"
+                          r"format-(?:table|list|wide|custom)|out-string|convertfrom-json|write-output|"
+                          r"join-path|split-path|get-location|set-location|get-date|get-command|get-process|new-item|set-content|"
+                          r"add-content|out-file|copy-item|invoke-webrequest|invoke-restmethod)")
+_PS_NATIVE = (_POWERSHELLS | _POSIX_SHELLS | _SCRIPT_HOSTS | _DELETE_MOVE | _INLINE_VERBS
+              | _NETWORK | _HTTP_CLIENTS | _PACKAGE_MANAGERS | _SYSTEM_INSTALLERS | _PERMISSION
+              | _CONTAINER_ENGINES | frozenset({
+                  "git", "rg", "grep", "egrep", "fgrep", "find", "fd", "head", "tail", "wc", "tree",
+                  "dotnet", "msbuild", "pytest", "make", "cmake", "ninja", "tsc", "sed", "awk", "sort",
+                  "jq", "where.exe", "where", "whoami", "hostname", "ipconfig", "systeminfo", "cmd",
+                  "zip", "tar", "7z", "7za", "7zr", "robocopy", "xcopy", "sc", "net", "net1",
+                  "cat", "ls", "dir", "echo", "pwd",
+              }))
+
+
+def _cmd_words(raw: str) -> list[str]:
+    # cmd expands % and ! before binding arguments; the list reader has
+    # already rejected them. Quotes must cover a whole argument.
+    words = re.findall(r'"[^"]*"|[^\s"]+', raw)
+    if " ".join(words) != re.sub(r"[ \t]+", " ", raw) or "'" in raw or re.search(r"[(){}]", raw):
+        raise ValueError("unsupported cmd argument")
+    return [word.strip('"') for word in words]
+
+
+def _native_option_risk(head: str, args: list[str]) -> Optional[Risk]:
+    if head not in {"tree", "rg", "find", "grep", "egrep", "fgrep"}:
+        return None
+    flags = [a for a in args if a.startswith("-") and not a.startswith("--")]
+    shorts = "".join(a[1:] for a in flags)
+    if ((head == "tree" and (set(shorts) & {"o", "R"} or any(a.startswith("--output") for a in args)))
+            or (head == "rg" and (set(shorts) & {"z", "L"} or any(
+                a.startswith(("--pre", "--search-zip", "--hostname-bin", "--follow")) for a in args)))
+            or (head in {"grep", "egrep", "fgrep"} and
+                ("R" in shorts or "--dereference-recursive" in args))
+            or (head == "find" and any(a in {"-fprint", "-fprint0", "-fprintf", "-fls", "-L", "-follow"}
+                                       for a in args))):
+        return _critical("shell_inline_code", head)
+    return None
 
 
 def _brace_variants(token: str) -> Optional[list]:
@@ -1253,8 +1653,10 @@ def _git_risk(args: list, operands: bool = False) -> Optional[Risk]:
     rest = [a.lower() if a.startswith("--") else a for a in args[i + 1:]]
     shorts = "".join(a[1:] for a in rest if re.fullmatch(r"-[A-Za-z]+", a))
     detail = f"git {sub}"
-    if sub == "push" or sub in _GIT_HISTORY:
+    if sub in {"push", "pull", "fetch", "clone", "mv"} or sub in _GIT_HISTORY:
         return _critical("shell_git_write", detail)
+    if (sub == "merge" and "--abort" in rest) or (sub == "remote" and rest[:1] in (["remove"], ["rm"], ["rename"], ["set-url"])):
+        return _critical("shell_git_write", detail + " " + rest[0])
     if sub == "reset" and "--hard" in rest:
         return _critical("shell_git_write", detail + " --hard")
     if sub == "clean" and "n" not in shorts and "--dry-run" not in rest:
@@ -1346,10 +1748,12 @@ def _posix_script_unreadable(script: str) -> bool:
 
 def _interpreter_risk(raw: str, tokens: Optional[list], verbs: list, cwd: str, workspace: str,
                       depth: int) -> Optional[Risk]:
-    """Inline code. PowerShell and cmd always ask: their quoting, comma arrays and
-    provider paths differ from what this module reads. A POSIX shell's script is
-    classified by these same rules. Other languages ask only when the code holds a
-    delete, network, install or outside-path trigger."""
+    """Inspect inline code in the existing native interpreter forms.
+
+    Direct cmd and PowerShell wrappers are handled before this scan. Shell
+    names embedded in opaque code stay critical. A supported POSIX script
+    is classified recursively.
+    """
     for v in verbs:
         if v in _POWERSHELLS:
             if "-file" in verbs and not any(w in _INLINE_FLAGS for w in verbs):
@@ -1381,7 +1785,8 @@ def _interpreter_risk(raw: str, tokens: Optional[list], verbs: list, cwd: str, w
                 return _critical("shell_unparseable", v)
             if _posix_script_unreadable(script):
                 return _critical("shell_inline_code", v)
-            inner = classify_shell(script, cwd=cwd, workspace=workspace, _depth=depth + 1)
+            inner = classify_shell(script, cwd=cwd, workspace=workspace, _depth=depth + 1,
+                                   dialect="posix")
             return inner if inner.critical else None
         if _CODE_INTERPRETER.fullmatch(v):
             code = _inline_code(v, tokens[i + 1:])
@@ -1416,12 +1821,12 @@ def _inline_code(interpreter: str, args: list) -> Optional[str]:
 
 
 def _shell_reason(raw: str, tokens: Optional[list], cwd_ok: bool, root: Optional[str],
-                  cwd: str, workspace: str, depth: int) -> Risk:
-    words = [w for w in _WORDS.split(raw) if w]
+                  cwd: str, workspace: str, depth: int, *, trusted_words: bool = False) -> Risk:
+    words = tokens if trusted_words and tokens else [w for w in _WORDS.split(raw) if w]
     verbs = [_verb(w) for w in words]
     interpreted = any(v in _SHELL_INTERPRETERS or v == "eval" or _CODE_INTERPRETER.fullmatch(v) for v in verbs)
     unquoted = _unquoted(raw)
-    if interpreted or tokens is None or unquoted is None:
+    if trusted_words or interpreted or tokens is None or unquoted is None:
         scan = words
     else:
         # Quoted text is one argument (a commit message, a file name), not a verb.
