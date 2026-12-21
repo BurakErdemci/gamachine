@@ -1889,6 +1889,7 @@ def _sends(verb: str, args: list) -> bool:
     return False
 
 
+_GIT_BISECT_SAFE = frozenset({"start", "good", "bad", "old", "new", "skip", "reset", "log", "terms", "next"})
 _GIT_RISKY_OPTIONS = ("--hard", "--force", "--delete", "--discard-changes", "--worktree", "--prune", "--global",
                       "--system", "--abort", "--exec", "--extcmd", "--open-files-in-pager", "--upload-pack",
                       "--receive-pack")
@@ -1923,9 +1924,10 @@ def _git_risk(args: list, operands: bool = False) -> Optional[Risk]:
     if sub in {"push", "pull", "fetch", "clone", "mv"} or sub in _GIT_HISTORY:
         return _critical("shell_git_write", detail)
     # These hand their arguments to a shell or to a named program.
-    if ((sub == "bisect" and "run" in rest) or (sub == "submodule" and "foreach" in rest)
-            or (sub == "difftool" and any(a.startswith(("-x", "--extcmd")) for a in rest))
-            or (sub == "grep" and any(a.startswith(("-O", "--open-files-in-pager")) for a in rest))
+    if (sub == "difftool" or (sub == "submodule" and "foreach" in rest)
+            or (sub == "bisect" and rest[:1] and rest[0] not in _GIT_BISECT_SAFE)
+            # -O may close a cluster of short options.
+            or (sub == "grep" and any(re.match(r"-[A-Za-z0-9]*O|--open-files-in-pager", a) for a in rest))
             or any(a.startswith(("--exec", "--upload-pack", "--receive-pack")) for a in rest)):
         return _critical("shell_inline_code", detail)
     if (sub == "merge" and "--abort" in rest) or (sub == "remote" and rest[:1] in (["remove"], ["rm"], ["rename"], ["set-url"])):
