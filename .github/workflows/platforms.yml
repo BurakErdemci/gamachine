@@ -20,16 +20,15 @@ permissions:
 
 jobs:
   backend:
-    name: Backend (${{ matrix.os }})
+    name: Backend (${{ matrix.os }}, part ${{ matrix.part }})
     runs-on: ${{ matrix.os }}
-    # Windows spends 38 minutes in pytest and more in its temp cleanup (measured 5 Nov 2026).
-    # By 10 Nov a green Windows run took 43 minutes and a slow one reached 56 before the
-    # runner dropped, so 60 left too little room for normal growth.
-    timeout-minutes: 90
+    # In one piece Windows was stopped by its 90 minute limit at 85 % (21 Dec 2026).
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest]
+        part: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -44,7 +43,10 @@ jobs:
           pip install -r requirements.txt
           pip install pytest==9.0.3 pytest-asyncio==1.3.0 uv==0.11.33
       - name: pytest
-        run: python -m pytest Backend/tests -q
+        shell: bash
+        run: |
+          files=$(ls Backend/tests/test_*.py | awk 'NR % 3 == ${{ matrix.part }}')
+          python -m pytest $files -q
 
   frontend:
     name: Frontend (${{ matrix.os }})
