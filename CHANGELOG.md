@@ -7,7 +7,7 @@ Bu dosya kullanıcıya görünen değişiklikleri taşır. Tam geçmiş için `g
 > kullanıcının indirme anında gördüğü sayfa. Eski girdiler olduğu gibi bırakıldı —
 > geçmişi yarım çevirmek, tek dilde bırakmaktan da iki dilde bırakmaktan da kötü.
 
-## v4.2.1 — 20 December 2026
+## v4.2.1 — 21 December 2026
 
 Sign in to every CLI from inside Gamachine, install Codex and the other npm-based CLIs without installing Node.js yourself, see the videos, pictures, PDFs and 3D models your agents send right in the chat, let several agents build scenes in the one Unity editor you have open, and get steadier agent browsing, lane merges and message queues.
 
