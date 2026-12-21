@@ -1505,6 +1505,10 @@ class ClaudeSDKSession:
             action = {"kind": "read_outside", "tool": tool_name,
                       "paths": [_read_tool_target(tool_name, input_data or {}) or ""]}
         else:
+            # Gamachine's own Unity server asks for the same call, for every provider, and its card
+            # names the project. A card here as well made the user approve twice (seen live, 21 Dec 2026).
+            if tool_name.startswith("mcp__unityMCP__") and "unityMCP" in self.mcp_servers:
+                return PermissionResultAllow(updated_input=input_data)
             action = _risk_action(tool_name, input_data, self.cwd or "")
         decision = approval_mode.needs_card(action, mode=mode)
         if not decision.card:

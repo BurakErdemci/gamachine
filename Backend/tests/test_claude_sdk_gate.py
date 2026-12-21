@@ -563,6 +563,19 @@ async def test_unity_mcp_batch_is_gated_on_its_contents(symlink_escape):
     assert ev2 is not None, "içinde mutasyon olan batch kartsız geçti"
 
 
+async def test_critical_unity_call_leaves_the_one_card_to_gamachines_server(symlink_escape):
+    ws, _outside, _link = symlink_escape
+    s = _mk_session(cwd=ws, auto_approve=False, approval_timeout=2.0)
+    s.mcp_servers = {"unityMCP": {"type": "http", "url": "http://127.0.0.1:1/mcp"}}
+    res, ev = await _drive_gate(s, "mcp__unityMCP__manage_gameobject", {"action": "delete", "target": "Player"})
+    assert ev is None and _is_allow(res)
+
+    _res, other = await _drive_gate(s, "mcp__someServer__delete_all", {})
+    assert other is not None
+    _res, shell = await _drive_gate(s, "Bash", {"command": "rm -rf Assets"})
+    assert shell is not None
+
+
 async def test_unity_mcp_mutation_denied_when_user_rejects(symlink_escape):
     """Kart görünmesi yetmez — HAYIR'ın da etkisi olmalı."""
     ws, _outside, _link = symlink_escape
