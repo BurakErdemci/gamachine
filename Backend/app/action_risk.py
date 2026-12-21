@@ -460,7 +460,10 @@ def _classify_unity_batch(bare: str, args: Mapping, depth: int) -> Risk:
         inner = [v for k, v in command.items() if _fold(k) == "params"]
         if len(names) != 1 or not isinstance(names[0], str) or len(inner) > 1:
             return _critical("unity_critical_action", f"{bare}: malformed commands")
-        risk = classify_unity(names[0], (inner[0] if inner else None) or {}, depth + 1)
+        inner_params = inner[0] if inner else None
+        if inner_params is not None and not isinstance(inner_params, Mapping):
+            return _critical("unity_critical_action", f"{bare}: malformed command params")
+        risk = classify_unity(names[0], inner_params, depth + 1)
         if risk.critical:
             return risk
         reads = reads and risk.reason == "unity_read"

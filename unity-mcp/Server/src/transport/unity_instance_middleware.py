@@ -23,6 +23,7 @@ import weakref
 
 from fastmcp.exceptions import ResourceError, ToolError
 from fastmcp.server.middleware import Middleware, MiddlewareContext
+from fastmcp.tools import ToolResult
 
 from core.config import config
 from core.constants import (
@@ -34,7 +35,7 @@ from core.constants import (
 )
 from services.protection_rules import meta_refusal, user_only_refusal
 from services.registry import get_registered_tools
-from services.registry.tool_actions import READ, classify
+from services.registry.tool_actions import READ, SceneVisitBadStep, classify
 from transport.approval_gate import ApprovalDenied, parse_conversation_id
 from transport.plugin_hub import PluginHub
 from transport.project_scope import (
@@ -531,7 +532,16 @@ class UnityInstanceMiddleware(Middleware):
         # as a write damages it.
         mesaj = getattr(context, "message", None)
         tool = getattr(mesaj, "name", None)
-        check = project_check(tool, getattr(mesaj, "arguments", None))
+        arguments = getattr(mesaj, "arguments", None)
+        try:
+            check = project_check(tool, arguments)
+        except SceneVisitBadStep as exc:
+            from services.tools.scene_visit import _bad_step_reply
+
+            return ToolResult(structured_content=_bad_step_reply(exc, arguments.get("request_id")))
+        except ValueError as exc:
+            self._enforce_fixed_rules(tool, arguments)
+            raise ToolError(str(exc)) from exc
         if not is_server_only_tool(tool):
             scope = (getattr(context, "fastmcp_context", None), self._request_conversation_id())
             refusal = await project_scope_refusal(*scope, check) if check else await project_scope_refusal(*scope)
@@ -559,18 +569,16 @@ class UnityInstanceMiddleware(Middleware):
             if not dispatched:
                 check.finish(unsent=True)
 
+    @staticmethod
+    def _enforce_fixed_rules(tool, arguments):
+        # Fixed refusals take precedence over input errors and approval cards.
+        refusal = meta_refusal(tool or "", arguments) or user_only_refusal(tool or "", arguments)
+        if refusal:
+            raise ToolError(refusal)
+
     async def _approve_and_dispatch(self, context, call_next, arrived_at):
         mesaj = getattr(context, "message", None)
-        # A fixed rule, not a card: before the gate, so it holds in auto mode
-        # and step mode shows no card for a call that would be refused anyway.
-        refusal = meta_refusal(getattr(mesaj, "name", None) or "",
-                               getattr(mesaj, "arguments", None))
-        if refusal:
-            raise ToolError(refusal)
-        refusal = user_only_refusal(getattr(mesaj, "name", None) or "",
-                                    getattr(mesaj, "arguments", None))
-        if refusal:
-            raise ToolError(refusal)
+        self._enforce_fixed_rules(getattr(mesaj, "name", None), getattr(mesaj, "arguments", None))
         try:
             await self._require_approval(context)
         except ApprovalDenied as exc:

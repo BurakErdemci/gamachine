@@ -18,7 +18,12 @@ import uuid
 
 import httpx
 
-from services.registry.tool_actions import tool_entry
+from services.registry.tool_actions import (
+    _MAX_DEPTH,
+    _key_folded,
+    tool_entry,
+    validate_scene_visit_step_tools,
+)
 from transport.approval_gate import _BACKEND_URL, _headers
 from transport.plugin_hub import PluginHub
 
@@ -68,22 +73,50 @@ class ProjectCheck:
 
 def _scope_args(tool: str, params: Mapping, depth: int = 0) -> dict:
     """Keep only fields needed to decide ownership, including nested play calls."""
-    fields = ("action", "target", "scene", "mode")
-    args = {key: value for key, value in params.items()
-            if key in fields and isinstance(value, str)}
-    if depth:
-        for key, value in params.items():
-            # BatchExecute camel-cases nested argument names before dispatch.
-            folded = key.replace("_", "").lower()
-            if folded in fields and isinstance(value, str):
-                args[folded] = value
-    commands = params.get("commands")
-    if tool == "batch_execute" and depth < 8 and isinstance(commands, list):
-        args["commands"] = [
-            {"tool": step["tool"], "params": _scope_args(step["tool"], step.get("params") or {}, depth + 1)}
-            for step in commands if isinstance(step, Mapping) and isinstance(step.get("tool"), str)
-            and (step.get("params") is None or isinstance(step["params"], Mapping))
-        ]
+    fields = {"action", "target", "scene", "mode"}
+    args = {}
+    commands = []
+    # BatchExecute can rename nested parameters before Unity dispatches them.
+    for key, value in params.items():
+        if not isinstance(key, str):
+            continue
+        folded = _key_folded(key)
+        name = folded if depth else key
+        if name in fields:
+            if name in args:
+                raise ValueError(f"batch_execute: use one spelling for '{name}'.")
+            args[name] = value
+        if tool == "batch_execute" and folded == "commands":
+            commands.append(value)
+    args = {name: value for name, value in args.items() if isinstance(value, str)}
+
+    if tool == "scene_visit" and depth == 0 and args.get("action") == "edit":
+        steps = params.get("steps")
+        if isinstance(steps, list):
+            validate_scene_visit_step_tools(steps)
+            args["steps"] = [{"tool": step["tool"]} for step in steps]
+
+    if tool != "batch_execute":
+        return args
+    if depth >= _MAX_DEPTH:
+        raise ValueError(f"batch_execute: nesting exceeds {_MAX_DEPTH} levels.")
+    if len(commands) > 1:
+        raise ValueError("batch_execute: use one spelling for 'commands'.")
+    if not commands or (depth == 0 and "commands" not in params):
+        raise ValueError("batch_execute: 'commands' is required.")
+    if not isinstance(commands[0], list) or not commands[0]:
+        raise ValueError("batch_execute: 'commands' must be a non-empty list.")
+
+    scoped_commands = []
+    for index, step in enumerate(commands[0]):
+        name = step.get("tool") if isinstance(step, Mapping) else None
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"batch_execute: command {index} must have a tool name.")
+        inner = step.get("params")
+        if inner is not None and not isinstance(inner, Mapping):
+            raise ValueError(f"batch_execute: command {index} needs a params object.")
+        scoped_commands.append({"tool": name, "params": _scope_args(name, inner or {}, depth + 1)})
+    args["commands"] = scoped_commands
     return args
 
 

@@ -4,6 +4,7 @@ import os
 from threading import RLock
 
 import unity_lanes
+import unity_tool_policy
 
 EDITORLESS_TOOLS = frozenset({
     "scene_visit", "play_session", "play_step", "play_run", "play_capture", "game_hooks", "read_console",
@@ -138,6 +139,17 @@ def admit(db, project: str, chat: int, tool: str, params: dict, *,
           ticket: str | None = None, playing: bool | None = None,
           receipts: dict | None = None) -> tuple[str | None, bool]:
     """Apply finished call outcomes and reserve ownership before approval."""
+    steps = params.get("steps") if tool == "scene_visit" and params.get("action") == "edit" else None
+    if steps is not None:
+        if not isinstance(steps, list):
+            return "scene_visit: 'steps' must be a list.", False
+        policy = unity_tool_policy._load()
+        if policy is None or not hasattr(policy, "validate_scene_visit_step_tools"):
+            return "scene_visit: step tool policy is unavailable.", False
+        try:
+            policy.validate_scene_visit_step_tools(steps)
+        except policy.SceneVisitBadStep as exc:
+            return str(exc), False
     project = _project_key(project)
     with _LOCK:
         _apply_receipts(project, receipts or {})

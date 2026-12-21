@@ -31,7 +31,26 @@ WRITE = "write"
 # hand-crafted deep payload from exhausting the stack before the gate ever runs.
 _MAX_DEPTH = 8
 
+_SCENE_VISIT_STEP_TOOLS = frozenset({
+    "manage_gameobject", "manage_components", "find_gameobjects", "manage_scene",
+    "manage_prefabs", "manage_material", "manage_physics", "manage_camera", "manage_ui",
+})
+
 _ledger_cache: dict[str, Any] | None = None
+
+
+class SceneVisitBadStep(ValueError):
+    def __init__(self, index: int):
+        self.index = index
+        super().__init__(f"Step {index} uses a tool that is not allowed in scene_visit.")
+
+
+def validate_scene_visit_step_tools(steps: list) -> None:
+    """Check the step tool names for both the server and backend."""
+    for index, step in enumerate(steps):
+        name = step.get("tool") if isinstance(step, Mapping) else None
+        if not isinstance(name, str) or name not in _SCENE_VISIT_STEP_TOOLS:
+            raise SceneVisitBadStep(index)
 
 
 def load_ledger(*, refresh: bool = False) -> dict[str, Any]:
@@ -87,6 +106,12 @@ def _key_folded(key: str) -> str:
     are suspects, and a suspect lands on the write side.
     """
     return key.replace("_", "").lower()
+
+
+def _has_renamed_key(params: Mapping[str, Any], *literal_keys: str) -> bool:
+    folded = {_key_folded(key) for key in literal_keys}
+    return any(isinstance(key, str) and key not in literal_keys and _key_folded(key) in folded
+               for key in params)
 
 
 def _properties_container(params: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -183,7 +208,7 @@ def classify(tool_name: str, params: Mapping[str, Any] | None = None, *, _depth:
     # batch_execute and anything else that carries nested calls.
     recursive_field = entry.get("recursive_field")
     if recursive_field and not entry.get("recursive_action"):
-        if _depth >= _MAX_DEPTH:
+        if _depth >= _MAX_DEPTH or _has_renamed_key(params, recursive_field):
             return WRITE
         commands = params.get(recursive_field)
         # A non-list or empty payload proves nothing about what will run.
@@ -192,13 +217,13 @@ def classify(tool_name: str, params: Mapping[str, Any] | None = None, *, _depth:
         tool_key = entry.get("recursive_tool_key", "tool")
         params_key = entry.get("recursive_params_key", "params")
         for command in commands:
-            if not isinstance(command, Mapping):
+            if not isinstance(command, Mapping) or _has_renamed_key(command, tool_key, params_key):
                 return WRITE
             inner_name = command.get(tool_key)
             if not isinstance(inner_name, str):
                 return WRITE
-            inner_params = command.get(params_key) or {}
-            if not isinstance(inner_params, Mapping):
+            inner_params = command.get(params_key)
+            if inner_params is not None and not isinstance(inner_params, Mapping):
                 return WRITE
             if classify(inner_name, inner_params, _depth=_depth + 1) == WRITE:
                 return WRITE

@@ -8,6 +8,7 @@ from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 
 from services.registry import mcp_for_unity_tool
+from services.registry.tool_actions import SceneVisitBadStep, validate_scene_visit_step_tools
 from services.tools._playtest_common import is_transport_failure, send_or_transport_failure
 from services.tools.utils import extract_screenshot_images
 
@@ -22,6 +23,14 @@ def _scene_path(path: str | None) -> str:
                 and ":" not in path and chr(0) not in path):
             return "Assets/" + path[7:]
     raise ValueError("Use a project-relative scene path such as Assets/Scenes/Main.unity.")
+
+
+def _bad_step_reply(error: SceneVisitBadStep, request_id: str | None) -> dict[str, Any]:
+    return {
+        "success": False,
+        "error": str(error),
+        "data": {"kind": "bad_step", "index": error.index, "requestId": request_id or uuid.uuid4().hex},
+    }
 
 
 @mcp_for_unity_tool(
@@ -48,6 +57,8 @@ async def scene_visit(
         request_id = uuid.uuid4().hex
     try:
         payload = _payload(action, target, request_id, source, steps, capture, max_resolution)
+    except SceneVisitBadStep as exc:
+        return _bad_step_reply(exc, request_id)
     except ValueError as exc:
         data = {"requestId": request_id}
         if str(exc).startswith("Use a project-relative"):
@@ -94,9 +105,9 @@ def _payload(action, target, request_id, source, steps, capture, max_resolution)
         steps = []
     if not isinstance(steps, list) or len(steps) > 60:
         raise ValueError("steps must be a list of at most 60 objects.")
+    validate_scene_visit_step_tools(steps)
     for index, step in enumerate(steps):
         if (not isinstance(step, dict) or set(step) - {"tool", "params"}
-                or not isinstance(step.get("tool"), str) or not step["tool"].strip()
                 or not isinstance(step.get("params", {}), dict)
                 or "unity_instance" in step.get("params", {})):
             raise ValueError(f"Step {index} must have a tool name and a params object without routing.")
