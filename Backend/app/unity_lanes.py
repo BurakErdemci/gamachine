@@ -20,9 +20,11 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, List, Optional
 
 import process_tree
+from providers.workspace_config import PROVIDER_LOCAL_PATHS, is_provider_local_path
 from spawn_env import build_spawn_env
 
 logger = logging.getLogger(__name__)
@@ -39,6 +41,7 @@ PER_LANE_BYTES = 6 * GB
 HEADROOM_BYTES = 2 * GB
 _GIT_TIMEOUT_S = 120
 _EXCLUDE_LINE = ".gamachine/"
+_PACKAGE_LOCK = "Packages/packages-lock.json"
 
 # Interface pin with the Unity side: the lane editor reads these two variables.
 ENV_ALLOW_BATCH = "UNITY_MCP_ALLOW_BATCH"
@@ -152,7 +155,7 @@ def _locked_index(project, *, write, before_install=None):
 def _git(project: str, *args: str, timeout: int = _GIT_TIMEOUT_S,
          utf8: bool = False, index_file: Optional[str] = None,
          expected_branch: Optional[str] = None, work_tree: Optional[str] = None,
-         before_install=None) -> "subprocess.CompletedProcess":
+         before_install=None, binary: bool = False) -> "subprocess.CompletedProcess":
     """`git`; `utf8`: its output decoded as UTF-8 whatever the console's code page is."""
     if expected_branch and _git_out(project, "symbolic-ref", "--quiet", "HEAD") != expected_branch:
         raise LaneError(f"The active branch changed before publication to {expected_branch}.")
@@ -165,8 +168,9 @@ def _git(project: str, *args: str, timeout: int = _GIT_TIMEOUT_S,
             overrides["GIT_WORK_TREE"] = work_tree
         return subprocess.run(
             ["git", "-C", project, *args],
-            capture_output=True, text=True, timeout=timeout,
-            encoding="utf-8" if utf8 else None, errors="replace" if utf8 else None,
+            capture_output=True, text=not binary, timeout=timeout,
+            encoding="utf-8" if utf8 and not binary else None,
+            errors="replace" if utf8 and not binary else None,
             env=build_spawn_env(overrides=overrides),
         )
 
@@ -1122,12 +1126,15 @@ def _classify_lane_status(stdout: str, *, editorless: bool = False) -> tuple[Lis
       - " D" of Assets/Editor/UnityArchitectAIMCPSetup.cs{,.meta} (Gamachine's lane
         setup removes the legacy autoconnect script)
     Untracked noise (cleaned after the merge): `_is_untracked_noise`.
+    Untracked provider configuration is omitted from helper work.
     Everything else is uncommitted helper work and refuses the merge.
     """
     tracked_noise: List[str] = []
     untracked_noise: List[str] = []
     dirty: List[str] = []
     for xy, path in _status_entries(stdout):
+        if xy == "??" and is_provider_local_path(path):
+            continue
         if editorless and (xy != "??" or path.startswith("ProjectSettings/")):
             # No editor or package installer ran to generate settings noise.
             dirty.append(path)
@@ -1195,16 +1202,61 @@ _PENDING_ADD_CHUNK = 100
 
 
 def _commit_pending(record: LaneRecord, dirty: List[str]) -> Optional[str]:
-    """Commit the helper's remaining files on the lane branch; the error text
-    when git refuses, else None. The index holds only these paths: the noise was
-    discarded (unstaged too) before."""
-    for i in range(0, len(dirty), _PENDING_ADD_CHUNK):
-        add_res = _git(record.dir, "add", "-A", "--", *dirty[i:i + _PENDING_ADD_CHUNK])
+    """Commit only the named helper files; other staged paths stay out of the commit."""
+    with tempfile.TemporaryDirectory(prefix="gamachine-pending-") as directory:
+        pathspec = os.path.join(directory, "paths")
+        with open(pathspec, "wb") as stream:
+            for path in dirty:
+                stream.write(f":(literal){path}\0".encode("utf-8"))
+            # Exclude provider descendants of a replaced file. Unrelated
+            # exclusions can make Git skip an entire untracked directory.
+            candidate_dirs = tuple(f"{path.casefold()}/" for path in dirty)
+            for path in sorted(PROVIDER_LOCAL_PATHS):
+                if path.startswith(candidate_dirs):
+                    stream.write(f":(exclude,icase,literal){path}\0".encode("utf-8"))
+        paths = (f"--pathspec-from-file={pathspec}", "--pathspec-file-nul")
+        add_res = _git(record.dir, "add", "-A", *paths)
         if add_res.returncode != 0:
             return (add_res.stderr or add_res.stdout or "").strip() or "git add failed"
-    commit_res = _git(record.dir, "commit", "-m", f"Commit pending helper work in lane {record.name}")
+        proposal = _git_out(record.dir, "write-tree")
+        if not proposal:
+            return "Cannot snapshot the pending lane index."
+        staged = _git_names(record.dir, "diff", "--name-only", "--no-renames", "HEAD", proposal)
+        if staged is None:
+            return "Cannot check the pending lane index."
+        additional = sorted(set(staged) - set(dirty))
+        if additional:
+            return "Additional files were staged in the lane: " + ", ".join(additional)
+        # Commit the checked snapshot. Git's path-limited commit would rescan
+        # the worktree, including replacement directories that we just filtered.
+        index = os.path.join(directory, "index")
+        if _git(record.dir, "read-tree", proposal, index_file=index).returncode:
+            return "Cannot prepare the pending commit index."
+        commit_res = _git(record.dir, "commit", "-m", f"Commit pending helper work in lane {record.name}",
+                          index_file=index)
     if commit_res.returncode != 0:
         return (commit_res.stderr or commit_res.stdout or "").strip() or "git commit failed"
+    return None
+
+
+def _added_provider_paths(project: str, base: str, head: str) -> Optional[List[str]]:
+    # Inspect incoming history even when a later commit removes the file.
+    if base == head:
+        return []
+    pathspecs = [f":(icase,literal){path}" for path in sorted(PROVIDER_LOCAL_PATHS)]
+    paths = _git_names(project, "log", "--full-history", "--format=", "--name-only", "--diff-filter=A",
+                       "--diff-merges=first-parent", "--no-renames", f"{base}..{head}", "--", *pathspecs)
+    return sorted(set(paths)) if paths is not None else None
+
+
+def _provider_history_refusal(project: str, base: str, head: str) -> Optional[dict]:
+    added = _added_provider_paths(project, base, head)
+    if added is None:
+        return _refused([], "Cannot check incoming history for provider configuration.")
+    if added:
+        return _refused(added, "The lane's history adds local provider configuration: "
+                        + ", ".join(added) + ". Review the lane history before merging.",
+                        "provider_config")
     return None
 
 
@@ -1224,7 +1276,10 @@ def _main_overlap(project: str, record: LaneRecord, dirty: List[str]) -> List[st
     # On a case-insensitive file system (Windows, macOS: git sets core.ignorecase) `Foo.cs` from
     # the lane lands on the user's `foo.cs`, so names are compared case-folded there.
     fold = str.casefold if (_git_out(project, "config", "--bool", "core.ignorecase") or "") == "true" else str
-    local = [fold(p) for _xy, p in _status_entries(res.stdout)]
+    # For editorless apply, compare a modified lock with the actual checkout
+    # proposal once its tree is known. Staged and untracked paths stay protected.
+    local = [fold(p) for xy, p in _status_entries(res.stdout)
+             if not (record.editorless and xy == " M" and p == _PACKAGE_LOCK)]
     if not local:
         return []
     files, folders, held = set(), set(), set()  # held: folders git listed whole (untracked, ignored)
@@ -1621,10 +1676,19 @@ def _path_groups(paths):
     return groups
 
 
-def _restore_apply(project: str, base: str, tree: str, generated=None, indexed=False) -> List[str]:
+def _restore_apply(
+    project: str, base: str, tree: str, generated=None, indexed=False, *, preserve_lock=False,
+) -> List[str]:
     paths, _, _ = _apply_paths(project, base, tree)
     for path in paths:
-        _plain_path(project, os.path.join(project, path))
+        try:
+            _plain_path(project, os.path.join(project, path))
+        except LaneError:
+            if path != _PACKAGE_LOCK:
+                raise
+            # A linked lock fails verification. Leave the link in place and
+            # restore the index and other provisional files.
+            preserve_lock = True
     if generated:
         current = _git_out(project, "rev-parse", "HEAD")
         committed = _git_names(project, "diff", "--name-only", "--no-renames", base, current) if current else None
@@ -1664,7 +1728,7 @@ def _restore_apply(project: str, base: str, tree: str, generated=None, indexed=F
                 else:
                     restore.add(name)
                 for path in sorted(group, reverse=True):
-                    if path in protected:
+                    if path in protected or (preserve_lock and path == _PACKAGE_LOCK):
                         continue
                     proposed = os.path.join(expected, path)
                     if not os.path.isfile(proposed):
@@ -1679,6 +1743,8 @@ def _restore_apply(project: str, base: str, tree: str, generated=None, indexed=F
                 if name in retained:
                     continue
                 for path in sorted(group):
+                    if preserve_lock and path == _PACKAGE_LOCK:
+                        continue
                     src = os.path.join(original, path)
                     if not os.path.isfile(src):
                         continue
@@ -1717,7 +1783,8 @@ def _recover_pending(project: str, observed=None) -> List[str]:
             # also match a user who staged the same bytes before installation.
             if os.stat(index).st_ino == pending["install_inode"]:
                 tree, indexed = pending["tree"], True
-        retained = _restore_apply(project, base, tree, generated, indexed)
+        retained = _restore_apply(project, base, tree, generated, indexed,
+                                  preserve_lock=pending.get("preserve_lock", False))
     os.unlink(marker)
     return retained
 
@@ -1816,6 +1883,69 @@ def _write_apply_marker(path, record, ctx, base, tree, *, replace=False, **extra
             os.link(pending, path)
 
 
+def _lock_json(data):
+    def reject_constant(value):
+        raise ValueError(f"Invalid JSON constant: {value}")
+
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("Duplicate JSON object key")
+        return obj
+
+    # A number is distinct from a JSON boolean, and decimals retain precision.
+    def number(value):
+        return (Decimal(value),)
+
+    return json.loads(data, parse_int=number, parse_float=number,
+                      parse_constant=reject_constant, object_pairs_hook=unique_object)
+
+
+def _lock_matches_tree(project: str, tree: str) -> bool:
+    path = os.path.join(project, _PACKAGE_LOCK)
+    try:
+        _plain_path(project, path)
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return False
+        mode_change = _git(project, "diff", "--summary", "--", _PACKAGE_LOCK)
+        if mode_change.returncode or mode_change.stdout:
+            return False
+        entry = _git_out(project, "ls-tree", tree, "--", _PACKAGE_LOCK)
+        if not entry or not entry.startswith(("100644 blob ", "100755 blob ")):
+            return False
+        blob = _git(project, "cat-file", "blob", f"{tree}:{_PACKAGE_LOCK}", binary=True)
+        if blob.returncode:
+            return False
+        with open(path, "rb") as stream:
+            return _lock_json(stream.read()) == _lock_json(blob.stdout)
+    except (OSError, LaneError, ValueError, InvalidOperation, RecursionError, subprocess.SubprocessError):
+        return False
+
+
+def _main_diff_refusal(differences: dict, files: List[str]) -> dict:
+    message = ("Main differs from the proposed Unity inputs. Review local changes "
+               "and commit or set them aside before retrying.")
+    if differences:
+        paths = sorted(differences)
+        shown = ", ".join(f"{json.dumps(path, ensure_ascii=False)} ({', '.join(sorted(differences[path]))})"
+                          for path in paths[:10])
+        remaining = f" and {len(paths) - 10} more" if len(paths) > 10 else ""
+        message += f" Paths: {shown}{remaining}."
+        files = paths[:10]
+    return _refused(files, message, "interrupted")
+
+
+def _checkout_without_lock(project, directory, base, tree):
+    index = os.path.join(directory, "index")
+    if _git(project, "read-tree", tree, index_file=index).returncode:
+        raise LaneError("Cannot prepare the lane checkout index.")
+    _restore_paths(project, index, base, [_PACKAGE_LOCK])
+    checkout = _git(project, "write-tree", index_file=index)
+    if checkout.returncode:
+        raise LaneError("Cannot prepare the lane checkout tree.")
+    return checkout.stdout.strip()
+
+
 def _apply_editorless(project, record, ctx, base, head, timeout_s):
     # Compute the result without creating MERGE_HEAD. Persist the rollback
     # coordinates before the first checkout, so even a process exit is retryable.
@@ -1841,27 +1971,56 @@ def _apply_editorless(project, record, ctx, base, head, timeout_s):
         if conflicts:
             return _refused(conflicts, f'Lane "{owner}" owns {", ".join(conflicts)}.', "file_owned")
     marker = _apply_marker(project)
-    # Let read-tree check checkout conflicts without consuming an identical
-    # stage. Apply the exact delta under Git's own index lock. Unlike a
-    # two-tree merge, apply --index requires added paths to be absent.
-    check = _git(project, "read-tree", "-m", "-u", "--dry-run", base, tree, timeout=timeout_s)
-    if check.returncode:
-        return _refused(files, "Cannot check out the lane tree: " + check.stderr.strip())
+    lock_worktree = _git_names(project, "diff", "--name-only", "--no-renames", "--", _PACKAGE_LOCK)
+    if lock_worktree is None:
+        return _refused(files, "Cannot check the main package lock.", "interrupted")
+    preserve_lock = bool(lock_worktree and _PACKAGE_LOCK in files)
+    if lock_worktree and not _lock_matches_tree(project, tree):
+        return _main_diff_refusal({_PACKAGE_LOCK: {"changed"}}, files)
+
     with tempfile.TemporaryDirectory(dir=os.path.dirname(marker)) as directory:
+        checkout_tree = _checkout_without_lock(project, directory, base, tree) if preserve_lock else tree
+        # Check before checkout, then let Git atomically reject any overlapping
+        # staging or an untracked file in the exact delta.
+        check = _git(project, "read-tree", "-m", "-u", "--dry-run", base, checkout_tree, timeout=timeout_s)
+        if check.returncode:
+            return _refused(files, "Cannot check out the lane tree: " + check.stderr.strip())
         delta = os.path.join(directory, "lane.patch")
         diff = _git(project, "diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff",
                     "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--output=" + delta,
-                    base, tree, timeout=timeout_s)
-        if diff.returncode or _staged_since(project, base) or _git_out(project, "rev-parse", "HEAD") != base:
+                    base, checkout_tree, timeout=timeout_s)
+        staged = _staged_since(project, base)
+        if staged:
+            return _main_diff_refusal({path: {"staged"} for path in staged}, files)
+        if diff.returncode or _git_out(project, "rev-parse", "HEAD") != base:
             return _refused(files, "Cannot confirm a clean main index before checkout.", "interrupted")
-        _write_apply_marker(marker, record, ctx, base, tree)
-        checkout = _git(project, "apply", "--index", "--whitespace=nowarn", delta, timeout=timeout_s)
-        if checkout.returncode:
-            # Git rejected the patch. There is no installed proposal to undo.
-            os.unlink(marker)
-            return _refused(files, "Cannot check out the lane tree: " + checkout.stderr.strip())
+        _write_apply_marker(marker, record, ctx, base, checkout_tree, preserve_lock=preserve_lock)
+        if not preserve_lock or len(files) > 1:
+            checkout = _git(project, "apply", "--index", "--whitespace=nowarn", delta, timeout=timeout_s)
+            if checkout.returncode:
+                # Git rejected the patch. There is no installed proposal to undo.
+                os.unlink(marker)
+                return _refused(files, "Cannot check out the lane tree: " + checkout.stderr.strip())
     try:
-        refusal = _verify_apply(project, record, ctx, base, head, tree, files, deleted, missing_metas, timeout_s)
+        refusal = None
+        if preserve_lock:
+            def installing(inode):
+                _write_apply_marker(marker, record, ctx, base, tree, replace=True,
+                                    checkout=checkout_tree, preserve_lock=True, install_inode=inode)
+
+            try:
+                # The existing worktree bytes already represent the proposal.
+                # Install only the lane's blob into the index.
+                with _locked_index(project, write=True, before_install=installing) as index:
+                    if _PACKAGE_LOCK in _staged_since(project, checkout_tree):
+                        raise LaneError("The main package lock was staged during checkout.")
+                    _restore_paths(project, index, tree, [_PACKAGE_LOCK])
+                _write_apply_marker(marker, record, ctx, base, tree, replace=True, preserve_lock=True)
+            except (OSError, LaneError, subprocess.SubprocessError) as exc:
+                refusal = _refused([_PACKAGE_LOCK], f"Cannot install the proposed lock: {exc}", "interrupted")
+        if not refusal:
+            refusal = _verify_apply(project, record, ctx, base, head, tree, files, deleted,
+                                    missing_metas, timeout_s, preserve_lock=preserve_lock)
         if not refusal:
             os.unlink(marker)
             return None
@@ -1885,7 +2044,9 @@ def _refresh_verdict(ctx):
     return {"verdict": "unknown", "reason": "No Unity verdict returned."}
 
 
-def _verify_apply(project, record, ctx, base, head, tree, files, deleted, missing_metas, timeout_s):
+def _verify_apply(
+    project, record, ctx, base, head, tree, files, deleted, missing_metas, timeout_s, *, preserve_lock=False,
+):
     """Check all Unity inputs, including dependencies the helper never touched."""
     incoming = set(files)
 
@@ -1894,25 +2055,40 @@ def _verify_apply(project, record, ctx, base, head, tree, files, deleted, missin
                 or path.casefold().endswith((".cs", ".meta", ".asmdef", ".asmref", ".rsp", ".dll")))
 
     generated = ctx["generated"] = {}
-    uncertain = set()
+    differences = {}
+
+    def mark(path, change):
+        differences.setdefault(path, set()).add(change)
 
     def unchanged(expected, *, importing=False):
+        differences.clear()
         if _git_out(project, "rev-parse", "HEAD") != base:
             return False
-        for command in (("diff", "--cached", "--name-only", "--no-renames", expected),
-                        ("diff", "--name-only", "--no-renames")):
+        for label, command in (("staged", ("diff", "--cached", "--name-only", "--no-renames", expected)),
+                               ("changed", ("diff", "--name-only", "--no-renames"))):
             changes = _git_names(project, *command)
-            if changes is None or any(map(relevant, changes)):
+            if changes is None:
                 return False
+            for path in filter(relevant, changes):
+                if (label != "changed" or path != _PACKAGE_LOCK or path in differences
+                        or not _lock_matches_tree(project, expected)):
+                    mark(path, label)
         others = _git_names(project, "ls-files", "--others", "--exclude-standard")
-        if others is None:
+        ignored_lock = _git_names(project, "ls-files", "--others", "--ignored", "--exclude-standard",
+                                  "--", _PACKAGE_LOCK)
+        if others is None or ignored_lock is None:
             return False
         # Ignored sidecars are also inputs to Unity. Inspect each candidate
         # directly even when Git omits it from the untracked listing.
         present = {p for p in missing_metas if os.path.lexists(os.path.join(project, p))}
-        for path in set(filter(relevant, others)) | (present if importing else set()):
-            if not importing or path not in missing_metas:
-                return False
+        unexpected = set(filter(relevant, others)) | set(ignored_lock)
+        if importing:
+            unexpected -= missing_metas
+        for path in unexpected | _recreated_files(project, deleted):
+            mark(path, "untracked")
+        if differences:
+            return False
+        for path in (present if importing else ()):
             full = os.path.join(project, path)
             try:
                 _plain_path(project, full)
@@ -1920,22 +2096,19 @@ def _verify_apply(project, record, ctx, base, head, tree, files, deleted, missin
             except (OSError, LaneError):
                 return False
             if not stamp or generated.setdefault(path, stamp) != stamp:
-                uncertain.add(path)
-                return False
-        if generated.keys() != present:
-            return False
-        if not importing and any(_generated_meta_stamp(os.path.join(project, p)) != generated[p]
-                                 for p in generated):
-            return False
-        return not _recreated_files(project, deleted)
+                mark(path, "untracked")
+        for path in present - generated.keys():
+            mark(path, "untracked")
+        for path in generated.keys() - present:
+            mark(path, "changed")
+        if not importing:
+            for path in present & generated.keys():
+                if _generated_meta_stamp(os.path.join(project, path)) != generated[path]:
+                    mark(path, "changed")
+        return not differences
 
     def interrupted():
-        if uncertain:
-            return _refused(sorted(uncertain), "Cannot attribute these local files to Unity: "
-                            + ", ".join(sorted(uncertain)), "interrupted")
-        return _refused(files, "Main differs from the proposed Unity inputs. Review local changes "
-                        "and commit or set them aside before retrying.",
-                        "interrupted")
+        return _main_diff_refusal(differences, files)
 
     if not unchanged(tree, importing=True):
         return interrupted()
@@ -1953,16 +2126,17 @@ def _verify_apply(project, record, ctx, base, head, tree, files, deleted, missin
                 # Without -u the two-tree merge never writes working files.
                 marker = _apply_marker(project)
                 _write_apply_marker(marker, record, ctx, base, verified, replace=True,
-                                    checkout=tree, generated=generated)
+                                    checkout=tree, generated=generated, preserve_lock=preserve_lock)
                 def installing(inode):
                     _write_apply_marker(marker, record, ctx, base, verified, replace=True,
-                                        checkout=tree, generated=generated, install_inode=inode)
+                                        checkout=tree, generated=generated, install_inode=inode,
+                                        preserve_lock=preserve_lock)
 
                 if _git(project, "read-tree", "-m", tree, verified, before_install=installing).returncode:
                     return interrupted()
                 tree = verified
                 _write_apply_marker(marker, record, ctx, base, tree, replace=True,
-                                    generated=generated, indexed=True)
+                                    generated=generated, indexed=True, preserve_lock=preserve_lock)
             # A porcelain commit can run a formatter and re-read a different
             # index. Construct the two-parent commit from the verified object.
             commit = _git(project, "commit-tree", tree, "-p", base, "-p", head, "-m", message,
@@ -2100,6 +2274,16 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
             "Şeritte bitmemiş bir birleştirme var (çözülmemiş dosyalar: "
             f"{', '.join(unmerged)}); yardımcı önce bunları çözmeli, hiçbir şey commit edilmedi."
         ), "unmerged")
+    base = _git_out(project, "rev-parse", "--verify", "HEAD")
+    if not head_sha or not base:
+        return _refused([], "Cannot determine the lane and main revisions.")
+    denied = _provider_history_refusal(project, base, head_sha)
+    if denied:
+        return denied
+    protected = [path for path in dirty if is_provider_local_path(path)]
+    if protected and commit_pending:
+        return _refused(protected, "Automatic lane commits exclude tracked or staged provider "
+                        "configuration. Review these paths first: " + ", ".join(protected), "provider_config")
     if dirty and not commit_pending:
         return _refused(dirty, (
             "Şeritte henüz commit edilmemiş değişiklikler var; önce yardımcıya bunları "
@@ -2110,12 +2294,16 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
         undo["branch"] = _git_out(project, "symbolic-ref", "--quiet", "HEAD")
         if not undo["branch"] or not undo["branch"].startswith("refs/heads/"):
             return _refused([], "Select a main project branch before applying a lane.")
-    base = _git_out(project, "rev-parse", "--verify", "HEAD")
-    if not head_sha or not base:
-        return _refused([], "Cannot determine the lane and main revisions.")
     denied = _apply_conflict(project, record, dirty, undo.get("owners", {}), base, head_sha)
     if denied:
         return denied
+    if record.editorless:
+        try:
+            staged = _staged_since(project, base)
+        except LaneError as exc:
+            return _refused([], str(exc), "main_busy")
+        if staged:
+            return _main_diff_refusal({path: {"staged"} for path in staged}, [])
     overlap = _main_overlap(project, record, dirty)
     if overlap:
         if record.editorless:
@@ -2126,8 +2314,7 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
             f"dosya/klasör çakışması var, birleştirme bunların üzerine yazardı: {', '.join(overlap)}; "
             "şerit ve klasör değişmedi, hiçbir şey commit edilmedi."
         ), "main_dirty")
-    if (_git_out(project, "rev-parse", "-q", "--verify", "MERGE_HEAD")
-            or (record.editorless and _git(project, "diff", "--cached", "--quiet").returncode)):
+    if _git_out(project, "rev-parse", "-q", "--verify", "MERGE_HEAD"):
         return _refused([], "Finish the pending merge or staged changes on main first.", "main_busy")
     rev_res = _git(project, "rev-list", "--count", f"HEAD..{record.branch}")
     if rev_res.returncode != 0:
@@ -2167,7 +2354,15 @@ def _merge_lane_locked(project: str, record: LaneRecord, *, timeout_s: int = 300
         if not head_sha:
             return _refused([], "Cannot read the pending work commit.")
         # A commit hook may have staged additional paths.
-        denied = _apply_conflict(project, record, [], undo.get("owners", {}), base, head_sha)
+        committed = _git_names(project, "diff", "--name-only", "--no-renames", pre_head, head_sha)
+        if committed is None:
+            return _refused([], "Cannot check the pending commit for provider configuration.")
+        protected = sorted(p for p in committed if is_provider_local_path(p))
+        if protected:
+            return _refused(protected, "The automatic lane commit changed provider configuration: "
+                            + ", ".join(protected), "provider_config")
+        denied = (_provider_history_refusal(project, base, head_sha)
+                  or _apply_conflict(project, record, [], undo.get("owners", {}), base, head_sha))
         if denied:
             return denied
         ahead += 1

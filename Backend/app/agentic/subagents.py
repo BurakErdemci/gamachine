@@ -53,6 +53,7 @@ import httpx
 
 from agentic import turn_runner
 import unity_lanes
+from providers.workspace_config import is_provider_local_path
 from agy_step_gate import (MCP_CALL_TOOL, _AMBIGUOUS, _MCP_SERVER_KEYS, _MCP_TOOL_KEYS,
                            _one_arg)
 
@@ -1241,7 +1242,7 @@ def _merge_response(lane_name: str, op: Optional[dict], res: dict) -> dict:
             "or ask the user."
         )
     else:
-        if files and res.get("kind") == "uncommitted":
+        if files and res.get("kind") == "uncommitted" and not any(map(is_provider_local_path, files)):
             text = (
                 f"Merge of lane \"{lane_name}\" was refused because uncommitted files remain in the lane: "
                 f"{', '.join(files)}. Have the helper commit or remove them first, or call lane_merge "
@@ -2059,6 +2060,10 @@ def _pending_lane_note(child: int) -> str:
         return ""
     shown = ", ".join(_one_line(p, LANE_PATH_CHARS) for p in paths[:LANE_PENDING_PATHS])
     more = f" (+{len(paths) - LANE_PENDING_PATHS} more)" if len(paths) > LANE_PENDING_PATHS else ""
+    if any(map(is_provider_local_path, paths)):
+        return (f"\n\n[Lane \"{record.name}\" holds {len(paths)} uncommitted file(s): {shown}{more}. "
+                "Review tracked or staged provider configuration before merging. "
+                "commit_pending excludes provider configuration.]")
     return (f"\n\n[Lane \"{record.name}\" holds {len(paths)} uncommitted file(s) the helper did "
             f"not commit: {shown}{more}. lane_merge refuses them; call lane_merge with "
             f"commit_pending=true to commit them on the lane branch and merge, or have the "
