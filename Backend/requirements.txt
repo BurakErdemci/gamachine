@@ -1,15 +1,16 @@
 annotated-doc==0.0.4
 annotated-types==0.7.0
-anthropic>=0.19.0
+anthropic==1.11.0
 # Floor history: 0.2.110 -> 0.2.128 because ClaudeAgentOptions.max_buffer_size
 # was not measured below it (image-carrying sessions drop at 1 MiB without it,
 # see claude_sdk_session._SDK_STDOUT_LIMIT_BYTES). 25 Sep 2026: 0.2.159, the
 # newest release (bundles Claude Code 2.1.281, declares mcp>=1.23,<3); the full
-# Backend suite passes on it.
-claude-agent-sdk>=0.2.159
+# Backend suite passes on it. 21 Dec 2026: exact pin. 0.2.160-0.2.163 have no
+# Windows wheel; 0.2.164 is the live-tested 0.2.163 with new version numbers only.
+claude-agent-sdk==0.2.164
 anyio==4.12.1
-bcrypt>=4.0.0
-keyring>=25.0.0
+bcrypt==5.0.0
+keyring==25.7.0
 certifi==2026.1.4
 cffi==2.0.0
 charset-normalizer==3.4.4
@@ -20,10 +21,10 @@ docstring_parser==0.17.0
 ecdsa==0.19.1
 exceptiongroup==1.3.1
 fastapi==0.128.0
-google-generativeai>=0.5.0
-google-genai>=1.0.0
-google-auth>=2.47.0
-googleapis-common-protos>=1.72.0
+google-generativeai==0.8.6
+google-genai==2.27.0
+google-auth==2.59.1
+googleapis-common-protos==1.75.0
 h11==0.16.0
 httpcore==1.0.9
 httplib2==0.31.1
@@ -32,7 +33,7 @@ httpx==0.28.1
 idna==3.20
 jiter==0.12.0
 ollama==0.6.1
-openai>=1.20.0
+openai==3.3.0
 proto-plus==1.27.0
 protobuf==5.29.5
 pyasn1==0.6.1
@@ -78,9 +79,19 @@ colorama==0.4.6
 # The separate `fastmcp` package was dropped here (25 Sep 2026): nothing in the
 # backend imports it and the full Backend suite passes with `import fastmcp`
 # blocked. (fastmcp 3.x also caps mcp<2.)
-mcp>=2.2.0,<3
-tomli
-Pillow>=10.0.0
+# Exact pins (21 Dec 2026): with ranges here the release build picked up mcp
+# 2.4.0, three days old and never live-tested. Its close takes about 2 s longer
+# on Windows, so a stopped Unity server was reported as a call lost midway.
+# The transport packages below are pinned for the same reason. Raise them
+# together, with the restart tests run on Windows.
+mcp==2.2.0
+mcp-types==2.2.0
+httpx2==2.13.1
+httpcore2==2.13.1
+sse-starlette==3.5.0
+truststore==0.10.4
+tomli==2.4.1
+Pillow==12.3.0
 # Render shared PDF pages in the isolated preview child.
 pypdfium2==5.15.2
 pywin32>=306; sys_platform == "win32"

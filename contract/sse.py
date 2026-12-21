@@ -41,7 +41,7 @@ def _placeholder(key, value):
 def _provider_error(event):
     """An error event with the provider SDK's own wording replaced: only the backend's prefix stays.
 
-    The text after the first colon comes from the `openai` package (unpinned in requirements.txt),
+    The text after the first colon comes from the `openai` package (pinned in requirements.txt),
     so an SDK update would change it with no change in the product.
     """
     prefix, colon, _ = str(event.get("message", "")).partition(":")
