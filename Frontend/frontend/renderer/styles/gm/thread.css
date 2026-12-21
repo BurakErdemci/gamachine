@@ -1367,6 +1367,62 @@
   .chat-file-dialog-model .pv-bar { gap: 8px; }
 }
 
+.chat-pdf-frame {
+  position: relative; aspect-ratio: 4 / 3; overflow: hidden;
+}
+.chat-pdf-open {
+  display: block; width: 100%; height: 100%; border: 0; padding: 0;
+  background: transparent; cursor: zoom-in;
+}
+.chat-pdf-open:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; }
+.chat-file-media .chat-pdf-open img { object-position: center top; border-radius: 0; }
+.chat-pdf-count {
+  position: absolute; inset-inline-end: 8px; bottom: 8px; pointer-events: none;
+  padding: 3px 8px; border-radius: var(--radius-sm); background: var(--paper);
+  color: var(--ink); font-size: var(--fs-meta);
+  box-shadow: inset 0 0 0 var(--line-w) var(--paper-line-strong);
+}
+.chat-pdf-loading {
+  position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none;
+  color: var(--ink-dim);
+}
+.chat-pdf-error {
+  display: flex; gap: 8px; flex-wrap: wrap; align-items: center; overflow-wrap: anywhere;
+}
+.chat-pdf-error button, .chat-pdf-pages button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  padding: 4px 9px; border: 1px solid var(--paper-line-strong); border-radius: var(--radius-sm);
+  background: var(--paper); color: var(--ink); font-size: var(--fs-small); cursor: pointer;
+}
+.chat-pdf-pages button:disabled { opacity: 0.55; cursor: default; }
+.chat-pdf-error button:focus-visible, .chat-pdf-pages button:focus-visible,
+.chat-pdf-viewport:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.chat-file-dialog.is-pdf .chat-file-dialog-panel {
+  width: min(820px, 100%); height: 86vh; height: 86dvh; max-height: none;
+}
+.chat-pdf-pages {
+  display: flex; flex: none; justify-content: center; align-items: center; gap: 12px;
+  padding: 6px 8px; border-bottom: var(--line-w) solid var(--paper-line);
+  font: var(--fs-small) var(--font-mono);
+}
+.chat-file-dialog.is-pdf .chat-pdf-error { padding: 6px 12px; }
+.chat-pdf-stage {
+  position: relative; display: flex; flex: 1; min-height: 0; background: var(--paper-sunk);
+}
+.chat-pdf-viewport {
+  flex: 1; min-width: 0; overflow: auto; overscroll-behavior: contain;
+}
+.chat-pdf-viewport img { display: block; width: 100%; max-width: none; height: auto; background: #fff; }
+.chat-pdf-viewport.is-zoomed img { width: 200%; }
+.chat-pdf-viewport[aria-busy="true"] img { opacity: 0.45; }
+@media (width < 768px) {
+  .chat-file-card .chat-file-head button, .chat-pdf-error button,
+  .chat-file-dialog.is-pdf .chat-file-dialog-actions button, .chat-pdf-pages button { min-height: 44px; }
+  .chat-file-dialog.is-pdf { padding: 8px; }
+  .chat-file-dialog.is-pdf .chat-file-dialog-head { padding: 6px 8px; }
+  .chat-file-dialog.is-pdf .chat-file-dialog-close { min-width: 44px; }
+}
+
 /* an image the agent showed (show_image): inline in the message column, click opens it large */
 .chat-img { margin: 8px 0; max-width: 100%; }
 .chat-img button {

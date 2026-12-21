@@ -11,10 +11,12 @@ type ChatFileDialogProps = {
   actions?: ReactNode;
   children: ReactNode;
   model?: boolean;
+  pdf?: boolean;
+  onKeyDown?: (event: KeyboardEvent) => void;
 };
 
 export function ChatFileDialog({
-  name, onSave, onClose, saveDisabled, actions, children, model,
+  name, onSave, onClose, saveDisabled, actions, children, model, pdf, onKeyDown,
 }: ChatFileDialogProps) {
   const { t } = useLang();
   const panelRef = useRef<HTMLDivElement>(null);
@@ -29,7 +31,10 @@ export function ChatFileDialog({
         onClose();
         return;
       }
-      if (event.key !== "Tab") return;
+      if (event.key !== "Tab") {
+        onKeyDown?.(event);
+        return;
+      }
 
       const panel = panelRef.current;
       if (!panel) return;
@@ -46,11 +51,11 @@ export function ChatFileDialog({
     };
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
+  }, [onClose, onKeyDown]);
 
   return createPortal(
     <div
-      className={model ? "chat-file-dialog is-model" : "chat-file-dialog"}
+      className={model ? "chat-file-dialog is-model" : pdf ? "chat-file-dialog is-pdf" : "chat-file-dialog"}
       role="dialog"
       aria-modal="true"
       aria-label={name}

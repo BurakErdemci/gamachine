@@ -136,7 +136,8 @@ describe('ChatFileCard & markdown link routing', () => {
         size: 2_500_000,
         kind: 'file',
       },
-    })
+    }).mockResolvedValueOnce({ data: { pages: 1 } })
+      .mockResolvedValueOnce({ data: new Blob(['jpeg'], { type: 'image/jpeg' }) })
 
     show(`[📎 rapor.pdf — Q3 özeti](gamachine-file:${ID})`)
     await flush()
@@ -149,10 +150,12 @@ describe('ChatFileCard & markdown link routing', () => {
     expect(screen.getByText('PDF')).toBeTruthy()
     expect(screen.getByText('2.4 MB')).toBeTruthy()
     expect(screen.getByText(/Q3 özeti/)).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Aç: rapor.pdf' })).toBeTruthy()
+    expect(await screen.findByRole('button', { name: 'PDF önizlemesini aç: rapor.pdf' })).toBeTruthy()
+    expect(screen.getByText('1 sayfa')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Aç: rapor.pdf' })).toBeNull()
     expect(screen.getByRole('button', { name: 'Kaydet: rapor.pdf' })).toBeTruthy()
-    expect(mockedAxios.get).toHaveBeenCalledTimes(1)
-    expect(mockedAxios.get).toHaveBeenCalledWith(`${API}/chat-files/${ID}/meta`)
+    expect(mockedAxios.get).toHaveBeenCalledTimes(3)
+    expect(mockedAxios.get).toHaveBeenNthCalledWith(1, `${API}/chat-files/${ID}/meta`)
   })
 
   it('keeps an emphasized file card outside the paragraph element', async () => {

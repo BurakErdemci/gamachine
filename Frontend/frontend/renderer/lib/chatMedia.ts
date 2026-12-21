@@ -7,15 +7,19 @@ export const backendBase = (): Promise<string> =>
     .then((base) => (typeof base === "string" ? base.replace(/\/$/, "") : ""))
     .catch(() => "");
 
-export function fileFailure(error: unknown): "notFound" | "failed" {
+export function fileStatus(error: unknown): number | undefined {
   const err = error as { status?: number; response?: { status?: number } } | null;
-  const status = err?.status ?? err?.response?.status;
+  return err?.status ?? err?.response?.status;
+}
+
+export function fileFailure(error: unknown): "notFound" | "failed" {
+  const status = fileStatus(error);
   return status === 404 || status === 403 ? "notFound" : "failed";
 }
 
 type LoadBlob = (id: string) => Promise<Blob>;
 type Loaded = { url: string; blob: Blob };
-type Result = Loaded | { reason: "notFound" | "failed" };
+type Result = Loaded | { reason: "notFound" | "failed"; status?: number };
 type Slot = { refs: number; promise: Promise<Result>; loaded?: Loaded };
 
 const MAX_COUNT = 64;
@@ -57,7 +61,7 @@ function acquire(key: string, id: string, load: LoadBlob) {
       return loaded;
     }).catch((error): Result => {
       if (slots.get(key) === created) slots.delete(key);
-      return { reason: fileFailure(error) };
+      return { reason: fileFailure(error), status: fileStatus(error) };
     }) };
     slots.set(key, created);
     slot = created;

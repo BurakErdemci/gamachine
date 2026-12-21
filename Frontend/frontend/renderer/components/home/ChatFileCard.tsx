@@ -22,6 +22,7 @@ import { useLang } from "../../lib/i18n";
 import { backendBase, fileFailure, getMediaBlob, hasChatMedia, REMOTE_BASE, useChatMedia } from "../../lib/chatMedia";
 import { routeForFile } from "../model-viewer/extensions";
 import { ChatFileDialog } from "./ChatFileDialog";
+import { ChatPdfPreview } from "./ChatPdfPreview";
 import { ZoomableImage } from "./ZoomableImage";
 
 const ModelPreviewPanel = dynamic(() => import("../model-viewer/ModelPreviewPanel"), { ssr: false });
@@ -54,6 +55,7 @@ export interface ChatFileMeta {
   mime: string;
   size: number | null;
   kind: string;
+  inline_ok: boolean;
 }
 
 type ReadyMeta = { meta: ChatFileMeta; remote: boolean };
@@ -93,6 +95,7 @@ async function loadMeta(id: string): Promise<MetaResult> {
         mime: typeof data.mime === "string" ? data.mime : "application/octet-stream",
         size: typeof data.size === "number" && Number.isFinite(data.size) && data.size >= 0 ? data.size : null,
         kind: typeof data.kind === "string" ? data.kind : "file",
+        inline_ok: data.inline_ok === true,
       },
     };
   } catch (error) {
@@ -199,9 +202,10 @@ function isSafeAudio(mime: string, name: string): boolean {
 type FileCategory = "code" | "audio" | "video" | "archive" | "text" | "image" | "model" | "blocked-model" | "generic";
 
 export function fileCategory(mime: string, name: string): FileCategory {
+  const m = mime.toLowerCase().split(";")[0].trim();
+  if (m === "application/pdf") return "text";
   const route = routeForFile(name);
   if (route === "model" || route === "blocked-model") return route;
-  const m = mime.toLowerCase().split(";")[0].trim();
   const ext = fileExtension(name);
   if (isSafeAudio(m, name)) return "audio";
   if (m.startsWith("video/") || ["mp4", "webm", "mov", "mkv"].includes(ext)) return "video";
@@ -228,17 +232,17 @@ export function fileCategory(mime: string, name: string): FileCategory {
   ) {
     return "code";
   }
-  if (m === "application/pdf" || m.startsWith("text/") || ["pdf", "txt", "md", "csv", "log", "doc", "docx"].includes(ext)) {
+  if (m.startsWith("text/") || ["pdf", "txt", "md", "csv", "log", "doc", "docx"].includes(ext)) {
     return "text";
   }
   return "generic";
 }
 
-function inlineMediaKind(category: FileCategory, mime: string, name: string) {
+function inlineMediaKind(category: FileCategory, mime: string, name: string, inlineOk: boolean) {
   if (isHtmlOrActive(mime, name)) return null;
   const type = mime.toLowerCase().split(";")[0].trim();
   if (category === "video" && type.startsWith("video/")) return "video";
-  if (category === "image" && INLINE_IMAGE_TYPES.has(type)) return "image";
+  if (category === "image" && inlineOk && INLINE_IMAGE_TYPES.has(type)) return "image";
   return null;
 }
 
@@ -362,13 +366,16 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
   const isModel = category === "model";
   const openLabel = t(isModel ? "chat.file.preview" : "chat.file.open");
   const OpenIcon = isModel ? Box : ExternalLink;
-  const inlineKind = inlineMediaKind(category, mime, name);
+  const inlineOk = meta?.inline_ok === true;
+  const inlineKind = inlineMediaKind(category, mime, name, inlineOk);
+  const isPdf = mime.toLowerCase().split(";")[0].trim() === "application/pdf";
+  const saveOnly = isPdf || (!metaState && ext === "PDF") || (category === "image" && !inlineKind);
   const needsClick = readyMeta?.remote && (meta?.size == null || meta.size > REMOTE_AUTO_LOAD_MAX);
   const mediaRequested = mediaAttempt > 0 || hasChatMedia(id);
   const media = useChatMedia(inlineKind && mediaRequested ? id : null, fetchFileBlob, mediaAttempt);
   const mediaError = media && "reason" in media ? media.reason : null;
   const mediaBlob = media && "blob" in media ? media : null;
-  const mediaPlayable = mediaBlob && inlineMediaKind(category, mediaBlob.blob.type, name) === inlineKind;
+  const mediaPlayable = mediaBlob && inlineMediaKind(category, mediaBlob.blob.type, name, inlineOk) === inlineKind;
   const invalidMedia = decodeFailed || (mediaBlob && !mediaPlayable);
   const video = inlineKind === "video";
 
@@ -570,7 +577,7 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
-          {category !== "blocked-model" && (!inlineKind || mediaError) && <button
+          {!saveOnly && category !== "blocked-model" && (!inlineKind || mediaError) && <button
             ref={openBtnRef}
             type="button"
             disabled={!isModel && busy !== null}
@@ -620,6 +627,11 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
           </button>
         </div>
       </div>
+
+      {isPdf && readyMeta && (
+        <ChatPdfPreview id={id} name={name} remote={readyMeta.remote} onSave={handleSave}
+          saveDisabled={busy !== null} saveError={actionError} />
+      )}
 
       {inlineKind && !mediaError && !invalidMedia && (
         <div ref={mediaFrame} className="chat-file-media">

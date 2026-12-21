@@ -20,18 +20,20 @@ const revoke = vi.fn()
 let base: string
 let serial: number
 
-function serve(mime: string, name: string, size: number | null = 128, blobSize = 128) {
+function serve(mime: string, name: string, size: number | null = 128, blobSize = 128, inlineOk?: boolean) {
   const blob = new Blob(['bytes'], { type: mime })
   Object.defineProperty(blob, 'size', { value: blobSize })
   get.mockImplementation(async (url) => {
-    if (url.endsWith('/meta')) return { data: { name, mime, size } }
+    if (url.endsWith('/meta')) {
+      return { data: { name, mime, size, ...(inlineOk === undefined ? {} : { inline_ok: inlineOk }) } }
+    }
     return { data: blob }
   })
   fetchStream.mockResolvedValue({ ok: true, blob: async () => blob })
 }
 
 class Observer {
-  static current: Observer
+  static current: Observer | undefined
   constructor(private callback: IntersectionObserverCallback) {
     Observer.current = this
   }
@@ -47,6 +49,7 @@ class Observer {
 beforeEach(() => {
   aktifDilAyarla('en')
   base = DESKTOP
+  Observer.current = undefined
   serial = 0
   vi.stubGlobal('IntersectionObserver', undefined)
   vi.stubGlobal('fetch', fetchStream)
@@ -73,10 +76,11 @@ describe('send_file inline media', () => {
     const view = render(<MarkdownRenderer content={link} streaming />)
     await screen.findByRole('status', { name: 'Loading preview' })
     expect(get).toHaveBeenCalledTimes(1)
-    expect(Observer.current.target).toBe(view.container.querySelector('.chat-file-media'))
-    act(() => Observer.current.enter(false))
+    await waitFor(() => expect(Observer.current?.target).toBe(view.container.querySelector('.chat-file-media')))
+    const observer = Observer.current!
+    act(() => observer.enter(false))
     expect(get).toHaveBeenCalledTimes(1)
-    act(() => Observer.current.enter(true))
+    act(() => observer.enter(true))
     const video = await screen.findByLabelText('clip.mp4') as HTMLVideoElement
     expect(video.tagName).toBe('VIDEO')
     expect(video.controls).toBe(true)
@@ -166,7 +170,7 @@ describe('send_file inline media', () => {
       card.unmount()
     }
     expect(revoke).not.toHaveBeenCalled()
-    serve('image/png', 'still.png', 30 * MIB, 30 * MIB)
+    serve('image/png', 'still.png', 30 * MIB, 30 * MIB, true)
     const image = render(<ChatFileCard id="image-05" />)
     await screen.findByRole('button', { name: 'Enlarge image: still.png' })
     expect(revoke.mock.calls).toEqual([['blob:media-2']])
@@ -185,7 +189,7 @@ describe('send_file inline media', () => {
 
   it.each(['png', 'jpeg', 'gif', 'webp'])('opens a %s in the lightbox and restores focus', async (type) => {
     const name = `still.${type}`
-    serve(`image/${type}`, name)
+    serve(`image/${type}`, name, 128, 128, true)
     render(<ChatFileCard id={ID} />)
     const opener = await screen.findByRole('button', { name: `Enlarge image: ${name}` })
     fireEvent.click(opener)
@@ -196,7 +200,7 @@ describe('send_file inline media', () => {
 
   it('streams large remote pictures only after the load button is pressed', async () => {
     base = REMOTE
-    serve('image/webp', 'still.webp', 13 * MIB)
+    serve('image/webp', 'still.webp', 13 * MIB, 128, true)
     render(<ChatFileCard id={ID} />)
     const load = await screen.findByRole('button', { name: /Load image/ })
     expect(load.querySelector('small')?.textContent).toBe('13 MB')
@@ -206,13 +210,27 @@ describe('send_file inline media', () => {
     expect(fetchStream).toHaveBeenCalledExactlyOnceWith(`${REMOTE}/chat-files/${ID}/stream`)
   })
 
+  it.each([false, undefined])('keeps pictures download-only when inline_ok is %s', async (allowed) => {
+    serve('image/png', 'still.png', 128, 128, allowed)
+    const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    const { container } = render(<ChatFileCard id={ID} />)
+    await screen.findByText('128 B')
+    expect(get).toHaveBeenCalledTimes(1)
+    expect(container.querySelector('img, .chat-file-media')).toBeNull()
+    expect(screen.getAllByRole('button')).toEqual([screen.getByRole('button', { name: 'Save: still.png' })])
+    fireEvent.click(screen.getByRole('button', { name: 'Save: still.png' }))
+    await waitFor(() => expect(download).toHaveBeenCalledTimes(1))
+    expect(get).toHaveBeenNthCalledWith(2, `${DESKTOP}/chat-files/${ID}`, { responseType: 'blob' })
+  })
+
   it('keeps SVG download-only', async () => {
     serve('image/svg+xml', 'vector.svg')
     const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
     const { container } = render(<ChatFileCard id={ID} />)
     await screen.findByText('128 B')
     expect(get).toHaveBeenCalledTimes(1)
-    fireEvent.click(screen.getByRole('button', { name: 'Open: vector.svg' }))
+    expect(screen.queryByRole('button', { name: 'Open: vector.svg' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Save: vector.svg' }))
     await waitFor(() => expect(download).toHaveBeenCalledTimes(1))
     expect(container.querySelector('img, video, .chat-file-media')).toBeNull()
     expect(screen.queryByRole('dialog')).toBeNull()
