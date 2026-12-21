@@ -367,7 +367,9 @@ PROVIDER_LOCAL_PATHS = frozenset(
 def is_provider_local_path(path: str) -> bool:
     # Git records names with forward slashes. A checkout on a case-insensitive
     # filesystem can expose the same provider file with different casing.
-    return path.casefold() in PROVIDER_LOCAL_PATHS
+    path = path.casefold()
+    folder, _, name = path.rpartition("/")
+    return name in PROVIDER_LOCAL_PATHS or f"{folder.rsplit('/', 1)[-1]}/{name}" in PROVIDER_LOCAL_PATHS
 
 
 def _move_aside(parts: List[str], rel_path: str, dfd: int, path: str,

@@ -1242,7 +1242,14 @@ def _merge_response(lane_name: str, op: Optional[dict], res: dict) -> dict:
             "or ask the user."
         )
     else:
-        if files and res.get("kind") == "uncommitted" and not any(map(is_provider_local_path, files)):
+        pending_providers = [path for path in files if is_provider_local_path(path)]
+        if res.get("kind") == "uncommitted" and pending_providers:
+            text = (
+                f'Merge of lane "{lane_name}" was refused. Review tracked or staged provider '
+                f'configuration first: {", ".join(pending_providers)}. '
+                "Automatic lane commits exclude these files."
+            )
+        elif files and res.get("kind") == "uncommitted":
             text = (
                 f"Merge of lane \"{lane_name}\" was refused because uncommitted files remain in the lane: "
                 f"{', '.join(files)}. Have the helper commit or remove them first, or call lane_merge "

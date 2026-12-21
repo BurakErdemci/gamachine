@@ -112,3 +112,188 @@ def test_staged_new_provider_config_is_reported_and_kept_out_of_pending_commit(p
     assert result["kind"] == "provider_config", result
     assert result["files"] == [".cursor/cli.json"]
     assert ul._git_out(lane.dir, "diff", "--cached", "--name-only") == ".cursor/cli.json"
+
+
+@pytest.mark.parametrize("location", ["OpenCode.json", "Sub/OpenCode.json", "Sub/.Cursor/MCP.json"])
+def test_casefolded_provider_paths_are_ignored_and_blocked_in_history(project, location):
+    lane = ul.create_lane(project, "provider", editorless=True)
+    _write(lane.dir, location)
+    _write(lane.dir, "Assets/a [1].txt")
+    _write(lane.dir, "Assets/a 1.txt")
+    assert ul.pending_helper_work(lane.dir, editorless=True) == ["Assets/a 1.txt", "Assets/a [1].txt"]
+    _run(lane.dir, "add", "-f", "--", location)
+    _run(lane.dir, "commit", "-qm", "Add local configuration")
+    _run(lane.dir, "rm", "--", location)
+    _run(lane.dir, "commit", "-qm", "Remove local configuration")
+    result = _apply(project, lane, commit_pending=True)
+    assert result.get("kind") == "provider_config" and result["files"] == [location], result
+
+
+def test_pending_commit_uses_literal_paths_and_keeps_nested_provider_file_out(project):
+    lane = ul.create_lane(project, "provider", editorless=True)
+    _write(lane.dir, "Sub/OpenCode.json")
+    _write(lane.dir, "Assets/a [1].txt")
+    _write(lane.dir, "Assets/a 1.txt")
+    result = _apply(project, lane, commit_pending=True)
+    assert result["result"] == "merged", result
+    assert result["files"] == ["Assets/a 1.txt", "Assets/a [1].txt"]
+    assert not (Path(project) / "Sub/OpenCode.json").exists()
+
+
+def test_pending_commit_refuses_unexpected_staged_file(project):
+    lane = ul.create_lane(project, "provider", editorless=True)
+    _write(lane.dir, "Assets/intended.txt")
+    _write(lane.dir, "Assets/other.txt")
+    _run(lane.dir, "add", "--", "Assets/other.txt")
+    head = ul._git_out(lane.dir, "rev-parse", "HEAD")
+    error = ul._commit_pending(lane, ["Assets/intended.txt"])
+    assert error and "Assets/other.txt" in error
+    assert ul._git_out(lane.dir, "rev-parse", "HEAD") == head
+
+
+def test_history_allows_readding_base_tracked_provider_file(project):
+    location = "opencode.json"
+    _write(project, location)
+    _run(project, "add", "--", location)
+    _run(project, "commit", "-qm", "Track user provider configuration")
+    lane = ul.create_lane(project, "provider", editorless=True)
+    _run(lane.dir, "rm", "--", location)
+    _run(lane.dir, "commit", "-qm", "Temporarily remove user configuration")
+    _write(lane.dir, location)
+    _write(lane.dir, "Assets/a.txt")
+    _run(lane.dir, "add", "--", location, "Assets/a.txt")
+    _run(lane.dir, "commit", "-qm", "Restore user configuration and edit asset")
+    result = _apply(project, lane)
+    assert result["result"] == "merged", result
+
+
+@pytest.mark.parametrize("written,tracked", [("Assets/hook.txt", False), ("Sub/OpenCode.json", False),
+                                             ("Sub/OpenCode.json", True)])
+def test_pending_commit_runs_hook_against_lane_index(project, written, tracked):
+    if tracked:
+        _write(project, written)
+        _run(project, "add", "--", written)
+        _run(project, "commit", "-qm", "Track provider settings")
+    lane = ul.create_lane(project, "provider", editorless=True)
+    hook = Path(project, ".git", "hooks", "pre-commit")
+    hook.write_bytes((
+        f"#!/bin/sh\nmkdir -p {written.rpartition('/')[0]}\n"
+        f"echo test > {written}\ngit add -- {written}\n"
+    ).encode())
+    hook.chmod(0o755)
+    _write(lane.dir, "Assets/a.txt")
+    states = []
+    result = _apply(
+        project, lane, commit_pending=True,
+        before_remove=lambda: states.append(ul._git_out(lane.dir, "status", "--porcelain")),
+    )
+    if written.startswith("Assets/"):
+        assert result["result"] == "merged" and not Path(lane.dir).exists(), result
+        assert states == [""]
+        assert (Path(project) / written).read_text().strip() == "test"
+    else:
+        assert result.get("kind") == "provider_config" and result["files"] == [written], result
+        if tracked:
+            assert (Path(project) / written).read_text() == '{"example":"fixture"}'
+        else:
+            assert not (Path(project) / written).exists()
+
+
+def test_provider_history_supports_old_git_for_editor_lane(project, monkeypatch):
+    import subprocess
+
+    lane = ul.create_lane(project, "provider", editorless=True)
+    lane.editorless = False
+    _write(lane.dir, "Assets/a.txt")
+    _run(lane.dir, "commit", "-qam", "Edit asset")
+    git = ul._git
+
+    def old_git(cwd, *args, **kwargs):
+        if "--diff-merges=first-parent" in args:
+            return subprocess.CompletedProcess(args, 129, "", "unknown option")
+        return git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(ul, "_git", old_git)
+    result = ul.merge_lane(project, lane)
+    assert result["result"] == "merged", result
+
+
+def test_pending_provider_response_has_specific_advice(project):
+    from agentic.subagents import _merge_response
+
+    name = "opencode.json"
+    _write(project, name)
+    _run(project, "add", "--", name)
+    _run(project, "commit", "-qm", "Track user configuration")
+    lane = ul.create_lane(project, "provider", editorless=True)
+    (Path(lane.dir) / name).write_text("{}")
+    result = _apply(project, lane)
+    response = _merge_response(lane.name, None, result)["text"]
+    assert name in response and "provider configuration" in response
+    assert "commit_pending=true" not in response
+
+
+def test_pending_commit_uses_literal_pathspec(project):
+    lane = ul.create_lane(project, "provider", editorless=True)
+    literal = "Assets/a [1].txt"
+    glob_match = "Assets/a 1.txt"
+    _write(lane.dir, literal)
+    _write(lane.dir, glob_match)
+    assert ul._commit_pending(lane, [literal]) is None
+    assert ul._git_out(lane.dir, "diff", "--name-only", "HEAD^", "HEAD") == literal
+    assert ul.pending_helper_work(lane.dir, editorless=True) == [glob_match]
+
+
+def test_incoming_merge_history_checks_provider_on_side_branch(project):
+    lane = ul.create_lane(project, "provider", editorless=True)
+    base = ul._git_out(project, "rev-parse", "HEAD")
+    name = "Sub/OpenCode.json"
+    _write(lane.dir, "Assets/a.txt")
+    _run(lane.dir, "commit", "-qam", "Edit asset")
+    first = ul._git_out(lane.dir, "rev-parse", "HEAD")
+    tree = ul._git_out(lane.dir, "rev-parse", "HEAD^{tree}")
+    _write(lane.dir, name)
+    _run(lane.dir, "add", "--", name)
+    side_tree = ul._git_out(lane.dir, "write-tree")
+    added = ul._git_out(lane.dir, "commit-tree", side_tree, "-p", base, "-m", "Add provider file")
+    side = ul._git_out(lane.dir, "commit-tree", tree, "-p", added, "-m", "Remove provider file")
+    merged = ul._git_out(lane.dir, "commit-tree", tree, "-p", first, "-p", side, "-m", "Merge side")
+    assert added and side and merged
+
+    result = ul._provider_history_refusal(project, base, merged)
+    assert result.get("kind") == "provider_config" and result["files"] == [name], result
+
+
+@pytest.mark.parametrize("provider", [False, True])
+def test_history_failure_refuses_only_listed_provider_path(project, monkeypatch, provider):
+    lane = ul.create_lane(project, "provider", editorless=True)
+    name = "Sub/OpenCode.json" if provider else "Assets/a.txt"
+    _write(lane.dir, name)
+    _run(lane.dir, "add", "--", name)
+    _run(lane.dir, "commit", "-qm", "Add incoming file")
+    names = ul._git_names
+
+    def unsupported(cwd, command, *args):
+        if command == "log" and "--diff-filter=A" in args:
+            return None
+        return names(cwd, command, *args)
+
+    monkeypatch.setattr(ul, "_git_names", unsupported)
+    result = _apply(project, lane)
+    if provider:
+        assert result.get("kind") == "provider_config" and result["files"] == [name], result
+    else:
+        assert result["result"] == "merged", result
+
+
+def test_unreadable_history_refuses_the_merge(project, monkeypatch):
+    lane = ul.create_lane(project, "unreadable", editorless=True)
+    _write(lane.dir, "Assets/a.txt")
+    _run(lane.dir, "add", "--", "Assets/a.txt")
+    _run(lane.dir, "commit", "-qm", "Add incoming file")
+    names = ul._git_names
+    monkeypatch.setattr(ul, "_git_names",
+                        lambda cwd, command, *args: None if command == "log" else names(cwd, command, *args))
+
+    result = _apply(project, lane)
+    assert result["result"] == "refused" and result.get("kind") == "provider_config", result

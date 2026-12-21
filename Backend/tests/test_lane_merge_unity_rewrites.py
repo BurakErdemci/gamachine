@@ -194,3 +194,92 @@ def test_refusal_reports_path_kinds_and_caps_path_count(setup):
 
     result = _apply(root, lane, unexpected_refresh)
     assert '"ProjectSettings/ProjectVersion.txt" (staged)' in result["message"]
+
+
+@pytest.mark.parametrize("verdict", ["clean", "errors"])
+@pytest.mark.parametrize("delete", [False, True])
+def test_lane_lock_change_over_reordered_base(setup, verdict, delete):
+    root, lock, lane = setup
+    if delete:
+        _run(lane.dir, "rm", "--", LOCK)
+        _run(lane.dir, "commit", "-qm", "Remove lock")
+    else:
+        _change_proposed_lock(lane)
+    lock.write_bytes(REORDERED)
+    checked = []
+
+    def refresh():
+        if not checked:
+            checked.append(True)
+            assert lock.exists() is not delete
+            if not delete:
+                assert lock.read_bytes().replace(b"\r\n", b"\n") == PROPOSED
+                lock.write_bytes(REORDERED_PROPOSAL)
+        return {"verdict": verdict}
+
+    result = _apply(root, lane, refresh)
+    assert checked and result["result"] == ("merged" if verdict == "clean" else "refused"), result
+    if verdict == "errors":
+        assert lock.read_bytes() == REORDERED
+    elif not delete:
+        assert lock.read_bytes() == REORDERED_PROPOSAL
+    else:
+        assert not lock.exists()
+    assert ul._git_out(str(root), "diff", "--cached", "--name-only") == ""
+
+
+def test_reordered_lock_at_git_tracked_spelling(project):
+    root = Path(project)
+    lower = "packages/packages-lock.json"
+    lock = root / lower
+    intermediate = root / "packages-case-change"
+    (root / "Packages").rename(intermediate)
+    intermediate.rename(lock.parent)
+    lock.write_bytes(ORIGINAL)
+    _run(root, "config", "core.ignorecase", "false")
+    _run(root, "rm", "--cached", "--", "Packages/manifest.json")
+    _run(root, "add", "--", lower, "packages/manifest.json")
+    _run(root, "commit", "-qm", "Track lowercase lock")
+    assert ul._git_out(str(root), "ls-files", "--", "Packages", "packages").splitlines() == [
+        "packages/manifest.json", lower,
+    ]
+    _run(root, "config", "core.ignorecase", "true")
+    lane = ul.create_lane(project, "rewrite", editorless=True)
+    (Path(lane.dir) / "Assets/a.txt").write_text("helper")
+    _run(lane.dir, "add", "--", "Assets/a.txt")
+    _run(lane.dir, "commit", "-qm", "Edit asset")
+    lock.write_bytes(REORDERED)
+    result = _apply(root, lane)
+    assert result["result"] == "merged", result
+    assert lock.read_bytes() == REORDERED
+
+
+def test_numeric_literal_edit_is_not_a_reorder(setup):
+    root, lock, lane = setup
+    lock.write_bytes(b'{"depth": 1}')
+    _run(root, "add", "--", LOCK)
+    _run(root, "commit", "-qm", "Track numeric lock value")
+    lock.write_bytes(b'{"depth": 1.0}')
+    assert not ul._lock_matches_tree(str(root), "HEAD")
+
+
+@pytest.mark.parametrize("replacement", [None, b"{\"user\": \"save\"}"])
+def test_rollback_keeps_a_concurrent_package_lock_edit(setup, replacement):
+    root, lock, lane = setup
+    _change_proposed_lock(lane)
+    lock.write_bytes(REORDERED)
+    attempts = []
+
+    def refresh():
+        if not attempts:
+            if replacement is None:
+                lock.unlink()
+            else:
+                lock.write_bytes(replacement)
+        attempts.append(True)
+        return {"verdict": "errors"}
+
+    result = _apply(root, lane, refresh)
+    assert result.get("kind") == "interrupted" and LOCK in result["message"], result
+    assert (lock.read_bytes() if lock.exists() else None) == replacement
+    assert ul._git_out(str(root), "diff", "--cached", "--name-only") == ""

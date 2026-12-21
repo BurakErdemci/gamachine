@@ -4,6 +4,7 @@ A lane lives at <project>/.gamachine/lanes/<name> on branch gamachine/<name>. Th
 creates, starts, stops and removes lanes; wiring them into routes or tools happens elsewhere.
 """
 
+import base64
 import ctypes
 import hashlib
 import json
@@ -20,10 +21,10 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, List, Optional
 
 import process_tree
+from package_lock import PACKAGE_LOCK as _PACKAGE_LOCK, package_locks_equal
 from providers.workspace_config import PROVIDER_LOCAL_PATHS, is_provider_local_path
 from spawn_env import build_spawn_env
 
@@ -41,7 +42,6 @@ PER_LANE_BYTES = 6 * GB
 HEADROOM_BYTES = 2 * GB
 _GIT_TIMEOUT_S = 120
 _EXCLUDE_LINE = ".gamachine/"
-_PACKAGE_LOCK = "Packages/packages-lock.json"
 
 # Interface pin with the Unity side: the lane editor reads these two variables.
 ENV_ALLOW_BATCH = "UNITY_MCP_ALLOW_BATCH"
@@ -1202,60 +1202,68 @@ _PENDING_ADD_CHUNK = 100
 
 
 def _commit_pending(record: LaneRecord, dirty: List[str]) -> Optional[str]:
-    """Commit only the named helper files; other staged paths stay out of the commit."""
+    """Commit the checked lane index so Git hooks see the real index."""
     with tempfile.TemporaryDirectory(prefix="gamachine-pending-") as directory:
         pathspec = os.path.join(directory, "paths")
-        with open(pathspec, "wb") as stream:
-            for path in dirty:
-                stream.write(f":(literal){path}\0".encode("utf-8"))
-            # Exclude provider descendants of a replaced file. Unrelated
-            # exclusions can make Git skip an entire untracked directory.
-            candidate_dirs = tuple(f"{path.casefold()}/" for path in dirty)
-            for path in sorted(PROVIDER_LOCAL_PATHS):
-                if path.startswith(candidate_dirs):
-                    stream.write(f":(exclude,icase,literal){path}\0".encode("utf-8"))
-        paths = (f"--pathspec-from-file={pathspec}", "--pathspec-file-nul")
-        add_res = _git(record.dir, "add", "-A", *paths)
-        if add_res.returncode != 0:
-            return (add_res.stderr or add_res.stdout or "").strip() or "git add failed"
-        proposal = _git_out(record.dir, "write-tree")
-        if not proposal:
-            return "Cannot snapshot the pending lane index."
-        staged = _git_names(record.dir, "diff", "--name-only", "--no-renames", "HEAD", proposal)
-        if staged is None:
-            return "Cannot check the pending lane index."
-        additional = sorted(set(staged) - set(dirty))
-        if additional:
-            return "Additional files were staged in the lane: " + ", ".join(additional)
-        # Commit the checked snapshot. Git's path-limited commit would rescan
-        # the worktree, including replacement directories that we just filtered.
-        index = os.path.join(directory, "index")
-        if _git(record.dir, "read-tree", proposal, index_file=index).returncode:
-            return "Cannot prepare the pending commit index."
-        commit_res = _git(record.dir, "commit", "-m", f"Commit pending helper work in lane {record.name}",
-                          index_file=index)
+        # A tracked file replaced by a directory is a deletion. Stage its
+        # tracked entries separately so Git never walks new descendants.
+        replaced, ordinary = [], []
+        for path in dirty:
+            target = os.path.join(record.dir, path)
+            (replaced if os.path.isdir(target) and not os.path.islink(target) else ordinary).append(path)
+        for mode, names in (("-u", replaced), ("-A", ordinary)):
+            if not names:
+                continue
+            with open(pathspec, "wb") as stream:
+                for path in names:
+                    stream.write(f":(literal){path}\0".encode("utf-8"))
+            result = _git(record.dir, "add", mode, f"--pathspec-from-file={pathspec}", "--pathspec-file-nul")
+            if result.returncode:
+                return (result.stderr or result.stdout or "").strip() or "git add failed"
+
+    staged = _git_names(record.dir, "diff", "--cached", "--name-only", "--no-renames", "HEAD")
+    if staged is None:
+        return "Cannot check the pending lane index."
+    additional = sorted(set(staged) - set(dirty))
+    if additional:
+        return "Additional files were staged in the lane: " + ", ".join(additional)
+    commit_res = _git(record.dir, "commit", "-m", f"Commit pending helper work in lane {record.name}")
     if commit_res.returncode != 0:
         return (commit_res.stderr or commit_res.stdout or "").strip() or "git commit failed"
     return None
 
 
-def _added_provider_paths(project: str, base: str, head: str) -> Optional[List[str]]:
-    # Inspect incoming history even when a later commit removes the file.
-    if base == head:
-        return []
-    pathspecs = [f":(icase,literal){path}" for path in sorted(PROVIDER_LOCAL_PATHS)]
-    paths = _git_names(project, "log", "--full-history", "--format=", "--name-only", "--diff-filter=A",
-                       "--diff-merges=first-parent", "--no-renames", f"{base}..{head}", "--", *pathspecs)
-    return sorted(set(paths)) if paths is not None else None
-
-
 def _provider_history_refusal(project: str, base: str, head: str) -> Optional[dict]:
-    added = _added_provider_paths(project, base, head)
+    if base == head:
+        return None
+    # Walk the whole incoming range, including files since removed and
+    # changes introduced by merge commits. -m is supported by older Git.
+    revisions = f"{base}..{head}"
+    options = ("-m", "--format=", "--name-only", "--no-renames")
+    pathspecs = [f":(icase,glob)**/{p}" for p in sorted(PROVIDER_LOCAL_PATHS)]
+    added = _git_names(project, "log", "--full-history", *options, "--diff-filter=A",
+                       revisions, "--", *pathspecs)
     if added is None:
-        return _refused([], "Cannot check incoming history for provider configuration.")
-    if added:
-        return _refused(added, "The lane's history adds local provider configuration: "
-                        + ", ".join(added) + ". Review the lane history before merging.",
+        history = _git_names(project, "log", *options, revisions)
+        incoming = _git_names(project, "ls-tree", "-r", "--name-only", head)
+        if history is None or incoming is None:
+            return _refused([], "Cannot check incoming history for provider configuration.", "provider_config")
+        candidates = sorted({p for p in history + incoming if is_provider_local_path(p)})
+        if candidates:
+            return _refused(candidates, "Cannot verify incoming provider configuration: "
+                            + ", ".join(candidates), "provider_config")
+        return None
+
+    candidates = {path for path in added if is_provider_local_path(path)}
+    if not candidates:
+        return None
+    tracked = _git_names(project, "ls-tree", "-r", "--name-only", base)
+    if tracked is None:
+        return _refused(sorted(candidates), "Cannot verify incoming provider configuration.", "provider_config")
+    added_providers = sorted(candidates - set(tracked))
+    if added_providers:
+        return _refused(added_providers, "The lane's history adds local provider configuration: "
+                        + ", ".join(added_providers) + ". Review the lane history before merging.",
                         "provider_config")
     return None
 
@@ -1279,7 +1287,7 @@ def _main_overlap(project: str, record: LaneRecord, dirty: List[str]) -> List[st
     # For editorless apply, compare a modified lock with the actual checkout
     # proposal once its tree is known. Staged and untracked paths stay protected.
     local = [fold(p) for xy, p in _status_entries(res.stdout)
-             if not (record.editorless and xy == " M" and p == _PACKAGE_LOCK)]
+             if not (record.editorless and xy == " M" and fold(p) == fold(_PACKAGE_LOCK))]
     if not local:
         return []
     files, folders, held = set(), set(), set()  # held: folders git listed whole (untracked, ignored)
@@ -1621,8 +1629,9 @@ def _restore_generated(project, base, tree, generated, committed, indexed):
     """Remove only observed imports. A later save must never be a Git restore target."""
     with _locked_index(project, write=indexed) as lock:
         owned = sorted(generated.keys() - _staged_since(project, tree) - set(committed))
+        retained = {p for p in generated.keys() - set(owned) if os.path.lexists(os.path.join(project, p))}
         if not owned:
-            return
+            return retained
         root = os.path.dirname(_apply_marker(project))
         # Do not automatically delete this directory on an isolation error.
         # It can hold the only copy of a save that raced the move.
@@ -1630,7 +1639,15 @@ def _restore_generated(project, base, tree, generated, committed, indexed):
         for path in owned:
             if not path.startswith("Assets/") or not path.endswith(".meta") or ".." in path.split("/"):
                 raise LaneError(f"Invalid generated metadata path: {path}")
-            _isolate_file(project, private, path, generated[path], _generated_meta_stamp)
+            full = os.path.join(project, path)
+            try:
+                _plain_path(project, full)
+            except LaneError:
+                retained.add(path)
+                continue
+            if os.path.lexists(full) and not _isolate_file(project, private, path, generated[path],
+                                                          _generated_meta_stamp):
+                retained.add(path)
         try:
             if indexed:
                 for i in range(0, len(owned), _PENDING_ADD_CHUNK):
@@ -1641,6 +1658,7 @@ def _restore_generated(project, base, tree, generated, committed, indexed):
                         raise LaneError(f"Cannot restore generated metadata: {result.stderr.strip()}")
         finally:
             shutil.rmtree(private)
+        return retained
 
 
 def _restore_paths(project, index, source, names, worktree=None):
@@ -1678,23 +1696,25 @@ def _path_groups(paths):
 
 def _restore_apply(
     project: str, base: str, tree: str, generated=None, indexed=False, *, preserve_lock=False,
+    lock_path=_PACKAGE_LOCK, rewritten_lock=None, lock_installing=False,
 ) -> List[str]:
     paths, _, _ = _apply_paths(project, base, tree)
     for path in paths:
         try:
             _plain_path(project, os.path.join(project, path))
         except LaneError:
-            if path != _PACKAGE_LOCK:
+            if path != lock_path:
                 raise
             # A linked lock fails verification. Leave the link in place and
             # restore the index and other provisional files.
             preserve_lock = True
+    retained = set()
     if generated:
         current = _git_out(project, "rev-parse", "HEAD")
         committed = _git_names(project, "diff", "--name-only", "--no-renames", base, current) if current else None
         if committed is None:
             raise LaneError("Cannot determine the current main revision.")
-        _restore_generated(project, base, tree, generated, committed, indexed)
+        retained.update(_restore_generated(project, base, tree, generated, committed, indexed))
         paths = [p for p in paths if p not in generated]
 
     # Reconstruct the exact checkout bytes, including Git's newline conversion.
@@ -1717,9 +1737,12 @@ def _restore_apply(
             if committed is None:
                 raise LaneError("Cannot check main for concurrent commits.")
             protected.update(committed)
-            retained = set()
             restore = set()
             held = tempfile.mkdtemp(prefix="gamachine-held-", dir=root)
+            if rewritten_lock and lock_path not in protected:
+                if not _restore_rewritten_lock(project, lock_path, rewritten_lock, original, held,
+                                               installing=lock_installing):
+                    retained.add(lock_path)
             for name, group in groups.items():
                 prefix = name + "/"
                 blocked = any(p == name or p.startswith(prefix) for p in protected)
@@ -1728,7 +1751,7 @@ def _restore_apply(
                 else:
                     restore.add(name)
                 for path in sorted(group, reverse=True):
-                    if path in protected or (preserve_lock and path == _PACKAGE_LOCK):
+                    if path in protected or (path == lock_path and (preserve_lock or rewritten_lock)):
                         continue
                     proposed = os.path.join(expected, path)
                     if not os.path.isfile(proposed):
@@ -1743,7 +1766,7 @@ def _restore_apply(
                 if name in retained:
                     continue
                 for path in sorted(group):
-                    if preserve_lock and path == _PACKAGE_LOCK:
+                    if path == lock_path and (preserve_lock or rewritten_lock):
                         continue
                     src = os.path.join(original, path)
                     if not os.path.isfile(src):
@@ -1762,6 +1785,54 @@ def _restore_apply(
             return sorted(retained)
 
 
+def _restore_rewritten_lock(project, path, record, original, held, *, installing):
+    original_bytes = base64.b64decode(record["original"], validate=True)
+    full = os.path.join(project, path)
+    try:
+        _plain_path(project, full)
+    except LaneError:
+        return False
+    if os.path.lexists(full):
+        if not stat.S_ISREG(os.lstat(full).st_mode):
+            return False
+        with open(full, "rb") as stream:
+            current = stream.read()
+        if current == original_bytes:
+            return True
+        digest = hashlib.sha256(current).digest()
+        if digest.hex() != record["proposed_digest"]:
+            proposal = _lock_blob(project, record["proposal"], path)
+            if proposal is None or not package_locks_equal(current, proposal):
+                return False
+        if not _isolate_file(project, held, path, digest, _file_digest):
+            return False
+    elif record["proposed_digest"] is not None and not installing:
+        # After the install completed, a missing proposed file is a user deletion.
+        return False
+    source = os.path.join(original, path)
+    os.makedirs(os.path.dirname(source), exist_ok=True)
+    with open(source, "wb") as stream:
+        stream.write(original_bytes)
+    try:
+        os.link(source, full)
+    except FileExistsError:
+        return False
+    return True
+
+
+def _pending_meta_paths(project, pending, base, tree):
+    candidates = pending.get("missing_metas")
+    if candidates is not None:
+        return set(candidates)
+    # Earlier markers lack an absence record. Infer file sidecars only for
+    # new assets whose proposed entries actually reached the live index.
+    paths, _, added = _apply_paths(project, base, tree)
+    installed = added - _staged_since(project, tree)
+    sidecars = {p + ".meta" for p in installed if p.startswith("Assets/")
+                and not p.casefold().endswith(".meta") and os.path.lexists(os.path.join(project, p))}
+    return sidecars.difference(paths)
+
+
 def _recover_pending(project: str, observed=None) -> List[str]:
     marker = _apply_marker(project)
     if not os.path.lexists(marker):
@@ -1776,17 +1847,45 @@ def _recover_pending(project: str, observed=None) -> List[str]:
     if not recover_apply(project, pending["lane"], pending["operation_id"]):
         index = _index_path(project)
         _recover_index_lock(index, pending["operation_id"])
-        generated = pending.get("generated", observed)
+        generated = dict(pending.get("generated", observed) or {})
         indexed = pending.get("indexed", False)
         if pending.get("install_inode"):
             # A rename preserves the file identity. Tree equality alone would
             # also match a user who staged the same bytes before installation.
             if os.stat(index).st_ino == pending["install_inode"]:
                 tree, indexed = pending["tree"], True
-        retained = _restore_apply(project, base, tree, generated, indexed,
-                                  preserve_lock=pending.get("preserve_lock", False))
+        # The marker lists only sidecars that were absent before checkout.
+        # A crash before the first observation may leave some of them behind.
+        candidates = _pending_meta_paths(project, pending, base, tree)
+        unrecorded = candidates - generated.keys()
+        for path in sorted(unrecorded):
+            full = os.path.join(project, path)
+            try:
+                _plain_path(project, full)
+            except LaneError:
+                retained.append(path)
+                continue
+            if os.path.lexists(full):
+                stamp = _generated_meta_stamp(full, unrecorded=True)
+                if stamp:
+                    generated[path] = stamp
+                else:
+                    retained.append(path)
+        rewritten_lock = pending.get("rewritten_lock")
+        lock_path = pending.get("lock_path", _PACKAGE_LOCK)
+        if lock_path.casefold() != _PACKAGE_LOCK.casefold():
+            raise LaneError("Invalid pending package lock path.")
+        lock_installing = bool(rewritten_lock and pending.get("install_inode") and not indexed
+                               and pending["tree"] == rewritten_lock["proposal"])
+        retained.extend(_restore_apply(project, base, tree, generated, indexed,
+                                       preserve_lock=pending.get("preserve_lock", False),
+                                       lock_path=lock_path, rewritten_lock=rewritten_lock,
+                                       lock_installing=lock_installing))
+        if candidates:
+            others = _git_names(project, "ls-files", "--others", "--exclude-standard", "--", "Assets") or []
+            retained.extend(path for path in others if path.casefold().endswith(".meta"))
     os.unlink(marker)
-    return retained
+    return sorted(set(retained))
 
 
 def _asset_meta_candidates(project, added, files):
@@ -1808,7 +1907,7 @@ _SCRIPT_IMPORT_DEFAULTS = {
 }
 
 
-def _generated_meta_stamp(full):
+def _generated_meta_stamp(full, *, unrecorded=False):
     """Recognize fresh Unity metadata conservatively and pin its exact bytes."""
     try:
         info = os.lstat(full)
@@ -1832,6 +1931,8 @@ def _generated_meta_stamp(full):
         if not importer and re.fullmatch(r"\w+Importer:", line):
             if script and line != "MonoImporter:":
                 return None
+            if unrecorded and line not in {"MonoImporter:", "DefaultImporter:", "TextScriptImporter:"}:
+                return None
             importer = line
             continue
         if not importer or not line.startswith("  ") or line.lstrip().startswith("#"):
@@ -1841,6 +1942,13 @@ def _generated_meta_stamp(full):
             # A first observation can already contain a user's settings.
             if (not separator or key in seen or not line.startswith("  " + key + ":")
                     or _SCRIPT_IMPORT_DEFAULTS.get(key) != value.strip()):
+                return None
+            seen.add(key)
+        elif unrecorded:
+            defaults = {"externalObjects": "{}", "userData": "", "assetBundleName": "", "assetBundleVariant": ""}
+            if not separator or key in seen or not line.startswith("  " + key + ":"):
+                return None
+            if defaults.get(key) != value.strip():
                 return None
             seen.add(key)
         if key in {"userData", "assetBundleName", "assetBundleVariant"} and value.strip():
@@ -1873,7 +1981,9 @@ def _write_apply_marker(path, record, ctx, base, tree, *, replace=False, **extra
         # until the complete record is durable.
         with open(path, "x", encoding="utf-8", opener=lambda _, flags: os.open(pending, flags, 0o600)) as fh:
             json.dump({"base": base, "tree": tree, "lane": record.name,
-                       "operation_id": ctx["operation_id"], **extra}, fh)
+                       "operation_id": ctx["operation_id"], "lock_path": ctx.get("lock_path", _PACKAGE_LOCK),
+                       "missing_metas": ctx.get("missing_metas", []),
+                       "rewritten_lock": ctx.get("rewritten_lock"), **extra}, fh)
             fh.flush()
             os.fsync(fh.fileno())
         if replace:
@@ -1883,43 +1993,46 @@ def _write_apply_marker(path, record, ctx, base, tree, *, replace=False, **extra
             os.link(pending, path)
 
 
-def _lock_json(data):
-    def reject_constant(value):
-        raise ValueError(f"Invalid JSON constant: {value}")
-
-    def unique_object(pairs):
-        obj = dict(pairs)
-        if len(obj) != len(pairs):
-            raise ValueError("Duplicate JSON object key")
-        return obj
-
-    # A number is distinct from a JSON boolean, and decimals retain precision.
-    def number(value):
-        return (Decimal(value),)
-
-    return json.loads(data, parse_int=number, parse_float=number,
-                      parse_constant=reject_constant, object_pairs_hook=unique_object)
+def _tracked_lock_path(project: str) -> str:
+    dot_git = os.path.join(project, ".git")
+    if not (os.path.isfile(dot_git) or os.path.isfile(os.path.join(dot_git, "HEAD"))):
+        return _PACKAGE_LOCK
+    if _git_out(project, "config", "--bool", "core.ignorecase") == "true":
+        tracked = _git_names(project, "ls-files", "--", f":(icase,literal){_PACKAGE_LOCK}") or []
+        if len(tracked) == 1:
+            return tracked[0]
+    return _PACKAGE_LOCK
 
 
-def _lock_matches_tree(project: str, tree: str) -> bool:
-    path = os.path.join(project, _PACKAGE_LOCK)
+def _lock_blob(project, tree, path):
+    entry = _git_out(project, "ls-tree", tree, "--", path)
+    if not entry or not entry.startswith(("100644 blob ", "100755 blob ")):
+        return None
+    blob = _git(project, "cat-file", "blob", f"{tree}:{path}", binary=True)
+    return blob.stdout if blob.returncode == 0 else None
+
+
+def _matching_lock_bytes(project, tree, path):
+    full = os.path.join(project, path)
     try:
-        _plain_path(project, path)
-        if not stat.S_ISREG(os.lstat(path).st_mode):
-            return False
-        mode_change = _git(project, "diff", "--summary", "--", _PACKAGE_LOCK)
+        _plain_path(project, full)
+        if not stat.S_ISREG(os.lstat(full).st_mode):
+            return None
+        mode_change = _git(project, "diff", "--summary", "--", path)
         if mode_change.returncode or mode_change.stdout:
-            return False
-        entry = _git_out(project, "ls-tree", tree, "--", _PACKAGE_LOCK)
-        if not entry or not entry.startswith(("100644 blob ", "100755 blob ")):
-            return False
-        blob = _git(project, "cat-file", "blob", f"{tree}:{_PACKAGE_LOCK}", binary=True)
-        if blob.returncode:
-            return False
-        with open(path, "rb") as stream:
-            return _lock_json(stream.read()) == _lock_json(blob.stdout)
-    except (OSError, LaneError, ValueError, InvalidOperation, RecursionError, subprocess.SubprocessError):
-        return False
+            return None
+        blob = _lock_blob(project, tree, path)
+        if blob is None:
+            return None
+        with open(full, "rb") as stream:
+            current = stream.read()
+        return current if package_locks_equal(current, blob) else None
+    except (OSError, LaneError, subprocess.SubprocessError):
+        return None
+
+
+def _lock_matches_tree(project: str, tree: str, path: Optional[str] = None) -> bool:
+    return _matching_lock_bytes(project, tree, path or _tracked_lock_path(project)) is not None
 
 
 def _main_diff_refusal(differences: dict, files: List[str]) -> dict:
@@ -1935,11 +2048,11 @@ def _main_diff_refusal(differences: dict, files: List[str]) -> dict:
     return _refused(files, message, "interrupted")
 
 
-def _checkout_without_lock(project, directory, base, tree):
+def _checkout_without_lock(project, directory, base, tree, lock_path):
     index = os.path.join(directory, "index")
     if _git(project, "read-tree", tree, index_file=index).returncode:
         raise LaneError("Cannot prepare the lane checkout index.")
-    _restore_paths(project, index, base, [_PACKAGE_LOCK])
+    _restore_paths(project, index, base, [lock_path])
     checkout = _git(project, "write-tree", index_file=index)
     if checkout.returncode:
         raise LaneError("Cannot prepare the lane checkout tree.")
@@ -1971,15 +2084,22 @@ def _apply_editorless(project, record, ctx, base, head, timeout_s):
         if conflicts:
             return _refused(conflicts, f'Lane "{owner}" owns {", ".join(conflicts)}.', "file_owned")
     marker = _apply_marker(project)
-    lock_worktree = _git_names(project, "diff", "--name-only", "--no-renames", "--", _PACKAGE_LOCK)
+    lock_path = _tracked_lock_path(project)
+    ctx["lock_path"] = lock_path
+    ctx["missing_metas"] = sorted(missing_metas)
+    lock_worktree = _git_names(project, "diff", "--name-only", "--no-renames", "--", lock_path)
     if lock_worktree is None:
         return _refused(files, "Cannot check the main package lock.", "interrupted")
-    preserve_lock = bool(lock_worktree and _PACKAGE_LOCK in files)
-    if lock_worktree and not _lock_matches_tree(project, tree):
-        return _main_diff_refusal({_PACKAGE_LOCK: {"changed"}}, files)
+    separate_lock = bool(lock_worktree and lock_path in files)
+    original_lock = None
+    if lock_worktree and not _lock_matches_tree(project, tree, lock_path):
+        original_lock = _matching_lock_bytes(project, base, lock_path) if separate_lock else None
+        if original_lock is None:
+            return _main_diff_refusal({lock_path: {"changed"}}, files)
+    preserve_lock = separate_lock and original_lock is None
 
     with tempfile.TemporaryDirectory(dir=os.path.dirname(marker)) as directory:
-        checkout_tree = _checkout_without_lock(project, directory, base, tree) if preserve_lock else tree
+        checkout_tree = _checkout_without_lock(project, directory, base, tree, lock_path) if separate_lock else tree
         # Check before checkout, then let Git atomically reject any overlapping
         # staging or an untracked file in the exact delta.
         check = _git(project, "read-tree", "-m", "-u", "--dry-run", base, checkout_tree, timeout=timeout_s)
@@ -1995,7 +2115,7 @@ def _apply_editorless(project, record, ctx, base, head, timeout_s):
         if diff.returncode or _git_out(project, "rev-parse", "HEAD") != base:
             return _refused(files, "Cannot confirm a clean main index before checkout.", "interrupted")
         _write_apply_marker(marker, record, ctx, base, checkout_tree, preserve_lock=preserve_lock)
-        if not preserve_lock or len(files) > 1:
+        if not separate_lock or len(files) > 1:
             checkout = _git(project, "apply", "--index", "--whitespace=nowarn", delta, timeout=timeout_s)
             if checkout.returncode:
                 # Git rejected the patch. There is no installed proposal to undo.
@@ -2003,21 +2123,44 @@ def _apply_editorless(project, record, ctx, base, head, timeout_s):
                 return _refused(files, "Cannot check out the lane tree: " + checkout.stderr.strip())
     try:
         refusal = None
-        if preserve_lock:
+        if separate_lock:
             def installing(inode):
+                if original_lock is not None:
+                    proposed = os.path.join(expected, lock_path)
+                    digest = _file_digest(proposed)
+                    ctx["rewritten_lock"] = {
+                        "original": base64.b64encode(original_lock).decode("ascii"),
+                        "proposal": tree,
+                        "proposed_digest": digest.hex() if digest is not None else None,
+                    }
                 _write_apply_marker(marker, record, ctx, base, tree, replace=True,
-                                    checkout=checkout_tree, preserve_lock=True, install_inode=inode)
+                                    checkout=checkout_tree, preserve_lock=preserve_lock, install_inode=inode)
+                if original_lock is not None:
+                    # Leave the holding directory intact if isolation raises:
+                    # it could contain a concurrent save that could not be relinked.
+                    held = tempfile.mkdtemp(prefix="gamachine-lock-", dir=os.path.dirname(marker))
+                    isolated = _isolate_file(project, held, lock_path, hashlib.sha256(original_lock).digest(),
+                                             _file_digest)
+                    try:
+                        if not isolated:
+                            raise LaneError("The main package lock changed during checkout.")
+                        if digest is not None:
+                            os.link(proposed, os.path.join(project, lock_path))
+                    finally:
+                        shutil.rmtree(held)
 
             try:
-                # The existing worktree bytes already represent the proposal.
-                # Install only the lane's blob into the index.
-                with _locked_index(project, write=True, before_install=installing) as index:
-                    if _PACKAGE_LOCK in _staged_since(project, checkout_tree):
-                        raise LaneError("The main package lock was staged during checkout.")
-                    _restore_paths(project, index, tree, [_PACKAGE_LOCK])
-                _write_apply_marker(marker, record, ctx, base, tree, replace=True, preserve_lock=True)
+                with tempfile.TemporaryDirectory(dir=os.path.dirname(marker)) as private:
+                    expected = os.path.join(private, "expected") if original_lock is not None else None
+                    if expected:
+                        os.mkdir(expected)
+                    with _locked_index(project, write=True, before_install=installing) as index:
+                        if lock_path in _staged_since(project, checkout_tree):
+                            raise LaneError("The main package lock was staged during checkout.")
+                        _restore_paths(project, index, tree, [lock_path], expected)
+                _write_apply_marker(marker, record, ctx, base, tree, replace=True, preserve_lock=preserve_lock)
             except (OSError, LaneError, subprocess.SubprocessError) as exc:
-                refusal = _refused([_PACKAGE_LOCK], f"Cannot install the proposed lock: {exc}", "interrupted")
+                refusal = _refused([lock_path], f"Cannot install the proposed lock: {exc}", "interrupted")
         if not refusal:
             refusal = _verify_apply(project, record, ctx, base, head, tree, files, deleted,
                                     missing_metas, timeout_s, preserve_lock=preserve_lock)
@@ -2049,6 +2192,7 @@ def _verify_apply(
 ):
     """Check all Unity inputs, including dependencies the helper never touched."""
     incoming = set(files)
+    lock_path = ctx["lock_path"]
 
     def relevant(path):
         return (path in incoming or path.casefold().startswith(("assets/", "packages/", "projectsettings/"))
@@ -2070,12 +2214,12 @@ def _verify_apply(
             if changes is None:
                 return False
             for path in filter(relevant, changes):
-                if (label != "changed" or path != _PACKAGE_LOCK or path in differences
-                        or not _lock_matches_tree(project, expected)):
+                if (label != "changed" or path != lock_path or path in differences
+                        or not _lock_matches_tree(project, expected, lock_path)):
                     mark(path, label)
         others = _git_names(project, "ls-files", "--others", "--exclude-standard")
         ignored_lock = _git_names(project, "ls-files", "--others", "--ignored", "--exclude-standard",
-                                  "--", _PACKAGE_LOCK)
+                                  "--", lock_path)
         if others is None or ignored_lock is None:
             return False
         # Ignored sidecars are also inputs to Unity. Inspect each candidate
@@ -2181,7 +2325,7 @@ def merge_lane(project: str, record: LaneRecord, *, timeout_s: int = 300,
         return _refused([], "Editorless apply needs an operation id and a Unity refresh callback.")
     with _merge_lock_for(project):
         try:
-            _recover_pending(project)
+            retained = _recover_pending(project)
             if record.editorless:
                 recovered = recover_apply(project, record.name, operation_id)
                 if recovered:
@@ -2202,6 +2346,8 @@ def merge_lane(project: str, record: LaneRecord, *, timeout_s: int = 300,
         for key in ("operation_id", "unity", "rollback_unity"):
             if ctx.get(key) is not None:
                 res[key] = ctx[key]
+        if retained:
+            res["message"] += " Recovery preserved local paths: " + ", ".join(retained)
         note = lane_note(ctx.get("evidence"))
         if note:
             res["evidence"] = ctx["evidence"]
