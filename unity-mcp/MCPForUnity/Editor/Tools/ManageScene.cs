@@ -748,6 +748,53 @@ namespace MCPForUnity.Editor.Tools
             }
         }
 
+        internal static Dictionary<string, object> CaptureVisitImage(Scene scene, int maxResolution)
+        {
+            Camera camera = Camera.main;
+            if (camera == null || camera.gameObject.scene != scene)
+            {
+                camera = scene.GetRootGameObjects()
+                    .SelectMany(root => root.GetComponentsInChildren<Camera>())
+                    .FirstOrDefault(candidate => candidate.isActiveAndEnabled);
+            }
+
+            GameObject temporary = null;
+            try
+            {
+                if (camera == null)
+                {
+                    var renderers = scene.GetRootGameObjects()
+                        .SelectMany(root => root.GetComponentsInChildren<Renderer>())
+                        .Where(renderer => renderer.enabled).ToArray();
+                    var bounds = renderers.Length == 0
+                        ? new Bounds(Vector3.zero, Vector3.one)
+                        : renderers[0].bounds;
+                    foreach (var renderer in renderers)
+                        bounds.Encapsulate(renderer.bounds);
+
+                    temporary = new GameObject("__SceneVisitCamera") { hideFlags = HideFlags.HideAndDontSave };
+                    camera = temporary.AddComponent<Camera>();
+                    camera.enabled = false;
+                    Vector3 direction = new Vector3(1f, 0.7f, -1f).normalized;
+                    float radius = Mathf.Max(0.5f, bounds.extents.magnitude);
+                    float halfFov = camera.fieldOfView * Mathf.Deg2Rad / 2f;
+                    float narrowHalfFov = Mathf.Min(halfFov, Mathf.Atan(Mathf.Tan(halfFov) * camera.aspect));
+                    camera.transform.position = bounds.center + direction * (radius / Mathf.Sin(narrowHalfFov) + radius);
+                    camera.transform.LookAt(bounds.center);
+                    camera.farClipPlane = Mathf.Max(camera.farClipPlane, 6f * radius);
+                }
+
+                var (image, width, height) = ScreenshotUtility.RenderCameraToBase64(camera, maxResolution);
+                var result = new ScreenshotCaptureResult(null, null, 1, false, image, width, height);
+                return BuildScreenshotResponseData(result, camera.name, includeImage: true);
+            }
+            finally
+            {
+                if (temporary != null)
+                    UnityEngine.Object.DestroyImmediate(temporary);
+            }
+        }
+
         private static Dictionary<string, object> BuildScreenshotResponseData(
             ScreenshotCaptureResult result,
             string cameraName,
