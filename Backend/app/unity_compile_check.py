@@ -35,6 +35,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import process_tree
 import unity_lanes
+from package_lock import PACKAGE_LOCK, package_locks_equal
 from path_containment import is_within
 from spawn_env import build_spawn_env
 
@@ -584,7 +585,7 @@ def discover_dags(reference_project: str) -> Tuple[Dict[str, str], Optional[str]
     for kind in ("editor", "player"):
         if candidates[kind]:
             ranked = sorted(candidates[kind], reverse=True)
-            if kind == "editor" and not candidates["player"] and editor_only_dags:
+            if kind == "editor" and editor_only_dags:
                 # A player response that declares UNITY_EDITOR can look like
                 # an editor cache. Prefer a DAG with an editor-only assembly.
                 ranked = [item for item in ranked if item[4] in editor_only_dags]
@@ -853,7 +854,7 @@ def _newer_than_compile(paths: Dict[str, str], compiled_at: float) -> Optional[s
     return None
 
 
-def _settings_match_prior_commit(project: str, settings: str, compiled_at: float) -> bool:
+def _matches_prior_commit(project: str, path: str, compiled_at: float, *, lock=False) -> bool:
     """Corroborate an unchanged resave with the last committed file, without filters or fetches."""
     if not os.path.isdir(_project_path(project, ".git")):
         return False
@@ -861,23 +862,31 @@ def _settings_match_prior_commit(project: str, settings: str, compiled_at: float
     timeout = min(2.0, budget.deadline - time.monotonic()) if budget else 2.0
     if timeout <= 0:
         return False
+    flags = ("--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects")
     try:
         result = unity_lanes._git(
-            project, "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
+            project, *flags,
             "log", "-1", "--format=%ct", "--raw", "--no-abbrev", "--no-renames",
-            "--no-ext-diff", "--no-textconv", "--no-show-signature", "HEAD", "--", settings,
+            "--no-ext-diff", "--no-textconv", "--no-show-signature", "HEAD", "--", path,
             timeout=timeout, utf8=True,
         )
     except (OSError, subprocess.SubprocessError):
         return False
     match = re.fullmatch(
-        r"(\d+)\s+:\d+ 100644 [0-9a-f]+ ([0-9a-f]+) [AM]\t" + re.escape(settings),
+        r"(\d+)\s+:\d+ 100644 [0-9a-f]+ ([0-9a-f]+) [AM]\t" + re.escape(path),
         result.stdout.strip(),
     )
     if result.returncode or not match or int(match[1]) >= int(compiled_at):
         return False
-    with open(_project_path(project, settings), "rb") as stream:
+    with open(_project_path(project, path), "rb") as stream:
         content = stream.read()
+    if lock:
+        try:
+            blob = unity_lanes._git(project, *flags, "cat-file", "blob", match[2],
+                                    binary=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return blob.returncode == 0 and package_locks_equal(content, blob.stdout)
     digest = hashlib.sha256 if len(match[2]) == 64 else hashlib.sha1
     return digest(b"blob %d\0" % len(content) + content).hexdigest() == match[2]
 
@@ -927,18 +936,27 @@ def _check_staleness(
     if src_ver_txt.strip() != ref_ver_txt.strip():
         return None, None, "ProjectSettings/ProjectVersion.txt differs from reference project"
 
-    # Packages/manifest.json and Packages/packages-lock.json
-    for pkg_file in ("manifest.json", "packages-lock.json"):
-        src_p = os.path.join(source_root, "Packages", pkg_file)
-        ref_p = os.path.join(reference_project, "Packages", pkg_file)
+    # Unity can resave the lock with different object key order.
+    src_lock, ref_lock = (
+        unity_lanes._tracked_lock_path(project) if os.path.lexists(_project_path(project, ".git")) else PACKAGE_LOCK
+        for project in (source_root, reference_project)
+    )
+    manifest = "Packages/manifest.json"
+    for src_rel, ref_rel in ((manifest, manifest), (src_lock, ref_lock)):
+        src_p = _project_path(source_root, src_rel)
+        ref_p = _project_path(reference_project, ref_rel)
         src_exists = os.path.isfile(src_p)
         ref_exists = os.path.isfile(ref_p)
-        if pkg_file == "manifest.json" and not (src_exists and ref_exists):
-            return None, None, f"Packages/{pkg_file} missing"
+        if ref_rel == manifest and not (src_exists and ref_exists):
+            return None, None, f"{manifest} missing"
         if src_exists != ref_exists:
-            return None, None, f"Packages/{pkg_file} differs from reference project"
+            return None, None, f"{ref_rel} differs from reference project"
         if src_exists and not _same_content(src_p, ref_p):
-            return None, None, f"Packages/{pkg_file} differs from reference project"
+            if ref_rel != manifest:
+                with open(src_p, "rb") as src, open(ref_p, "rb") as ref:
+                    if package_locks_equal(src.read(), ref.read()):
+                        continue
+            return None, None, f"{ref_rel} differs from reference project"
 
     # Embedded packages are compiled by Unity from their sources; the check only
     # reuses the reference's compiled package dlls, so any source difference
@@ -1031,7 +1049,7 @@ def _check_staleness(
     # Timestamps can indicate stale structural inputs. They cannot establish
     # that two independent Bee builds describe Unity's current state.
     structural: Dict[str, str] = {}
-    for rel in (settings, "ProjectSettings/ProjectVersion.txt", "Packages/manifest.json", "Packages/packages-lock.json"):
+    for rel in (settings, "ProjectSettings/ProjectVersion.txt", manifest, ref_lock):
         path = os.path.join(reference_project, *rel.split("/"))
         if os.path.isfile(path):
             structural[rel] = path
@@ -1054,13 +1072,21 @@ def _check_staleness(
         if not dag_dir:
             return None, None, f"no {target} Bee response files found in reference Library"
         compiled_at = dag_compile_time(dag_dir)
-        newer = _newer_than_compile(structural, compiled_at)
-        # Unity can rewrite settings at the end of a player build. Only
-        # reconsider that file after a fresh editor check and an exact match
-        # with a blob predating the player build. All other inputs still gate.
-        if (newer == settings and target == "player" and "editor" in responses
-                and _settings_match_prior_commit(reference_project, settings, compiled_at)):
-            newer = _newer_than_compile({k: v for k, v in structural.items() if k != settings}, compiled_at)
+        candidates = structural.copy()
+        newer = _newer_than_compile(candidates, compiled_at)
+        while newer:
+            # Unity can reorder the package lock or resave player settings.
+            # In either case a commit must corroborate the cached inputs.
+            if newer == ref_lock:
+                same = _matches_prior_commit(reference_project, newer, compiled_at, lock=True)
+            elif newer == settings and target == "player" and "editor" in responses:
+                same = _matches_prior_commit(reference_project, newer, compiled_at)
+            else:
+                break
+            if not same:
+                break
+            del candidates[newer]
+            newer = _newer_than_compile(candidates, compiled_at)
         if newer:
             reason = f"reference project's {newer} changed after its last Unity {target} compile"
             if target == "editor":

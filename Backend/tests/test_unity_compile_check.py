@@ -1519,3 +1519,64 @@ def test_live_compile_check_against_reference_project(tmp_path):
         if p.is_file()
     }
     assert after_snapshot == before_snapshot
+
+
+@pytest.mark.parametrize("history", ["old", "new", "different", "absent"])
+def test_reordered_lock_replay_requires_prior_commit(monkeypatch, tmp_path, history):
+    from tests.test_unity_lanes import _run
+
+    _patch_fake_hub(monkeypatch, tmp_path, version="6000.0.22f1")
+    lane, ref = _make_lane_pair(tmp_path, version="6000.0.22f1")
+    lock = ref / "Packages" / "packages-lock.json"
+    original = b'{"dependencies":{"a":{"depth":1},"b":{}}}'
+    (lane / "Packages" / lock.name).write_bytes(original)
+    if history != "absent":
+        _run(ref, "init", "-q")
+        lock.write_bytes(original if history != "different" else original.replace(b":1", b":2"))
+        _run(ref, "add", "Packages/packages-lock.json")
+        date = "2025-01-01T00:00:00+00:00" if history == "new" else "2023-01-01T00:00:00+00:00"
+        monkeypatch.setenv("GIT_COMMITTER_DATE", date)
+        _run(ref, "-c", "user.name=Lane Test", "-c", "user.email=lane@example.invalid",
+             "-c", "commit.gpgsign=false", "commit", "-qm", "Track package lock")
+    lock.write_bytes(b'{ "dependencies": {"b":{}, "a": {"depth":1}} }\r\n')
+    for path in ref.rglob("*"):
+        if path.is_file() and ".git" not in path.relative_to(ref).parts:
+            stamp = 1.72e9 if path == lock else 1.71e9 if path.suffix == ".rsp" else 1.70e9
+            os.utime(path, (stamp, stamp))
+    result = ucc.compile_check(str(lane), runner=_ok_runner())
+    if history == "old":
+        assert result.verdict == "no_errors_found", result.reason
+        assert result.targets_checked == ["editor", "player"]
+    else:
+        assert result.verdict == "unity_needed" and "changed after" in result.reason
+
+
+def test_discover_dags_prefers_editor_assembly_with_player_dag(tmp_path):
+    ref = _make_fake_project(tmp_path / "Proj")
+    artifacts = ref / "Library" / "Bee" / "artifacts"
+    preferred = artifacts / "abcd1111.dag"
+    editor = preferred / "Assembly-CSharp-Editor.rsp"
+    editor.write_bytes((preferred / "Assembly-CSharp.rsp").read_bytes())
+    disguised = artifacts / "looksE.dag"
+    disguised.mkdir()
+    rsp = disguised / "Assembly-CSharp.rsp"
+    rsp.write_bytes((preferred / rsp.name).read_bytes())
+    for path in artifacts.glob("*/*.rsp"):
+        when = 1.7e9 if path == rsp else 1.6e9
+        os.utime(path, (when, when))
+    dags, error = ucc.discover_dags(str(ref))
+    assert not error and Path(dags["editor"]) == preferred and "player" in dags
+
+
+def test_player_cache_without_editor_refuses_replay(monkeypatch, tmp_path):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, ref = _make_lane_pair(tmp_path)
+    (ref / "Library" / "Bee" / "artifacts" / "abcd1111.dag").rename(ref / "old-editor-cache")
+
+    def must_refuse_before_replay(*args, **kwargs):
+        pytest.fail("Replay preparation requires an editor cache")
+
+    monkeypatch.setattr(ucc, "check_staleness", must_refuse_before_replay)
+    result = ucc.compile_check(str(lane), runner=_ok_runner())
+    assert result.verdict == "unity_needed" and "no editor Bee response" in result.reason
+    assert not result.targets_checked
