@@ -29,7 +29,7 @@ cannot verify the new Mac update signature. From 4.0.4 on, the app updates itsel
 
 ---
 
-Sign in to every CLI from inside Gamachine, install Codex and the other npm-based CLIs without installing Node.js yourself, and get steadier agent browsing, Unity lane merges and message queues.
+Sign in to every CLI from inside Gamachine, install Codex and the other npm-based CLIs without installing Node.js yourself, see the videos, pictures, PDFs and 3D models your agents send right in the chat, and get steadier agent browsing, Unity lane merges and message queues.
 
 ### Sign in from the app
 - **Gamachine shows whether each CLI is signed in.** Claude Code, Codex and Antigravity report signed in, signed out or unknown in the model menu and in Settings → Models. Every installed CLI that is not confirmed signed in offers **Sign in**.
@@ -42,12 +42,21 @@ Sign in to every CLI from inside Gamachine, install Codex and the other npm-base
 - **Gamachine now ships its own Node.js (v24 LTS).** Installing Codex, and on Windows Copilot and OpenCode, works on a computer without Node.js, WinGet or administrator rights. CLIs installed this way live in Gamachine's own folder and are found by the app and its terminal. A Node.js you installed yourself keeps priority.
 - **Install results are honest.** The install window reports success only when the install succeeded, on Windows and macOS.
 
+### Files in the chat
+- **Videos and pictures an agent sends show up in the chat itself.** Play a video on its card, or click a picture to enlarge it.
+- **PDFs and 3D models have previews too.** A PDF shows its first page and opens in a page-by-page reader; a 3D model opens in Gamachine's model viewer.
+- **Pictures you attach open at full size.** Click the thumbnail in the message box, in a sent message or in the queue.
+- **The browser remote loads sent files one at a time.** Files over 8 MB wait for your click.
+
 ### Agent browser
 - **Pages and popups behave at any window zoom.** The browser view keeps its bounds when the app is zoomed, popup-started downloads finish without native dialogs, and paused popup downloads are cancelled when their opener closes.
 - **Refused local pages say why.** The agent and the panel see which origins a local page was refused, once per document.
 
 ### Unity lanes
 - **Lane merges accept new assets that Unity gives meta files**, survive interruptions without losing your concurrent saves, and keep customized script importer settings.
+- **Lane merges work on Unity 6000.0 projects.** Unity reordering `packages-lock.json` no longer blocks a merge, and a refused merge names the files behind it.
+- **Lanes check their C# on Unity 6000.0 without opening an editor.** Without a usable player build, Gamachine checks editor code only and says so in the result.
+- **Gamachine's own provider files stay out of your repository.** They no longer add lines to a lane's `.gitignore` or enter its commits.
 - **A separate lane editor needs a stated reason.** Helpers share your editor by default; opening their own editor now requires saying why.
 
 ### Sessions and queues
@@ -55,6 +64,8 @@ Sign in to every CLI from inside Gamachine, install Codex and the other npm-base
 - **Queued messages are marked sent only when the provider takes them.** Queue identities survive a restart, and an abandoned queued opening comes back with its attachments.
 
 ### Known, not fixed
+- A video in a format the built-in player cannot decode shows a message instead of playing; save it to watch it.
+- 3D previews load only what is inside the sent file. Models that point to separate texture files open without them.
 - If only an old Antigravity folder is on your PATH, Gamachine uses that old copy, as your terminal does. Update it or remove it from PATH.
 - OpenCode always shows as signed in, and Kimi's sign-in status shows as unknown.
 - The side chat has no **Sign in again** button; use the main chat or Settings → Models.
