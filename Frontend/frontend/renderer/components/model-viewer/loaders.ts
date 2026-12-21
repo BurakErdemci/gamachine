@@ -66,6 +66,10 @@ const asArray = (m: THREE.Material | THREE.Material[] | null | undefined): THREE
 const createManager = (): THREE.LoadingManager => {
   const manager = new THREE.LoadingManager();
   manager.onError = () => {};
+  // A model names its own resource addresses, and the renderer policy lets fetch reach
+  // localhost: only bytes embedded in the file may load (measured 21 Dec 2026, a .glb
+  // texture address was requested as written).
+  manager.setURLModifier((url) => (/^(data|blob):/i.test(url) ? url : 'data:,'));
   return manager;
 };
 
