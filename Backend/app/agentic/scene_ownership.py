@@ -245,7 +245,7 @@ def admit(db, project: str, chat: int, tool: str, params: dict, *,
                 # Unity validates the path again, including links.
                 path = _scene_key(arguments.get("target"))
                 if path is None:
-                    continue
+                    return "scene_visit: use the plain scene path, such as Assets/Scenes/Main.unity.", False
                 refusal = _scene_refusal(db, project, path, chat)
                 if refusal:
                     return refusal, False

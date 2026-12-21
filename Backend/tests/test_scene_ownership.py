@@ -184,6 +184,7 @@ def test_windows_aliases_of_a_scene_cannot_be_played(workspace, alias):
     _, _, _, _, a, _ = workspace
     assert check(workspace, a["child_conv"], "play_session", args={"action": "start", "scene": "Assets/Scenes/Main.unity"})["ok"]
     assert not check(workspace, a["child_conv"], "play_session", args={"action": "start", "scene": alias})["ok"]
+    assert not check(workspace, a["child_conv"], args={"action": "edit", "target": alias})["ok"]
 
 
 @pytest.mark.parametrize("spelling", [f" {SCENE} ", SCENE.replace("Assets/", "Assets/./", 1),
