@@ -15,6 +15,8 @@ import action_risk
 from action_risk import CRITICAL, ROUTINE, classify
 from agentic import command_safety
 
+SED_SUFFIX = " ''" if sys.platform == "darwin" else ""  # BSD sed -i needs a backup suffix
+
 APP_DIR = Path(__file__).resolve().parent.parent / "app"
 
 
@@ -145,6 +147,14 @@ _CODEX_PS = r'"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -
 @pytest.mark.parametrize("dialect, command, reason", [
     ("cmd", "del/q x", "shell_delete_move"),
     ("cmd", ",del x", "shell_delete_move"),
+    ("cmd", "rd/s/q.exe x", "shell_delete_move"),
+    ("cmd", "taskkill.exe/im x", "shell_permission"),
+    ("cmd", "reg/x delete HKCU", "shell_permission"),
+    ("cmd", "powershell/c x", "shell_inline_code"),
+    ("posix", """A=1 awk 'BEGIN{system("echo marker")}'""", "shell_inline_code"),
+    ("posix", """setsid awk 'BEGIN{system("echo marker")}'""", "shell_inline_code"),
+    ("posix", "git worktree remove --for x", "shell_git_write"),
+    ("powershell", "make 'X=$(shell echo marker)'", "shell_metachar"),
     ("cmd", "=del x", "shell_delete_move"),
     ("posix", """env awk 'BEGIN{system("echo marker")}'""", "shell_inline_code"),
     ("posix", "busybox sed -n '1e echo marker' Assets/a.txt", "shell_inline_code"),
@@ -242,7 +252,7 @@ def test_text_program_side_effects_need_approval(dialect, program, source, ws):
     ("posix", r"sed -n 's|a\|b|e/w|gp' Assets/a.txt"),
     ("powershell", "awk '{ print $1 }' Assets/a.txt"),
     ("posix", """gawk 'BEGIN { print "system() | >" }'"""),
-    ("powershell", "sed -i 's/x/y/g' Assets/a.txt"),
+    ("powershell", f"sed -i{SED_SUFFIX} 's/x/y/g' Assets/a.txt"),
 ])
 def test_read_only_text_programs_are_routine(dialect, command, ws):
     risk = action_risk.classify_shell(command, cwd=ws, workspace=ws, dialect=dialect)
@@ -264,6 +274,16 @@ def test_read_only_text_programs_are_routine(dialect, command, ws):
 def test_text_programs_require_known_programs_and_local_inputs(command, ws):
     risk = action_risk.classify_shell(command, cwd=ws, workspace=ws, dialect="powershell")
     assert risk.critical, (command, risk)
+
+
+def test_bsd_sed_reads_the_word_after_in_place_as_a_suffix(monkeypatch):
+    monkeypatch.setattr(action_risk.sys, "platform", "darwin")
+
+    def judge(tail):
+        return action_risk._text_program_risk("sed", tail, None, "posix", "/w", "/w", 0)
+
+    assert judge("-i 's/a/b/' 'w x' a.txt").critical
+    assert judge("-i 's/a/b/' a.txt").critical
 
 
 def test_wildcard_read_checks_targets_before_following_links(ws, tmp_path):

@@ -3,6 +3,7 @@
 security-changing work; everything else runs on its own. One row per line of the
 owner's CRITICAL and ROUTINE lists."""
 import os
+import sys
 
 import pytest
 
@@ -418,7 +419,7 @@ def test_turn_two_architect_decisions_card(command, ws):
 
 @pytest.mark.parametrize("command", [
     'eval "echo x"', "git tag v1", "git config user.email me@x", "git config alias.st status",
-    "sed -i s/a/b/ a.txt", "truncate -s 0 a.txt", "uv run pytest", "go mod tidy",
+    "sed -i '' s/a/b/ a.txt" if sys.platform == "darwin" else "sed -i s/a/b/ a.txt", "truncate -s 0 a.txt", "uv run pytest", "go mod tidy",
 ])
 def test_turn_two_ordinary_forms_stay_routine(command, ws):
     assert shell(command, ws).verdict == ROUTINE, (command, shell(command, ws))

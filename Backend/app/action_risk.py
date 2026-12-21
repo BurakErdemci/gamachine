@@ -1540,8 +1540,10 @@ _EXPLICIT_PS = re.compile(r"(?:get-content|get-childitem|get-item|test-path|reso
                           r"add-content|out-file|copy-item|invoke-webrequest|invoke-restmethod)")
 _AWK_PROGRAMS = frozenset({"awk", "gawk", "mawk", "nawk"})
 _TEXT_PROGRAMS = _AWK_PROGRAMS | {"sed"}
-_LAUNCHERS = frozenset({"env", "busybox", "toybox", "nice", "nohup", "time", "timeout", "command", "exec",
-                        "stdbuf", "winpty", "wsl", "xargs"})
+_PATTERN_PROGRAMS = frozenset({"rg", "grep", "egrep", "fgrep", "findstr", "git"})
+# These programs read `awk` or `sed` as text, not as a program to run.
+_TEXT_ARGUMENT_HEADS = _TEXT_PROGRAMS | {"rg", "grep", "egrep", "fgrep", "findstr", "echo", "git", "which",
+                                         "where", "ls", "cat"}
 _PS_NATIVE = (_TEXT_PROGRAMS | _POWERSHELLS | _POSIX_SHELLS | _SCRIPT_HOSTS | _DELETE_MOVE | _INLINE_VERBS
               | _NETWORK | _HTTP_CLIENTS | _PACKAGE_MANAGERS | _SYSTEM_INSTALLERS | _PERMISSION
               | _CONTAINER_ENGINES | frozenset({
@@ -1558,8 +1560,7 @@ _CMD_INTERNAL = frozenset(
     "goto if md mkdir mklink move path pause popd prompt pushd rd rem ren rename rmdir set "
     "setlocal shift start time title type ver verify vol".split()
 )
-_CMD_SWITCH_PROGRAMS = frozenset({"cmd", "net", "net1", "sc", "taskkill", "tskill", "robocopy"})
-_CMD_HEAD = re.compile(r"""([A-Za-z][A-Za-z0-9]*)(?=[/;,=+."\\:*?\[(])""")
+_CMD_HEAD = re.compile(r"""([A-Za-z][A-Za-z0-9]*)(?:\.(?:exe|com|cmd|bat))?(?=[/;,=+."\\:*?\[(])""", re.I)
 _CMD_EXECUTABLE = re.compile(r"[\w-]+(?:[\\/][\w.-]+)*\.(?:exe|com|cmd|bat)", re.I)
 _CMD_DISPATCH = frozenset({"call", "for", "if", "start"})
 
@@ -1572,10 +1573,11 @@ def _cmd_head(raw: str) -> tuple[str, str, bool]:
         core = core.rstrip(") \t\r\n")
     exe, tail = command_head(core) if not core.startswith("'") else ("", core)
     match = _CMD_HEAD.match(core)
-    if match and not _CMD_EXECUTABLE.fullmatch(exe):
+    if match:
         name = match[1].lower()
         rest = core[match.end():]
-        if name in _CMD_INTERNAL or (name in _CMD_SWITCH_PROGRAMS and rest.startswith("/")):
+        # cmd ends any name at a slash; only a backslash continues a path.
+        if name in _CMD_INTERNAL or (rest.startswith("/") and not _CMD_EXECUTABLE.fullmatch(exe)):
             return match[1], rest, grouped
     return exe, tail, grouped
 
@@ -1654,6 +1656,9 @@ def _text_program_risk(head: str, tail: str, tokens: Optional[list], dialect: st
             programs.append(arg[2:] if arg.startswith("-e") else arg.split("=", 1)[1])
         elif not awk and arg in {"-i", "--in-place"}:
             in_place = True
+            # BSD sed takes the word after -i as the backup suffix, so the program is the word after it.
+            if sys.platform == "darwin" and next(operands, None) != "":
+                return _critical("shell_inline_code", head)
         elif not awk and re.fullmatch(r"-[nErsu]+", arg):
             continue
         elif arg.startswith("-"):
@@ -1777,8 +1782,9 @@ def _trigger(words: list, *, inline: bool = False) -> Optional[Risk]:
     for v in verbs:
         if v in _INLINE_VERBS:
             return _critical("shell_inline_code", v)
-    if verbs and verbs[0] in _LAUNCHERS and any(v in _TEXT_PROGRAMS for v in verbs[1:]):
-        # The program text of awk and sed is judged only when they lead the command.
+    if verbs and verbs[0] not in _TEXT_ARGUMENT_HEADS and any(v in _TEXT_PROGRAMS for v in verbs[1:]):
+        # A launcher or NAME=value prefix may run awk or sed, whose program text is judged only
+        # when they lead the command.
         return _critical("shell_inline_code", verbs[0])
     for i, (v, w) in enumerate(zip(verbs, lows)):
         if v in _NETWORK or "net.webclient" in w.lower():
@@ -1909,7 +1915,8 @@ def _git_risk(args: list, operands: bool = False) -> Optional[Risk]:
     force = "f" in shorts or "--force" in rest
     if sub == "worktree" and rest[:1] == ["remove"]:
         flags = rest[1:rest.index("--")] if "--" in rest else rest[1:]
-        if any(flag == "--force" or re.fullmatch(r"-f+", flag) for flag in flags):
+        # git accepts any unambiguous prefix of a long option.
+        if any(flag.startswith("--f") or re.fullmatch(r"-f+", flag) for flag in flags):
             return _critical("shell_git_write", f"{detail} remove")
     if sub == "checkout" and ("--" in rest or "." in rest or force
                               or (operands and len(_checkout_operands(rest)) >= 2)):
@@ -2090,9 +2097,9 @@ def _shell_reason(raw: str, tokens: Optional[list], cwd_ok: bool, root: Optional
     head = verbs[0] if verbs else ""
     if unquoted is None or tokens is None:
         return _critical("shell_unparseable", head)
-    # PowerShell's lexer already validated and bound each native argument.
-    # A dollar sign inside a literal argument can be a regex end anchor.
-    raw_metacharacters = "`\n\r" if powershell_words else "$`\n\r"
+    # PowerShell's lexer already validated and bound each native argument, so a dollar sign left in
+    # a search pattern is a regex anchor. Programs such as make expand it themselves.
+    raw_metacharacters = "`\n\r" if powershell_words and head in _PATTERN_PROGRAMS else "$`\n\r"
     if (any(ch in unquoted for ch in command_safety._CONTROL_CHARS)
             or any(ch in raw for ch in raw_metacharacters)):
         return _critical("shell_metachar", head)
