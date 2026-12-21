@@ -55,6 +55,7 @@ Sign in to every CLI from inside Gamachine, install Codex and the other npm-base
 ### Unity lanes
 - **Lane merges accept new assets that Unity gives meta files**, survive interruptions without losing your concurrent saves, and keep customized script importer settings.
 - **Lane merges work on Unity 6000.0 projects.** Unity reordering `packages-lock.json` no longer blocks a merge, and a refused merge names the files behind it.
+- **Your own uncommitted work no longer blocks a lane merge.** Files you had changed or added before the merge stay exactly as they are, stay uncommitted, and are named in the result. A file that changes during the merge still stops it.
 - **Lanes check their C# on Unity 6000.0 without opening an editor.** Without a usable player build, Gamachine checks editor code only and says so in the result.
 - **Gamachine's own provider files stay out of your repository.** They no longer add lines to a lane's `.gitignore` or enter its commits.
 - **A separate lane editor needs a stated reason.** Helpers share your editor by default; opening their own editor now requires saying why.
