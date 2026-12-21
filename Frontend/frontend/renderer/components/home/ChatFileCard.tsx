@@ -14,10 +14,13 @@ import {
   FileText,
   FileVideo,
   Loader2,
+  Play,
   X,
 } from "lucide-react";
 
 import { useLang } from "../../lib/i18n";
+import { backendBase, fileFailure, getMediaBlob, hasChatMedia, REMOTE_BASE, useChatMedia } from "../../lib/chatMedia";
+import { ZoomableImage } from "./ZoomableImage";
 
 /**
  * A file card in a message (the agent's `send_file` tool).
@@ -25,7 +28,7 @@ import { useLang } from "../../lib/i18n";
  *
  * Metadata (`name`, `size`, `mime`, `caption`) is fetched lazily from
  * `GET /chat-files/<id>/meta` (small JSON, fits one remote reply frame).
- * File bytes are only fetched on user action ("Aç" / "Kaydet"):
+ * Image and video bytes load when visible unless a remote file needs explicit approval:
  * - On desktop: `axios.get(/chat-files/<id>, { responseType: "blob" })`
  * - On phone web remote (`remote://backend`): `fetch(/chat-files/<id>/stream)`
  *   so httpShim routes directly over `ui_stream_open` in 64 KiB chunks and
@@ -34,7 +37,8 @@ import { useLang } from "../../lib/i18n";
  * HTML and SVG are NEVER rendered or executed inline.
  */
 
-const REMOTE_BASE = "remote://backend";
+const REMOTE_AUTO_LOAD_MAX = 8 * 1024 * 1024;
+const INLINE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const TEXT_PREVIEW_MAX_BYTES = 1024 * 1024;
 const META_CACHE_MAX = 128;
 const BIDI_CONTROLS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
@@ -44,15 +48,16 @@ export interface ChatFileMeta {
   name: string;
   caption: string;
   mime: string;
-  size: number;
+  size: number | null;
   kind: string;
 }
 
-type MetaResult = { meta: ChatFileMeta } | { reason: "notFound" | "failed" };
+type ReadyMeta = { meta: ChatFileMeta; remote: boolean };
+type MetaResult = ReadyMeta | { reason: "notFound" | "failed" };
 type MetaSlot = { refs: number; promise: Promise<MetaResult> };
 
 const metaSlots = new Map<string, MetaSlot>();
-const metaReady = new Map<string, ChatFileMeta>();
+const metaReady = new Map<string, ReadyMeta>();
 
 /** Tests only: start from an empty metadata cache. */
 export function resetChatFilesForTests() {
@@ -60,19 +65,14 @@ export function resetChatFilesForTests() {
   metaReady.clear();
 }
 
-function keepMeta(id: string, meta: ChatFileMeta) {
+function keepMeta(id: string, result: ReadyMeta) {
   metaReady.delete(id);
-  metaReady.set(id, meta);
+  metaReady.set(id, result);
   while (metaReady.size > META_CACHE_MAX) {
     const oldId = metaReady.keys().next().value as string;
     metaReady.delete(oldId);
   }
 }
-
-const backendBase = (): Promise<string> =>
-  Promise.resolve((window as any).ipc?.invoke?.("get-backend-base-url"))
-    .then((base) => (typeof base === "string" ? base.replace(/\/$/, "") : ""))
-    .catch(() => "");
 
 async function loadMeta(id: string): Promise<MetaResult> {
   try {
@@ -81,18 +81,18 @@ async function loadMeta(id: string): Promise<MetaResult> {
     const data = res?.data;
     if (!data || typeof data.name !== "string") return { reason: "failed" };
     return {
+      remote: base.startsWith(REMOTE_BASE),
       meta: {
         id: String(data.id ?? id),
         name: data.name || "file",
         caption: typeof data.caption === "string" ? data.caption : "",
         mime: typeof data.mime === "string" ? data.mime : "application/octet-stream",
-        size: typeof data.size === "number" && Number.isFinite(data.size) ? data.size : 0,
+        size: typeof data.size === "number" && Number.isFinite(data.size) && data.size >= 0 ? data.size : null,
         kind: typeof data.kind === "string" ? data.kind : "file",
       },
     };
-  } catch (err: any) {
-    const status = err?.response?.status;
-    return { reason: status === 404 || status === 403 ? "notFound" : "failed" };
+  } catch (error) {
+    return { reason: fileFailure(error) };
   }
 }
 
@@ -102,9 +102,9 @@ function acquireMeta(id: string): MetaSlot {
     const cached = metaReady.get(id);
     const created: MetaSlot = { refs: 0, promise: Promise.resolve({ reason: "failed" }) };
     created.promise = cached
-      ? Promise.resolve({ meta: cached })
+      ? Promise.resolve(cached)
       : loadMeta(id).then((result) => {
-          if ("meta" in result) keepMeta(id, result.meta);
+          if ("meta" in result) keepMeta(id, result);
           return result;
         });
     metaSlots.set(id, created);
@@ -125,9 +125,7 @@ async function fetchFileBlob(id: string): Promise<Blob> {
   if (base.startsWith(REMOTE_BASE)) {
     const res = await fetch(`${base}/chat-files/${id}/stream`);
     if (!res.ok) {
-      const err: any = new Error(`HTTP ${res.status}`);
-      err.status = res.status;
-      throw err;
+      throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
     }
     return res.blob();
   }
@@ -228,6 +226,14 @@ export function fileCategory(mime: string, name: string): FileCategory {
     return "text";
   }
   return "generic";
+}
+
+function inlineMediaKind(category: FileCategory, mime: string, name: string) {
+  if (isHtmlOrActive(mime, name)) return null;
+  const type = mime.toLowerCase().split(";")[0].trim();
+  if (category === "video" && type.startsWith("video/")) return "video";
+  if (category === "image" && INLINE_IMAGE_TYPES.has(type)) return "image";
+  return null;
 }
 
 function FileTypeIcon({ category }: { category: FileCategory }) {
@@ -432,23 +438,25 @@ const TextPreviewModal = ({
   );
 };
 
-export const ChatFileCard = ({ id, label }: { id: string; label?: string }) => {
+type ChatFileCardProps = { id: string; label?: string };
+
+export const ChatFileCard = (props: ChatFileCardProps) => <FileCard key={props.id} {...props} />;
+
+const FileCard = ({ id, label }: ChatFileCardProps) => {
   const { t } = useLang();
   const fallback = parseLabelFallback(label, id);
-  const [metaState, setMetaState] = useState<MetaResult | null>(() => {
-    const cached = metaReady.get(id);
-    return cached ? { meta: cached } : null;
-  });
+  const [metaState, setMetaState] = useState<MetaResult | null>(() => metaReady.get(id) ?? null);
   const [busy, setBusy] = useState<"open" | "save" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [previewText, setPreviewText] = useState<string | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [mediaAttempt, setMediaAttempt] = useState(0);
+  const [decodeFailed, setDecodeFailed] = useState(false);
+  const mediaFrame = useRef<HTMLDivElement>(null);
   const openBtnRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     let live = true;
-    const cached = metaReady.get(id);
-    setMetaState(cached ? { meta: cached } : null);
     const slot = acquireMeta(id);
     slot.promise.then((res) => {
       if (live) setMetaState(res);
@@ -465,25 +473,51 @@ export const ChatFileCard = ({ id, label }: { id: string; label?: string }) => {
     };
   }, [audioUrl]);
 
-  const meta = metaState && "meta" in metaState ? metaState.meta : null;
+  const readyMeta = metaState && "meta" in metaState ? metaState : null;
+  const meta = readyMeta?.meta;
   const notFound = metaState && "reason" in metaState && metaState.reason === "notFound";
   const name = (meta?.name || fallback.name).replace(BIDI_CONTROLS, "") || "file";
   const caption = meta?.caption || fallback.caption;
   const mime = meta?.mime || "application/octet-stream";
-  const sizeLabel = meta ? formatFileSize(meta.size) : "";
+  const sizeLabel = meta?.size != null ? formatFileSize(meta.size) : "";
   const ext = fileExtension(name).toUpperCase();
   const category = fileCategory(mime, name);
+  const inlineKind = inlineMediaKind(category, mime, name);
+  const needsClick = readyMeta?.remote && (meta?.size == null || meta.size > REMOTE_AUTO_LOAD_MAX);
+  const mediaRequested = mediaAttempt > 0 || hasChatMedia(id);
+  const media = useChatMedia(inlineKind && mediaRequested ? id : null, fetchFileBlob, mediaAttempt);
+  const mediaError = media && "reason" in media ? media.reason : null;
+  const mediaBlob = media && "blob" in media ? media : null;
+  const mediaPlayable = mediaBlob && inlineMediaKind(category, mediaBlob.blob.type, name) === inlineKind;
+  const invalidMedia = decodeFailed || (mediaBlob && !mediaPlayable);
+  const video = inlineKind === "video";
+
+  useEffect(() => {
+    const frame = mediaFrame.current;
+    if (!inlineKind || needsClick || mediaRequested || !frame) return;
+    if (typeof IntersectionObserver !== "function") {
+      setMediaAttempt(1);
+      return;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        observer.disconnect();
+        setMediaAttempt(1);
+      }
+    });
+    observer.observe(frame);
+    return () => observer.disconnect();
+  }, [inlineKind, needsClick, mediaRequested]);
 
   const handleSave = async () => {
     if (busy) return;
     setBusy("save");
     setActionError(null);
     try {
-      const blob = await fetchFileBlob(id);
+      const blob = await (inlineKind ? getMediaBlob(id, fetchFileBlob) : fetchFileBlob(id));
       triggerBlobDownload(blob, name);
-    } catch (err: any) {
-      const status = err?.status ?? err?.response?.status;
-      setActionError(t(status === 404 || status === 403 ? "chat.file.notFound" : "chat.file.failed"));
+    } catch (error) {
+      setActionError(t(fileFailure(error) === "notFound" ? "chat.file.notFound" : "chat.file.failed"));
     } finally {
       setBusy(null);
     }
@@ -491,8 +525,12 @@ export const ChatFileCard = ({ id, label }: { id: string; label?: string }) => {
 
   const handleOpen = async () => {
     if (busy) return;
+    if (inlineKind) {
+      setActionError(null);
+      setMediaAttempt((attempt) => attempt + 1);
+      return;
+    }
     if (audioUrl) {
-      URL.revokeObjectURL(audioUrl);
       setAudioUrl(null);
       return;
     }
@@ -502,15 +540,15 @@ export const ChatFileCard = ({ id, label }: { id: string; label?: string }) => {
       const blob = await fetchFileBlob(id);
       if (isSafeAudio(mime, name) && isSafeAudio(blob.type, name)) {
         setAudioUrl(URL.createObjectURL(blob));
-      } else if (isSafeTextPreview(mime, name, meta?.size ?? blob.size)) {
+      } else if (category !== "archive" && fileExtension(name) !== "pdf" &&
+        isSafeTextPreview(mime, name, meta?.size ?? blob.size)) {
         setPreviewText(await blob.text());
       } else {
         // HTML, SVG, archives, PDFs and binaries never execute inline: trigger attachment download.
         triggerBlobDownload(blob, name);
       }
-    } catch (err: any) {
-      const status = err?.status ?? err?.response?.status;
-      setActionError(t(status === 404 || status === 403 ? "chat.file.notFound" : "chat.file.failed"));
+    } catch (error) {
+      setActionError(t(fileFailure(error) === "notFound" ? "chat.file.notFound" : "chat.file.failed"));
     } finally {
       setBusy(null);
     }
@@ -560,7 +598,7 @@ export const ChatFileCard = ({ id, label }: { id: string; label?: string }) => {
         color: "var(--ink, inherit)",
       }}
     >
-      <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 0 }}>
+      <div className="chat-file-head">
         <div
           aria-hidden="true"
           style={{
@@ -637,7 +675,7 @@ export const ChatFileCard = ({ id, label }: { id: string; label?: string }) => {
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
-          <button
+          {(!inlineKind || mediaError) && <button
             ref={openBtnRef}
             type="button"
             disabled={busy !== null}
@@ -660,7 +698,7 @@ export const ChatFileCard = ({ id, label }: { id: string; label?: string }) => {
           >
             {busy === "open" ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <ExternalLink size={13} aria-hidden="true" />}
             {busy === "open" ? t("chat.file.downloading") : t("chat.file.open")}
-          </button>
+          </button>}
           <button
             type="button"
             disabled={busy !== null}
@@ -686,6 +724,34 @@ export const ChatFileCard = ({ id, label }: { id: string; label?: string }) => {
           </button>
         </div>
       </div>
+
+      {inlineKind && !mediaError && !invalidMedia && (
+        <div ref={mediaFrame} className="chat-file-media">
+          {mediaBlob ? (
+            video ? (
+              <video controls playsInline preload="metadata" src={mediaBlob.url} aria-label={name}
+                onError={() => setDecodeFailed(true)} />
+            ) : (
+              <ZoomableImage src={mediaBlob.url} name={name} alt={name} />
+            )
+          ) : needsClick && !mediaRequested ? (
+            <button type="button" className="chat-file-media-load" onClick={handleOpen}>
+              {video ? <Play size={22} aria-hidden="true" /> : <FileImage size={22} aria-hidden="true" />}
+              <span>{t(video ? "chat.file.loadVideo" : "chat.file.loadImage")}</span>
+              {sizeLabel && <small>{sizeLabel}</small>}
+            </button>
+          ) : (
+            <span role="status" aria-label={t("chat.file.mediaLoading")} />
+          )}
+        </div>
+      )}
+
+      {(mediaError || invalidMedia) && (
+        <div className="chat-file-media-error" role="alert">
+          {t(invalidMedia && video ? "chat.file.videoUnsupported" :
+            mediaError === "notFound" ? "chat.file.notFound" : "chat.file.failed")}
+        </div>
+      )}
 
       {audioUrl && (
         <audio

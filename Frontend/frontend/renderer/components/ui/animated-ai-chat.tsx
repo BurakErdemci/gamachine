@@ -12,6 +12,7 @@ import {
 import { motion, AnimatePresence } from "framer-motion";
 import * as React from "react"
 import { SkillsGallery, CommandMeta } from "../home/SkillsGallery";
+import { ZoomableImage } from "../home/ZoomableImage";
 import { useLang } from "../../lib/i18n";
 import { useVoiceInput, formatElapsed } from "../../hooks/home/useVoiceInput";
 import type { Conversation } from "../home/types";
@@ -1102,7 +1103,7 @@ export function AnimatedChatInput({
                                 className="composer-att"
                             >
                                 {file.type === 'image' && file.data ? (
-                                    <img src={file.data} alt="preview" />
+                                    <ZoomableImage src={file.data} name={file.name || t('chat.image.attachment', { n: index + 1 })} />
                                 ) : file.type === 'video' ? (
                                     <span className="composer-att-file" title={file.name}>
                                         <span aria-hidden="true">🎬</span>

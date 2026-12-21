@@ -78,9 +78,7 @@ export const buildPolicy = (isProd: boolean): string => {
   }
 
   const directives: Record<string, string[]> = {
-    // Aşağıda açıkça yazılmayan her şey (media-src, manifest-src, ...) buraya
-    // düşer. Uygulamada <video>/<audio> yok — video ekleri emoji ile temsil
-    // ediliyor — o yüzden media-src ayrıca gevşetilmedi.
+    // Directives without an explicit source list fall back to this policy.
     'default-src': ["'self'"],
 
     'script-src': scriptSrc,
@@ -132,6 +130,9 @@ export const buildPolicy = (isProd: boolean): string => {
     // bulunmadı. Güvenlik bedeli yok (blob'u sayfanın kendisi üretir, dışarı
     // veri taşımaz), o yüzden bırakıldı.
     'img-src': ["'self'", 'data:', 'blob:'],
+
+    // Chat audio and video use object URLs created from stored file bytes.
+    'media-src': ["'self'", 'blob:'],
 
     // Sızdırmayı asıl kapatan direktif bu. Uygulama dışarıya yalnızca kendi
     // yerel backend'ine konuşuyor; sağlayıcı API'leri (Claude/Codex/...)

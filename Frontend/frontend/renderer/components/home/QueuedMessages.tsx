@@ -1,4 +1,5 @@
 import React from 'react';
+import { ZoomableImage } from './ZoomableImage';
 import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import type { QueuedView } from '../../hooks/home/useTurnQueue';
@@ -38,7 +39,11 @@ export const QueuedMessages = ({ items, onRemove, paused, onResume }: {
             <div className="msg-who">{t('msg.you')}</div>
             <div className="msg-body">
               {item.images && item.images.length > 0 && (
-                <div className="msg-images">{item.images.map((img, i) => <img key={i} src={img} alt="" />)}</div>
+                <div className="msg-images">
+                  {item.images.map((img, i) => (
+                    <ZoomableImage key={i} src={img} name={t('chat.image.attachment', { n: i + 1 })} />
+                  ))}
+                </div>
               )}
               <div className="msg-user-text"><p>{stripBidi(item.text) || t('queue.attachmentsOnly')}</p></div>
             </div>

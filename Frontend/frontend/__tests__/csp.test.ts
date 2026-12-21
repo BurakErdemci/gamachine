@@ -116,6 +116,12 @@ describe('CSP — prod politikası', () => {
     expect(directive(policy, 'connect-src')).toContain('http://127.0.0.1:*')
   })
 
+  it('allows only same-origin and blob media in both modes', () => {
+    for (const isProd of [true, false]) {
+      expect(directive(buildPolicy(isProd), 'media-src')).toBe("media-src 'self' blob:")
+    }
+  })
+
   it('tehlikeli yüzeyleri kapatır', () => {
     expect(directive(policy, 'object-src')).toBe("object-src 'none'")
     expect(directive(policy, 'base-uri')).toBe("base-uri 'none'")

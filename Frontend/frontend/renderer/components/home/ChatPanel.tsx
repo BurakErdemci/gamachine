@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useLang } from '../../lib/i18n';
-import { ImageLightbox } from './ChatFileImage';
+import { ZoomableImage } from './ZoomableImage';
 import {
   User,
   Cpu,
@@ -338,8 +338,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const turnStartRef = useRef<number | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
 
-  // An attached image opens in the app: window.open(dataURI) showed a blank white window in Electron.
-  const [lightbox, setLightbox] = useState<{ src: string; label: string } | null>(null);
   useEffect(() => {
     if (!loading) { turnStartRef.current = null; setElapsedSec(0); return; }
     turnStartRef.current = Date.now();
@@ -757,12 +755,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                   {msg.images && msg.images.length > 0 && (
                     <div className="msg-images">
                       {msg.images.map((img, i) => (
-                        <img
-                          key={i}
-                          src={img}
-                          alt="user upload"
-                          onClick={() => setLightbox({ src: img, label: t('chat.image.chip', { name: String(i + 1) }) })}
-                        />
+                        <ZoomableImage key={i} src={img} name={t('chat.image.attachment', { n: i + 1 })} />
                       ))}
                     </div>
                   )}
@@ -832,7 +825,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
         <div ref={messagesEndRef} className="thread-end" aria-hidden="true" />
 
-      {lightbox && <ImageLightbox url={lightbox.src} label={lightbox.label} onClose={() => setLightbox(null)} />}
     </div>
   );
 };

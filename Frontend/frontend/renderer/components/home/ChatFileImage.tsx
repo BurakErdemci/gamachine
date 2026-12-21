@@ -4,6 +4,7 @@ import axios from "axios";
 
 import { linkTuru, yerelYolaCevir } from "../../lib/chatLink";
 import { useLang } from "../../lib/i18n";
+import { backendBase, REMOTE_BASE, resetChatMediaForTests, useChatMedia } from "../../lib/chatMedia";
 
 /**
  * An image in a message. Only `gamachine-file:<id>` loads: the id names a copy the
@@ -15,75 +16,13 @@ import { useLang } from "../../lib/i18n";
 const FILE_SRC = /^gamachine-file:([A-Za-z0-9-]{8,64})$/;
 /** One reply frame of the browser remote carries ~520 KB of image; the route re-encodes to fit. */
 const REMOTE_MAX_BYTES = 480000;
-const REMOTE_BASE = "remote://backend";
+export const resetChatImagesForTests = resetChatMediaForTests;
 
-type Loaded = { url: string } | { reason: "notFound" | "failed" };
-type Slot = { refs: number; promise: Promise<Loaded> };
-
-// One fetch per id however many bubbles show it.
-const slots = new Map<string, Slot>();
-// Loaded images outlive the bubble that asked for them: the chat re-renders (and remounts its
-// markdown) on every stream frame, and a URL dropped with the bubble meant a new fetch and an
-// empty box on every remount, so the image never settled and the thread kept jumping (4 Nov 2026).
-// The newest READY_MAX stay; an older one is revoked only once no bubble uses it.
-const READY_MAX = 64;
-const ready = new Map<string, string>();
-
-/** Tests only: start from an empty image cache. */
-export function resetChatImagesForTests() {
-  slots.clear();
-  ready.clear();
-}
-
-function keepReady(id: string, url: string) {
-  ready.delete(id);
-  ready.set(id, url);
-  while (ready.size > READY_MAX) {
-    const [oldId, oldUrl] = ready.entries().next().value as [string, string];
-    ready.delete(oldId);
-    if (!slots.has(oldId)) URL.revokeObjectURL(oldUrl);
-  }
-}
-
-const backendBase = (): Promise<string> =>
-  Promise.resolve((window as any).ipc?.invoke?.("get-backend-base-url"))
-    .then((base) => (typeof base === "string" ? base.replace(/\/$/, "") : ""))
-    .catch(() => "");
-
-async function load(id: string): Promise<Loaded> {
-  try {
-    const base = await backendBase();
-    const query = base.startsWith(REMOTE_BASE) ? `?max_bytes=${REMOTE_MAX_BYTES}` : "";
-    const res = await axios.get(`${base}/chat-files/${id}${query}`, { responseType: "blob" });
-    return { url: URL.createObjectURL(res.data as Blob) };
-  } catch (err: any) {
-    const status = err?.response?.status;
-    return { reason: status === 404 || status === 403 ? "notFound" : "failed" };
-  }
-}
-
-function acquire(id: string): Slot {
-  let slot = slots.get(id);
-  if (!slot) {
-    const cached = ready.get(id);
-    const created: Slot = { refs: 0, promise: Promise.resolve({ reason: "failed" }) };
-    created.promise = cached ? Promise.resolve({ url: cached }) : load(id).then((result) => {
-      // Kept even when every bubble left while the fetch was out: the remounted bubble takes it.
-      if ("url" in result) keepReady(id, result.url);
-      return result;
-    });
-    slots.set(id, created);
-    slot = created;
-  }
-  slot.refs += 1;
-  return slot;
-}
-
-function release(id: string, slot: Slot) {
-  slot.refs -= 1;
-  if (slot.refs > 0) return;
-  // The URL stays in `ready` for the next bubble; keepReady revokes it once evicted and unused.
-  if (slots.get(id) === slot) slots.delete(id);
+async function loadImage(id: string): Promise<Blob> {
+  const base = await backendBase();
+  const query = base.startsWith(REMOTE_BASE) ? `?max_bytes=${REMOTE_MAX_BYTES}` : "";
+  const res = await axios.get(`${base}/chat-files/${id}${query}`, { responseType: "blob" });
+  return res.data as Blob;
 }
 
 const Chip = ({ name, reason }: { name: string; reason: string }) => {
@@ -102,11 +41,13 @@ export const ImageLightbox = ({ url, label, onClose }: { url: string; label: str
   useEffect(() => {
     closeRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      // preventDefault tells browser full mode (lib/browserFull.ts) the key was used here.
-      if (e.key === "Escape") { e.preventDefault(); onClose(); }
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      onClose();
     };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
   }, [onClose]);
   return createPortal(
     <div className="chat-img-lightbox" role="dialog" aria-modal="true" aria-label={label}
@@ -120,23 +61,11 @@ export const ImageLightbox = ({ url, label, onClose }: { url: string; label: str
 
 const StoredImage = ({ id, alt }: { id: string; alt: string }) => {
   const { t } = useLang();
-  const [state, setState] = useState<Loaded | null>(() => {
-    const url = ready.get(id);
-    return url ? { url } : null;
-  });
+  // show_image can request a resized rendition on remote; file cards need the original.
+  const state = useChatMedia(id, loadImage, 0, `shown:${id}`);
   const [open, setOpen] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
   const name = alt || id.slice(0, 8);
-
-  useEffect(() => {
-    let live = true;
-    const cached = ready.get(id);
-    setState(cached ? { url: cached } : null);
-    const slot = acquire(id);
-    slot.promise.then((result) => { if (live) setState(result); });
-    return () => { live = false; release(id, slot); };
-  }, [id]);
-
   const close = () => {
     setOpen(false);
     opener.current?.focus();
@@ -166,7 +95,7 @@ export const ChatFileImage = ({ src, alt }: { src?: string; alt?: string }) => {
   const href = (src ?? "").trim();
   const label = (alt ?? "").trim();
   const id = FILE_SRC.exec(href)?.[1];
-  if (id) return <StoredImage id={id} alt={label} />;
+  if (id) return <StoredImage key={id} id={id} alt={label} />;
   let name = label;
   if (/^https?:/i.test(href)) {
     try { name = new URL(href).host; } catch { /* keep the alt text */ }

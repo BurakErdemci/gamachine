@@ -743,7 +743,7 @@
 .msg-phone { display: flex; justify-content: flex-end; margin-bottom: 4px; font-size: var(--fs-meta); color: var(--ink-faint); }
 .msg-images { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
 .msg-images img {
-  max-width: 200px; max-height: 200px; border-radius: var(--radius-md); cursor: zoom-in;
+  max-width: min(200px, 100%); max-height: 200px; border-radius: var(--radius-md);
   border: var(--line-w) solid var(--paper-line);
 }
 .msg-user-text { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -1283,6 +1283,37 @@
 /* the chamfered primary would clip an outside ring: draw both rings inside, as on the stage */
 .confirm .btn:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; }
 .confirm .btn-primary:focus-visible { outline-color: var(--btn-focus); }
+
+.chat-zoom-image {
+  display: block; max-width: 100%; margin: 0; padding: 0; border: 0;
+  background: none; border-radius: var(--radius-md); cursor: zoom-in;
+}
+.chat-zoom-image img { display: block; }
+.chat-zoom-image:focus-visible, .chat-file-media-load:focus-visible {
+  outline: 2px solid var(--focus); outline-offset: 2px;
+}
+.composer-att .chat-zoom-image:focus-visible { outline-offset: -2px; }
+
+.chat-file-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.chat-file-head svg { flex: none; }
+.chat-file-card { min-width: 0; }
+.chat-file-card.is-missing { max-width: 100%; overflow-wrap: anywhere; }
+.chat-file-media {
+  width: 100%; aspect-ratio: 16 / 9; max-height: 320px; min-width: 0;
+  border-radius: var(--radius-lg); background: var(--paper);
+  box-shadow: inset 0 0 0 var(--line-w) var(--paper-line);
+}
+.chat-file-media video, .chat-file-media img {
+  width: 100%; height: 100%; max-height: 320px; display: block; object-fit: contain;
+  border-radius: var(--radius-lg);
+}
+.chat-file-media video { background: #111; }
+.chat-file-media .chat-zoom-image, .chat-file-media-load { width: 100%; height: 100%; border-radius: inherit; }
+.chat-file-media-load {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px;
+  border: 0; background: transparent; color: var(--ink); font: inherit; cursor: pointer;
+}
+.chat-file-media-load small, .chat-file-media-error { color: var(--ink-dim); font-size: var(--fs-meta); }
 
 /* an image the agent showed (show_image): inline in the message column, click opens it large */
 .chat-img { margin: 8px 0; max-width: 100%; }
