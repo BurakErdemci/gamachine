@@ -87,7 +87,7 @@ def test_recover_meta_after_unrecorded_refresh_exit(setup, edited, legacy):
         marker.write_text(json.dumps(pending), encoding="utf-8")
     retained = ul._recover_pending(str(root))
     assert (root / META).exists() is edited
-    assert retained == ([META, "Assets/other.cs.meta"] if edited else ["Assets/other.cs.meta"])
+    assert retained == ([META] if edited else [])
     assert (root / "Assets/other.cs.meta").read_text() == GUID
     assert not (root / SCRIPT).exists()
     assert ul._recover_pending(str(root)) == []
@@ -101,3 +101,32 @@ def test_recover_meta_after_unrecorded_refresh_exit(setup, edited, legacy):
         retry = ul.merge_lane(str(root), lane, operation_id="retry", refresh=refresh)
         assert retry["result"] == "merged", retry
         assert META in retry["files"]
+
+
+def test_recovery_keeps_baseline_bytes_and_omits_unrelated_meta(setup):
+    root, _, lane = setup
+    (Path(lane.dir) / SCRIPT).write_text("class Example {}", encoding="utf-8")
+    _run(lane.dir, "add", "--", SCRIPT)
+    _run(lane.dir, "commit", "-qm", "Add asset without sidecar")
+    base = ul._git_out(str(root), "rev-parse", "HEAD")
+    originals = {
+        "ProjectSettings/ProjectVersion.txt": b"m_EditorVersion: 6000.1.2f1\r\nlocal edit\r\n",
+        "Assets/local.cs": b"class Local {}\r\n",
+        "Assets/local.cs.meta": GUID.encode(),
+    }
+    for name, data in originals.items():
+        (root / name).write_bytes(data)
+
+    _crash(root, "refresh")
+    other_meta = root / "Assets/other.cs.meta"
+    other_meta_before_recovery = other_meta.read_bytes()
+
+    assert (root / SCRIPT).exists()
+    assert ul._recover_pending(str(root)) == []
+    assert ul._git_out(str(root), "rev-parse", "HEAD") == base
+    assert (root / "Assets/a.txt").read_text(encoding="utf-8") == "x"
+    assert not (root / SCRIPT).exists()
+    assert not (root / META).exists()
+    assert other_meta.read_bytes() == other_meta_before_recovery
+    assert {name: (root / name).read_bytes() for name in originals} == originals
+    assert ul._git_out(str(root), "diff", "--cached", "--name-only") == ""

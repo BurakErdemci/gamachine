@@ -1225,6 +1225,8 @@ def _merge_response(lane_name: str, op: Optional[dict], res: dict) -> dict:
                 f"Merged lane \"{lane_name}\" into the current branch ({len(files)} file(s): {file_list}) "
                 f"and removed the lane. {next_step}"
             )
+        if res.get("local_changes") and not res.get("retained_for_review"):
+            text += " " + unity_lanes.local_changes_note(res["local_changes"])
     elif result_kind == "empty":
         if cleanup_error:
             text = (

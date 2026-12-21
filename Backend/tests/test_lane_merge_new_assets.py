@@ -93,10 +93,14 @@ ul.merge_lane(project, rec, operation_id="lock", refresh=refresh)
         saved = Path(project, "Assets/a.txt")
         saved.write_text("local change")
         result = ul.merge_lane(project, rec, operation_id="lock", refresh=lambda: import_script(project))
-        assert result["result"] == "refused" and "local changes" in result["message"], result
+        assert result["result"] == "merged", result
+        assert "Assets/a.txt" in result["local_changes"]["paths"]
         assert not marker.exists() and not lock.exists()
-        assert saved.read_text() == "local change"
-        assert not Path(project, SCRIPT).exists() and not Path(project, META).exists()
+        assert saved.read_bytes() == b"local change"
+        assert ul._git_out(project, "show", "HEAD:Assets/a.txt") == "x"
+        assert ul._git_names(project, "diff", "--name-only") == ["Assets/a.txt"]
+        assert ul._git_names(project, "diff", "--cached", "--name-only") == []
+        assert ul._git_names(project, "ls-tree", "-r", "--name-only", "HEAD", "--", SCRIPT, META) == [SCRIPT, META]
     elif owner == "external":
         original = ul._git
 

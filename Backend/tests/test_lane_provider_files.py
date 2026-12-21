@@ -264,6 +264,33 @@ def test_incoming_merge_history_checks_provider_on_side_branch(project):
     assert result.get("kind") == "provider_config" and result["files"] == [name], result
 
 
+def test_provider_file_introduced_only_by_merge_is_refused(project):
+    lane = ul.create_lane(project, "provider", editorless=True)
+    base = ul._git_out(project, "rev-parse", "HEAD")
+    name = "Sub/OpenCode.json"
+    _run(lane.dir, "branch", "side")
+    _write(lane.dir, "Assets/a.txt")
+    _run(lane.dir, "commit", "-qam", "Edit asset")
+    _run(lane.dir, "checkout", "-q", "side")
+    _write(lane.dir, "Assets/side.txt")
+    _run(lane.dir, "add", "--", "Assets/side.txt")
+    _run(lane.dir, "commit", "-qm", "Add side asset")
+    _run(lane.dir, "checkout", "-q", lane.branch)
+    _run(lane.dir, "merge", "--no-ff", "--no-commit", "side")
+    _write(lane.dir, name)
+    _run(lane.dir, "add", "--", name)
+    _run(lane.dir, "commit", "-qm", "Merge side and add provider file")
+    for revision in ("HEAD^1", "HEAD^2"):
+        assert ul._git_names(lane.dir, "ls-tree", "-r", "--name-only", revision, "--", name) == []
+    assert ul._git_names(lane.dir, "ls-tree", "-r", "--name-only", "HEAD", "--", name) == [name]
+
+    result = _apply(project, lane)
+
+    assert result.get("kind") == "provider_config" and result["files"] == [name], result
+    assert ul._git_out(project, "rev-parse", "HEAD") == base
+    assert not (Path(project) / name).exists()
+
+
 @pytest.mark.parametrize("provider", [False, True])
 def test_history_failure_refuses_only_listed_provider_path(project, monkeypatch, provider):
     lane = ul.create_lane(project, "provider", editorless=True)

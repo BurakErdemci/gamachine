@@ -1143,7 +1143,7 @@ def _classify_lane_status(stdout: str, *, editorless: bool = False) -> tuple[Lis
         elif (path.startswith("ProjectSettings/") and not _is_unmerged(xy)
               and xy[0] in " MAD" and xy[1] in " MD"):
             tracked_noise.append(path)
-        elif xy == " M" and path in ("Packages/packages-lock.json", "Packages/manifest.json"):
+        elif xy == " M" and (path.casefold() == _PACKAGE_LOCK.casefold() or path == "Packages/manifest.json"):
             tracked_noise.append(path)
         elif xy == " D" and path in _LEGACY_SETUP_FILES:
             tracked_noise.append(path)
@@ -1598,10 +1598,14 @@ def _file_digest(path):
     if not os.path.isfile(path):
         return None
     with open(path, "rb") as stream:
-        digest = hashlib.sha256()
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-        return digest.digest()
+        return _stream_digest(stream)
+
+
+def _stream_digest(stream):
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.digest()
 
 
 def _isolate_file(project, private, path, stamp, observe):
@@ -1881,9 +1885,6 @@ def _recover_pending(project: str, observed=None) -> List[str]:
                                        preserve_lock=pending.get("preserve_lock", False),
                                        lock_path=lock_path, rewritten_lock=rewritten_lock,
                                        lock_installing=lock_installing))
-        if candidates:
-            others = _git_names(project, "ls-files", "--others", "--exclude-standard", "--", "Assets") or []
-            retained.extend(path for path in others if path.casefold().endswith(".meta"))
     os.unlink(marker)
     return sorted(set(retained))
 
@@ -2048,6 +2049,84 @@ def _main_diff_refusal(differences: dict, files: List[str]) -> dict:
     return _refused(files, message, "interrupted")
 
 
+def _apply_input(path, incoming):
+    folded = path.casefold()
+    return (path in incoming or folded.startswith(("assets/", "packages/", "projectsettings/"))
+            or folded.endswith((".cs", ".meta", ".asmdef", ".asmref", ".rsp", ".dll")))
+
+
+def _untracked_link_root(project, path, links):
+    # Git for Windows can list children of a junction. Fingerprint the
+    # junction itself so the check never reads a child through it.
+    parts = path.split("/")
+    for end in range(1, len(parts)):
+        parent = "/".join(parts[:end])
+        if parent not in links:
+            try:
+                info = os.lstat(_long_path(os.path.join(project, parent)))
+            except (FileNotFoundError, NotADirectoryError):
+                return path
+            links[parent] = stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_reparse_tag", 0))
+        if links[parent]:
+            return parent
+    return path
+
+
+def _local_apply_paths(project, incoming):
+    changed = _git_names(project, "diff", "--name-only", "--no-renames")
+    others = _git_names(project, "ls-files", "--others", "--exclude-standard")
+    if changed is None or others is None:
+        raise LaneError("Cannot check local Unity inputs.")
+    untracked = {p for p in (path.rstrip("/") for path in others) if _apply_input(p, incoming)}
+    if os.name == "nt":
+        links = {}
+        untracked = {_untracked_link_root(project, path, links) for path in untracked}
+    return {"changed": {p for p in changed if _apply_input(p, incoming)}, "untracked": untracked}
+
+
+def _local_fingerprint(project, path, previous=None):
+    full = _long_path(os.path.join(project, path))
+    _plain_path(project, os.path.dirname(os.path.join(project, path)))
+    try:
+        info = os.lstat(full)
+    except (FileNotFoundError, NotADirectoryError):
+        return (None, "missing")
+    reparse = getattr(info, "st_reparse_tag", 0)
+    identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode, reparse)
+    # Verification runs several times per merge. Avoid rereading large local assets
+    # as long as the file identity and metadata still match the baseline.
+    if previous and info.st_ino and identity == previous[0]:
+        return previous
+    if stat.S_ISLNK(info.st_mode) or reparse:
+        digest = hashlib.sha256(os.fsencode(os.readlink(full))).digest()
+    elif stat.S_ISREG(info.st_mode):
+        with open(full, "rb") as stream:
+            digest = _stream_digest(stream)
+    else:
+        digest = None
+    return identity, (info.st_mode, reparse, digest)
+
+
+def _local_meta_candidates(project, untracked):
+    candidates = set()
+    for path in untracked:
+        if not path.casefold().startswith("assets/"):
+            continue
+        if path.casefold().endswith(".meta"):
+            path = path.rpartition("/")[0]
+        while "/" in path:
+            candidates.add(path + ".meta")
+            path = path.rpartition("/")[0]
+    return {p for p in candidates if not os.path.lexists(os.path.join(project, p))}
+
+
+def local_changes_note(summary: dict) -> str:
+    paths = ", ".join(json.dumps(p, ensure_ascii=False) for p in summary["paths"])
+    if summary["remaining"]:
+        paths += f" and {summary['remaining']} more"
+    return f"The Unity check included these uncommitted local files, which were not committed: {paths}."
+
+
 def _checkout_without_lock(project, directory, base, tree, lock_path):
     index = os.path.join(directory, "index")
     if _git(project, "read-tree", tree, index_file=index).returncode:
@@ -2097,6 +2176,18 @@ def _apply_editorless(project, record, ctx, base, head, timeout_s):
         if original_lock is None:
             return _main_diff_refusal({lock_path: {"changed"}}, files)
     preserve_lock = separate_lock and original_lock is None
+
+    try:
+        local = _local_apply_paths(project, set(files))
+        ctx["local_baseline"] = {
+            path: (label, _local_fingerprint(project, path))
+            for label, paths in local.items() for path in paths
+            if path.casefold() != _PACKAGE_LOCK.casefold()
+        }
+        ctx["local_meta_candidates"] = _local_meta_candidates(
+            project, local["untracked"]).difference(files, missing_metas)
+    except (OSError, LaneError) as exc:
+        return _refused(files, f"Cannot record the local Unity inputs: {exc}", "interrupted")
 
     with tempfile.TemporaryDirectory(dir=os.path.dirname(marker)) as directory:
         checkout_tree = _checkout_without_lock(project, directory, base, tree, lock_path) if separate_lock else tree
@@ -2193,42 +2284,72 @@ def _verify_apply(
     """Check all Unity inputs, including dependencies the helper never touched."""
     incoming = set(files)
     lock_path = ctx["lock_path"]
-
-    def relevant(path):
-        return (path in incoming or path.casefold().startswith(("assets/", "packages/", "projectsettings/"))
-                or path.casefold().endswith((".cs", ".meta", ".asmdef", ".asmref", ".rsp", ".dll")))
-
+    baseline = ctx["local_baseline"]
+    local_meta_candidates = ctx["local_meta_candidates"]
+    local_metas = {}
+    refreshed = False
     generated = ctx["generated"] = {}
     differences = {}
 
     def mark(path, change):
         differences.setdefault(path, set()).add(change)
 
+    def same_local(path, label):
+        if path not in baseline or baseline[path][0] != label:
+            return False
+        prior = baseline[path][1]
+        try:
+            return _local_fingerprint(project, path, prior)[1] == prior[1]
+        except (OSError, LaneError):
+            return False
+
     def unchanged(expected, *, importing=False):
         differences.clear()
         if _git_out(project, "rev-parse", "HEAD") != base:
             return False
-        for label, command in (("staged", ("diff", "--cached", "--name-only", "--no-renames", expected)),
-                               ("changed", ("diff", "--name-only", "--no-renames"))):
-            changes = _git_names(project, *command)
-            if changes is None:
-                return False
-            for path in filter(relevant, changes):
-                if (label != "changed" or path != lock_path or path in differences
-                        or not _lock_matches_tree(project, expected, lock_path)):
-                    mark(path, label)
-        others = _git_names(project, "ls-files", "--others", "--exclude-standard")
+        staged = _git_names(project, "diff", "--cached", "--name-only", "--no-renames", expected)
+        if staged is None:
+            return False
+        for path in staged:
+            if _apply_input(path, incoming):
+                mark(path, "staged")
+        try:
+            local = _local_apply_paths(project, incoming)
+        except (OSError, LaneError):
+            return False
+        for path in local["changed"]:
+            if path == lock_path and path not in differences and _lock_matches_tree(project, expected, lock_path):
+                continue
+            if not same_local(path, "changed"):
+                mark(path, "changed")
+        for path in baseline.keys() - local["changed"] - local["untracked"] - differences.keys():
+            mark(path, "changed")
         ignored_lock = _git_names(project, "ls-files", "--others", "--ignored", "--exclude-standard",
                                   "--", lock_path)
-        if others is None or ignored_lock is None:
+        if ignored_lock is None:
             return False
         # Ignored sidecars are also inputs to Unity. Inspect each candidate
         # directly even when Git omits it from the untracked listing.
         present = {p for p in missing_metas if os.path.lexists(os.path.join(project, p))}
-        unexpected = set(filter(relevant, others)) | set(ignored_lock)
+        unexpected = local["untracked"] | set(ignored_lock)
         if importing:
             unexpected -= missing_metas
-        for path in unexpected | _recreated_files(project, deleted):
+        for path in unexpected:
+            if same_local(path, "untracked"):
+                continue
+            if refreshed and path in local_meta_candidates:
+                full = os.path.join(project, path)
+                try:
+                    _plain_path(project, full)
+                    stamp = _generated_meta_stamp(full)
+                except LaneError:
+                    stamp = None
+                if stamp and local_metas.setdefault(path, stamp) == stamp:
+                    continue
+            mark(path, "untracked")
+        for path in local_metas.keys() - local["untracked"] - differences.keys():
+            mark(path, "changed")
+        for path in _recreated_files(project, deleted):
             mark(path, "untracked")
         if differences:
             return False
@@ -2257,6 +2378,7 @@ def _verify_apply(
     if not unchanged(tree, importing=True):
         return interrupted()
     report = ctx["unity"] = _refresh_verdict(ctx)
+    refreshed = True
     if not unchanged(tree, importing=True):
         return interrupted()
     if report["verdict"] == "clean":
@@ -2346,6 +2468,14 @@ def merge_lane(project: str, record: LaneRecord, *, timeout_s: int = 300,
         for key in ("operation_id", "unity", "rollback_unity"):
             if ctx.get(key) is not None:
                 res[key] = ctx[key]
+        if ctx.get("local_baseline"):
+            paths = sorted(ctx["local_baseline"])
+            summary = {"paths": paths[:10], "remaining": max(0, len(paths) - 10)}
+            if res["result"] == "merged":
+                res["local_changes"] = summary
+                res["message"] += " " + local_changes_note(summary)
+            elif ctx.get("unity", {}).get("verdict", "clean") != "clean":
+                res["message"] += " " + local_changes_note(summary)
         if retained:
             res["message"] += " Recovery preserved local paths: " + ", ".join(retained)
         note = lane_note(ctx.get("evidence"))
