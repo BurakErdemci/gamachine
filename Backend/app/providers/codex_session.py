@@ -1051,6 +1051,11 @@ class CodexSession:
         lane = subagents.editorless_workspace(self.conversation_id)
         if lane and not self.read_only:
             owner_env["GAMACHINE_COMPILE_LANE"] = lane
+        # Codex hands its stdio servers only the names we list. Without this, a backend with a
+        # redirected token folder gets approval requests signed with the default folder's token.
+        token_dir = os.environ.get("GAMACHINE_TOKEN_DIR")
+        if token_dir:
+            owner_env["GAMACHINE_TOKEN_DIR"] = token_dir
         env = build_spawn_env(family="codex", overrides={"NO_COLOR": "1", **owner_env})
         if self._job is not None:
             self._job.close()
