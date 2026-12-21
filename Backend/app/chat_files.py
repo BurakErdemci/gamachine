@@ -783,7 +783,12 @@ def image_inline_ok(path: str, mime: str) -> bool:
                 with Image.open(data, formats=["PNG"]) as image:
                     image.verify()
                     return True
-    except (OSError, ValueError, SyntaxError, IndexError, Image.DecompressionBombError, Image.DecompressionBombWarning):
+    except (OSError, ValueError, SyntaxError, IndexError, Image.DecompressionBombError,
+            Image.DecompressionBombWarning) as error:
+        # A failed read says nothing about the picture, so it must not be cached as a refusal.
+        # Pillow's own format errors are OSErrors without an errno.
+        if isinstance(error, OSError) and error.errno is not None:
+            raise
         return False
 
 
@@ -799,7 +804,10 @@ def stored_file_metadata(db_path: str, record: Dict[str, Any]) -> Tuple[str, boo
     info = os.stat(path, follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode) or _is_reparse_point(info):
         return mime, False
-    return mime, _stored_image_inline_ok(path, info.st_size, info.st_mtime_ns, mime)
+    try:
+        return mime, _stored_image_inline_ok(path, info.st_size, info.st_mtime_ns, mime)
+    except OSError:
+        return mime, False
 
 
 def stored_pdf_path(db_path: str, record: Dict[str, Any]) -> str:

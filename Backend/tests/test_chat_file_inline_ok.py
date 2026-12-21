@@ -154,3 +154,20 @@ def test_inline_metadata_is_cached_and_invalidated_by_stored_file_changes(env, m
     assert env.client.get(route, headers=H).json()["inline_ok"] is False
     assert env.client.get(route, headers=H).json()["inline_ok"] is False
     assert len(calls) == 2
+
+
+def test_a_failed_read_is_not_remembered_as_a_refusal(env, monkeypatch):
+    path = _write(env, "locked.gif", _image("GIF"))
+    sent = env.client.post("/chat-files", headers=H, json={
+        "conversation_id": env.db.create_conversation(1, "Locked image"), "path": path, "kind": "file",
+    })
+    route = f"/chat-files/{sent.json()['id']}/meta"
+    parse = chat_files._gif_inline_ok
+
+    def locked(*args):
+        raise PermissionError(13, "sharing violation")
+
+    monkeypatch.setattr(chat_files, "_gif_inline_ok", locked)
+    assert env.client.get(route, headers=H).json()["inline_ok"] is False
+    monkeypatch.setattr(chat_files, "_gif_inline_ok", parse)
+    assert env.client.get(route, headers=H).json()["inline_ok"] is True
