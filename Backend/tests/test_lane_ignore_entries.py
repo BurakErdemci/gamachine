@@ -110,6 +110,50 @@ def test_failed_exclude_write_leaves_gitignore_and_still_warns_for_tracked_file(
     assert "ZATEN takip ediliyor" in caplog.text
 
 
+def _replace_git_pointer(lane, other_lane):
+    # Git for Windows creates a hidden file. Open it without create/truncate
+    # flags, then truncate through the already open handle.
+    with (lane / ".git").open("r+b") as pointer:
+        pointer.write((other_lane / ".git").read_bytes())
+        pointer.truncate()
+
+
+def test_lane_pointer_to_another_repository_is_refused(repo, lane, tmp_path, caplog):
+    other = tmp_path / "Other"
+    _git(tmp_path, "init", "-q", str(other))
+    _git(
+        other, "-c", "user.name=Lane Test", "-c", "user.email=lane@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Initial commit",
+    )
+    other_lane = tmp_path / "OtherWorktree"
+    _git(other, "worktree", "add", "--detach", str(other_lane), "HEAD")
+    _replace_git_pointer(lane, other_lane)
+    paths = [
+        lane / ".gitignore", other / ".git" / "info" / "exclude", repo / ".git" / "info" / "exclude",
+    ]
+    originals = [path.read_bytes() for path in paths]
+
+    ensure_gitignored(str(lane), [STEP_GATE_HOOKS_FILE])
+
+    assert [path.read_bytes() for path in paths] == originals
+    assert "outside the project's worktrees directory" in caplog.text
+
+
+def test_lane_pointer_to_another_worktree_of_same_repository_is_refused(repo, lane, tmp_path, caplog):
+    other_lane = tmp_path / "OtherWorktree"
+    _git(repo, "worktree", "add", "--detach", str(other_lane), "HEAD")
+    _replace_git_pointer(lane, other_lane)
+    exclude = repo / ".git" / "info" / "exclude"
+    original_exclude = exclude.read_bytes()
+    original_ignore = (lane / ".gitignore").read_bytes()
+
+    ensure_gitignored(str(lane), [STEP_GATE_HOOKS_FILE])
+
+    assert exclude.read_bytes() == original_exclude
+    assert (lane / ".gitignore").read_bytes() == original_ignore
+    assert "back-pointer does not name this lane" in caplog.text
+
+
 def test_existing_local_patterns_need_no_write_lock(repo):
     exclude = repo / ".git" / "info" / "exclude"
     existing = b"# user entry\n/.agents/hooks.json\n"

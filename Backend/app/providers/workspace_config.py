@@ -27,7 +27,7 @@ import subprocess
 import tempfile
 from typing import Iterable, List, Optional, Set
 
-from git_exclude import append_git_excludes, resolve_git_exclude
+from git_exclude import append_git_excludes, resolve_lane_git_exclude
 from path_containment import is_within
 
 logger = logging.getLogger(__name__)
@@ -345,8 +345,29 @@ def _compose(existing: str, missing: List[str]) -> str:
 
 
 _BACKUP_SUFFIX = ".gamachine-backup"
+_MAX_BACKUP_NUMBER = 20
+_PROVIDER_LOCAL_CONFIG_FILES = (
+    ".agents/hooks.json", ".mcp.json", ".cursor/mcp.json", ".cursor/cli.json", "opencode.json",
+)
 _MAX_CONFIG_BYTES = 1024 * 1024
 _RETRY = object()
+
+
+def _backup_suffix(number: int) -> str:
+    return _BACKUP_SUFFIX if number == 0 else f"{_BACKUP_SUFFIX}-{number}"
+
+
+PROVIDER_LOCAL_PATHS = frozenset(
+    path + suffix
+    for path in _PROVIDER_LOCAL_CONFIG_FILES
+    for suffix in ("", *map(_backup_suffix, range(_MAX_BACKUP_NUMBER + 1)))
+)
+
+
+def is_provider_local_path(path: str) -> bool:
+    # Git records names with forward slashes. A checkout on a case-insensitive
+    # filesystem can expose the same provider file with different casing.
+    return path.casefold() in PROVIDER_LOCAL_PATHS
 
 
 def _move_aside(parts: List[str], rel_path: str, dfd: int, path: str,
@@ -361,8 +382,8 @@ def _move_aside(parts: List[str], rel_path: str, dfd: int, path: str,
     current = os.stat(path if dfd == -1 else name, follow_symlinks=False, **kwargs)
     if (current.st_dev, current.st_ino) != ident:
         return _RETRY
-    for n in range(0, 21):
-        suffix = _BACKUP_SUFFIX if n == 0 else f"{_BACKUP_SUFFIX}-{n}"
+    for n in range(_MAX_BACKUP_NUMBER + 1):
+        suffix = _backup_suffix(n)
         try:
             if dfd != -1:
                 os.stat(name + suffix, follow_symlinks=False, dir_fd=dfd)
@@ -634,17 +655,11 @@ def ensure_gitignored(workspace: str, entries: Iterable[str]) -> None:
             return
         ws = os.path.abspath(workspace)
         lanes_dir = os.path.dirname(ws)
-        is_lane_worktree = (
-            os.path.basename(lanes_dir).casefold() == "lanes"
-            and os.path.basename(os.path.dirname(lanes_dir)).casefold() == ".gamachine"
-            and os.path.isfile(os.path.join(ws, ".git"))
-        )
-        if is_lane_worktree:
+        gamachine_dir = os.path.dirname(lanes_dir)
+        if (os.path.basename(lanes_dir).casefold() == "lanes"
+                and os.path.basename(gamachine_dir).casefold() == ".gamachine"):
+            path = resolve_lane_git_exclude(os.path.dirname(gamachine_dir), ws)
             ws_real = os.path.realpath(ws)
-            resolved_exclude = resolve_git_exclude(ws_real, linked_worktree_only=True)
-            if resolved_exclude is None:
-                raise OSError("could not resolve the lane's common Git info/exclude")
-            path, _ = resolved_exclude
             covered = _git_covered(ws_real, wanted) or set()
             missing = [f"/{entry.lstrip('/')}" for entry in wanted if entry not in covered]
             if missing:

@@ -46,18 +46,10 @@ def require_plain(root: str, *paths: str, check_link=is_link) -> None:
             raise Refused(f"{path} resolves outside {root}")
 
 
-def resolve_git_exclude(
-    workspace_path: str, *, linked_worktree_only: bool = False, check_plain=require_plain,
-) -> tuple[str, str] | None:
-    """Return the exclude path and an escaped pattern prefix from the worktree root."""
-    project = os.path.abspath(workspace_path)
+def _find_git_dir(project: str) -> tuple[str, str] | None:
     work_tree = project
     while True:
         dot_git = os.path.join(work_tree, ".git")
-        if linked_worktree_only:
-            check_plain(work_tree, dot_git)
-            if not os.path.isfile(dot_git):
-                return None
         if os.path.isdir(dot_git):
             git_dir = dot_git
             break
@@ -74,24 +66,86 @@ def resolve_git_exclude(
         if parent == work_tree:
             return None
         work_tree = parent
-    # The gitdir the project points at is checked before commondir is followed, then the common dir too.
-    check_plain(git_dir, git_dir, os.path.join(git_dir, "info"), os.path.join(git_dir, "info", "exclude"))
-    # A linked worktree's info/ lives in the common dir: git ignores <worktree gitdir>/info/exclude.
+    return git_dir, work_tree
+
+
+def _common_git_dir(project: str, git_dir: str, *, linked_only: bool = False) -> str | None:
+    # A linked worktree's info/ lives in the common dir.
     common = os.path.join(git_dir, "commondir")
     if os.path.isfile(common):
         with open(common, encoding="utf-8") as pointer:
             git_dir = os.path.normpath(os.path.join(git_dir, pointer.readline().strip()))
         if not _trusted_git_dir(project, git_dir):
             return None
-    elif linked_worktree_only:
+    elif linked_only:
         return None
-    if not os.path.isdir(git_dir):
-        return None
+    return git_dir if os.path.isdir(git_dir) else None
+
+
+def _exclude_path(git_dir: str, check_plain) -> str:
     exclude = os.path.join(git_dir, "info", "exclude")
     check_plain(git_dir, git_dir, os.path.dirname(exclude), exclude)
+    return exclude
+
+
+def resolve_git_exclude(workspace_path: str, *, check_plain=require_plain) -> tuple[str, str] | None:
+    """Return the exclude path and an escaped pattern prefix from the worktree root."""
+    project = os.path.abspath(workspace_path)
+    found = _find_git_dir(project)
+    if found is None:
+        return None
+    git_dir, work_tree = found
+    # Validate both locations, in case the Git directory is a linked worktree.
+    _exclude_path(git_dir, check_plain)
+    common = _common_git_dir(project, git_dir)
+    if common is None:
+        return None
+    exclude = _exclude_path(common, check_plain)
     relative = os.path.relpath(project, work_tree).replace(os.sep, "/")
     prefix = "" if relative == "." else "".join("\\" + c if c in "\\*?[" else c for c in relative) + "/"
     return exclude, prefix
+
+
+def resolve_lane_git_exclude(project: str, lane: str) -> str:
+    """Resolve excludes only for a worktree registered to this project's Git directory."""
+    project = os.path.realpath(project)
+    found = _find_git_dir(project)
+    common = _common_git_dir(project, found[0]) if found else None
+    if common is None:
+        raise Refused("could not resolve the project's common Git directory")
+    common = os.path.realpath(common)
+    worktrees = os.path.join(common, "worktrees")
+
+    dot_git = os.path.join(lane, ".git")
+    require_plain(project, lane, dot_git)
+    with open(dot_git, encoding="utf-8") as pointer:
+        line = pointer.readline().strip()
+    if not line.startswith("gitdir:"):
+        raise Refused("invalid lane .git pointer")
+    git_dir = os.path.normpath(os.path.join(lane, line[len("gitdir:"):].strip()))
+    if is_network_path(git_dir) and os.path.normcase(os.path.splitdrive(git_dir)[0]) != os.path.normcase(
+        os.path.splitdrive(common)[0]
+    ):
+        raise Refused("lane .git pointer leaves the project's drive")
+    git_dir = os.path.realpath(git_dir)
+    if os.path.normcase(os.path.dirname(git_dir)) != os.path.normcase(worktrees):
+        raise Refused("lane Git directory is outside the project's worktrees directory")
+
+    common_pointer = os.path.join(git_dir, "commondir")
+    back_pointer = os.path.join(git_dir, "gitdir")
+    require_plain(common, worktrees, git_dir, common_pointer, back_pointer)
+    lane_common = _common_git_dir(project, git_dir, linked_only=True)
+    if lane_common is None or os.path.normcase(os.path.realpath(lane_common)) != os.path.normcase(common):
+        raise Refused("the lane belongs to another Git directory")
+    with open(back_pointer, encoding="utf-8") as pointer:
+        back = os.path.normpath(os.path.join(git_dir, pointer.readline().strip()))
+    if is_network_path(back) and os.path.normcase(os.path.splitdrive(back)[0]) != os.path.normcase(
+        os.path.splitdrive(dot_git)[0]
+    ):
+        raise Refused("lane Git back-pointer leaves the lane's drive")
+    if os.path.normcase(os.path.realpath(back)) != os.path.normcase(os.path.realpath(dot_git)):
+        raise Refused("lane Git back-pointer does not name this lane")
+    return _exclude_path(common, require_plain)
 
 
 def _exclude_update(exclude: str, patterns: tuple[bytes, ...]) -> tuple[bytes | None, int | None]:
