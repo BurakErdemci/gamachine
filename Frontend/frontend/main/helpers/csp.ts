@@ -56,7 +56,8 @@ export const buildPolicy = (isProd: boolean): string => {
   // Backend dinamik portta dinliyor (bkz. background.ts getBackendBaseUrl), o
   // yüzden port joker: sabit bir port yazmak ilk açılışta uygulamayı kırardı.
   // localhost:8080 ayrıca Unity MCP köprüsünün sağlık ucu (TerminalPanel).
-  const connectSrc = ["'self'", 'http://127.0.0.1:*', 'http://localhost:*']
+  // Chromium fetches embedded glTF textures through blob URLs in ImageBitmapLoader.
+  const connectSrc = ["'self'", 'http://127.0.0.1:*', 'http://localhost:*', 'blob:']
 
   if (!isProd) {
     // ── YALNIZCA DEV ───────────────────────────────────────────────────────

@@ -63,7 +63,8 @@ function csp(url, scriptHashes = [], inlineStyles = false) {
     inlineStyles ? "font-src 'self' data:" : "font-src 'self'",
     inlineStyles ? "img-src 'self' data: blob:" : "img-src 'self'",
     ...(inlineStyles ? ["media-src 'self' blob:"] : []),
-    `connect-src 'self' ${ws}`,
+    // Chromium fetches embedded glTF textures through blob URLs in ImageBitmapLoader.
+    `connect-src 'self' ${ws}${inlineStyles ? ' blob:' : ''}`,
     "manifest-src 'self'",
     inlineStyles ? "worker-src 'self' blob:" : "worker-src 'self'",
     "base-uri 'none'",

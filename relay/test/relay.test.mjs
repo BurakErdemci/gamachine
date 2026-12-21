@@ -467,6 +467,7 @@ test('/app/ CSP allows the renderer data:/blob: sources; /p stays narrow', async
   const app = directives(await worker.fetch(new Request('https://relay.test/app/'), env));
   assert.equal(app['img-src'], "'self' data: blob:");
   assert.equal(app['media-src'], "'self' blob:");
+  assert.equal(app['connect-src'], "'self' wss://relay.test blob:");
   assert.equal(app['font-src'], "'self' data:");
   assert.equal(app['worker-src'], "'self' blob:");
   assert.equal(app['default-src'], "'none'");
@@ -478,4 +479,5 @@ test('/app/ CSP allows the renderer data:/blob: sources; /p stays narrow', async
   assert.equal(Object.hasOwn(p, 'media-src'), false);
   assert.equal(p['font-src'], "'self'");
   assert.equal(p['worker-src'], "'self'");
+  assert.equal(p['connect-src'], "'self' wss://relay.test");
 });
