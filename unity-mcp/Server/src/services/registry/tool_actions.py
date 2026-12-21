@@ -182,7 +182,7 @@ def classify(tool_name: str, params: Mapping[str, Any] | None = None, *, _depth:
 
     # batch_execute and anything else that carries nested calls.
     recursive_field = entry.get("recursive_field")
-    if recursive_field:
+    if recursive_field and not entry.get("recursive_action"):
         if _depth >= _MAX_DEPTH:
             return WRITE
         commands = params.get(recursive_field)
@@ -348,7 +348,11 @@ def is_critical(tool_name: str, params: Mapping[str, Any] | None = None, *, _dep
     entry = tool_entry(tool_name)
     if entry is None:
         return True
-    if entry.get("recursive_field"):
+    recursive_action = entry.get("recursive_action")
+    if entry.get("recursive_field") and not recursive_action:
+        return _batch_is_critical(entry, params, _depth)
+    action = sole_value(params, entry["action_param"]) if recursive_action else None
+    if isinstance(action, str) and action.lower() == recursive_action:
         return _batch_is_critical(entry, params, _depth)
     if classify(tool_name, params, _depth=_depth) == READ:
         return False
@@ -450,10 +454,15 @@ def _batch_is_critical(entry: Mapping[str, Any], params: Mapping[str, Any], dept
     tool_key = _key_folded(entry.get("recursive_tool_key", "tool"))
     params_key = _key_folded(entry.get("recursive_params_key", "params"))
     lists = [v for k, v in params.items() if isinstance(k, str) and _key_folded(k) == commands_key]
+    allow_empty = bool(entry.get("recursive_action"))
+    if not lists and allow_empty:
+        return False
     if len(lists) != 1:
         return True
     commands = lists[0]
-    if not isinstance(commands, (list, tuple)) or not commands:
+    if commands is None and allow_empty:
+        return False
+    if not isinstance(commands, (list, tuple)) or (not commands and not allow_empty):
         return True
     for command in commands:
         if not isinstance(command, Mapping):
@@ -522,6 +531,10 @@ def _self_check() -> list[str]:
             if rule.get("read_when") not in ("omitted", "falsy"):
                 problems.append(f"{name}: '{action}' has unsupported read_when {rule.get('read_when')!r}")
 
+        recursive_action = entry.get("recursive_action")
+        if recursive_action is not None and (recursive_action not in writes or not entry.get("recursive_field")):
+            problems.append(f"{name}: recursive_action needs a declared write action and recursive_field")
+
         default_action = entry.get("default_action")
         if default_action is not None and default_action not in reads | writes:
             problems.append(f"{name}: default_action '{default_action}' is not a declared action")
@@ -534,7 +547,7 @@ def _self_check() -> list[str]:
         marks = entry.get("critical_actions")
         if marks is not None:
             dependent = {rule.get("action") for rule in entry.get("param_dependent", [])}
-            if entry.get("recursive_field"):
+            if entry.get("recursive_field") and not entry.get("recursive_action"):
                 problems.append(f"{name}: critical_actions on a nested-call tool -- "
                                 "it is critical through its sub-calls")
             elif marks == "*":

@@ -53,6 +53,7 @@ import httpx
 
 from agentic import turn_runner
 import unity_lanes
+from agentic import scene_ownership
 from providers.workspace_config import is_provider_local_path
 from agy_step_gate import (MCP_CALL_TOOL, _AMBIGUOUS, _MCP_SERVER_KEYS, _MCP_TOOL_KEYS,
                            _one_arg)
@@ -109,12 +110,16 @@ LANE_NOTE = (
     "gives you. Save every scene and prefab you change, then commit your work on this branch "
     "before your final report.")
 
+SHARED_EDITOR_NOTE = (
+    "In the main editor, edit only your assigned scenes through scene_visit. Script changes in a lane "
+    "need the main agent's lane_merge first. Play only your own scene with play_session(scene=...) "
+    "and stop it when finished.")
+
 EDITORLESS_NOTE = (
     "You work in an editorless Unity worktree on gamachine/{name}. Only edit files here. "
     "Use compile_check() against the main project's cached Unity state and report the verdict "
-    "and diagnostics. Fix errors first. Do not open Unity, call editor tools, run play tests "
-    "or merge. Commit your work here. The main agent calls lane_merge to apply it and get "
-    "Unity's actual compile verdict before tests.")
+    "and diagnostics. Fix errors first and commit your file changes here. Do not open a second Unity "
+    "editor. " + SHARED_EDITOR_NOTE)
 
 _DB: Any = None
 _STOP_CHILD: Optional[Callable[[int], Awaitable[None]]] = None
@@ -415,6 +420,9 @@ def _check_claims(key: tuple, claims: list, child: Optional[int] = None) -> None
         if claims and any(k[1] == key[1] for k in _MERGING_LANES):
             raise SubagentError(409, "A lane is applying in this project. Retry the reservation "
                                 "after it finishes.", "lane_busy")
+    refusal = scene_ownership.lane_claim_refusal(_DB, key[1], claims, child) if claims else None
+    if refusal:
+        raise SubagentError(409, refusal, "file_owned")
     for op in _DB.lane_operations(key[1]):
         if op["child_conv"] == child:
             continue
@@ -798,7 +806,7 @@ def start(parent: int, user_id: int, *, model: Any, effort: Any, brief: Any,
     try:
         # "user": the brief is this chat's instruction, and a CLI handoff
         # transcript keeps user rows (it drops system ones).
-        turn_runner.start_background_turn(child, f"{brief.strip()}\n\n{RESULT_CONTRACT}", "user")
+        turn_runner.start_background_turn(child, f"{brief.strip()}\n\n{SHARED_EDITOR_NOTE}\n\n{RESULT_CONTRACT}", "user")
     except Exception as exc:
         _DB.set_subagent_status(row["id"], ERROR, last_result=f"error: not started ({exc})")
         logger.exception("[subagents] agent %s not started", row["id"])
@@ -1051,6 +1059,7 @@ def _ensure_sweep() -> None:
 async def _stop_row(row: dict) -> None:
     child = row["child_conv"]
     _DB.set_subagent_status(row["id"], STOPPED)
+    scene_ownership.release_chat(child)
     try:
         _DB.claim_turn_inputs(child)  # queued messages are dropped, not run later
     except Exception:
@@ -1079,6 +1088,7 @@ async def _stop_row(row: dict) -> None:
 async def stop(parent: int, agent_id: Any) -> dict:
     row = _own_row(parent, agent_id)
     if row["status"] != RUNNING:
+        scene_ownership.release_chat(row["child_conv"])
         attempt, _ = await _release_with_reason(row["child_conv"])
         _ensure_sweep()
         if isinstance(attempt, asyncio.Task):
@@ -1115,6 +1125,7 @@ async def close(parent: int, agent_id: Any) -> dict:
             "not_finished",
         )
     child = row["child_conv"]
+    scene_ownership.release_chat(child)
     with _LOCK:
         already = child in _RELEASED
     if already:
@@ -1921,8 +1932,7 @@ def continue_held(parent: int, in_flight: Optional[Callable[[int], bool]] = None
     ids = _DB.take_held_results(parent)
     if not ids:  # another Continue took them first
         raise SubagentError(409, "No sub-agent results are waiting in this chat.", "nothing_held")
-    for mid in ids:
-        _DB.queue_turn_input(parent, mid, RESULT_ORIGIN)
+    _queue_held_results(parent, ids)
     turn_runner.kick(parent)
     return {"status": "started", "released": len(ids),
             "text": f"{len(ids)} sub-agent result(s) released to this chat's turn."}
@@ -1975,9 +1985,7 @@ def _child_turn_ended(child: int, reply: str, error: Optional[str], cancelled: b
             return  # the gate retries it; only the last failure is reported
         # The gate gave up: its inputs wait for the next agent_message.
         body = f"error: the sub-agent's turn could not start ({(error or 'error').strip()})"
-        _DB.set_subagent_status(row["id"], ERROR, last_result=body)
-        _schedule_stop_lane(child)
-        _deliver({**row, "status": ERROR}, body)
+        _finish_turn(row, child, ERROR, body, "")
         return
     with _LOCK:
         turn_rec = _PROGRESS.get(child)
@@ -2036,7 +2044,9 @@ def _finish_turn(row: dict, child: int, status: str, body: str, note: str) -> No
     if status != RUNNING:
         _schedule_stop_lane(child)
         _ensure_sweep()
-    _deliver({**row, "status": status}, body, note)
+    delivered = _deliver({**row, "status": status}, body, note)
+    if status != RUNNING and delivered:
+        scene_ownership.release_chat(child)
 
 
 def _lane_record(child: int):
@@ -2093,7 +2103,7 @@ def format_result(row: dict, body: str, note: str = "") -> str:
             "instructions win. / Bu, kullanıcıdan değil alt ajanından gelen sonuç.\n\n" + body)
 
 
-def _deliver(row: dict, body: str, note: str = "") -> None:
+def _deliver(row: dict, body: str, note: str = "") -> bool:
     parent = row["parent_conv"]
     text = format_result(row, body, note)
     with _LOCK:
@@ -2102,9 +2112,12 @@ def _deliver(row: dict, body: str, note: str = "") -> None:
         first_hold = held and not paused and parent not in _FUSE_NOTED
         if first_hold:
             _FUSE_NOTED.add(parent)
+        if held:
+            mid = _DB.add_message(parent, "system", text)
+            _DB.add_held_result(parent, mid)
+            if row["status"] != RUNNING:
+                scene_ownership.hold_scene_until_result_queued(row["child_conv"], mid)
     if held:
-        mid = _DB.add_message(parent, "system", text)
-        _DB.add_held_result(parent, mid)
         if first_hold:
             _DB.add_message(parent, "system", (
                 f"{FUSE_MARKER} {FUSE_LIMIT} sub-agent results in a row started this chat's "
@@ -2113,18 +2126,19 @@ def _deliver(row: dict, body: str, note: str = "") -> None:
                 f"{FUSE_LIMIT} kez yürüttü; sıradakiler bir sonraki mesajını bekliyor."))
         logger.info("[subagents] parent %s %s: result of #%s held", parent,
                     "stopped" if paused else "fuse full", row["id"])
-        return
+        return False
     pending_before = _DB.count_turn_inputs(parent) > 0
     try:
         status = turn_runner.start_background_turn(parent, text, RESULT_ORIGIN)
     except Exception:
         logger.exception("[subagents] result of #%s not accepted by chat %s", row["id"], parent)
-        return
+        return False
     # A result that rides inputs already pending joins their turn; any other
     # starts (now or when the running turn ends) one automatic turn.
     if status == "started" or (status == "queued" and not pending_before):
         with _LOCK:
             _FUSE[parent] = _FUSE.get(parent, 0) + 1
+    return True
 
 
 def on_user_message(parent: int) -> None:
@@ -2135,8 +2149,13 @@ def on_user_message(parent: int) -> None:
         _PAUSED.discard(parent)
     if _DB is None:
         return
-    for mid in _DB.take_held_results(parent):
+    _queue_held_results(parent, _DB.take_held_results(parent))
+
+
+def _queue_held_results(parent: int, ids: list[int]) -> None:
+    for mid in ids:
         _DB.queue_turn_input(parent, mid, RESULT_ORIGIN)
+        scene_ownership.held_result_queued(_DB, mid)
 
 
 def pause_results(conv_id: int) -> None:
@@ -2191,5 +2210,6 @@ def reset() -> None:
     """Tests: forget the bound database and the fuse."""
     global _DB, _STOP_CHILD, _RESUME_CHILD, _RELEASE_CHILD
     _DB, _STOP_CHILD, _RESUME_CHILD, _RELEASE_CHILD = None, None, None, None
+    scene_ownership.reset()
     with _LOCK:
         _clear_state_locked()

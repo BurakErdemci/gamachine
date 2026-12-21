@@ -24,6 +24,20 @@
       "evidence": "unity-mcp/Server/src/services/tools/batch_execute.py:62",
       "note": "Carries arbitrary sub-tool calls in 'commands'. A gate that only reads the outer tool name would let every mutation through in one packet. classify() must recurse: the batch is 'read' only when every inner call is 'read'."
     },
+    "scene_visit": {
+      "action_param": "action",
+      "tool_level": null,
+      "read_actions": ["status"],
+      "write_actions": ["edit", "copy", "publish", "discard"],
+      "param_dependent": [],
+      "recursive_field": "steps",
+      "recursive_action": "edit",
+      "recursive_tool_key": "tool",
+      "recursive_params_key": "params",
+      "critical_actions": ["publish", "discard"],
+      "evidence": "unity-mcp/Server/src/services/tools/scene_visit.py",
+      "note": "Edit always saves the scene. Its nested steps can also require approval. Status only reads the persisted visit result."
+    },
     "debug_request_context": {
       "action_param": null,
       "tool_level": "read",

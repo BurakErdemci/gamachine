@@ -421,9 +421,7 @@ def classify_unity(tool: Any, args: Any, _depth: int = 0) -> Risk:
         args = {}
     if not isinstance(args, Mapping):
         return _critical("unity_unknown_tool", bare)
-    if bare == "batch_execute":
-        # Only batch_execute runs nested commands; a stray `commands` key elsewhere is an unknown
-        # parameter the handler ignores, so the call is judged by its own action below.
+    if bare == "batch_execute" or (bare == "scene_visit" and args.get("action") == "edit"):
         return _classify_unity_batch(bare, args, _depth)
     import unity_tool_policy  # stdlib-only, loads the ledger by path
     risk = unity_tool_policy.unity_action_risk(bare, args)
@@ -447,10 +445,14 @@ def _classify_unity_batch(bare: str, args: Mapping, depth: int) -> Risk:
     when one of them is, or when its shape cannot be read."""
     if depth >= _UNITY_MAX_DEPTH:
         return _critical("unity_critical_action", f"{bare}: nested too deep")
-    lists = [v for k, v in args.items() if _fold(k) == "commands"]
-    if len(lists) != 1 or not isinstance(lists[0], (list, tuple)) or not lists[0]:
-        return _critical("unity_critical_action", f"{bare}: malformed commands")
-    reads = True
+    field = "steps" if bare == "scene_visit" else "commands"
+    lists = [v for k, v in args.items() if _fold(k) == field]
+    if bare == "scene_visit" and (not lists or lists == [None]):
+        lists = [[]]
+    if (len(lists) != 1 or not isinstance(lists[0], (list, tuple))
+            or (not lists[0] and bare == "batch_execute")):
+        return _critical("unity_critical_action", f"{bare}: malformed {field}")
+    reads = bare == "batch_execute"
     for command in lists[0]:
         if not isinstance(command, Mapping):
             return _critical("unity_critical_action", f"{bare}: malformed commands")

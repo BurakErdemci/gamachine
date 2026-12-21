@@ -222,6 +222,10 @@
       "description": "Run Unity Test Framework tests"
     },
     {
+      "name": "scene_visit",
+      "description": "Edit one Unity scene and restore the open scenes, or copy, publish, and discard a scene copy"
+    },
+    {
       "name": "script_apply_edits",
       "description": "Apply code edits to C# scripts with validation"
     },

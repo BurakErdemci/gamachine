@@ -165,6 +165,7 @@ PINNED_READ_SURFACE: frozenset[str] = frozenset({
     "read_console:get",
     # Owner decision 25 Sep 2026: status only reports the last playtest job.
     "run_playtest:status",
+    "scene_visit:status",
     "set_active_instance:*",
     "unity_dialog:list",
     "unity_window_capture:*",

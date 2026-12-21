@@ -8,8 +8,13 @@ that cannot be reached means the project cannot be verified.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
+from dataclasses import dataclass
+import json
 import os
 import time
+from threading import RLock
+import uuid
 
 import httpx
 
@@ -21,9 +26,86 @@ _CHECK_TIMEOUT = 3.0
 _CACHE_TTL = 3.0
 _UNREACHABLE = "Gamachine'e ulaşılamadı; Unity projesi doğrulanamadı, istek gönderilmedi."
 
-# (conversation_id, project_path) -> (monotonic time, refusal text or None).
-# Only answers from the backend are stored, never a failure to reach it.
+# Only ordinary project checks are cached. Ownership can change on every call.
 _cache: dict[tuple[int, str], tuple[float, str | None]] = {}
+_SCOPE_TOOLS = frozenset({
+    "scene_visit", "play_session", "play_step", "play_run", "play_capture", "game_hooks", "read_console",
+    "manage_editor", "run_playtest", "run_tests", "batch_execute",
+})
+_RECEIPTS: dict[str, dict[str, dict]] = {}
+_RECEIPT_LOCK = RLock()
+
+
+@dataclass
+class ProjectCheck:
+    tool: str
+    args: dict
+    project: str = ""
+    operation_id: str | None = None
+
+    def finish(self, result=None, *, unsent: bool = False) -> None:
+        """Send completion with the next project check, including across chats."""
+        if self.operation_id is None:
+            return
+        payload = result if isinstance(result, dict) else getattr(result, "structured_content", None)
+        if not isinstance(payload, dict):
+            for block in getattr(result, "content", ()):
+                if getattr(block, "type", None) == "text":
+                    try:
+                        payload = json.loads(block.text)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(payload, dict):
+                        break
+        payload = payload if isinstance(payload, dict) else {}
+        data = payload.get("data")
+        receipt = {"success": payload.get("success") is True, "unsent": unsent}
+        if isinstance(data, dict) and type(data.get("playing")) is bool:
+            receipt["playing"] = data["playing"]
+        with _RECEIPT_LOCK:
+            _RECEIPTS.setdefault(self.project, {})[self.operation_id] = receipt
+
+
+def _scope_args(tool: str, params: Mapping, depth: int = 0) -> dict:
+    """Keep only fields needed to decide ownership, including nested play calls."""
+    fields = ("action", "target", "scene", "mode")
+    args = {key: value for key, value in params.items()
+            if key in fields and isinstance(value, str)}
+    if depth:
+        for key, value in params.items():
+            # BatchExecute camel-cases nested argument names before dispatch.
+            folded = key.replace("_", "").lower()
+            if folded in fields and isinstance(value, str):
+                args[folded] = value
+    commands = params.get("commands")
+    if tool == "batch_execute" and depth < 8 and isinstance(commands, list):
+        args["commands"] = [
+            {"tool": step["tool"], "params": _scope_args(step["tool"], step.get("params") or {}, depth + 1)}
+            for step in commands if isinstance(step, Mapping) and isinstance(step.get("tool"), str)
+            and (step.get("params") is None or isinstance(step["params"], Mapping))
+        ]
+    return args
+
+
+def project_check(tool: str | None, params) -> ProjectCheck | None:
+    if tool in _SCOPE_TOOLS:
+        return ProjectCheck(tool, _scope_args(tool, params if isinstance(params, Mapping) else {}))
+    return None
+
+
+async def _editor_playing(ctx) -> bool | None:
+    # Read the actual editor, including a user pressing Stop outside MCP.
+    from services.tools._playtest_common import send_or_transport_failure
+
+    try:
+        response = await send_or_transport_failure(ctx, "get_editor_state", {})
+        state = response["data"]["editor"]["play_mode"]
+        if state.get("is_changing") is True:
+            return True
+        value = state.get("is_playing")
+        return value if type(value) is bool else None
+    except (KeyError, TypeError, AttributeError):
+        return None
 
 
 _RELOAD_POLL_S = 0.25
@@ -61,13 +143,16 @@ def select_session_by_path(paths: dict[str, str], project_path: str) -> tuple[st
     return matches[0], None
 
 
-async def chat_workspace(conversation_id: int) -> str | None:
+async def chat_workspace(conversation_id: int, tool: str | None = None) -> str | None:
     """The chat's workspace folder from the backend, or None on any failure."""
+    body = {"conversation_id": conversation_id}
+    if tool in _SCOPE_TOOLS:
+        body["tool"] = tool
     try:
         async with httpx.AsyncClient(timeout=_CHECK_TIMEOUT) as client:
             resp = await client.post(
                 f"{_BACKEND_URL}/mcp-chat-workspace",
-                json={"conversation_id": conversation_id},
+                json=body,
                 headers=_headers(),
             )
         if resp.status_code != 200:
@@ -94,7 +179,8 @@ async def _resolve_project_path(ctx) -> str:
         await asyncio.sleep(_RELOAD_POLL_S)
 
 
-async def project_scope_refusal(ctx, conversation_id: int | None) -> str | None:
+async def project_scope_refusal(ctx, conversation_id: int | None,
+                                check: ProjectCheck | None = None) -> str | None:
     if conversation_id is None or not os.environ.get("LOCAL_APP_TOKEN", ""):
         return None
     try:
@@ -106,16 +192,27 @@ async def project_scope_refusal(ctx, conversation_id: int | None) -> str | None:
     except Exception:
         return _UNREACHABLE
     project_path = await _resolve_project_path(ctx)
+    request = {"conversation_id": conversation_id, "project_path": project_path}
     key = (conversation_id, project_path)
-    cached = _cache.get(key)
     now = time.monotonic()
-    if cached is not None and now - cached[0] < _CACHE_TTL:
-        return cached[1]
+    receipts = {}
+    if check is None:
+        cached = _cache.get(key)
+        if cached is not None and now - cached[0] < _CACHE_TTL:
+            return cached[1]
+    else:
+        check.project = os.path.normcase(os.path.realpath(project_path)) if project_path else ""
+        ticket = uuid.uuid4().hex
+        with _RECEIPT_LOCK:
+            receipts = dict(_RECEIPTS.get(check.project, {}))
+        playing = None if check.tool == "read_console" else await _editor_playing(ctx)
+        request.update(tool=check.tool, args=check.args, operation_id=ticket,
+                       receipts=receipts, playing=playing)
     try:
         async with httpx.AsyncClient(timeout=_CHECK_TIMEOUT) as client:
             resp = await client.post(
                 f"{_BACKEND_URL}/mcp-project-check",
-                json={"conversation_id": conversation_id, "project_path": project_path},
+                json=request,
                 headers=_headers(),
             )
         if resp.status_code != 200:
@@ -127,7 +224,18 @@ async def project_scope_refusal(ctx, conversation_id: int | None) -> str | None:
         refusal = None if body["ok"] else (detail if isinstance(detail, str) and detail else _UNREACHABLE)
     except Exception:
         return _UNREACHABLE
-    for stale in [k for k, (stored, _) in _cache.items() if now - stored >= _CACHE_TTL]:
-        del _cache[stale]
-    _cache[key] = (now, refusal)
+    if check is not None:
+        if body.get("receipt_expected") is True and not refusal:
+            check.operation_id = ticket
+        if body.get("receipts_applied") is True and receipts:
+            with _RECEIPT_LOCK:
+                pending = _RECEIPTS.get(check.project, {})
+                for completed in receipts:
+                    pending.pop(completed, None)
+                if not pending:
+                    _RECEIPTS.pop(check.project, None)
+    else:
+        for stale in [k for k, (stored, _) in _cache.items() if now - stored >= _CACHE_TTL]:
+            del _cache[stale]
+        _cache[key] = (now, refusal)
     return refusal

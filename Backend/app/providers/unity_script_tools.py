@@ -29,7 +29,11 @@ UNITY_SCRIPT_WRITE_TOOLS = (
 DISALLOWED_UNITY_TOOLS = tuple(f"mcp__unityMCP__{name}" for name in UNITY_SCRIPT_WRITE_TOOLS)
 
 # The one-shot CLI path has no argument gate, so the whole tool stays banned there.
-CLI_DISALLOWED_UNITY_TOOLS = DISALLOWED_UNITY_TOOLS + ("mcp__unityMCP__batch_execute",)
+NESTED_UNITY_TOOLS = {
+    "mcp__unityMCP__batch_execute": "commands",
+    "mcp__unityMCP__scene_visit": "steps",
+}
+CLI_DISALLOWED_UNITY_TOOLS = DISALLOWED_UNITY_TOOLS + tuple(NESTED_UNITY_TOOLS)
 
 _UNITY_PREFIX = "mcp__unityMCP__"
 _UNITY_MAX_DEPTH = 8
@@ -40,12 +44,15 @@ def _fold(key: Any) -> Optional[str]:
     return key.replace("_", "").lower() if isinstance(key, str) else None
 
 
-def batch_carries_script_write(args: Any, _depth: int = 0) -> bool:
-    """Return True when a batch_execute payload is malformed or carries a script-writing tool."""
+def batch_carries_script_write(args: Any, _depth: int = 0, *, field: str = "commands") -> bool:
+    """Refuse malformed nested calls and nested script writers."""
     if not isinstance(args, Mapping) or _depth >= _UNITY_MAX_DEPTH:
         return True
-    cmd_lists = [v for k, v in args.items() if _fold(k) == "commands"]
-    if len(cmd_lists) != 1 or not isinstance(cmd_lists[0], (list, tuple)) or not cmd_lists[0]:
+    cmd_lists = [v for k, v in args.items() if _fold(k) == field]
+    if field == "steps" and (not cmd_lists or cmd_lists == [None]):
+        return False
+    if (len(cmd_lists) != 1 or not isinstance(cmd_lists[0], (list, tuple))
+            or (not cmd_lists[0] and field == "commands")):
         return True
     for command in cmd_lists[0]:
         if not isinstance(command, Mapping):
@@ -64,7 +71,9 @@ def batch_carries_script_write(args: Any, _depth: int = 0) -> bool:
             return True
         if bare in UNITY_SCRIPT_WRITE_TOOLS:
             return True
-        if bare == "batch_execute":
-            if batch_carries_script_write({} if params is None else params, _depth + 1):
-                return True
+        nested_field = NESTED_UNITY_TOOLS.get(_UNITY_PREFIX + bare)
+        if nested_field and batch_carries_script_write(
+            {} if params is None else params, _depth + 1, field=nested_field
+        ):
+            return True
     return False

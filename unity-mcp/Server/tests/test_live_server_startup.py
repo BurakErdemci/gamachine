@@ -46,7 +46,7 @@ PINNED_DEFAULT_LIST = [
     "delete_script", "validate_script", "manage_script",
     "manage_script_capabilities", "get_sha", "manage_tools", "play_capture",
     "play_run", "play_session", "play_step", "read_console", "run_playtest",
-    "script_apply_edits", "set_active_instance", "unity_dialog", "unity_window_capture",
+    "scene_visit", "script_apply_edits", "set_active_instance", "unity_dialog", "unity_window_capture",
 ]
 
 # Backend/app/tools/unity_mcp_tools.py: EXPORTED_GROUPS and _select_exported.
@@ -90,7 +90,7 @@ def test_gamachine_profile_equals_the_backend_export(report):
     assert gamachine["status"] == 200, gamachine
     assert gamachine["names"] == exported
     # The server starts scripting_ext disabled and this probe's editor never enables it.
-    assert len(exported) == 35
+    assert len(exported) == 36
 
 
 def test_full_profile_lists_every_group(report):
@@ -254,7 +254,7 @@ def test_stdio_transport_starts_and_lists_every_group(report):
     stdio = report["stdio"]
     assert stdio.get("protocol") == "2025-06-18", stdio
     # 55 tools minus execute_custom_tool (not project-scoped in this run)
-    assert stdio.get("tool_count") == 54, stdio
+    assert stdio.get("tool_count") == 55, stdio
 
 
 def test_probe_servers_are_gone_and_their_files_removed(report):

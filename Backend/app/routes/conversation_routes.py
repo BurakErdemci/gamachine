@@ -34,7 +34,7 @@ from agentic import cards as _cards
 from agentic import chat_model
 from agentic import chat_titles
 from agentic import mailbox, team_inbox
-from agentic import subagents
+from agentic import scene_ownership, subagents
 from agentic import turn_events
 from agentic import turn_replies
 from agentic import turn_runner
@@ -2175,6 +2175,7 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         turn_runner.forget(conv_id)
         _waiting_rows.pop(conv_id, None)
         subagents.forget_progress(conv_id)
+        scene_ownership.release_chat(conv_id)
 
     async def _close_conversation_sessions(conv_id: int) -> None:
         # Canlı Claude/Codex session'ı varsa kapat (subprocess sızdırma önlemi).
@@ -3770,13 +3771,31 @@ Max 300 kelime. Türkçe yaz.
                 user_id = None
         if user_id is None:
             return {"ok": False, "detail": "Bu sohbet bulunamadı; Unity'ye istek gönderilmedi."}
-        if db.get_agent_of(conversation_id) is not None and db.lane_operation(conversation_id):
+        tool = body.get("tool")
+        tool = tool if isinstance(tool, str) else ""
+        if (tool not in scene_ownership.EDITORLESS_TOOLS
+                and db.get_agent_of(conversation_id) is not None and db.lane_operation(conversation_id)):
             return {"ok": False, "detail": "Editorless helper: use compile_check in the lane."}
-        workspace = scope_workspace(db, conversation_id, user_id)
+        workspace = scope_workspace(db, conversation_id, user_id, tool)
         detail = await asyncio.to_thread(
             unity_project_presence.project_scope_detail, workspace or "",
             project_path if isinstance(project_path, str) else "")
-        return {"ok": detail is None, "detail": detail}
+        if detail is not None or not tool:
+            return {"ok": detail is None, "detail": detail}
+        if db.get_conversation_owner(conversation_id) != user_id:
+            return {"ok": False, "detail": "This chat was deleted. No Unity command was sent."}
+        args = body.get("args")
+        if not isinstance(args, dict):
+            args = {key: body.get(key) for key in ("action", "target", "scene", "mode") if key in body}
+        ticket = body.get("operation_id")
+        receipts = body.get("receipts")
+        detail, receipt_expected = scene_ownership.admit(
+            db, project_path, conversation_id, tool, args,
+            ticket=ticket if isinstance(ticket, str) else None,
+            playing=body.get("playing"), receipts=receipts if isinstance(receipts, dict) else None,
+        )
+        return {"ok": detail is None, "detail": detail, "receipt_expected": receipt_expected,
+                "receipts_applied": True}
 
     @router.post("/mcp-chat-workspace")
     async def mcp_chat_workspace(body: dict, x_session_token: str = Header(alias="X-Session-Token", default="")):
@@ -3791,7 +3810,9 @@ Max 300 kelime. Türkçe yaz.
                 user_id = None
         if user_id is None:
             return {"workspace": None}
-        return {"workspace": scope_workspace(db, conversation_id, user_id) or None}
+        tool = body.get("tool")
+        return {"workspace": scope_workspace(db, conversation_id, user_id,
+                                             tool if isinstance(tool, str) else None) or None}
 
     @router.post("/mcp-approval-request")
     async def mcp_approval_request(body: dict, x_session_token: str = Header(alias="X-Session-Token", default="")):

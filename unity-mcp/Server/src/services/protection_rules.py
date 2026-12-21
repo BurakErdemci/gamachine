@@ -177,7 +177,10 @@ def meta_refusal(tool_name: str, params: Any, *, _depth: int = 0) -> str | None:
                 refusal = meta_refusal(name, inner, _depth=_depth + 1)
             if refusal:
                 return refusal
-        return None
+        if not entry.get("recursive_action"):
+            return None
+        params = {key: value for key, value in params.items()
+                  if not isinstance(key, str) or _key_folded(key) != _key_folded(entry["recursive_field"])}
     if not _touches_file(tool_name, params):
         return None
     hit = _find_meta(params, False, object_keys=_OBJECT_KEYS.get(tool_name, frozenset()))
@@ -202,6 +205,8 @@ def user_only_refusal(tool_name: str, params: Any) -> str | None:
         entry = tool_entry(name.lower()) if isinstance(name, str) else None
         if folded == "batchexecute":
             entry = tool_entry("batch_execute")
+        elif folded == "scenevisit":
+            entry = tool_entry("scene_visit")
         if entry and entry.get("recursive_field"):
             for inner_name, inner in _nested_calls(entry, arguments):
                 if inner_name is not None:

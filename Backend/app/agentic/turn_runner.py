@@ -41,6 +41,8 @@ closed loop is reclaimed).
 
 from __future__ import annotations
 
+from agentic import scene_ownership
+
 import asyncio
 import json
 import logging
@@ -226,6 +228,7 @@ def _release(conv_id: int) -> None:
         if g.timer is not None:
             g.timer.cancel()
         g.detached, g.timer = False, None
+        scene_ownership.release_play(conv_id)
         if _hand(g):
             return
         if (not _SHUTTING_DOWN and g.failed_opens < MAX_FAILED_OPENS
@@ -250,6 +253,7 @@ def _hold_detached(conv_id: int) -> None:
         if g.end_seen or not live:
             hold = False  # its provider turn already ended
         elif _hand(g, takeover_only=True):
+            scene_ownership.release_play(conv_id)
             return  # a waiting user message takes it over, as it may at entry
         else:
             # Wake and other waiters wait for the provider turn's end.
@@ -344,6 +348,8 @@ async def run_turn(turn: TurnInput, executor: Executor) -> AsyncIterator[str]:
         takeover = turn.http and turn.origin == "user"
         if not g.busy or (takeover and g.detached
                           and not any(w.takeover for w in g.waiters)):
+            if g.detached:
+                scene_ownership.release_play(conv)
             _take(g, loop)
         else:
             w = _Waiter(loop, takeover)

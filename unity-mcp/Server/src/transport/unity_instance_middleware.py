@@ -37,7 +37,9 @@ from services.registry import get_registered_tools
 from services.registry.tool_actions import READ, classify
 from transport.approval_gate import ApprovalDenied, parse_conversation_id
 from transport.plugin_hub import PluginHub
-from transport.project_scope import chat_workspace, is_server_only_tool, project_scope_refusal, select_session_by_path
+from transport.project_scope import (
+    chat_workspace, is_server_only_tool, project_check, project_scope_refusal, select_session_by_path,
+)
 
 logger = logging.getLogger("mcp-for-unity-server")
 # Separate logger that propagates to root -> stderr so diagnostics show in console
@@ -398,7 +400,7 @@ class UnityInstanceMiddleware(Middleware):
 
         return None
 
-    async def _workspace_instance(self) -> str | None:
+    async def _workspace_instance(self, tool: str | None = None) -> str | None:
         """With 2+ editors, the one whose project is the chat's workspace; None when unsure."""
         conversation_id = self._request_conversation_id()
         if conversation_id is None or not os.environ.get("LOCAL_APP_TOKEN", ""):
@@ -407,7 +409,7 @@ class UnityInstanceMiddleware(Middleware):
             paths = await PluginHub.session_project_paths()
             if len(paths) < 2:
                 return None
-            workspace = await chat_workspace(conversation_id)
+            workspace = await chat_workspace(conversation_id, tool)
             if not workspace:
                 return None
             session_id, _ = select_session_by_path(paths, workspace)
@@ -469,7 +471,7 @@ class UnityInstanceMiddleware(Middleware):
         if not active_instance:
             active_instance = await self._maybe_autoselect_instance(ctx)
         if not active_instance:
-            active_instance = await self._workspace_instance()
+            active_instance = await self._workspace_instance(getattr(context.message, "name", None))
         if active_instance:
             # If using HTTP transport (PluginHub configured), validate session
             # But for stdio transport (no PluginHub needed or maybe partially configured),
@@ -528,11 +530,37 @@ class UnityInstanceMiddleware(Middleware):
         # Reads too: a read from the wrong project misleads the model as much
         # as a write damages it.
         mesaj = getattr(context, "message", None)
-        if not is_server_only_tool(getattr(mesaj, "name", None)):
-            refusal = await project_scope_refusal(
-                getattr(context, "fastmcp_context", None), self._request_conversation_id())
+        tool = getattr(mesaj, "name", None)
+        check = project_check(tool, getattr(mesaj, "arguments", None))
+        if not is_server_only_tool(tool):
+            scope = (getattr(context, "fastmcp_context", None), self._request_conversation_id())
+            refusal = await project_scope_refusal(*scope, check) if check else await project_scope_refusal(*scope)
             if refusal:
                 raise ToolError(refusal)
+        if check is None or check.operation_id is None:
+            return await self._approve_and_dispatch(context, call_next, arrived_at)
+
+        dispatched = False
+
+        async def record_result(inner_context):
+            nonlocal dispatched
+            dispatched = True
+            try:
+                result = await call_next(inner_context)
+            except BaseException:
+                check.finish()
+                raise
+            check.finish(result)
+            return result
+
+        try:
+            return await self._approve_and_dispatch(context, record_result, arrived_at)
+        finally:
+            if not dispatched:
+                check.finish(unsent=True)
+
+    async def _approve_and_dispatch(self, context, call_next, arrived_at):
+        mesaj = getattr(context, "message", None)
         # A fixed rule, not a card: before the gate, so it holds in auto mode
         # and step mode shows no card for a call that would be refused anyway.
         refusal = meta_refusal(getattr(mesaj, "name", None) or "",

@@ -105,12 +105,12 @@ def test_fixed_bodies_match_architect_input_verbatim():
         "ALWAYS_en": "15b308191b7d6b7476759d331c60d81a60bc69190585e443e1f7ff64903dac7e",
         "PROJECT_en": "9818b40f3248b1cb8f966b44a83c085c448b5742d10e769701b83deeea213adb",
         # UNITY_CONNECTED: shortened helper text (15 Dec 2026) keeping the lane no_errors_found note.
-        "UNITY_CONNECTED_en": "f7f70cfd53c9e53de23707ff2ab2ce7da36306155bd8fee6dc734572436a68da",
+        "UNITY_CONNECTED_en": "fa615330140ca04fa4a3355283e635258b330e61706dfa16759ef4da2f632348",
         "UNITY_OFF_en": "e59e1b6b9c00dfca414bc6cbd68c59c9267728dbaa474e9decd09158bcaf4abe",
         "UNITY_NOT_RESPONDING_en": "b6c80d0b19eb651e5fc022d26b70ec8da8ddfccbc76f7a57110e5492aa79e13a",
         "ALWAYS_tr": "44fee7950c6a0726f27e2b36a10053021b77441cfb55ba44732d035bb0e8ab64",
         "PROJECT_tr": "dd6f2fed353d17428b2cb54a1943cc63071f2c48a4304f0aeff40e8a0a5f0158",
-        "UNITY_CONNECTED_tr": "7950a1159176c9a9f4eb3be4556cc486278703909d4436cb880081801e276838",
+        "UNITY_CONNECTED_tr": "4b52014c13e08968532d33ef71ac33f87a90e0f4a6c68b3c1f8d509de1b02e9d",
         "UNITY_OFF_tr": "622f1ebed589922c0b216b199da3a3de3aab9f73628c93ad25867e5647526562",
         "UNITY_NOT_RESPONDING_tr": "dc045db7b77fc21115ad39e9566e8f554dbb013db583a87e78ef3df21f647df8",
     }

@@ -60,7 +60,7 @@ import unity_file_guard
 from path_containment import is_within
 from providers.text_blocks import block_break
 from providers.cli_base import QueueReceipt, queued_turn
-from providers.unity_script_tools import batch_carries_script_write
+from providers.unity_script_tools import NESTED_UNITY_TOOLS, batch_carries_script_write
 
 logger = logging.getLogger(__name__)
 
@@ -1379,11 +1379,12 @@ class ClaudeSDKSession:
         # next tool call of a running turn.
         mode = approval_mode.current_mode()
 
-        if tool_name == "mcp__unityMCP__batch_execute" and batch_carries_script_write(input_data):
-            logger.warning(f"[ClaudeSDKSession:{self.conversation_id}] refused batch_execute carrying script write")
+        nested_field = NESTED_UNITY_TOOLS.get(tool_name)
+        if nested_field and batch_carries_script_write(input_data, field=nested_field):
+            logger.warning(f"[ClaudeSDKSession:{self.conversation_id}] refused {tool_name} carrying script write")
             return PermissionResultDeny(
                 message=(
-                    "batch_execute refused: one of its commands writes or deletes a C# script. "
+                    f"{tool_name.removeprefix('mcp__unityMCP__')} refused: one of its commands writes or deletes a C# script. "
                     "Write .cs files with Write/Edit; use batch_execute for scene, component, prefab and asset steps."
                 )
             )
