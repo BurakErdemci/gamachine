@@ -35,10 +35,13 @@ add_startup_paths()
 # FastAPI/uvicorn app'i kurmadan erken dön — bu komutlar HTTP server başlatmaz.
 if len(sys.argv) > 1 and sys.argv[1] in ("mcp-server", "unityai", "codex-mcp-bridge", "agy-hook",
                                          "mail-mcp-server", "agent-mcp-server", "computer-mcp-server", "computer-mcp-standalone",
-                                         "browser-mcp-server", "connectors-mcp-server"):
+                                         "browser-mcp-server", "connectors-mcp-server", "pdf-preview"):
     _sub_mode = sys.argv[1]
     sys.argv = [sys.argv[0]] + sys.argv[2:]
-    if _sub_mode == "mcp-server":
+    if _sub_mode == "pdf-preview":
+        from pdf_preview import child_main as _sub_main
+        sys.exit(_sub_main())
+    elif _sub_mode == "mcp-server":
         from unity_ai_mcp.server import main as _sub_main
         _sub_main()
         sys.exit(0)

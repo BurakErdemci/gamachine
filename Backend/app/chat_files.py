@@ -566,6 +566,176 @@ def stored_file_details(db_path: str, record: Dict[str, Any]) -> Tuple[str, int,
     return path, info.st_size, mime
 
 
+def _gif_inline_ok(data: mmap) -> bool:
+    width, height = int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
+    pixels = width * height
+    if not 0 < pixels <= MAX_PIXELS:
+        return False
+
+    # GIF has no frame count in its screen header. Walk the frame descriptors
+    # and skip the compressed sub-blocks without loading any image data.
+    def color_table_size(flags):
+        return 3 << ((flags & 7) + 1) if flags & 128 else 0
+
+    offset = 13 + color_table_size(data[10])
+    frames = 0
+    while offset < len(data):
+        block = data[offset]
+        offset += 1
+        if block == 0x3B:  # trailer
+            return frames > 0
+        if block == 0x21:  # extension label
+            offset += 1
+        elif block == 0x2C:
+            left, top, cols, rows = (
+                int.from_bytes(data[pos:pos + 2], "little") for pos in range(offset, offset + 8, 2))
+            if not (cols and rows and left + cols <= width and top + rows <= height):
+                return False
+            frames += 1
+            if frames * pixels > 4 * MAX_PIXELS:
+                return False
+            offset += 9 + color_table_size(data[offset + 8]) + 1  # skip LZW code size
+            if data[offset] == 0:
+                return False
+        else:
+            return False
+        while data[offset]:
+            offset += data[offset] + 1
+        offset += 1
+    return False
+
+
+def _webp_chunks(data: mmap, offset: int, end: int):
+    while offset + 8 <= end:
+        size = int.from_bytes(data[offset + 4:offset + 8], "little")
+        start = offset + 8
+        next_chunk = start + size + (size & 1)
+        if next_chunk > end:
+            break
+        yield data[offset:offset + 4], start, size
+        offset = next_chunk
+    if offset != end:
+        raise ValueError("Truncated WebP chunk")
+
+
+def _webp_frame_size(data: mmap, tag: bytes, start: int, size: int):
+    if (tag == b"VP8 " and size >= 10 and not data[start] & 1
+            and data[start + 3:start + 6] == b"\x9d\x01\x2a"):
+        return (int.from_bytes(data[start + 6:start + 8], "little") & 0x3FFF,
+                int.from_bytes(data[start + 8:start + 10], "little") & 0x3FFF)
+    if tag == b"VP8L" and size >= 5 and data[start] == 0x2F:
+        bits = int.from_bytes(data[start + 1:start + 5], "little")
+        if bits >> 29 == 0:
+            return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    return 0, 0
+
+
+def _webp_inline_ok(data: mmap) -> bool:
+    # Pillow's WebP animation decoder can allocate the canvas at Image.open().
+    # Read the RIFF and frame headers directly to avoid touching that buffer.
+    end = 8 + int.from_bytes(data[4:8], "little")
+    if not 12 < end <= len(data):
+        return False
+
+    def u24(start):
+        return int.from_bytes(data[start:start + 3], "little")
+
+    canvas = None
+    animated = False
+    frames = 0
+    for tag, start, size in _webp_chunks(data, 12, end):
+        if tag == b"VP8X":
+            if start != 20 or size != 10:
+                return False
+            canvas = u24(start + 4) + 1, u24(start + 7) + 1
+            if canvas[0] * canvas[1] > MAX_PIXELS:
+                return False
+            animated = bool(data[start] & 2)
+        elif tag == b"ANMF":
+            if not animated or size <= 16:
+                return False
+            width, height = u24(start + 6) + 1, u24(start + 9) + 1
+            if u24(start) * 2 + width > canvas[0] or u24(start + 3) * 2 + height > canvas[1]:
+                return False
+            frame_sizes = [
+                _webp_frame_size(data, inner, pos, length)
+                for inner, pos, length in _webp_chunks(data, start + 16, start + size)
+                if inner in (b"VP8 ", b"VP8L")
+            ]
+            if frame_sizes != [(width, height)]:
+                return False
+            frames += 1
+            if frames * canvas[0] * canvas[1] > 4 * MAX_PIXELS:
+                return False
+        elif tag in (b"VP8 ", b"VP8L"):
+            if animated or frames:
+                return False
+            width, height = _webp_frame_size(data, tag, start, size)
+            if not 0 < width * height <= MAX_PIXELS or (canvas is not None and canvas != (width, height)):
+                return False
+            frames += 1
+    return frames > 0
+
+
+def _png_frame_count(source) -> int:
+    source.seek(8)  # skip the signature
+    frames = 0
+    while chunk := source.read(8):
+        size = int.from_bytes(chunk[:4], "big")
+        tag = chunk[4:]
+        if tag == b"IEND":
+            return frames
+        if tag == b"fcTL":
+            frames += 1
+        source.seek(size + 4, os.SEEK_CUR)  # payload and CRC
+    return frames
+
+
+def image_inline_ok(path: str, mime: str) -> bool:
+    """Read dimensions and animation structure without decoding image pixels."""
+    if mime not in _EXT:
+        return False
+    from PIL import Image
+
+    try:
+        with open(path, "rb") as source:
+            head = source.read(24)
+            if sniff_mime(head) != mime:
+                return False
+            if mime == "image/png":
+                if len(head) < 24 or head[8:16] != b"\x00\x00\x00\x0dIHDR":
+                    return False
+                width, height = int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+                if not 0 < width * height <= MAX_PIXELS:
+                    return False
+            source.seek(0)
+            if mime in ("image/gif", "image/webp"):
+                with mmap(source.fileno(), 0, access=ACCESS_READ) as data:
+                    return _gif_inline_ok(data) if mime == "image/gif" else _webp_inline_ok(data)
+            with Image.open(source, formats=["PNG" if mime == "image/png" else "JPEG"]) as image:
+                pixels = image.width * image.height
+                if not 0 < pixels <= MAX_PIXELS or pixels * getattr(image, "n_frames", 1) > 4 * MAX_PIXELS:
+                    return False
+                image.verify()
+                if mime == "image/png" and "loop" in image.info:
+                    return _png_frame_count(source) == image.n_frames - int(image.default_image)
+                return True
+    except (OSError, ValueError, SyntaxError, IndexError, Image.DecompressionBombError, Image.DecompressionBombWarning):
+        return False
+
+
+def stored_file_metadata(db_path: str, record: Dict[str, Any]) -> Tuple[str, bool]:
+    path, size, mime = stored_file_details(db_path, record)
+    return mime, size <= MAX_FILE_BYTES and image_inline_ok(path, mime)
+
+
+def stored_pdf_path(db_path: str, record: Dict[str, Any]) -> str:
+    path = file_path(db_path, record)
+    if record["kind"] != KIND_FILE or _plain_blob(_root(db_path), path) is None:
+        raise FileNotFoundError(path)
+    return path
+
+
 def _to_8bit(img: Any) -> Any:
     """16-bit and float grayscale to 8-bit `L`; `convert("RGB")` alone clips them to white."""
     if img.mode.startswith("I;16"):
@@ -630,6 +800,8 @@ def read_image(db: Any, record: Dict[str, Any], max_bytes: Optional[int] = None)
 def remove_folders(db_path: str, conversation_ids: Iterable[int]) -> None:
     """Delete the picture folders of deleted chats. Only a folder this module made
     (a number under chat_files/) is touched; a failure is logged, never raised."""
+    from pdf_preview import forget_folder
+
     root = _root(db_path)
     for cid in conversation_ids:
         folder = _folder(db_path, cid)
@@ -647,3 +819,5 @@ def remove_folders(db_path: str, conversation_ids: Iterable[int]) -> None:
             pass
         except OSError as e:
             logger.warning("[chat_files] could not remove %s: %s", folder, e)
+        finally:
+            forget_folder(folder)

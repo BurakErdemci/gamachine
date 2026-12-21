@@ -114,6 +114,7 @@ _ALLOW: List[Tuple[Tuple[str, ...], str]] = [
     # ?max_bytes to fit one reply frame; general files read /meta via ui_http and
     # stream raw bytes via /stream (or ui_stream_open on /{id}). POST is tool-only.
     (("GET",), rf"/chat-files/{_ID}(/(meta|stream))?"),
+    (("GET",), rf"/chat-files/{_ID}/pdf(/[0-9]+)?"),
     (("GET",), rf"/session-report/{_ID}/{_ID}"),
     (("PUT", "DELETE"), rf"/conversations/{_ID}"),
     (("POST", "DELETE"), rf"/conversations/{_ID}/side"),

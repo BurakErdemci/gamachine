@@ -11,6 +11,7 @@ from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 import chat_files
+import pdf_preview
 from auth_utils import _check_token, require_conversation_owner
 from remote import desktop_channel
 
@@ -27,6 +28,15 @@ def _content_disposition(name: str) -> str:
     ascii_fallback = re.sub(r"[^A-Za-z0-9._ -]", "_", clean).strip(" .") or "file"
     encoded = quote(clean, safe="")
     return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
+
+
+def _attachment_headers(name: str) -> dict[str, str]:
+    return {
+        "Cache-Control": "private, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": _content_disposition(name),
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+    }
 
 
 def _file_chunks(path: str):
@@ -90,9 +100,10 @@ def create_chat_files_router(db):
             raise HTTPException(status_code=404, detail="Dosya bulunamadı")
         require_conversation_owner(db, x_session_token, record["conversation_id"])
         mime = record["mime"]
+        inline_ok = None
         try:
             if record["kind"] == chat_files.KIND_FILE:
-                _, _, mime = await asyncio.to_thread(chat_files.stored_file_details, db.db_path, record)
+                mime, inline_ok = await asyncio.to_thread(chat_files.stored_file_metadata, db.db_path, record)
             elif not os.path.isfile(chat_files.file_path(db.db_path, record)):
                 raise FileNotFoundError
         except OSError:
@@ -105,6 +116,7 @@ def create_chat_files_router(db):
                 "mime": mime,
                 "size": record["size"],
                 "kind": record["kind"],
+                **({"inline_ok": inline_ok} if inline_ok is not None else {}),
             },
             headers={"Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff"},
         )
@@ -121,13 +133,8 @@ def create_chat_files_router(db):
             except OSError:
                 raise HTTPException(status_code=404, detail="Dosya bulunamadı")
             mime = re.sub(r"[\r\n]+", "", mime)
-            headers = {
-                "Cache-Control": "private, max-age=3600",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Disposition": _content_disposition(record.get("name") or "file"),
-                "Content-Security-Policy": "default-src 'none'; sandbox",
-                "Content-Length": str(size),
-            }
+            headers = _attachment_headers(record.get("name") or "file")
+            headers["Content-Length"] = str(size)
             return StreamingResponse(_file_chunks(stored), media_type=mime, headers=headers)
         data, mime = await asyncio.to_thread(chat_files.read_image, db, record, max_bytes)
         if data is None:
@@ -136,6 +143,47 @@ def create_chat_files_router(db):
             raise HTTPException(status_code=404, detail="Görüntü bulunamadı")
         return Response(content=data, media_type=mime, headers={
             "Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff"})
+
+    async def _preview_pdf(file_id, page, width, max_bytes, token):
+        _check_token(token)
+        record = chat_files.get_file(db, file_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Dosya bulunamadı")
+        require_conversation_owner(db, token, record["conversation_id"])
+        if page is not None:
+            digits = page.lstrip("0")
+            if not re.fullmatch(r"[0-9]{1,10}", digits):
+                raise HTTPException(status_code=404, detail="page_not_found")
+            page = int(digits)
+
+        def preview():
+            path = chat_files.stored_pdf_path(db.db_path, record)
+            return pdf_preview.preview(path, page, width, max_bytes)
+
+        try:
+            data, error = await asyncio.to_thread(preview)
+        except OSError:
+            raise HTTPException(status_code=404, detail="Dosya bulunamadı")
+        return record, data, error
+
+    @router.get("/chat-files/{file_id}/pdf")
+    async def get_chat_pdf(file_id: str, x_session_token: str = Header(alias="X-Session-Token", default="")):
+        record, pages, error = await _preview_pdf(file_id, None, pdf_preview.DEFAULT_WIDTH, None, x_session_token)
+        return JSONResponse(
+            {"error": error} if error else {"pages": pages},
+            headers=_attachment_headers(os.path.splitext(record["name"])[0] + ".json"),
+        )
+
+    @router.get("/chat-files/{file_id}/pdf/{page}")
+    async def get_chat_pdf_page(file_id: str, page: str, width: int = Query(default=pdf_preview.DEFAULT_WIDTH),
+                                max_bytes: Optional[int] = Query(default=None, ge=1),
+                                x_session_token: str = Header(alias="X-Session-Token", default="")):
+        record, data, error = await _preview_pdf(file_id, page, width, max_bytes, x_session_token)
+        if error:
+            status = {"page_not_found": 404, "busy": 503}.get(error, 422)
+            raise HTTPException(status_code=status, detail=error)
+        name = os.path.splitext(record["name"])[0]
+        return Response(data, media_type="image/jpeg", headers=_attachment_headers(f"{name}-{page.lstrip('0')}.jpg"))
 
     @router.get("/chat-files/{file_id}")
     async def get_chat_file(file_id: str, max_bytes: Optional[int] = Query(default=None, ge=1),

@@ -81,4 +81,6 @@ colorama==0.4.6
 mcp>=2.2.0,<3
 tomli
 Pillow>=10.0.0
+# Render shared PDF pages in the isolated preview child.
+pypdfium2==5.15.2
 pywin32>=306; sys_platform == "win32"

@@ -262,7 +262,7 @@ def test_post_file_writes_link_markdown_and_serves_safe_attachment_headers(env):
     assert meta.status_code == 200
     assert meta.json() == {
         "id": fid, "name": "rapor özeti [1].html", "caption": "son çıktı özet",
-        "mime": "text/html", "size": len(html), "kind": "file",
+        "mime": "text/html", "size": len(html), "kind": "file", "inline_ok": False,
     }
     assert meta.headers["x-content-type-options"] == "nosniff"
 

@@ -7,6 +7,8 @@ from PyInstaller.utils.hooks import collect_all
 # claude-agent-sdk: data + submodule'leri topla (yoksa frozen build'de session
 # açılmaz). ⚠️ "CLI binary'si de gerekiyor" kısmı YANLIŞTI — aşağıya bak.
 _cas_datas, _cas_binaries, _cas_hidden = collect_all('claude_agent_sdk')
+_pdf_datas, _pdf_binaries, _pdf_hidden = collect_all('pypdfium2')
+_pdf_raw_datas, _pdf_raw_binaries, _pdf_raw_hidden = collect_all('pypdfium2_raw')
 
 # ⛔ SDK'nın vendor'ladığı `_bundled/claude.exe` PAKETE GİRMİYOR (~253 MB).
 #
@@ -58,12 +60,13 @@ for _cid in sorted(_os.listdir(_catalog_root)):
 a = Analysis(
     ['app/main.py'],
     pathex=['app'],
-    binaries=_cas_binaries + _video_bins,
+    binaries=_cas_binaries + _video_bins + _pdf_binaries + _pdf_raw_binaries,
     # NOT: Launcher scriptleri (run_mcp_server.sh, unityai) PyInstaller datas'ı ile
     # GÖMÜLMEZ — PyInstaller 6.x datas'ı _internal/ altına koyuyor, oysa scriptlerin
     # frozen 'backend' binary'sinin YANINDA (Backend kökünde) olması gerekiyor.
     # Bu yüzden electron-builder.yml extraResources ile doğrudan Backend köküne kopyalanır.
-    datas=_cas_datas + [(_os.path.join('app', 'harness_notes', '*.md'), 'harness_notes')] + _connector_datas,
+    datas=_cas_datas + [(_os.path.join('app', 'harness_notes', '*.md'), 'harness_notes')]
+          + _connector_datas + _pdf_datas + _pdf_raw_datas,
     hiddenimports=[
         # Claude Agent SDK (kalıcı interaktif session)
         'claude_agent_sdk',
@@ -151,7 +154,7 @@ a = Analysis(
         'mcp.server',
         'mcp.server.mcpserver',
         'mcp_types',
-    ] + _cas_hidden,
+    ] + _cas_hidden + _pdf_hidden + _pdf_raw_hidden,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

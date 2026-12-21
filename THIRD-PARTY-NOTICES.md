@@ -172,6 +172,12 @@ Includes FastAPI, Uvicorn, Pydantic, anthropic, openai, google-genai, ollama and
 their transitive dependencies — predominantly **MIT**, **BSD-3-Clause** and
 **Apache-2.0**. See `Backend/requirements.txt` for the authoritative list.
 
+- **pypdfium2** — pypdfium2 contributors, **BSD-3-Clause** and **Apache-2.0**.
+  https://github.com/pypdfium2-team/pypdfium2
+- **PDFium** — The PDFium Authors, **BSD-3-Clause**. The pypdfium2 wheel's
+  build licenses list the licenses of bundled PDFium dependencies.
+  https://pdfium.googlesource.com/pdfium/
+
 ### uv — **[fetched]**
 Copyright (c) Astral — dual licensed **MIT** or **Apache-2.0** — https://github.com/astral-sh/uv
 
