@@ -174,7 +174,7 @@ def wrapper_script(exe: str, name: str, tail: str, *, posix: bool = False) -> st
     if not system_windows_shell(exe, name):
         raise ValueError("unknown shell executable")
     allowed = {"/d", "/s", "/q"} if cmd else _PS_OPTIONS
-    entry = {"/c", "/k"} if cmd else {"-command", "-c"}
+    entry = {"/c"} if cmd else {"-command", "-c"}
     while match := _WRAPPER_OPTION.match(tail):
         option = match[1].lower()
         tail = tail[match.end():]

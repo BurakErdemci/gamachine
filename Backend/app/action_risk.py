@@ -1598,11 +1598,15 @@ _TEXT_POSIX_WORD = r"""(?:'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n])*"|\\[^\r\n]
 _TEXT_POSIX_TAIL = re.compile(_TEXT_POSIX_WORD + r"(?:[ \t]+" + _TEXT_POSIX_WORD + r")*")
 _AWK_STRING = re.compile(r'"(?:[^"\\\r\n]|\\[^\r\n])*"')
 _AWK_TEXT = re.compile(r"[\w$ \t\r\n.,;:(){}\[\]=+*?%!^-]+", re.ASCII)
-_AWK_UNSAFE_NAME = re.compile(r"\b(?:system|ARGV|ARGC|ENVIRON)\b")
+# With a slash or a quote whose reading depends on the shell, strings cannot be told from code, so the
+# whole program must be harmless in either reading: no pipe, redirection or extension.
+_AWK_ANY_READING = re.compile(r"[\w$ \t\r\n.,;:(){}\[\]=+*?%!^/\"-]+", re.ASCII)
+_AWK_COMPARISON = re.compile(r">(?=[= \t]*[0-9])")
+_AWK_UNSAFE_NAME = re.compile(r"\b(?:system|load|extension|getline|ARGV|ARGC|ENVIRON)\b")
 # A bracket expression can contain the delimiter without ending the regex.
 # Keep those expressions outside this bounded recognizer.
 _SED_ADDRESS = r"(?:[0-9]+|\$|/(?:[^/\[\\\r\n]|\\[^\r\n])*/)"
-_SED_PRINT = re.compile(rf"(?:{_SED_ADDRESS}(?:[ \t]*,[ \t]*{_SED_ADDRESS})?[ \t]*)?[pP]")
+_SED_PRINT = re.compile(rf"(?:{_SED_ADDRESS}(?:[ \t]*,[ \t]*{_SED_ADDRESS})?[ \t]*)?!?[pPdD=]")
 _SED_SUBSTITUTE = re.compile(
     rf"(?:{_SED_ADDRESS}(?:[ \t]*,[ \t]*{_SED_ADDRESS})?[ \t]*)?"
     r"s(?P<sep>[/|:#_,@%+!~=-])"
@@ -1662,6 +1666,11 @@ def _text_program_risk(head: str, tail: str, tokens: Optional[list], dialect: st
                 return _critical("shell_inline_code", head)
         elif not awk and re.fullmatch(r"-[nErsu]+", arg):
             continue
+        elif awk and re.fullmatch(r"-F[^\s=/\\]{1,3}|-v\w+=[\w.,-]*", arg, re.ASCII):
+            continue
+        elif awk and arg in {"-F", "-v"}:
+            if not re.fullmatch(r"[^\s/\\]{1,3}|[ \t]|\w+=[\w.,-]*", next(operands, ""), re.ASCII):
+                return _critical("shell_inline_code", head)
         elif arg.startswith("-"):
             # Script files and unrecognised options require approval.
             return _critical("shell_inline_code", head)
@@ -1679,13 +1688,17 @@ def _text_program_risk(head: str, tail: str, tokens: Optional[list], dialect: st
     for program in programs:
         if not program.strip() or len(program) > 16_384:
             return _critical("shell_inline_code", head)
-        if dialect != "posix" and '"' in program:
+        if awk and ("/" in program or (dialect != "posix" and '"' in program)):
+            allowed = _AWK_ANY_READING.fullmatch(program) and not _AWK_UNSAFE_NAME.search(program)
+        elif dialect != "posix" and '"' in program:
             # Native Windows argument binding can change embedded quotes.
             return _critical("shell_inline_code", head)
-        if awk:
+        elif awk:
             # Restrict the unquoted syntax. A slash or comment would make
             # string boundaries ambiguous without a full awk lexer.
             code = _AWK_STRING.sub(" ", program)
+            if "{" not in code and "print" not in code:
+                code = _AWK_COMPARISON.sub(" ", code)  # a bare pattern cannot redirect output
             allowed = _AWK_TEXT.fullmatch(code) and not _AWK_UNSAFE_NAME.search(code)
         else:
             allowed = _sed_read_only(program)
@@ -1908,6 +1921,8 @@ def _git_risk(args: list, operands: bool = False) -> Optional[Risk]:
     """Irreversible git, a global config change, or an option that runs a program. `operands`: `args` are
     one command's own words (not the trigger scan, which repeats them), so they may be counted."""
     for a in args:
+        if a.startswith("-C"):
+            continue  # Another working directory, checked with the other paths; -c sets a config value.
         low = a.lower()
         if any(low == o or low.startswith(o + "=") for o in _GIT_RUNS_PROGRAMS) \
                 or low.startswith(("--upload-pack", "--receive-pack")):
@@ -2099,6 +2114,23 @@ def _inline_code(interpreter: str, args: list) -> Optional[str]:
     return None
 
 
+def _bash_words_risk(raw: str, verbs: list) -> Optional[Risk]:
+    """The Windows word list keeps quotes and backslashes that bash removes inside a word (r'm', r\\m)."""
+    try:
+        words = shlex.split(raw, posix=True)
+    except ValueError:
+        return None  # judged unparseable by the caller
+    if not words:
+        return None
+    if (found := _trigger(words)) is not None:
+        return found
+    head = _verb(words[0])
+    if head not in verbs[:1] and (head in _TEXT_PROGRAMS or head in _SHELL_INTERPRETERS or head == "eval"
+                                  or _CODE_INTERPRETER.fullmatch(head)):
+        return _critical("shell_inline_code", head)
+    return None
+
+
 def _shell_reason(raw: str, tokens: Optional[list], cwd_ok: bool, root: Optional[str],
                   cwd: str, workspace: str, depth: int, *, trusted_words: bool = False,
                   powershell_words: bool = False) -> Risk:
@@ -2113,6 +2145,8 @@ def _shell_reason(raw: str, tokens: Optional[list], cwd_ok: bool, root: Optional
         scan = [w for w in _WORDS.split(unquoted) if w] + tokens
     found = _trigger(scan)
     if found is not None:
+        return found
+    if not trusted_words and (found := _bash_words_risk(raw, verbs)) is not None:
         return found
     if interpreted:
         found = _interpreter_risk(raw, tokens, verbs, cwd, workspace, depth)
@@ -2131,8 +2165,13 @@ def _shell_reason(raw: str, tokens: Optional[list], cwd_ok: bool, root: Optional
     if not cwd_ok:
         return _critical("shell_outside_workspace", head)
     git_at = next((k for k, tok in enumerate(tokens) if _verb(tok) == "git"), None)
-    if git_at is not None and (found := _git_risk(tokens[git_at + 1:], operands=True)) is not None:
-        return found
+    if git_at is not None:
+        words = tokens[git_at + 1:]
+        # The Windows word list keeps quotes and backslashes that bash would remove inside a word.
+        plain = [re.sub(r"[\\'\"]", "", word) for word in words]
+        found = _git_risk(words, operands=True) or (_git_risk(plain, operands=True) if plain != words else None)
+        if found is not None:
+            return found
     args = []
     for tok in tokens[1:]:
         if _URL.match(tok):

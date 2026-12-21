@@ -161,8 +161,18 @@ _CODEX_PS = r'"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -
     ("posix", "git difftool -x 'echo marker'", "shell_inline_code"),
     ("posix", "git grep -Oecho x", "shell_inline_code"),
     ("posix", "git grep -nOecho x", "shell_inline_code"),
+    ("", "git grep -n'O'echo x", "shell_inline_code"),
+    ("", "r'm' x", "shell_delete_move"),
+    ("", "r\\m x", "shell_delete_move"),
+    ("", "a''wk 'BEGIN{system()}'", "shell_inline_code"),
+    ("", "ba's'h -c 'echo marker'", "shell_inline_code"),
+    ("posix", """gawk 'BEGIN { load("x") }' Assets/a.txt""", "shell_inline_code"),
+    ("posix", """awk '/"/{system("echo marker")}/"/' Assets/a.txt""", "shell_inline_code"),
+    ("posix", "awk '{print >1}' Assets/a.txt", "shell_inline_code"),
+    ("", "git diff'tool' -x echo", "shell_inline_code"),
+    ("", "git re's'et --h'ard'", "shell_git_write"),
     ("posix", "git difftool -yx 'echo marker'", "shell_inline_code"),
-    ("posix", "git bisect view -c alias.x=y x", "shell_inline_code"),
+    ("posix", "git bisect view echo marker", "shell_inline_code"),
     ("posix", """A=/bin/rg awk 'BEGIN{system("echo marker")}'""", "shell_inline_code"),
     ("powershell", "git submodule foreach 'echo $PATH'", "shell_inline_code"),
     ("powershell", "make 'X=$(shell echo marker)'", "shell_metachar"),
@@ -181,8 +191,8 @@ _CODEX_PS = r'"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -
     ("cmd", "net/stop x", "shell_permission"),
     ("cmd", "tskill x", "shell_permission"),
     ("", 'cmd /c "del/q x"', "shell_delete_move"),
-    ("posix", 'cmd /k "del/q x"', "shell_delete_move"),
-    ("powershell", 'cmd /k "@del x"', "shell_delete_move"),
+    ("posix", 'cmd /k "del/q x"', "shell_inline_code"),
+    ("powershell", 'cmd /k "@del x"', "shell_inline_code"),
     ("cmd", 'cmd /c "@del x"', "shell_delete_move"),
     ("", "git worktree remove --force x", "shell_git_write"),
     ("powershell", "git worktree remove -f x", "shell_git_write"),
@@ -208,7 +218,6 @@ def test_approval_spelling_critical(dialect, command, reason, ws):
 @pytest.mark.parametrize("dialect, command", [
     ("cmd", r"tools\mytool.exe x"),
     ("cmd", "@dir/b Assets"),
-    ("powershell", 'cmd /k "dir Assets"'),
     ("", "git worktree remove x"),
     ("powershell", "Get-Content Assets/a.txt | Select-String -Pattern x | Select-Object -First 5"),
     ("powershell", "Get-ChildItem -Recurse -Filter *.cs | Select-String 'class'"),
@@ -262,6 +271,11 @@ def test_text_program_side_effects_need_approval(dialect, program, source, ws):
     ("powershell", "sed -e 's/x/y/g' -e '1p' Assets/a.txt"),
     ("posix", r"sed -n 's|a\|b|e/w|gp' Assets/a.txt"),
     ("powershell", "awk '{ print $1 }' Assets/a.txt"),
+    ("posix", "awk 'NR>1' Assets/a.txt"),
+    ("posix", "awk -F, -v n=1 '/x/ {c++} END {print c}' Assets/a.txt"),
+    ("", """awk 'BEGIN{print length("a")}'"""),
+    ("posix", "sed '1!d' Assets/a.txt"),
+    ("", "sed -n '/x/=' Assets/a.txt"),
     ("posix", """gawk 'BEGIN { print "system() | >" }'"""),
     ("powershell", f"sed -i{SED_SUFFIX} 's/x/y/g' Assets/a.txt"),
 ])
@@ -285,6 +299,19 @@ def test_read_only_text_programs_are_routine(dialect, command, ws):
 def test_text_programs_require_known_programs_and_local_inputs(command, ws):
     risk = action_risk.classify_shell(command, cwd=ws, workspace=ws, dialect="powershell")
     assert risk.critical, (command, risk)
+
+
+@pytest.mark.parametrize("dialect", ["posix", "powershell", ""])
+def test_git_in_another_directory_is_judged_by_that_directory(dialect, ws, tmp_path):
+    def judge(tail):
+        return action_risk.classify_shell("git " + tail, cwd=ws, workspace=ws, dialect=dialect).critical
+
+    inside, outside = Path(ws).as_posix(), (tmp_path / "elsewhere").as_posix()
+    assert not judge(f'-C "{inside}" status --short')
+    assert not judge("-C Assets log --oneline -2")
+    assert judge(f'-C "{outside}" status --short')
+    assert judge(f'-C "{inside}" reset --hard')
+    assert judge(f'-C "{inside}" -c alias.x=!echo x')
 
 
 def test_bsd_sed_reads_the_word_after_in_place_as_a_suffix(monkeypatch):
