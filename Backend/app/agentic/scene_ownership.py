@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import json
 import os
+import re
 from threading import RLock
 
 import unity_lanes
@@ -55,7 +56,8 @@ def _scene_key(path) -> str | None:
         return None
     parts = path.replace(chr(92), "/").split("/")
     if (parts[0].casefold() != "assets" or not parts[-1].lower().endswith(".unity")
-            or any(part in ("", ".", "..") for part in parts)
+            # Windows drops a trailing dot or space and may resolve an 8.3 short name.
+            or any(part != part.rstrip(". ") or not part or re.search(r"~\d", part) for part in parts)
             or ":" in path or chr(0) in path):
         return None
     return "/".join(parts).casefold()
@@ -128,6 +130,16 @@ def _action(params: dict) -> str | None:
     return action.lower() if isinstance(action, str) else None
 
 
+def play_menu_item(path: str) -> str | None:
+    """`play`, `pause`, `step` or `stop` when a menu path controls play mode, however it is spelled.
+    project_scope.py in the Unity server carries the same rule."""
+    parts = [part.strip() for part in path.casefold().split("/") if part.strip()]
+    if parts[:-1] not in (["edit"], ["edit", "play mode"]):
+        return None
+    match = re.match(r"(play|pause|step|stop)\b(?! mode$)", parts[-1])
+    return match[1] if match else None
+
+
 def _play_intent(tool: str, params: dict) -> tuple[bool, bool, bool]:
     action = _action(params)
     action_reference = bool(action and action.startswith("$["))
@@ -137,12 +149,10 @@ def _play_intent(tool: str, params: dict) -> tuple[bool, bool, bool]:
     if tool == "execute_menu_item":
         path = params.get("menupath")
         if isinstance(path, str):
-            path = path.strip().casefold()
-            if path.startswith("$["):
+            if path.strip().startswith("$["):
                 return True, True, False
-            parent, _, item = path.rpartition("/")
-            if parent in ("edit", "edit/play mode"):
-                return item in ("play", "pause", "step", "stop"), item == "play", item == "stop"
+            item = play_menu_item(path)
+            return item is not None, item == "play", item == "stop"
     if tool == "run_tests":
         mode = str(params.get("mode", "")).casefold()
         enters = mode == "playmode" or mode.startswith("$[")

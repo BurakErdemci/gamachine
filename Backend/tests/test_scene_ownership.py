@@ -125,7 +125,7 @@ def test_spelled_play_starts_reserve_lease(workspace, tool, params):
 
 
 @pytest.mark.parametrize("path", [
-    "Edit/Play", "Edit/Pause", "Edit/Step", "Edit/Stop",
+    "Edit/Play", "Edit/Pause", "Edit/Step", "Edit/Stop", "Edit//Play/", "Edit/ Play %p", "Edit/Play Mode/Play Focused",
     "Edit/Play Mode/Play", "edit/play mode/pause", "Edit/Play Mode/Step", "Edit/Play Mode/Stop",
 ])
 def test_play_control_menu_items_require_the_lease(workspace, path):
@@ -177,6 +177,13 @@ def test_conflicting_parameter_spellings_refuse_the_whole_call(workspace, tool, 
     assert not reply["ok"]
     assert reply["detail"] == f"Conflicting spellings for '{field}'."
     assert check(workspace, b["child_conv"], "play_session", "start")["ok"]
+
+
+@pytest.mark.parametrize("alias", ["Assets/Scenes./Main.unity", "Assets/Scenes /Main.unity", "Assets/SCENES~1/Main.unity"])
+def test_windows_aliases_of_a_scene_cannot_be_played(workspace, alias):
+    _, _, _, _, a, _ = workspace
+    assert check(workspace, a["child_conv"], "play_session", args={"action": "start", "scene": "Assets/Scenes/Main.unity"})["ok"]
+    assert not check(workspace, a["child_conv"], "play_session", args={"action": "start", "scene": alias})["ok"]
 
 
 @pytest.mark.parametrize("spelling", [f" {SCENE} ", SCENE.replace("Assets/", "Assets/./", 1),

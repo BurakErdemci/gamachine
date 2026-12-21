@@ -11,6 +11,7 @@ import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
 import json
+import re
 import os
 import time
 from threading import RLock
@@ -160,10 +161,10 @@ def _menu_needs_play_state(args: dict) -> bool:
     for value in _aliases(args, "menupath").values():
         if not isinstance(value, str):
             continue
-        path = value.strip().casefold()
-        parent, _, item = path.rpartition("/")
-        if path.startswith("$[") or (parent in ("edit", "edit/play mode") and
-                                     item in ("play", "pause", "step", "stop")):
+        parts = [part.strip() for part in value.casefold().split("/") if part.strip()]
+        if value.strip().startswith("$[") or (
+                parts[:-1] in (["edit"], ["edit", "play mode"])
+                and re.match(r"(play|pause|step|stop)\b", parts[-1])):
             return True
     return False
 
