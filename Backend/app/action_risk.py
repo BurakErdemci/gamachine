@@ -1648,6 +1648,10 @@ def _text_program_risk(head: str, tail: str, tokens: Optional[list], dialect: st
     else:
         args = tokens[1:] if tokens is not None else []
 
+    if dialect != "posix" and any('"' in arg for arg in args):
+        # Native Windows argument binding can end an argument at an embedded quote and turn the
+        # rest into further options or files.
+        return _critical("shell_inline_code", head)
     programs = []
     in_place = False
     operands = iter(args)
@@ -1687,10 +1691,6 @@ def _text_program_risk(head: str, tail: str, tokens: Optional[list], dialect: st
         return _critical("shell_inline_code", head)
     for program in programs:
         if not program.strip() or len(program) > 16_384:
-            return _critical("shell_inline_code", head)
-        if dialect != "posix" and '"' in program:
-            # Native Windows argument binding can end the program at an embedded quote and turn the
-            # rest into further options or files.
             return _critical("shell_inline_code", head)
         if awk and "/" in program:
             allowed = _AWK_ANY_READING.fullmatch(program) and not _AWK_UNSAFE_NAME.search(program)
@@ -1962,7 +1962,11 @@ def _git_risk(args: list, operands: bool = False) -> Optional[Risk]:
                               or (operands and len(_checkout_operands(rest)) >= 2)):
         # `git checkout <ref> <path>` overwrites the working copy of that path.
         return _critical("shell_git_write", detail)
-    if sub == "switch" and (force or "C" in shorts or "--force-create" in rest or "--discard-changes" in rest):
+    # -C points an existing branch elsewhere; the name may be attached to the option. `checkout -B`
+    # stays routine (2 Nov 2026): the old commits remain in the reflog.
+    if sub == "switch" and any(re.match(r"-[A-Za-z]*C", a) for a in rest):
+        return _critical("shell_git_write", detail)
+    if sub == "switch" and (force or "--force-create" in rest or "--discard-changes" in rest):
         return _critical("shell_git_write", detail)
     if sub == "restore" and not (("--staged" in rest or "S" in shorts)
                                  and "--worktree" not in rest and "W" not in shorts):
