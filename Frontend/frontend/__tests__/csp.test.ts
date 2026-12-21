@@ -116,10 +116,12 @@ describe('CSP — prod politikası', () => {
     expect(directive(policy, 'connect-src')).toContain('http://127.0.0.1:*')
   })
 
-  it('allows blob fetches for embedded model textures in both modes', () => {
-    for (const isProd of [true, false]) {
-      expect(directive(buildPolicy(isProd), 'connect-src').split(' ')).toContain('blob:')
-    }
+  it('allows only the existing connection sources and blob textures in both modes', () => {
+    const common = ["'self'", 'http://127.0.0.1:*', 'http://localhost:*', 'blob:']
+    expect(directive(buildPolicy(true), 'connect-src').split(' ').slice(1).sort()).toEqual([...common].sort())
+    expect(directive(buildPolicy(false), 'connect-src').split(' ').slice(1).sort()).toEqual(
+      [...common, 'ws://127.0.0.1:*', 'ws://localhost:*'].sort(),
+    )
   })
 
   it('allows only same-origin and blob media in both modes', () => {

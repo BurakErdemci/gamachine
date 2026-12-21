@@ -89,7 +89,9 @@ describe('a model shared in chat', () => {
     })
     const view = share(NAME, 'image/png')
     if (isRemote) {
-      vi.mocked(fetch).mockResolvedValue({ ok: true, blob: async () => blob } as Response)
+      const response = new Response()
+      vi.spyOn(response, 'blob').mockResolvedValue(blob)
+      vi.mocked(fetch).mockResolvedValue(response)
     } else {
       get.mockResolvedValueOnce({ data: blob })
     }
@@ -112,7 +114,7 @@ describe('a model shared in chat', () => {
     expect(arrayBuffer).toHaveBeenCalledTimes(1)
     expect(invoke.mock.calls.every(([channel]) => channel === 'get-backend-base-url')).toBe(true)
     if (isRemote) {
-      expect(fetch).toHaveBeenCalledExactlyOnceWith(`${base}/chat-files/${ID}/stream`)
+      expect(fetch).toHaveBeenCalledExactlyOnceWith(`${base}/chat-files/${ID}/stream`, { signal: expect.any(AbortSignal) })
     } else {
       expect(get).toHaveBeenLastCalledWith(`${base}/chat-files/${ID}`, { responseType: 'blob' })
     }

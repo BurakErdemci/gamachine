@@ -2,7 +2,7 @@ import axios from "axios";
 import { ChevronLeft, ChevronRight, Loader2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { backendBase, fileStatus, useChatMedia } from "../../lib/chatMedia";
+import { backendBase, isReplyBusy, retryMedia, useChatMedia } from "../../lib/chatMedia";
 import { useLang } from "../../lib/i18n";
 import { ChatFileDialog } from "./ChatFileDialog";
 
@@ -18,38 +18,25 @@ type PreviewProps = {
 };
 
 const BUSY_STATUS = 503;
-const BUSY_RETRIES = 3;
-const BUSY_DELAY_MS = 1000;
 const REMOTE_MAX_BYTES = 480000;
 
-async function retryBusy<T>(request: () => Promise<T>): Promise<T> {
-  for (let retries = 0; ; retries += 1) {
-    try {
-      return await request();
-    } catch (error) {
-      if (fileStatus(error) !== BUSY_STATUS || retries === BUSY_RETRIES) throw error;
-      await new Promise((resolve) => setTimeout(resolve, BUSY_DELAY_MS));
-    }
-  }
-}
-
 function pdfFailure(status: number | undefined): PreviewFailure {
-  return status === BUSY_STATUS ? "busy" : "unavailable";
+  return isReplyBusy({ status }) ? "busy" : "unavailable";
 }
 
 async function loadPdfInfo(id: string): Promise<PdfInfo> {
   const base = await backendBase();
   try {
-    return await retryBusy<PdfInfo>(async () => {
+    return await retryMedia<PdfInfo>(async () => {
       const { data } = await axios.get(`${base}/chat-files/${id}/pdf`);
       if (data?.error === "busy") throw { status: BUSY_STATUS };
       if (data?.error === "encrypted") return { failure: "encrypted" };
       return Number.isSafeInteger(data?.pages) && data.pages > 0
         ? { pages: data.pages }
         : { failure: "unavailable" };
-    });
+    }, isReplyBusy);
   } catch (error) {
-    return { failure: pdfFailure(fileStatus(error)) };
+    return { failure: isReplyBusy(error) ? "busy" : "unavailable" };
   }
 }
 
@@ -58,11 +45,11 @@ function usePdfPage(id: string, page: number | null, width: number, remote: bool
     const base = await backendBase();
     const maxBytes = remote ? `&max_bytes=${REMOTE_MAX_BYTES}` : "";
     const url = `${base}/chat-files/${fileId}/pdf/${page}?width=${width}${maxBytes}`;
-    return retryBusy(async () => {
+    return retryMedia(async () => {
       const { data } = await axios.get<Blob>(url, { responseType: "blob" });
       if (data?.type !== "image/jpeg") throw new Error("Expected a PDF page JPEG");
       return data;
-    });
+    }, isReplyBusy);
   }, [page, width, remote]);
 
   // Chat file IDs are alphanumeric with hyphens. A rendition can never use an original's key.

@@ -19,7 +19,11 @@ import {
 } from "lucide-react";
 
 import { useLang } from "../../lib/i18n";
-import { backendBase, fileFailure, getMediaBlob, hasChatMedia, REMOTE_BASE, useChatMedia } from "../../lib/chatMedia";
+import {
+  backendBase, fileFailure, getMediaBlob, hasChatMedia, hasStartedChatMedia,
+  isStreamLimit, REMOTE_BASE, retryMedia, useChatMedia,
+} from "../../lib/chatMedia";
+import { queueRemoteFile, remoteFileClickOrder, type RemoteFileRequest } from "../../lib/remoteFileQueue";
 import { routeForFile } from "../model-viewer/extensions";
 import { ChatFileDialog } from "./ChatFileDialog";
 import { ChatPdfPreview } from "./ChatPdfPreview";
@@ -127,17 +131,28 @@ function releaseMeta(id: string, slot: MetaSlot) {
   if (metaSlots.get(id) === slot) metaSlots.delete(id);
 }
 
-async function fetchFileBlob(id: string): Promise<Blob> {
-  const base = await backendBase();
-  if (base.startsWith(REMOTE_BASE)) {
-    const res = await fetch(`${base}/chat-files/${id}/stream`);
+function fetchRemoteFile(id: string, request: RemoteFileRequest): Promise<Blob> {
+  return retryMedia(() => queueRemoteFile(async () => {
+    const res = await fetch(`${REMOTE_BASE}/chat-files/${id}/stream`, { signal: request.signal });
     if (!res.ok) {
+      await res.body?.cancel();
       throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
     }
     return res.blob();
-  }
+  }, request), isStreamLimit, request.signal);
+}
+
+async function fetchFileBlob(id: string, request: RemoteFileRequest): Promise<Blob> {
+  const base = await backendBase();
+  request.signal.throwIfAborted();
+  if (base.startsWith(REMOTE_BASE)) return fetchRemoteFile(id, request);
   const res = await axios.get(`${base}/chat-files/${id}`, { responseType: "blob" });
   return res.data as Blob;
+}
+
+function clickedRequest(signal: AbortSignal): RemoteFileRequest {
+  const order = remoteFileClickOrder();
+  return { signal, priority: () => order, canStart: () => true, onStart: () => {} };
 }
 
 export function formatFileSize(bytes: number): string {
@@ -332,6 +347,10 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
   const [previewModel, setPreviewModel] = useState(false);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [mediaAttempt, setMediaAttempt] = useState(0);
+  const [visible, setVisible] = useState(false);
+  const autoVisible = useRef(false);
+  const canAutoStart = useCallback(() => autoVisible.current, []);
+  const actions = useRef<AbortController | null>(null);
   const [decodeFailed, setDecodeFailed] = useState(false);
   const mediaFrame = useRef<HTMLDivElement>(null);
   const openBtnRef = useRef<HTMLButtonElement>(null);
@@ -354,6 +373,12 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
     };
   }, [audioUrl]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    actions.current = controller;
+    return () => controller.abort();
+  }, []);
+
   const readyMeta = metaState && "meta" in metaState ? metaState : null;
   const meta = readyMeta?.meta;
   const notFound = metaState && "reason" in metaState && metaState.reason === "notFound";
@@ -370,9 +395,15 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
   const inlineKind = inlineMediaKind(category, mime, name, inlineOk);
   const isPdf = mime.toLowerCase().split(";")[0].trim() === "application/pdf";
   const saveOnly = isPdf || (!metaState && ext === "PDF") || (category === "image" && !inlineKind);
-  const needsClick = readyMeta?.remote && (meta?.size == null || meta.size > REMOTE_AUTO_LOAD_MAX);
+  const remote = readyMeta?.remote === true;
+  const needsClick = remote && (meta?.size == null || meta.size > REMOTE_AUTO_LOAD_MAX);
   const mediaRequested = mediaAttempt > 0 || hasChatMedia(id);
-  const media = useChatMedia(inlineKind && mediaRequested ? id : null, fetchFileBlob, mediaAttempt);
+  const loadFile = remote ? fetchRemoteFile : fetchFileBlob;
+  const activeMediaId = inlineKind && (mediaRequested || (!needsClick && visible)) ? id : null;
+  const media = useChatMedia(activeMediaId, loadFile, mediaAttempt, activeMediaId, {
+    remoteStream: remote,
+    canStart: remote && !mediaRequested ? canAutoStart : undefined,
+  });
   const mediaError = media && "reason" in media ? media.reason : null;
   const mediaBlob = media && "blob" in media ? media : null;
   const mediaPlayable = mediaBlob && inlineMediaKind(category, mediaBlob.blob.type, name, inlineOk) === inlineKind;
@@ -381,20 +412,26 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
 
   useEffect(() => {
     const frame = mediaFrame.current;
-    if (!inlineKind || needsClick || mediaRequested || !frame) return;
+    if (!inlineKind || needsClick || mediaRequested || mediaError || !frame) return;
     if (typeof IntersectionObserver !== "function") {
-      setMediaAttempt(1);
+      autoVisible.current = true;
+      setVisible(true);
       return;
     }
     const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) {
-        observer.disconnect();
-        setMediaAttempt(1);
+      const last = entries[entries.length - 1];
+      if (last?.isIntersecting) {
+        autoVisible.current = true;
+        setVisible(true);
+        if (!remote) observer.disconnect();
+      } else if (remote && !hasStartedChatMedia(id)) {
+        autoVisible.current = false;
+        setVisible(false);
       }
     });
     observer.observe(frame);
     return () => observer.disconnect();
-  }, [inlineKind, needsClick, mediaRequested]);
+  }, [id, inlineKind, needsClick, mediaRequested, mediaError, remote]);
 
   const closeText = useCallback(() => {
     setPreviewText(null);
@@ -404,19 +441,22 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
     setPreviewModel(false);
     openBtnRef.current?.focus();
   }, []);
-  const readModelBytes = async () => (await getMediaBlob(id, fetchFileBlob)).arrayBuffer();
+  const readModelBytes = async () => (await getMediaBlob(id, loadFile, remote, actions.current?.signal)).arrayBuffer();
 
   const handleSave = async () => {
-    if (busy) return;
+    const signal = actions.current?.signal;
+    if (busy || !signal || signal.aborted) return;
     setBusy("save");
     setActionError(null);
     try {
-      const blob = await (inlineKind || isModel ? getMediaBlob(id, fetchFileBlob) : fetchFileBlob(id));
-      triggerBlobDownload(blob, name);
+      const blob = await (inlineKind || isModel
+        ? getMediaBlob(id, loadFile, remote, signal)
+        : loadFile(id, clickedRequest(signal)));
+      if (!signal.aborted) triggerBlobDownload(blob, name);
     } catch (error) {
-      setActionError(t(fileFailure(error) === "notFound" ? "chat.file.notFound" : "chat.file.failed"));
+      if (!signal.aborted) setActionError(t(fileFailure(error) === "notFound" ? "chat.file.notFound" : "chat.file.failed"));
     } finally {
-      setBusy(null);
+      if (!signal.aborted) setBusy(null);
     }
   };
 
@@ -426,10 +466,11 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
       setPreviewModel(true);
       return;
     }
-    if (busy) return;
+    const signal = actions.current?.signal;
+    if (busy || !signal || signal.aborted) return;
     if (inlineKind) {
       setActionError(null);
-      setMediaAttempt((attempt) => attempt + 1);
+      setMediaAttempt(remoteFileClickOrder());
       return;
     }
     if (audioUrl) {
@@ -439,20 +480,22 @@ const FileCard = ({ id, label }: ChatFileCardProps) => {
     setBusy("open");
     setActionError(null);
     try {
-      const blob = await fetchFileBlob(id);
+      const blob = await loadFile(id, clickedRequest(signal));
+      if (signal.aborted) return;
       if (isSafeAudio(mime, name) && isSafeAudio(blob.type, name)) {
         setAudioUrl(URL.createObjectURL(blob));
       } else if (category !== "archive" && fileExtension(name) !== "pdf" &&
         isSafeTextPreview(mime, name, meta?.size ?? blob.size)) {
-        setPreviewText(await blob.text());
+        const text = await blob.text();
+        if (!signal.aborted) setPreviewText(text);
       } else {
         // HTML, SVG, archives, PDFs and binaries never execute inline: trigger attachment download.
         triggerBlobDownload(blob, name);
       }
     } catch (error) {
-      setActionError(t(fileFailure(error) === "notFound" ? "chat.file.notFound" : "chat.file.failed"));
+      if (!signal.aborted) setActionError(t(fileFailure(error) === "notFound" ? "chat.file.notFound" : "chat.file.failed"));
     } finally {
-      setBusy(null);
+      if (!signal.aborted) setBusy(null);
     }
   };
 

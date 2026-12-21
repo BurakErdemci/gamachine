@@ -2,9 +2,15 @@ import React from 'react'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { ChatPanel } from '../renderer/components/home/ChatPanel'
 import { QueuedMessages } from '../renderer/components/home/QueuedMessages'
 import { AnimatedChatInput, ComposerDraftContext } from '../renderer/components/ui/animated-ai-chat'
 import { aktifDilAyarla } from '../renderer/lib/i18n'
+
+vi.mock('@monaco-editor/react', () => ({
+  default: () => null, DiffEditor: () => null, Editor: () => null,
+  loader: { config: () => {}, init: () => Promise.resolve({}) },
+}))
 
 const src = 'data:image/png;base64,AA=='
 const draft = 'Please review this screenshot'
@@ -51,6 +57,46 @@ describe('picture thumbnails', () => {
     expect([box.selectionStart, box.selectionEnd]).toEqual([7, 13])
     expect(drafts.get('new')?.attachments[0].data).toBe(src)
     expect(opener.isConnected).toBe(true)
+  })
+
+  it('traps Tab and Shift+Tab inside an enlarged picture, including when focus starts outside', () => {
+    composer()
+    const outside = screen.getByRole('textbox')
+    const opener = screen.getByRole('button', { name: 'Enlarge image: scene.png' })
+    fireEvent.click(opener)
+    const close = within(screen.getByRole('dialog')).getByRole('button', { name: 'Close' })
+    for (const shiftKey of [false, true]) {
+      expect(fireEvent.keyDown(close, { key: 'Tab', shiftKey })).toBe(false)
+      expect(document.activeElement).toBe(close)
+      outside.focus()
+      expect(fireEvent.keyDown(outside, { key: 'Tab', shiftKey })).toBe(false)
+      expect(document.activeElement).toBe(close)
+    }
+    fireEvent.keyDown(close, { key: 'Escape' })
+    expect(document.activeElement).toBe(opener)
+  })
+
+  it('enlarges a picture from a sent user message and returns focus on close', () => {
+    const noop = vi.fn()
+    const view = render(<ChatPanel
+      messages={[{ id: 1, role: 'user', content: 'Look', images: [src], smells: [], timestamp: 't' }]}
+      activeConvId={7} user={null} loading={false} lang="en" thinkingLevel="auto" workspacePath="/ws"
+      handleExportToUnity={noop} pendingGenFiles={null} setPendingGenFiles={noop}
+      pendingFix={null} setPendingFix={noop} openedFilePath={null} setCode={noop}
+      refreshFileTree={noop} openFile={noop} sendMessage={noop} messagesEndRef={React.createRef<HTMLDivElement>()}
+      ipc={{ invoke: noop }} showToast={noop} diffFile={null} setDiffFile={noop}
+      pendingDelete={null} setPendingDelete={noop} pendingCommand={null} setPendingCommand={noop}
+      onApproveCommand={async () => null} pendingQuestion={null} setPendingQuestion={noop}
+      onAnswerQuestion={async () => {}} deleteFile={async () => {}} setIsTerminalOpen={noop}
+      apiBase="" mcpGate={null} mcpWorkspaceMismatch={false} mcpOpenWorkspacePath={null} onMcpResolved={noop}
+    />)
+    const opener = screen.getByRole('button', { name: 'Enlarge image: Image 1' })
+    fireEvent.click(opener)
+    const dialog = screen.getByRole('dialog', { name: 'Image 1' })
+    expect(view.container.contains(dialog)).toBe(false)
+    expect(within(dialog).getByRole('img').getAttribute('src')).toBe(src)
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }))
+    expect(document.activeElement).toBe(opener)
   })
 
   it('uses native button activation on Enter without sending the composer', () => {

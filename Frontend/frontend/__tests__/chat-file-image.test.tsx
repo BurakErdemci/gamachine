@@ -19,6 +19,7 @@ import axios from 'axios'
 import { resetChatImagesForTests } from '../renderer/components/home/ChatFileImage'
 import { MarkdownRenderer } from '../renderer/components/home/MarkdownRenderer'
 import { useChat } from '../renderer/hooks/home/useChat'
+import { aktifDilAyarla } from '../renderer/lib/i18n'
 import { chatUrlTransform } from '../renderer/lib/chatLink'
 
 const mockedAxios = axios as unknown as { get: ReturnType<typeof vi.fn> }
@@ -68,6 +69,34 @@ describe('the stored image', () => {
     show(fileMd())
     await flush()
     expect(mockedAxios.get.mock.calls[0][0]).toBe(`remote://backend/chat-files/${ID}?max_bytes=480000`)
+  })
+
+  it('backs off on remote reply overload before offering Retry for the picture', async () => {
+    backend = 'remote://backend'
+    aktifDilAyarla('en')
+    vi.useFakeTimers()
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      mockedAxios.get.mockRejectedValueOnce({ code: 'busy' })
+    }
+    try {
+      show(fileMd('preview'))
+      await flush()
+      for (const [index, delay] of [1000, 2000, 4000, 8000].entries()) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(delay - 1) })
+        expect(mockedAxios.get).toHaveBeenCalledTimes(index + 1)
+        expect(screen.getByRole('status')).toBeTruthy()
+        expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+        await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+      }
+      expect(mockedAxios.get).toHaveBeenCalledTimes(5)
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+      await flush()
+      expect(screen.getByRole('img', { name: 'preview' })).toBeTruthy()
+      expect(mockedAxios.get).toHaveBeenCalledTimes(6)
+    } finally {
+      vi.useRealTimers()
+      aktifDilAyarla('tr')
+    }
   })
 
   it('fetches once per id however many bubbles show it, and keeps the image when they leave', async () => {

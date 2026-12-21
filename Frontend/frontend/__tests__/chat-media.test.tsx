@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ChatFileCard, resetChatFilesForTests } from '../renderer/components/home/ChatFileCard'
+import { ChatFileImage } from '../renderer/components/home/ChatFileImage'
 import { MarkdownRenderer } from '../renderer/components/home/MarkdownRenderer'
 import { resetChatMediaForTests } from '../renderer/lib/chatMedia'
 import { aktifDilAyarla } from '../renderer/lib/i18n'
@@ -101,7 +102,7 @@ describe('send_file inline media', () => {
     serve('video/mp4', 'clip.mp4', 8 * MIB)
     render(<ChatFileCard id={ID} />)
     await screen.findByLabelText('clip.mp4')
-    expect(fetchStream).toHaveBeenCalledExactlyOnceWith(`${REMOTE}/chat-files/${ID}/stream`)
+    expect(fetchStream).toHaveBeenCalledExactlyOnceWith(`${REMOTE}/chat-files/${ID}/stream`, { signal: expect.any(AbortSignal) })
     expect(get).toHaveBeenCalledTimes(1)
   })
 
@@ -114,7 +115,7 @@ describe('send_file inline media', () => {
     expect(fetchStream).not.toHaveBeenCalled()
     fireEvent.click(load)
     await screen.findByLabelText('clip.mp4')
-    expect(fetchStream).toHaveBeenCalledExactlyOnceWith(`${REMOTE}/chat-files/${ID}/stream`)
+    expect(fetchStream).toHaveBeenCalledExactlyOnceWith(`${REMOTE}/chat-files/${ID}/stream`, { signal: expect.any(AbortSignal) })
   })
 
   it.each([
@@ -149,8 +150,9 @@ describe('send_file inline media', () => {
     fetchStream.mockResolvedValue({ ok: true, blob: () => bytes })
     const first = render(<><ChatFileCard id={ID} /><ChatFileCard id={ID} /></>)
     await waitFor(() => expect(fetchStream).toHaveBeenCalledTimes(1))
-    first.unmount()
+    first.rerender(<><ChatFileCard id={ID} /></>)
     const next = render(<ChatFileCard id={ID} />)
+    first.unmount()
     await act(async () => complete(new Blob(['clip'], { type: 'video/mp4' })))
     expect(screen.getByLabelText('clip.mp4').getAttribute('src')).toBe('blob:media-1')
     next.unmount()
@@ -158,6 +160,41 @@ describe('send_file inline media', () => {
     expect(screen.getByLabelText('clip.mp4').getAttribute('src')).toBe('blob:media-1')
     expect(fetchStream).toHaveBeenCalledTimes(1)
     expect(revoke).not.toHaveBeenCalled()
+  })
+
+  it('remounts a user-loaded remote card without a placeholder, click or fetch', async () => {
+    base = REMOTE
+    serve('video/mp4', 'clip.mp4', 9 * MIB)
+    const first = render(<ChatFileCard id={ID} />)
+    fireEvent.click(await screen.findByRole('button', { name: /Load video/ }))
+    const original = await screen.findByLabelText('clip.mp4')
+    first.unmount()
+
+    render(<ChatFileCard id={ID} />)
+    expect(screen.getByLabelText('clip.mp4').getAttribute('src')).toBe(original.getAttribute('src'))
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.queryByRole('button', { name: /Load video/ })).toBeNull()
+    expect(fetchStream).toHaveBeenCalledTimes(1)
+  })
+
+  it('loads independent bytes and URLs for a resized tool image and an original with the same ID', async () => {
+    base = REMOTE
+    const resized = new Blob(['rendition'], { type: 'image/jpeg' })
+    const original = new Blob(['original'], { type: 'image/png' })
+    get.mockImplementation(async (url) => url.endsWith('/meta')
+      ? { data: { name: 'original.png', mime: 'image/png', size: original.size, inline_ok: true } }
+      : { data: resized })
+    fetchStream.mockResolvedValue({ ok: true, blob: async () => original })
+    const view = render(<ChatFileImage src={`gamachine-file:${ID}`} alt="Resized" />)
+    const preview = await screen.findByRole('img', { name: 'Resized' })
+    view.rerender(<><ChatFileImage src={`gamachine-file:${ID}`} alt="Resized" /><ChatFileCard id={ID} /></>)
+
+    const full = await screen.findByRole('img', { name: 'original.png' })
+    expect(full.getAttribute('src')).not.toBe(preview.getAttribute('src'))
+    expect(URL.createObjectURL).toHaveBeenNthCalledWith(1, resized)
+    expect(URL.createObjectURL).toHaveBeenNthCalledWith(2, original)
+    expect(get).toHaveBeenCalledWith(`${REMOTE}/chat-files/${ID}?max_bytes=480000`, { responseType: 'blob' })
+    expect(fetchStream).toHaveBeenCalledTimes(1)
   })
 
   it('trims by bytes across images and videos, oldest unused first, and releases pinned entries safely', async () => {
@@ -207,7 +244,7 @@ describe('send_file inline media', () => {
     expect(fetchStream).not.toHaveBeenCalled()
     fireEvent.click(load)
     await screen.findByRole('button', { name: 'Enlarge image: still.webp' })
-    expect(fetchStream).toHaveBeenCalledExactlyOnceWith(`${REMOTE}/chat-files/${ID}/stream`)
+    expect(fetchStream).toHaveBeenCalledExactlyOnceWith(`${REMOTE}/chat-files/${ID}/stream`, { signal: expect.any(AbortSignal) })
   })
 
   it.each([false, undefined])('keeps pictures download-only when inline_ok is %s', async (allowed) => {

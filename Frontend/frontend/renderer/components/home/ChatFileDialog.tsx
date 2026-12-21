@@ -1,6 +1,7 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Download, X } from "lucide-react";
+import { useDialogKeys } from "../../hooks/useDialogKeys";
 import { useLang } from "../../lib/i18n";
 
 type ChatFileDialogProps = {
@@ -22,36 +23,7 @@ export function ChatFileDialog({
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => {
-    closeRef.current?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        onClose();
-        return;
-      }
-      if (event.key !== "Tab") {
-        onKeyDown?.(event);
-        return;
-      }
-
-      const panel = panelRef.current;
-      if (!panel) return;
-      const controls = Array.from(panel.querySelectorAll<HTMLElement>(
-        'a[href], button, input, select, textarea, [tabindex]',
-      )).filter((element) => element.tabIndex >= 0 && !element.matches(":disabled"));
-      const first = controls[0];
-      const last = controls[controls.length - 1];
-      const active = document.activeElement;
-      if (!panel.contains(active) || active === (event.shiftKey ? first : last)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first)?.focus();
-      }
-    };
-    document.addEventListener("keydown", onKey, true);
-    return () => document.removeEventListener("keydown", onKey, true);
-  }, [onClose, onKeyDown]);
+  useDialogKeys(panelRef, closeRef, onClose, onKeyDown);
 
   return createPortal(
     <div

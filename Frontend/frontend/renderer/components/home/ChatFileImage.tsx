@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import axios from "axios";
 
+import { useDialogKeys } from "../../hooks/useDialogKeys";
 import { linkTuru, yerelYolaCevir } from "../../lib/chatLink";
 import { useLang } from "../../lib/i18n";
-import { backendBase, REMOTE_BASE, resetChatMediaForTests, useChatMedia } from "../../lib/chatMedia";
+import { backendBase, isReplyBusy, REMOTE_BASE, resetChatMediaForTests, retryMedia, useChatMedia } from "../../lib/chatMedia";
 
 /**
  * An image in a message. Only `gamachine-file:<id>` loads: the id names a copy the
@@ -20,9 +21,13 @@ export const resetChatImagesForTests = resetChatMediaForTests;
 
 async function loadImage(id: string): Promise<Blob> {
   const base = await backendBase();
-  const query = base.startsWith(REMOTE_BASE) ? `?max_bytes=${REMOTE_MAX_BYTES}` : "";
-  const res = await axios.get(`${base}/chat-files/${id}${query}`, { responseType: "blob" });
-  return res.data as Blob;
+  const remote = base.startsWith(REMOTE_BASE);
+  const query = remote ? `?max_bytes=${REMOTE_MAX_BYTES}` : "";
+  const request = async () => {
+    const res = await axios.get(`${base}/chat-files/${id}${query}`, { responseType: "blob" });
+    return res.data as Blob;
+  };
+  return remote ? retryMedia(request, isReplyBusy) : request();
 }
 
 const Chip = ({ name, reason }: { name: string; reason: string }) => {
@@ -38,19 +43,10 @@ const Chip = ({ name, reason }: { name: string; reason: string }) => {
 export const ImageLightbox = ({ url, label, onClose }: { url: string; label: string; onClose: () => void }) => {
   const { t } = useLang();
   const closeRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    closeRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      onClose();
-    };
-    document.addEventListener("keydown", onKey, true);
-    return () => document.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
+  const panelRef = useRef<HTMLDivElement>(null);
+  useDialogKeys(panelRef, closeRef, onClose);
   return createPortal(
-    <div className="chat-img-lightbox" role="dialog" aria-modal="true" aria-label={label}
+    <div ref={panelRef} className="chat-img-lightbox" role="dialog" aria-modal="true" aria-label={label}
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <button ref={closeRef} type="button" className="chat-img-close" aria-label={t("chat.image.close")} onClick={onClose}>×</button>
       <img src={url} alt={label} />
@@ -62,7 +58,8 @@ export const ImageLightbox = ({ url, label, onClose }: { url: string; label: str
 const StoredImage = ({ id, alt }: { id: string; alt: string }) => {
   const { t } = useLang();
   // show_image can request a resized rendition on remote; file cards need the original.
-  const state = useChatMedia(id, loadImage, 0, `shown:${id}`);
+  const [attempt, setAttempt] = useState(0);
+  const state = useChatMedia(id, loadImage, attempt, `shown:${id}`);
   const [open, setOpen] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
   const name = alt || id.slice(0, 8);
@@ -72,7 +69,12 @@ const StoredImage = ({ id, alt }: { id: string; alt: string }) => {
   };
 
   if (state && "reason" in state) {
-    return <Chip name={name} reason={t(state.reason === "notFound" ? "chat.image.notFound" : "chat.image.failed")} />;
+    return <>
+      <Chip name={name} reason={t(state.reason === "notFound" ? "chat.image.notFound" : "chat.image.failed")} />
+      {isReplyBusy(state) && (
+        <button type="button" onClick={() => setAttempt((value) => value + 1)}>{t("chat.pdf.retry")}</button>
+      )}
+    </>;
   }
   const url = state && "url" in state ? state.url : null;
   return (

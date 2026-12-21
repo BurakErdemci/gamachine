@@ -219,7 +219,7 @@ describe('ChatFileCard & markdown link routing', () => {
     await flush()
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(fetchMock).toHaveBeenCalledWith(`remote://backend/chat-files/${ID}/stream`)
+    expect(fetchMock).toHaveBeenCalledWith(`remote://backend/chat-files/${ID}/stream`, { signal: expect.any(AbortSignal) })
     expect(request).toHaveBeenCalledTimes(1)
     expect(request).toHaveBeenCalledWith('ui_stream_open', { method: 'GET', path: `/chat-files/${ID}/stream` })
     expect(clickedDownloads).toEqual([])
@@ -238,6 +238,8 @@ describe('ChatFileCard & markdown link routing', () => {
   it.each([
     ['small.txt', 1_048_576, true],
     ['large.txt', 1_048_577, false],
+    ['spoofed.pdf', 42, false],
+    ['bundle.zip', 42, false],
     ['wrong.HTML', 42, false],
     ['wrong.htm', 42, false],
   ] as const)('enforces the preview limit and active extensions for %s', async (name, size, preview) => {

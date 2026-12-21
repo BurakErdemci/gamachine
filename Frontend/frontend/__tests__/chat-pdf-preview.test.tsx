@@ -227,8 +227,9 @@ describe('send_file PDF previews', () => {
     expect(get).toHaveBeenCalledTimes(1)
   })
 
-  it.each(['info', 'page'] as const)('retries a busy %s three times one second apart and then offers Retry', async (route) => {
+  it.each(['info', 'page', 'remote page'] as const)('backs off for a busy %s and then offers Retry', async (route) => {
     vi.useFakeTimers()
+    if (route === 'remote page') base = REMOTE
     const busy = vi.fn()
     let available = false
     if (route === 'info') {
@@ -239,27 +240,28 @@ describe('send_file PDF previews', () => {
     } else {
       serve({ info: async () => ({ pages: 2 }), page: async (page, width) => {
         busy()
-        if (!available) throw { response: { status: 503 } }
+        if (!available) throw route === 'remote page' ? { code: 'busy' } : { response: { status: 503 } }
         return jpeg(page, width)
       } })
     }
     wrapper()
     await act(async () => {})
     expect(busy).toHaveBeenCalledTimes(1)
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
-      await act(async () => { await vi.advanceTimersByTimeAsync(999) })
-      expect(busy).toHaveBeenCalledTimes(attempt)
+    for (const [index, delay] of [1000, 2000, 4000, 8000].entries()) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(delay - 1) })
+      expect(busy).toHaveBeenCalledTimes(index + 1)
       expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+      expect(screen.getByRole('status', { name: 'Loading preview' })).toBeTruthy()
       await act(async () => { await vi.advanceTimersByTimeAsync(1) })
     }
 
-    expect(busy).toHaveBeenCalledTimes(4)
+    expect(busy).toHaveBeenCalledTimes(5)
     expect(screen.getByRole('alert').textContent).toBe('The PDF preview is busy. Try again.')
     await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
-    expect(busy).toHaveBeenCalledTimes(4)
+    expect(busy).toHaveBeenCalledTimes(5)
     available = true
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })) })
-    expect(busy).toHaveBeenCalledTimes(5)
+    expect(busy).toHaveBeenCalledTimes(6)
     expect(screen.getByRole('button', { name: OPEN })).toBeTruthy()
     expect(screen.getByText('2 pages')).toBeTruthy()
   })
