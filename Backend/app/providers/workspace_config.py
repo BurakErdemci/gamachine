@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 from typing import Iterable, List, Optional, Set
 
+from git_exclude import append_git_excludes, resolve_git_exclude
 from path_containment import is_within
 
 logger = logging.getLogger(__name__)
@@ -612,7 +613,9 @@ def _icinde_mi(yol: str, kok: str) -> bool:
 
 
 def ensure_gitignored(workspace: str, entries: Iterable[str]) -> None:
-    """`entries`'i workspace'in `.gitignore`'ına idempotent şekilde ekler.
+    """Add ignore entries for local provider files in the workspace.
+
+    A Gamachine lane worktree uses the repository's local Git excludes.
 
     Zaten yok sayılan (geniş desen dahil) hiçbir girdi için dosyaya DOKUNULMAZ.
     Kural: dosyayı yazan nokta, girdisini de yazsın — tek bir kuruluma bağlamak
@@ -627,21 +630,44 @@ def ensure_gitignored(workspace: str, entries: Iterable[str]) -> None:
                   if e and e.strip() and "\n" not in e and "\0" not in e]
         if not wanted:
             return
-        resolved = _resolve_gitignore(workspace)
-        if resolved is None:
+        if not workspace:
             return
-        ws_real, path = resolved
+        ws = os.path.abspath(workspace)
+        lanes_dir = os.path.dirname(ws)
+        is_lane_worktree = (
+            os.path.basename(lanes_dir).casefold() == "lanes"
+            and os.path.basename(os.path.dirname(lanes_dir)).casefold() == ".gamachine"
+            and os.path.isfile(os.path.join(ws, ".git"))
+        )
+        if is_lane_worktree:
+            ws_real = os.path.realpath(ws)
+            resolved_exclude = resolve_git_exclude(ws_real, linked_worktree_only=True)
+            if resolved_exclude is None:
+                raise OSError("could not resolve the lane's common Git info/exclude")
+            path, _ = resolved_exclude
+            covered = _git_covered(ws_real, wanted) or set()
+            missing = [f"/{entry.lstrip('/')}" for entry in wanted if entry not in covered]
+            if missing:
+                try:
+                    append_git_excludes(path, missing)
+                except OSError as e:
+                    logger.warning("[gitignore] Could not update %s: %s", path, e)
+        else:
+            resolved = _resolve_gitignore(workspace)
+            if resolved is None:
+                return
+            ws_real, path = resolved
 
-        existing = _read_text(path)
-        covered = _git_covered(ws_real, wanted)
-        missing = [
-            e for e in wanted
-            if not (covered is not None and e in covered)
-            and not _literal_present(existing, e)
-        ]
-        if missing:
-            _atomic_write(path, _compose(existing, missing), ws_real)
-            logger.info("[gitignore] %s: %s eklendi.", path, ", ".join(missing))
+            existing = _read_text(path)
+            covered = _git_covered(ws_real, wanted)
+            missing = [
+                e for e in wanted
+                if not (covered is not None and e in covered)
+                and not _literal_present(existing, e)
+            ]
+            if missing:
+                _atomic_write(path, _compose(existing, missing), ws_real)
+                logger.info("[gitignore] %s: %s eklendi.", path, ", ".join(missing))
 
         # gitignore ZATEN takip edilen bir dosyayı geri almaz. Ürün bunu
         # kendiliğinden düzeltmiyor: kullanıcının deposunda sessizce index

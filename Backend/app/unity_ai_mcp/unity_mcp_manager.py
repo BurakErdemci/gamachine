@@ -20,6 +20,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from git_exclude import (
+    Refused as _Refused,
+    append_git_excludes,
+    is_link as _is_link,
+    is_network_path as _is_network_path,
+    require_plain,
+    resolve_git_exclude,
+)
 from spawn_env import build_spawn_env
 from .mcp_identity import Occupant, ServerIdentity, probe_port_identity
 from . import unity_project_presence
@@ -33,7 +41,6 @@ _FILES_RECORD = ".gamachine-files.json"  # {sourceDigest, files: {relative path:
 _PACKAGE_NAME = "com.coplaydev.unity-mcp"
 # Written by every Gamachine before 2 Nov 2026 as the first line of Assets/Editor/UnityArchitectAIMCPSetup.cs.
 _LEGACY_SCRIPT_HEADER = "// Gamachine — MCP bağlantı yapılandırması"
-_EXCLUDE_MARKER = "# Gamachine (local, not committed)"
 # Self-healing: a dead server is restarted at most _RESTART_CAP times per _RESTART_WINDOW_S.
 _SUPERVISE_INTERVAL_S = 10
 # 9 failed passes = ~90 s of continuous failure: a busy server answers /health late for 20-30 s (7 Nov 2026).
@@ -133,41 +140,8 @@ class _Declined(Exception):
     """The installed package or the manifest is the user's; the message is the reason shown to them."""
 
 
-class _Refused(Exception):
-    """A path Gamachine would write is a link or resolves outside the folder it belongs to."""
-
-
-def _is_link(path: str) -> bool:
-    return os.path.islink(path) or (hasattr(os.path, "isjunction") and os.path.isjunction(path))
-
-
-def _is_network_path(path: str) -> bool:
-    """\\\\host\\share or //host/share: on Windows any lookup there sends the user's NTLM credentials to that host."""
-    return path.startswith(("//", "\\\\")) or os.path.splitdrive(path)[0].startswith(("//", "\\\\"))
-
-
-def _trusted_git_dir(project: str, git_dir: str) -> bool:
-    """A git dir named by a file inside the project (.git pointer, commondir) is used only when it stays on the
-    project's own share (or off the network) and really is a git dir; checked before anything else touches it."""
-    if _is_network_path(git_dir) and os.path.normcase(os.path.splitdrive(git_dir)[0]) \
-            != os.path.normcase(os.path.splitdrive(project)[0]):
-        return False
-    return os.path.isfile(os.path.join(git_dir, "HEAD"))
-
-
 def _require_plain(root: str, *paths: str) -> None:
-    """Raise _Refused when a path is a link/junction or its real location leaves root."""
-    real_root = os.path.normcase(os.path.realpath(root))
-    for path in paths:
-        if _is_link(path):
-            raise _Refused(f"{path} is a link")
-        real = os.path.normcase(os.path.realpath(path))
-        try:
-            inside = os.path.commonpath([real, real_root]) == real_root
-        except ValueError:  # another drive
-            inside = False
-        if not inside:
-            raise _Refused(f"{path} resolves outside {root}")
+    require_plain(root, *paths, check_link=_is_link)
 
 
 _PACKAGE_DIR = ("Packages", _PACKAGE_NAME)
@@ -1666,57 +1640,13 @@ class UnityMCPManager:
         """Lists our two folders in the repo's local info/exclude; no git process, never .gitignore."""
         if not _is_unity_project(workspace_path):
             return False
-        project = os.path.abspath(workspace_path)
-        work_tree = project
-        while True:
-            dot_git = os.path.join(work_tree, ".git")
-            if os.path.isdir(dot_git):
-                git_dir = dot_git
-                break
-            if os.path.isfile(dot_git):
-                with open(dot_git, encoding="utf-8") as pointer:
-                    line = pointer.readline().strip()
-                if not line.startswith("gitdir:"):
-                    return False
-                git_dir = os.path.normpath(os.path.join(work_tree, line[len("gitdir:"):].strip()))
-                if not _trusted_git_dir(project, git_dir):
-                    return False
-                break
-            parent = os.path.dirname(work_tree)
-            if parent == work_tree:
-                return False
-            work_tree = parent
-        # The gitdir the project points at is checked before commondir is followed, then the common dir too.
-        _require_plain(git_dir, git_dir, os.path.join(git_dir, "info"), os.path.join(git_dir, "info", "exclude"))
-        # A linked worktree's info/ lives in the common dir: git ignores <worktree gitdir>/info/exclude.
-        common = os.path.join(git_dir, "commondir")
-        if os.path.isfile(common):
-            with open(common, encoding="utf-8") as pointer:
-                git_dir = os.path.normpath(os.path.join(git_dir, pointer.readline().strip()))
-            if not _trusted_git_dir(project, git_dir):
-                return False
-        if not os.path.isdir(git_dir):
+        resolved = resolve_git_exclude(workspace_path, check_plain=_require_plain)
+        if resolved is None:
             return False
-        exclude = os.path.join(git_dir, "info", "exclude")
-        _require_plain(git_dir, git_dir, os.path.dirname(exclude), exclude)
-        relative = os.path.relpath(project, work_tree).replace(os.sep, "/")
-        prefix = "" if relative == "." else "".join("\\" + c if c in "\\*?[" else c for c in relative) + "/"
-        patterns = [f"/{prefix}Packages/{_PACKAGE_NAME}/", f"/{prefix}UserSettings/Gamachine/"]
-        existing = ""
-        if os.path.isfile(exclude):
-            with open(exclude, encoding="utf-8", errors="replace", newline="") as current:
-                existing = current.read()
-        lines = {line.strip() for line in existing.splitlines()}
-        missing = [pattern for pattern in patterns if pattern not in lines]
-        if not missing:
-            return True
-        addition = "" if not existing or existing.endswith("\n") else "\n"
-        if _EXCLUDE_MARKER not in lines:
-            addition += _EXCLUDE_MARKER + "\n"
-        addition += "".join(pattern + "\n" for pattern in missing)
-        os.makedirs(os.path.dirname(exclude), exist_ok=True)
-        with open(exclude, "a", encoding="utf-8", newline="") as output:
-            output.write(addition)
+        exclude, prefix = resolved
+        append_git_excludes(
+            exclude, [f"/{prefix}Packages/{_PACKAGE_NAME}/", f"/{prefix}UserSettings/Gamachine/"],
+        )
         return True
 
     @staticmethod
