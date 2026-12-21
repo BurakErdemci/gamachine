@@ -178,7 +178,7 @@ def test_recursive_read_asks_when_a_child_link_leaves_the_workspace(tmp_path, li
     risk = classify_shell(_PS + '"Get-ChildItem Assets -Recurse"',
                           cwd=str(workspace), workspace=str(workspace))
     assert risk.reason == "read_outside_workspace"
-    assert risk.detail.endswith(link_name)
+    assert risk.detail == action_risk._short(os.path.join(action_risk._real(assets), link_name))
     direct = classify_shell(_PS + f'"Get-ChildItem Assets/{link_name} -Recurse"',
                             cwd=str(workspace), workspace=str(workspace))
     assert direct.reason == "read_outside_workspace"

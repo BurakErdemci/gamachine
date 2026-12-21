@@ -766,6 +766,12 @@ async def test_codex_balanced_wrapped_build_runs_without_a_card(balanced, ws, co
                               {"command": command, "cwd": ws}) == ("accept", None)
 
 
+async def test_codex_balanced_wrapped_unicode_read_needs_no_card(balanced, ws):
+    command = _CODEX_PS + "'cat \N{LATIN SMALL LETTER E WITH ACUTE}.txt'"
+    assert await _codex_drive(_codex(ws), "item/commandExecution/requestApproval",
+                              {"command": command, "cwd": ws}) == ("accept", None)
+
+
 @pytest.mark.parametrize("command,reason", [
     (_CODEX_PS + "'Remove-Item -Recurse Assets'", "shell_delete_move"),
     (_CODEX_PS + "'iex x'", "shell_inline_code"),
@@ -781,7 +787,8 @@ async def test_codex_balanced_wrapped_build_runs_without_a_card(balanced, ws, co
     (_CODEX_PS + "'ls Assets,\\\\host\\share'", "shell_inline_code"),
     (_CODEX_PS + "'cat \N{LEFT SINGLE QUOTATION MARK}..\\secret.txt"
                  "\N{RIGHT SINGLE QUOTATION MARK}'", "shell_inline_code"),
-    (_CODEX_PS + "'cat \N{LATIN SMALL LETTER E WITH ACUTE}.txt'", "shell_inline_code"),
+    (_CODEX_PS + "'cat \N{LEFT SINGLE QUOTATION MARK}\N{LATIN SMALL LETTER E WITH ACUTE}.txt"
+                 "\N{RIGHT SINGLE QUOTATION MARK}'", "shell_inline_code"),
     # A shell outside the system locations may be a workspace binary.
     pytest.param(".\\tools\\sh.exe -c 'ls'", "shell_inline_code",
                  marks=pytest.mark.skipif(os.name != "nt", reason="a POSIX shell reads the backslashes as escapes")),

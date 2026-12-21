@@ -19,7 +19,7 @@ _REDIRECT = re.compile(
     r"""(?:[0-9*])?(?:>>?|<)(?:&[0-9-]+)?|&>>?"""
 )
 _TARGET = re.compile(_QUOTED + r"""|[^\s'"<>;&|(){}]+""")
-_SMART_SYNTAX = frozenset("’‛“”„‟–—―\u2212")
+_SMART_SYNTAX = frozenset("‘’‚‛“”„‟–—―\u2212")
 _GROUPS = {"(": ")", "{": "}"}
 
 
@@ -152,6 +152,9 @@ def system_windows_shell(exe: str, name: str) -> bool:
 _EXE = re.compile(r"""(?:"([^"]+)"|'([^']+)'|([^\s"']+))(?:[ \t]+|$)""")
 _PS_OPTIONS = {"-noprofile", "-noninteractive", "-nologo"}
 _WRAPPER_OPTION = re.compile(r"(\S+)(?:[ \t]+|$)")
+_POSIX_QUOTE_PIECE = r"""'[^']*'|"(?:[^"\\$`]|\\[^\r\n])*"|\\['"]"""
+_POSIX_QUOTED_ARGUMENT = re.compile(r"(?:" + _POSIX_QUOTE_PIECE + r")+")
+_POSIX_DOUBLE_ESCAPE = re.compile(r'\\(["\\$`])')
 
 
 def command_head(raw: str) -> tuple[str, str]:
@@ -161,12 +164,17 @@ def command_head(raw: str) -> tuple[str, str]:
     return next(x for x in match.groups() if x is not None), raw[match.end():]
 
 
-def wrapper_script(exe: str, name: str, tail: str) -> str:
+def wrapper_script(exe: str, name: str, tail: str, *, posix: bool = False) -> str:
+    cmd = name == "cmd"
+    # Codex renders argv with POSIX quoting, including doubled backslashes
+    # inside the quoted Windows executable path.
+    encoded = not cmd and "\\\\" in exe and bool(re.fullmatch(r"(?:[^\\]|\\\\)+", exe))
+    if encoded:
+        exe = exe.replace("\\\\", "\\")
     if not system_windows_shell(exe, name):
         raise ValueError("unknown shell executable")
-    cmd = name == "cmd"
     allowed = {"/d", "/s", "/q"} if cmd else _PS_OPTIONS
-    entry = {"/c"} if cmd else {"-command", "-c"}
+    entry = {"/c", "/k"} if cmd else {"-command", "-c"}
     while match := _WRAPPER_OPTION.match(tail):
         option = match[1].lower()
         tail = tail[match.end():]
@@ -179,8 +187,19 @@ def wrapper_script(exe: str, name: str, tail: str) -> str:
     tail = tail.strip()
     if not tail:
         raise ValueError("missing script")
-    if not cmd and not tail.isascii():
-        raise ValueError("unsupported PowerShell wrapper encoding")
+    if not cmd and (encoded or (posix and tail[0] in "'\"" and tail[0] in tail[1:-1])):
+        if not _POSIX_QUOTED_ARGUMENT.fullmatch(tail):
+            raise ValueError("ambiguous wrapper quoting")
+        pieces = []
+        for match in re.finditer(_POSIX_QUOTE_PIECE, tail):
+            piece = match[0]
+            if piece.startswith('"'):
+                pieces.append(_POSIX_DOUBLE_ESCAPE.sub(r"\1", piece[1:-1]))
+            elif piece.startswith("'"):
+                pieces.append(piece[1:-1])
+            else:
+                pieces.append(piece[1])
+        return "".join(pieces)
     if tail[0] in ('"', "'") and (not cmd or tail[0] == '"'):
         if tail[-1] != tail[0] or tail[0] in tail[1:-1]:
             raise ValueError("ambiguous wrapper quoting")
@@ -221,14 +240,16 @@ _READS = {
                     "readcount": "value", "encoding": "value", "delimiter": "value",
                     "asbytestream": "switch"},
     "get-childitem": {"name": "switch", "file": "switch", "directory": "switch",
-                      "hidden": "switch", "filter": "value", "recurse": "switch", "r": "switch"},
+                      "hidden": "switch", "filter": "value", "include": "value", "exclude": "value",
+                      "recurse": "switch", "r": "switch"},
     "get-item": {},
+    "get-filehash": {"algorithm": "value"},
     "test-path": {"pathtype": "value", "isvalid": "switch"},
     "resolve-path": {"relative": "switch"},
     "select-string": {"pattern": "value", "inputobject": "value", "simplematch": "switch",
                       "casesensitive": "switch", "list": "switch", "quiet": "switch",
                       "allmatches": "switch", "context": "value", "encoding": "value",
-                      "notmatch": "switch"},
+                      "notmatch": "switch", "noemphasis": "switch", "raw": "switch"},
     "split-path": {"parent": "switch", "leaf": "switch", "leafbase": "switch",
                    "extension": "switch", "qualifier": "switch", "noqualifier": "switch",
                    "isabsolute": "switch"},
@@ -321,8 +342,17 @@ def _ps_variable(name: str, variables: dict[str, str], cwd: str) -> str:
     return value
 
 
-def ps_arguments(words: list[Word], options: dict[str, str]) -> tuple[dict[str, list[str]], list[str]]:
-    """Exact option names, optional colon binding, and comma-separated values."""
+def ps_arguments(words: list[Word], options: dict[str, str], *,
+                 positional_arrays: bool = False) -> tuple[dict[str, list[str]], list[str]]:
+    bound, positional = ps_argument_groups(words, options)
+    if not positional_arrays and any(len(group) != 1 for group in positional):
+        raise ValueError("positional PowerShell arrays")
+    return bound, [value for group in positional for value in group]
+
+
+def ps_argument_groups(words: list[Word], options: dict[str, str]
+                       ) -> tuple[dict[str, list[str]], list[list[str]]]:
+    """Bind exact option names and keep each positional comma list together."""
     bound, positional = {}, []
     i = 0
     while i < len(words):
@@ -331,9 +361,14 @@ def ps_arguments(words: list[Word], options: dict[str, str]) -> tuple[dict[str, 
         if word == Word(","):
             raise ValueError("PowerShell array")
         if word.literal or not word.value.startswith("-"):
-            positional.append(word.value)
-            if i < len(words) and words[i] == Word(","):
-                raise ValueError("positional PowerShell arrays")
+            values = [word.value]
+            while i < len(words) and words[i] == Word(","):
+                i += 1
+                if i == len(words) or (not words[i].literal and words[i].value.startswith("-")):
+                    raise ValueError("PowerShell array value")
+                values.append(words[i].value)
+                i += 1
+            positional.append(values)
             continue
         name, sep, attached = word.value[1:].lower().partition(":")
         if name not in options or name in bound:
@@ -418,5 +453,6 @@ def ps_filter(verb: str, tail: str, variables: dict[str, str], cwd: str) -> bool
     if verb not in _FILTERS:
         return False
     options = {name: "switch" if name in _SWITCHES else "value" for name in _FILTERS[verb].split()}
-    _, positional = ps_arguments(ps_words(tail, variables, cwd), options)
+    properties = "property" in options
+    _, positional = ps_arguments(ps_words(tail, variables, cwd), options, positional_arrays=properties)
     return verb != "get-location" or not positional

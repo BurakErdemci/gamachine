@@ -139,6 +139,157 @@ def test_critical_commands(command, reason, ws):
     assert risk.reason == reason, (command, risk)
 
 
+_CODEX_PS = r'"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command '
+
+
+@pytest.mark.parametrize("dialect, command, reason", [
+    ("cmd", "del/q x", "shell_delete_move"),
+    ("cmd", ",del x", "shell_delete_move"),
+    ("cmd", "=del x", "shell_delete_move"),
+    ("posix", """env awk 'BEGIN{system("echo marker")}'""", "shell_inline_code"),
+    ("posix", "busybox sed -n '1e echo marker' Assets/a.txt", "shell_inline_code"),
+    ("cmd", "rd/s/q x", "shell_delete_move"),
+    ("cmd", "move/y x y", "shell_delete_move"),
+    ("cmd", "(@@del x)", "shell_delete_move"),
+    ("cmd", "@git push", "shell_git_write"),
+    ("cmd", "@npm install", "shell_installer"),
+    ("cmd", "del,x", "shell_delete_move"),
+    ("cmd", "del=x", "shell_delete_move"),
+    ("cmd", r"del.\x", "shell_delete_move"),
+    ("cmd", "taskkill/im x", "shell_permission"),
+    ("cmd", "net/stop x", "shell_permission"),
+    ("cmd", "tskill x", "shell_permission"),
+    ("", 'cmd /c "del/q x"', "shell_delete_move"),
+    ("posix", 'cmd /k "del/q x"', "shell_delete_move"),
+    ("powershell", 'cmd /k "@del x"', "shell_delete_move"),
+    ("cmd", 'cmd /c "@del x"', "shell_delete_move"),
+    ("", "git worktree remove --force x", "shell_git_write"),
+    ("powershell", "git worktree remove -f x", "shell_git_write"),
+    ("powershell", "Get-Content Assets/a.txt, ../outside.txt", "read_outside_workspace"),
+    ("powershell", "Get-FileHash -Path Assets/a.txt, ../outside.txt", "read_outside_workspace"),
+    ("powershell", "Get-Content ../*.txt", "read_outside_workspace"),
+    ("powershell", "(Get-Content ../outside.txt).Count", "read_outside_workspace"),
+    ("powershell", "(Get-Content Assets/a.txt).Delete()", "shell_inline_code"),
+    ("powershell", "(Set-Content Assets/a.txt x).Count", "shell_inline_code"),
+    ("powershell", "(Get-Content Assets/a.txt > Assets/b.txt).Count", "shell_inline_code"),
+    ("powershell", "Get-ChildItem Assets | ForEach-Object { $_.Delete() }", "shell_inline_code"),
+    ("", _CODEX_PS + '"Get-Content “Assets/a.txt”"', None),
+    ("", _CODEX_PS + '"Get-Content –LiteralPath Assets/a.txt"', None),
+    ("", _CODEX_PS + "\"Get-Content Assets/a.txt\"'; '\"Remove-Item Assets/a.txt\"", None),
+])
+def test_approval_spelling_critical(dialect, command, reason, ws):
+    risk = action_risk.classify_shell(command, cwd=ws, workspace=ws, dialect=dialect)
+    assert risk.critical, (command, risk)
+    if reason:
+        assert risk.reason == reason, (command, risk)
+
+
+@pytest.mark.parametrize("dialect, command", [
+    ("cmd", r"tools\mytool.exe x"),
+    ("cmd", "@dir/b Assets"),
+    ("powershell", 'cmd /k "dir Assets"'),
+    ("", "git worktree remove x"),
+    ("powershell", "Get-Content Assets/a.txt | Select-String -Pattern x | Select-Object -First 5"),
+    ("powershell", "Get-ChildItem -Recurse -Filter *.cs | Select-String 'class'"),
+    ("powershell", "(Get-Content Assets/a.txt | Select-String x).Count"),
+    ("", "(Get-Content Assets/a.txt).Count"),
+    ("powershell", "Get-ChildItem Assets -Recurse -Include *.cs,*.unity"),
+    ("powershell", "Get-ChildItem Assets | Format-Table Name, Length"),
+    ("powershell", "Get-Content Assets/a.txt, Assets/b.txt"),
+    ("powershell", "Get-Content .env, Assets/a.txt"),
+    ("powershell", "rg x .env"),
+    ("powershell", "Get-Content Assets/*.txt"),
+    ("powershell", "Get-FileHash -Path Assets/*.txt, Assets/b.txt -Algorithm SHA256"),
+    ("", "Get-FileHash -LiteralPath Assets/a.txt, Assets/b.txt"),
+    ("powershell", "git diff -- Assets/a.txt | Select-String -SimpleMatch -CaseSensitive x"),
+    ("powershell", "Get-Content Assets/a.txt | Select-String -Pattern x -Quiet -NotMatch"),
+    ("", _CODEX_PS + '"Get-Content Assets/Türkçe.txt"'),
+    ("", _CODEX_PS + "\"rg 'name \\\\(1\\\\)\"'$'\"' Assets/a.txt\""),
+    ("", _CODEX_PS + "\"Get-Item -LiteralPath 'Assets/a.txt','Assets/b.txt' | Select-Object Name,Length\""),
+])
+def test_approval_spelling_routine(dialect, command, ws):
+    (Path(ws) / "Assets" / "a.txt").write_text("x", encoding="utf-8")
+    risk = action_risk.classify_shell(command, cwd=ws, workspace=ws, dialect=dialect)
+    assert not risk.critical, (command, risk)
+
+
+@pytest.mark.parametrize("dialect", ["", "posix", "powershell", "cmd"])
+@pytest.mark.parametrize("program, source", [
+    ("awk", 'BEGIN { system("echo marker") }'),
+    ("gawk", '{ print | "echo marker" }'),
+    ("mawk", 'BEGIN { "echo marker" | getline line }'),
+    ("nawk", '{ print >> "scratch.txt" }'),
+    ("sed", "1e echo marker"),
+    ("sed", "s/x/y/e"),
+    ("sed", "w scratch.txt"),
+    ("sed", "W scratch.txt"),
+    ("sed", "s/x/y/w scratch.txt"),
+    ("sed", "p; 2e echo marker"),
+])
+def test_text_program_side_effects_need_approval(dialect, program, source, ws):
+    quoted = "'" + source + "'" if dialect != "cmd" else '"' + source.replace('"', '""') + '"'
+    command = f"{program} {quoted} Assets/a.txt"
+    risk = action_risk.classify_shell(command, cwd=ws, workspace=ws, dialect=dialect)
+    assert risk.critical, (command, risk)
+
+
+@pytest.mark.parametrize("dialect, command", [
+    ("", "sed -n '1,20p' Assets/a.txt"),
+    ("posix", "sed -n '1,20p' Assets/a.txt"),
+    ("cmd", 'sed -n "1,20p" Assets/a.txt'),
+    ("cmd", 'awk "1" Assets/a.txt'),
+    ("powershell", "sed -e 's/x/y/g' -e '1p' Assets/a.txt"),
+    ("posix", r"sed -n 's|a\|b|e/w|gp' Assets/a.txt"),
+    ("powershell", "awk '{ print $1 }' Assets/a.txt"),
+    ("posix", """gawk 'BEGIN { print "system() | >" }'"""),
+    ("powershell", "sed -i 's/x/y/g' Assets/a.txt"),
+])
+def test_read_only_text_programs_are_routine(dialect, command, ws):
+    risk = action_risk.classify_shell(command, cwd=ws, workspace=ws, dialect=dialect)
+    assert not risk.critical, (command, risk)
+
+
+@pytest.mark.parametrize("command", [
+    "awk -f ../script.awk Assets/a.txt",
+    "gawk -f Assets/unread-script.awk Assets/a.txt",
+    "sed -f Assets/unread-script.sed Assets/a.txt",
+    "sed 'p' --in-place Assets/a.txt",
+    "sed -i 'w scratch.txt' Assets/a.txt",
+    "sed -i 's/x/y/g' ../outside.txt",
+    "sed -i 's/x/y/g' .git/config",
+    "sed 's/[x]/y/g' Assets/a.txt",
+    "sed -n '1p' ../outside.txt",
+    "awk '{ print }' ../outside.txt",
+])
+def test_text_programs_require_known_programs_and_local_inputs(command, ws):
+    risk = action_risk.classify_shell(command, cwd=ws, workspace=ws, dialect="powershell")
+    assert risk.critical, (command, risk)
+
+
+def test_wildcard_read_checks_targets_before_following_links(ws, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = Path(ws) / "Assets" / "linked"
+    if os.name == "nt":
+        from _winapi import CreateJunction
+
+        CreateJunction(str(outside), str(link))
+    else:
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            pytest.skip(f"Directory symlinks unavailable: {error}")
+
+    for pattern in ("Assets/lin*", "Assets/l?n*/a.txt", "Assets/l*/a*.txt"):
+        risk = action_risk.classify_shell(f"Get-Content {pattern}", cwd=ws, workspace=ws,
+                                          dialect="powershell")
+        assert risk.reason == "read_outside_workspace", (pattern, risk)
+    (link.parent / "local.txt").write_text("local", encoding="utf-8")
+    risk = action_risk.classify_shell("Get-Content Assets/*.txt", cwd=ws, workspace=ws,
+                                      dialect="powershell")
+    assert not risk.critical, risk
+
+
 def test_known_program_reaching_outside_the_workspace_is_critical(ws):
     risk = shell("pytest ../other", ws)
     assert risk.verdict == CRITICAL and risk.reason == "shell_outside_workspace"

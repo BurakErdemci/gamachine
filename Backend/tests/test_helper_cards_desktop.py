@@ -14,7 +14,7 @@ from providers.codex_session import CodexSession
 from routes.conversation_routes import create_conversation_router
 
 CODEX_METHOD = "item/commandExecution/requestApproval"
-COMMAND = "echo generated > scratch.txt"
+COMMAND = "rm scratch.txt"
 QUESTIONS = [{
     "question": "Which output?", "header": "Output", "multiSelect": False,
     "options": [{"label": "Summary", "description": "Keep only the verdict"}],
