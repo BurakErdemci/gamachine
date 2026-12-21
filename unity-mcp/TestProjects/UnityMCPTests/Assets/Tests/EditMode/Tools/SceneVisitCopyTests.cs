@@ -110,6 +110,73 @@ namespace MCPForUnityTests.Editor.Tools
         }
 
         [Test]
+        public void Discard_RefusesWhenCopyIsOpen()
+        {
+            string source = MakeScene("Source", "Original");
+            string copy = MakeCopy(source);
+            byte[] before = File.ReadAllBytes(copy);
+            var opened = EditorSceneManager.OpenScene(copy, OpenSceneMode.Additive);
+            Assert.IsFalse(opened.isDirty);
+
+            var request = Request("discard", copy);
+            var reply = Call(request);
+            Refused(reply, "open_in_editor");
+            Assert.That((string)reply["message"], Does.Contain(copy));
+            Assert.IsTrue(opened.isLoaded);
+            CollectionAssert.AreEqual(before, File.ReadAllBytes(copy));
+
+            Assert.IsTrue(EditorSceneManager.CloseScene(opened, true));
+            Succeeds(Call(request));
+            Assert.IsFalse(File.Exists(copy));
+        }
+
+        [Test]
+        public void Publish_RefusesWhenCopyIsOpen()
+        {
+            string source = MakeScene("Source", "Original");
+            string copy = MakeCopy(source);
+            Succeeds(Call(EditRequest(copy, Create("New"))));
+            byte[] sourceBefore = File.ReadAllBytes(source);
+            byte[] copyBefore = File.ReadAllBytes(copy);
+            var opened = Open(copy);
+            Assert.IsFalse(opened.isDirty);
+
+            var request = Request("publish", copy);
+            var reply = Call(request);
+            Refused(reply, "open_in_editor");
+            Assert.That((string)reply["message"], Does.Contain(copy));
+            Assert.IsTrue(opened.isLoaded);
+            CollectionAssert.AreEqual(sourceBefore, File.ReadAllBytes(source));
+            CollectionAssert.AreEqual(copyBefore, File.ReadAllBytes(copy));
+
+            Open(UserScene);
+            Succeeds(Call(request));
+            CollectionAssert.AreEqual(copyBefore, File.ReadAllBytes(source));
+            Assert.IsFalse(File.Exists(copy));
+        }
+
+        [Test]
+        public void PublishKeepsTheCopyWhenItsOutcomeCannotBeStored()
+        {
+            string source = MakeScene("Source", "Original");
+            string copy = MakeCopy(source);
+            Succeeds(Call(EditRequest(copy, Create("New"))));
+            byte[] sourceBefore = File.ReadAllBytes(source);
+            byte[] copyBefore = File.ReadAllBytes(copy);
+
+            var request = Request("publish", copy);
+            // Readable but not replaceable, like a scanner holding the file.
+            using (new FileStream("Library/Gamachine/scene-visits.json", FileMode.Open, FileAccess.Read, FileShare.Read))
+                Assert.IsFalse((bool)Call(request)["success"]);
+            CollectionAssert.AreEqual(sourceBefore, File.ReadAllBytes(source));
+            CollectionAssert.AreEqual(copyBefore, File.ReadAllBytes(copy));
+
+            Succeeds(Call(request));
+            CollectionAssert.AreEqual(copyBefore, File.ReadAllBytes(source));
+            Assert.IsFalse(File.Exists(copy));
+        }
+
+        [Test]
         public void CopyRefusesDirtyOpenSource()
         {
             string source = MakeScene("Source", "Original");

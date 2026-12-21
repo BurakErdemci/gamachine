@@ -31,6 +31,10 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
             if (!File.Exists(file) || string.IsNullOrEmpty(guid) || !File.Exists(Path.Combine(record, "info.json")))
                 return SceneVisitCommand.Refuse(id, "not_found", "Target has no scene copy record.");
 
+            if (EditorSceneManager.GetSceneManagerSetup().Any(scene =>
+                    string.Equals(scene.path, target, StringComparison.OrdinalIgnoreCase)))
+                return SceneVisitCommand.Refuse(id, "open_in_editor", $"Close the scene copy '{target}' before running {action}.");
+
             var dirty = SceneVisitJournal.UnsavedScenes();
             if ((action == "publish" && dirty.Length != 0) || dirty.Contains(target))
                 return SceneVisitCommand.Unsaved(id, dirty);
@@ -107,6 +111,7 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
             string timestamp = DateTime.UtcNow.ToString("yyyyMMddTHHmmssfffffffZ", CultureInfo.InvariantCulture);
             string backup = $"{backupDirectory}/{info.SourceGuid}-{timestamp}.unity";
             var journal = SceneVisitJournal.Capture(id, hash, source, before);
+            JObject result;
             try
             {
                 SceneVisitStore.WriteAtomic(sourceFile, published);
@@ -116,6 +121,8 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
                     throw new IOException("The merged scene did not load.");
                 journal.Restore();
                 SceneVisitStore.WriteAtomic(backup, before);
+                // A crash from here on keeps the published source, so the copy may go only after this is stored.
+                result = Complete(id, hash, target, source, "publish", saved: true, backup: backup);
             }
             catch (Exception ex)
             {
@@ -125,17 +132,13 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
                 return SceneVisitCommand.Refuse(id, "broken_merge", ex.Message);
             }
 
+            SceneVisitJournal.Clear();
             if (!AssetDatabase.DeleteAsset(target))
             {
-                journal.RollBack();
-                journal.Restore();
-                SceneVisitJournal.Clear();
-                File.Delete(backup);
-                return SceneVisitCommand.Refuse(id, "publish_failed", "Could not delete the published scene copy.");
+                result["message"] = "Scene published, but its copy could not be deleted. Discard the copy.";
+                return result;
             }
 
-            var result = Complete(id, hash, target, source, "publish", saved: true, backup: backup);
-            SceneVisitJournal.Clear();
             Directory.Delete(record, recursive: true);
             PruneBackups(backupDirectory);
             return result;
