@@ -533,6 +533,7 @@ def test_posix_opencode_prefers_only_a_runnable_managed_shim(
     assert oneshot_cli.resolve_opencode_cmd() == [str(shim if command_is_executable else user)]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="the command and its path separators are Windows-only")
 def test_winget_fallback_restores_managed_paths_before_running_npm(install_layout):
     shell = shutil.which("powershell") or shutil.which("pwsh")
     if not shell:

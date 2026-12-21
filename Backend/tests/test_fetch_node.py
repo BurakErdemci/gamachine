@@ -138,6 +138,8 @@ def test_publish_failure_preserves_previous_runtime(
         return rename(source, target)
 
     monkeypatch.setattr(Path, "rename", fail_publish)
+    # macOS exchanges the folders atomically; this covers the rename path the other systems use.
+    monkeypatch.setattr(fetch_node, "_swap_runtime", lambda runtime, dest: False)
     argv = ["--platform", "win32", "--arch", "x64", "--out", str(out), "--archive", str(archive)]
     assert fetch_node.main(argv) == 1
     error = capsys.readouterr().err

@@ -164,7 +164,7 @@ _CODEX_PS = r'"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -
     ("", "git grep -n'O'echo x", "shell_inline_code"),
     ("", "r'm' x", "shell_delete_move"),
     ("powershell", """awk '{print}" ../outside.txt "'""", "shell_inline_code"),
-    ("", """awk -e 'BEGIN{}" -f Assets/x.awk "'""", "shell_inline_code"),
+    ("powershell", """awk -e 'BEGIN{}" -f Assets/x.awk "'""", "shell_inline_code"),
     ("posix", "git switch -C main", "shell_git_write"),
     ("posix", "git switch -Cfix/x-1", "shell_git_write"),
     ("powershell", """awk -F '," -f x "' 1 Assets/a.txt""", "shell_inline_code"),

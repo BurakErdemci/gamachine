@@ -1,5 +1,6 @@
 """Helper release through the real routes with fake CLI and MCP processes."""
 import asyncio
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -204,12 +205,17 @@ async def test_queue_arriving_during_tree_snapshot_blocks_close(env, tree, monke
     cid = session.conversation_id
     loop = asyncio.get_running_loop()
 
+    queued = threading.Event()
+
     def enqueue():
         mid = env.db.add_message(cid, "user", "arrived during snapshot")
         env.db.queue_turn_input(cid, mid, "user")
+        queued.set()
 
     def snapshot():
         loop.call_soon_threadsafe(enqueue)
+        # A snapshot that finishes first lets the close decide before the message arrives.
+        assert queued.wait(5)
         return tree.parents.copy()
 
     monkeypatch.setattr(process_tree, "process_table", snapshot)

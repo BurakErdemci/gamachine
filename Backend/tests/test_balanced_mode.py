@@ -780,7 +780,8 @@ async def test_codex_balanced_wrapped_unicode_read_needs_no_card(balanced, ws):
     (_CODEX_PS + "'dotnet build & del x'", "shell_delete_move"),
     # Unparseable or unsure wrappers keep the raw string, which reads as inline code.
     (_CODEX_PS + "'dotnet build\"", "shell_inline_code"),
-    (_CODEX_PS + "\"dotnet build \\\"x\\\"\"", "shell_inline_code"),
+    pytest.param(_CODEX_PS + "\"dotnet build \\\"x\\\"\"", "shell_inline_code",
+                 marks=pytest.mark.skipif(os.name != "nt", reason="a POSIX shell reads these escapes exactly")),
     # PowerShell reads a comma array and strips curly quotes; action_risk
     # would read one in-workspace name, so the raw wrapper is classified.
     (_CODEX_PS + "'cat inside.txt,..\\secret.txt'", "shell_inline_code"),
