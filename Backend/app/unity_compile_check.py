@@ -2,8 +2,8 @@
 
 Reuses Unity's Bee response files (.rsp) and compiled package/Bee reference
 assemblies READ-ONLY from a reference project's Library, substitutes the
-source-root's own .cs files, and invokes Unity's bundled Roslyn (DotNetSdk
-dotnet + csc.dll) against a fresh temp directory removed in try/finally.
+source-root's own .cs files, and invokes Unity's bundled Roslyn and .NET host
+from DotNetSdk or NetCoreRuntime/DotNetSdkRoslyn in a fresh temp directory.
 
 Never writes into any Unity project's Library, Assets, or ProjectSettings.
 Never raises to model callers: any condition the check cannot trust returns
@@ -377,12 +377,7 @@ def _inside_lane(path: str) -> bool:
 
 def _version_sort_key(path: str) -> Tuple[Tuple[int, str], ...]:
     # Extract the sdk version directory name under DotNetSdk/sdk/<ver>/Roslyn/bincore/csc.dll
-    parts = _to_posix(path).split("/")
-    ver = ""
-    for i, part in enumerate(parts):
-        if part.lower() == "sdk" and i + 1 < len(parts):
-            ver = parts[i + 1]
-            break
+    ver = _to_posix(path).split("/")[-4]
     tokens: List[Tuple[int, str]] = []
     for seg in re.split(r"[.\-]", ver):
         if seg.isdigit():
@@ -404,7 +399,10 @@ def discover_toolchain(
     *,
     platform: Optional[str] = None,
 ) -> Tuple[Optional[Toolchain], Optional[str]]:
-    """Locate Unity's bundled DotNetSdk dotnet executable and Roslyn csc.dll.
+    """Locate Unity's bundled .NET host and Roslyn csc.dll.
+
+    Prefer DotNetSdk and fall back to the NetCoreRuntime host with the
+    DotNetSdkRoslyn compiler used by Unity 6000.0.
 
     Reuses ``unity_lanes.project_editor_version`` and ``unity_lanes.resolve_unity_exe``.
     On macOS/Linux, returns ``not supported on this platform yet`` if paths are not found.
@@ -425,7 +423,8 @@ def discover_toolchain(
         return None, f"Unity {version} install not found ({exc})"
 
     dotnet_name = "dotnet.exe" if plat == "win32" else "dotnet"
-    for data_dir in _data_dir_candidates(unity_exe, plat):
+    data_dirs = _data_dir_candidates(unity_exe, plat)
+    for data_dir in data_dirs:
         dotnet_path = os.path.join(data_dir, "DotNetSdk", dotnet_name)
         if not os.path.isfile(dotnet_path):
             continue
@@ -441,7 +440,23 @@ def discover_toolchain(
                 csc=csc_matches[0],
             ), None
 
-    detail = f"DotNetSdk/Roslyn csc.dll not found under Unity {version}"
+    for data_dir in data_dirs:
+        dotnet_path = os.path.join(data_dir, "NetCoreRuntime", dotnet_name)
+        csc_path = os.path.join(data_dir, "DotNetSdkRoslyn", "csc.dll")
+        if os.path.isfile(dotnet_path) and os.path.isfile(csc_path):
+            return Toolchain(
+                unity_version=version,
+                unity_exe=unity_exe,
+                data_dir=data_dir,
+                dotnet=dotnet_path,
+                csc=csc_path,
+            ), None
+
+    detail = (
+        f"Bundled compiler not found under Unity {version}: tried "
+        f"DotNetSdk/{dotnet_name} + DotNetSdk/sdk/*/Roslyn/bincore/csc.dll and "
+        f"NetCoreRuntime/{dotnet_name} + DotNetSdkRoslyn/csc.dll"
+    )
     if plat != "win32":
         return None, f"not supported on this platform yet ({detail})"
     return None, detail
@@ -1671,7 +1686,7 @@ def _compile_check_impl(
     _project_path(ref, "ProjectSettings", "ProjectVersion.txt")
     toolchain, tc_err = discover_toolchain(ref)
     if tc_err or toolchain is None:
-        return need(tc_err or "Unity DotNetSdk toolchain not found")
+        return need(tc_err or "Unity bundled compiler toolchain not found")
 
     dags, dag_err = discover_dags(ref)
     if dag_err:
