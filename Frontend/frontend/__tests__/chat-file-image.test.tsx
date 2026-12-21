@@ -99,6 +99,22 @@ describe('the stored image', () => {
     }
   })
 
+  it('cancels busy image retries when the image unmounts', async () => {
+    backend = 'remote://backend'
+    vi.useFakeTimers()
+    mockedAxios.get.mockRejectedValue({ code: 'busy' })
+    try {
+      const view = show(fileMd())
+      await flush()
+      expect(mockedAxios.get).toHaveBeenCalledTimes(1)
+      view.unmount()
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+      expect(mockedAxios.get).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('fetches once per id however many bubbles show it, and keeps the image when they leave', async () => {
     const first = show(fileMd('a') + '\n\n' + fileMd('b'))
     const second = show(fileMd('c'))

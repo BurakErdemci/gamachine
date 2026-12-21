@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { REMOTE_FILE_HIDDEN, remoteFileClickOrder, type RemoteFileRequest } from "./remoteFileQueue";
 
 export const REMOTE_BASE = "remote://backend";
+// Leave room for the envelope of a single remote reply frame.
+export const REMOTE_MAX_BYTES = 480000;
 
 export const backendBase = (): Promise<string> =>
   Promise.resolve((window as any).ipc?.invoke?.("get-backend-base-url"))
@@ -60,7 +62,8 @@ export async function retryMedia<T>(
 
 export const isStreamLimit = (error: unknown) => errorCode(error) === "too_many_streams";
 
-type LoadBlob = (id: string, request: RemoteFileRequest) => Promise<Blob>;
+export type MediaRequest = RemoteFileRequest & { cancelWhenUnused: () => void };
+type LoadBlob = (id: string, request: MediaRequest) => Promise<Blob>;
 type Loaded = { url: string; blob: Blob };
 type Result = Loaded | { reason: "notFound" | "failed"; status?: number };
 type Demand = { priority?: number; canStart?: () => boolean };
@@ -106,6 +109,10 @@ function acquire(key: string, id: string, load: LoadBlob, demand: Demand, cancel
         controller.signal.throwIfAborted();
         return load(id, {
           signal: controller.signal,
+          cancelWhenUnused: () => {
+            created.cancelOnRelease = true;
+            cancelUnused(key, created);
+          },
           priority: () => {
             let first: number | undefined;
             for (const { priority } of created.demands) {
@@ -139,12 +146,16 @@ function acquire(key: string, id: string, load: LoadBlob, demand: Demand, cancel
   return slot;
 }
 
-function release(key: string, slot: Slot, demand: Demand) {
-  if (!slot.demands.delete(demand)) return;
+function cancelUnused(key: string, slot: Slot) {
   if (slot.cancelOnRelease && !slot.loaded && slot.demands.size === 0 && slots.get(key) === slot) {
     slots.delete(key);
     slot.controller.abort();
   }
+}
+
+function release(key: string, slot: Slot, demand: Demand) {
+  if (!slot.demands.delete(demand)) return;
+  cancelUnused(key, slot);
   trimReady();
 }
 
@@ -176,14 +187,15 @@ export function hasStartedChatMedia(id: string) {
 
 export function useChatMedia(
   id: string | null, load: LoadBlob, attempt = 0, key = id,
-  { remoteStream = false, canStart }: { remoteStream?: boolean; canStart?: () => boolean } = {},
+  { remoteStream = false, canStart, cancelOnRelease = remoteStream }:
+  { remoteStream?: boolean; canStart?: () => boolean; cancelOnRelease?: boolean } = {},
 ): Result | null {
   const [settled, setSettled] = useState<{ key: string; attempt: number; result: Result } | null>(null);
   useEffect(() => {
     if (id === null || key === null) return;
     let live = true;
     const demand = { priority: remoteStream && attempt > 0 ? attempt : undefined, canStart };
-    const slot = acquire(key, id, load, demand, remoteStream);
+    const slot = acquire(key, id, load, demand, cancelOnRelease);
     slot.promise.then((result) => {
       if (live && result) setSettled({ key, attempt, result });
     });
@@ -191,7 +203,7 @@ export function useChatMedia(
       live = false;
       release(key, slot, demand);
     };
-  }, [id, key, load, attempt, remoteStream, canStart]);
+  }, [id, key, load, attempt, remoteStream, canStart, cancelOnRelease]);
 
   if (key === null) return null;
   if (settled?.key === key && settled.attempt === attempt) return settled.result;

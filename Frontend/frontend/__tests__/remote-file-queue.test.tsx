@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ChatFileCard, resetChatFilesForTests } from '../renderer/components/home/ChatFileCard'
+import { queueRemoteFile, REMOTE_FILE_HIDDEN } from '../renderer/lib/remoteFileQueue'
 import { resetChatMediaForTests } from '../renderer/lib/chatMedia'
 import { aktifDilAyarla } from '../renderer/lib/i18n'
 import { createRemoteFetch } from '../renderer/lib/remote/httpShim'
@@ -75,10 +76,10 @@ function setup({ large = '', refusals = 0 } = {}) {
       data_b64: toBase64(new TextEncoder().encode(chunk)),
     })
   }
-  const finish = (id: string, error?: string) => act(async () => {
+  const finish = (id: string, error?: string, seq = 0) => act(async () => {
     const path = filePath(id)
     const stream = streamId(path)
-    if (!error) push(path, id)
+    if (!error) push(path, id, seq)
     open.delete(stream)
     transport.handlePush({ type: 'ui_stream_end', stream_id: stream, error })
   })
@@ -196,6 +197,65 @@ describe('remote file queue', () => {
     await remote.finish('two')
     expect(screen.getByLabelText('two.mp4')).toBeTruthy()
     expect(remote.peakFiles()).toBe(1)
+  })
+
+  it('closes a silent stream at 45 seconds and lets the next file and a retry load', async () => {
+    vi.useFakeTimers()
+    const remote = setup()
+    render(<>{cards(['one', 'two'])}</>)
+    await flush()
+    await act(async () => { await vi.advanceTimersByTimeAsync(44_999) })
+    expect(remote.attempts).toEqual(['one'])
+    expect(screen.queryByRole('alert')).toBeNull()
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+
+    expect(remote.request).toHaveBeenCalledWith('ui_stream_close', { stream_id: '0000000000000001' })
+    expect(remote.attempts).toEqual(['one', 'two'])
+    expect(screen.getByRole('alert').textContent).toBe('Could not download file')
+    await remote.finish('two')
+    expect(screen.getByLabelText('two.mp4')).toBeTruthy()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Open: one.mp4' })) })
+    await remote.finish('one')
+    expect(screen.getByLabelText('one.mp4')).toBeTruthy()
+  })
+
+  it('gives a moving stream more than 60 seconds and starts the next deadline at its turn', async () => {
+    vi.useFakeTimers()
+    const remote = setup()
+    render(<>{cards(['one', 'two'])}</>)
+    await flush()
+    for (let seq = 0; seq < 2; seq += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(40_000)
+        remote.push(filePath('one'), 'progress', seq)
+      })
+      expect(remote.attempts).toEqual(['one'])
+      expect(screen.queryByRole('alert')).toBeNull()
+    }
+
+    await remote.finish('one', undefined, 2)
+    expect(remote.attempts).toEqual(['one', 'two'])
+    expect(screen.getByLabelText('one.mp4')).toBeTruthy()
+    await act(async () => { await vi.advanceTimersByTimeAsync(44_999) })
+    await remote.finish('two')
+    expect(screen.getByLabelText('two.mp4')).toBeTruthy()
+    expect(remote.request.mock.calls.filter(([type]) => type === 'ui_stream_close')).toHaveLength(0)
+  })
+
+  it('rechecks visibility at the start of a queued turn', async () => {
+    const signal = new AbortController().signal
+    const request = { signal, priority: () => undefined, onStart: vi.fn(), canStart: () => true }
+    let finish!: (blob: Blob) => void
+    const first = queueRemoteFile(() => new Promise((resolve) => { finish = resolve }), request)
+    let visible = true
+    const load = vi.fn(async () => new Blob())
+    const second = queueRemoteFile(load, { ...request, canStart: () => visible })
+    const hidden = expect(second).rejects.toBe(REMOTE_FILE_HIDDEN)
+    visible = false
+    finish(new Blob())
+    await first
+    await hidden
+    expect(load).not.toHaveBeenCalled()
   })
 
   it('waits after too_many_streams while other files can load, and shows the retried file', async () => {

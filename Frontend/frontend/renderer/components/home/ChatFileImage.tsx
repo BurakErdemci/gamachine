@@ -5,7 +5,10 @@ import axios from "axios";
 import { useDialogKeys } from "../../hooks/useDialogKeys";
 import { linkTuru, yerelYolaCevir } from "../../lib/chatLink";
 import { useLang } from "../../lib/i18n";
-import { backendBase, isReplyBusy, REMOTE_BASE, resetChatMediaForTests, retryMedia, useChatMedia } from "../../lib/chatMedia";
+import {
+  backendBase, isReplyBusy, REMOTE_BASE, REMOTE_MAX_BYTES, resetChatMediaForTests, retryMedia, useChatMedia,
+  type MediaRequest,
+} from "../../lib/chatMedia";
 
 /**
  * An image in a message. Only `gamachine-file:<id>` loads: the id names a copy the
@@ -15,19 +18,18 @@ import { backendBase, isReplyBusy, REMOTE_BASE, resetChatMediaForTests, retryMed
  */
 
 const FILE_SRC = /^gamachine-file:([A-Za-z0-9-]{8,64})$/;
-/** One reply frame of the browser remote carries ~520 KB of image; the route re-encodes to fit. */
-const REMOTE_MAX_BYTES = 480000;
 export const resetChatImagesForTests = resetChatMediaForTests;
 
-async function loadImage(id: string): Promise<Blob> {
+async function loadImage(id: string, { signal, cancelWhenUnused }: MediaRequest): Promise<Blob> {
   const base = await backendBase();
   const remote = base.startsWith(REMOTE_BASE);
+  if (remote) cancelWhenUnused();
   const query = remote ? `?max_bytes=${REMOTE_MAX_BYTES}` : "";
   const request = async () => {
     const res = await axios.get(`${base}/chat-files/${id}${query}`, { responseType: "blob" });
     return res.data as Blob;
   };
-  return remote ? retryMedia(request, isReplyBusy) : request();
+  return remote ? retryMedia(request, isReplyBusy, signal) : request();
 }
 
 const Chip = ({ name, reason }: { name: string; reason: string }) => {

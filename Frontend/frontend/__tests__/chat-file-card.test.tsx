@@ -73,6 +73,29 @@ async function openFile(name: string, mime: string, blob: Blob) {
 }
 
 describe('ChatFileCard & markdown link routing', () => {
+  it.each(['Save', 'Open'])('does not complete a remote %s after the card unmounts', async (action) => {
+    aktifDilAyarla('en')
+    backend = 'remote://backend'
+    mockedAxios.get.mockResolvedValueOnce({ data: { name: 'archive.zip', mime: 'application/zip' } })
+    let resolve!: (response: Response) => void
+    const pending = new Promise<Response>((done) => { resolve = done })
+    const fetchMock = vi.fn((_url: string, _options: { signal: AbortSignal }) => pending)
+    vi.stubGlobal('fetch', fetchMock)
+    const view = show('[archive.zip](gamachine-file:' + ID + ')')
+    await flush()
+    fireEvent.click(screen.getByRole('button', { name: action + ': archive.zip' }))
+    await flush()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const signal = fetchMock.mock.calls[0][1].signal
+    view.unmount()
+    expect(signal.aborted).toBe(true)
+    resolve(new Response('archive', { headers: { 'content-type': 'application/zip' } }))
+    await flush()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(clickedDownloads).toEqual([])
+  })
+
   it.each(['label', 'metadata'])('strips all bidi controls from the %s filename', async (source) => {
     const marked = 'invoice\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069.txt'
     if (source === 'metadata') {

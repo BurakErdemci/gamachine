@@ -12,6 +12,7 @@ type Job = {
 };
 
 export const REMOTE_FILE_HIDDEN = Symbol("remote file left the screen");
+const STREAM_IDLE_MS = 45_000;
 
 const waiting: Job[] = [];
 let running = false;
@@ -48,7 +49,34 @@ async function drain() {
   }
 }
 
-export function queueRemoteFile(load: () => Promise<Blob>, request: RemoteFileRequest): Promise<Blob> {
+type LoadStream = (signal: AbortSignal, receivedBytes: () => void) => Promise<Blob>;
+
+async function loadWithIdleLimit(load: LoadStream, signal: AbortSignal): Promise<Blob> {
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal.reason);
+  let idle: ReturnType<typeof setTimeout>;
+  const receivedBytes = () => {
+    if (controller.signal.aborted) return;
+    clearTimeout(idle);
+    idle = setTimeout(() => controller.abort(new Error("Remote file stream stalled")), STREAM_IDLE_MS);
+  };
+
+  // Release the turn even if fetch is still waiting for the stream-open reply.
+  // Its signal also closes the desktop stream as soon as that reply arrives.
+  const stopped = new Promise<never>((_, reject) => {
+    controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
+  });
+  signal.addEventListener("abort", abort, { once: true });
+  receivedBytes();
+  try {
+    return await Promise.race([stopped, load(controller.signal, receivedBytes)]);
+  } finally {
+    clearTimeout(idle);
+    signal.removeEventListener("abort", abort);
+  }
+}
+
+export function queueRemoteFile(load: LoadStream, request: RemoteFileRequest): Promise<Blob> {
   return new Promise((resolve, reject) => {
     const { signal } = request;
     signal.throwIfAborted();
@@ -67,7 +95,8 @@ export function queueRemoteFile(load: () => Promise<Blob>, request: RemoteFileRe
         try {
           signal.throwIfAborted();
           request.onStart();
-          resolve(await load());
+          signal.throwIfAborted();
+          resolve(await loadWithIdleLimit(load, signal));
         } catch (error) {
           reject(error);
         }

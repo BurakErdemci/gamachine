@@ -2,7 +2,8 @@ import axios from "axios";
 import { ChevronLeft, ChevronRight, Loader2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { backendBase, isReplyBusy, retryMedia, useChatMedia } from "../../lib/chatMedia";
+import { backendBase, isReplyBusy, REMOTE_MAX_BYTES, retryMedia, useChatMedia } from "../../lib/chatMedia";
+import type { RemoteFileRequest } from "../../lib/remoteFileQueue";
 import { useLang } from "../../lib/i18n";
 import { ChatFileDialog } from "./ChatFileDialog";
 
@@ -18,13 +19,12 @@ type PreviewProps = {
 };
 
 const BUSY_STATUS = 503;
-const REMOTE_MAX_BYTES = 480000;
 
 function pdfFailure(status: number | undefined): PreviewFailure {
   return isReplyBusy({ status }) ? "busy" : "unavailable";
 }
 
-async function loadPdfInfo(id: string): Promise<PdfInfo> {
+async function loadPdfInfo(id: string, signal: AbortSignal): Promise<PdfInfo> {
   const base = await backendBase();
   try {
     return await retryMedia<PdfInfo>(async () => {
@@ -34,14 +34,14 @@ async function loadPdfInfo(id: string): Promise<PdfInfo> {
       return Number.isSafeInteger(data?.pages) && data.pages > 0
         ? { pages: data.pages }
         : { failure: "unavailable" };
-    }, isReplyBusy);
+    }, isReplyBusy, signal);
   } catch (error) {
     return { failure: isReplyBusy(error) ? "busy" : "unavailable" };
   }
 }
 
 function usePdfPage(id: string, page: number | null, width: number, remote: boolean, attempt = 0) {
-  const load = useCallback(async (fileId: string): Promise<Blob> => {
+  const load = useCallback(async (fileId: string, { signal }: RemoteFileRequest): Promise<Blob> => {
     const base = await backendBase();
     const maxBytes = remote ? `&max_bytes=${REMOTE_MAX_BYTES}` : "";
     const url = `${base}/chat-files/${fileId}/pdf/${page}?width=${width}${maxBytes}`;
@@ -49,12 +49,12 @@ function usePdfPage(id: string, page: number | null, width: number, remote: bool
       const { data } = await axios.get<Blob>(url, { responseType: "blob" });
       if (data?.type !== "image/jpeg") throw new Error("Expected a PDF page JPEG");
       return data;
-    }, isReplyBusy);
+    }, isReplyBusy, signal);
   }, [page, width, remote]);
 
   // Chat file IDs are alphanumeric with hyphens. A rendition can never use an original's key.
   const key = page === null ? null : `pdf:${id}:${page}:${width}`;
-  return useChatMedia(page === null ? null : id, load, attempt, key);
+  return useChatMedia(page === null ? null : id, load, attempt, key, { cancelOnRelease: true });
 }
 
 function PreviewError({ failure, onRetry }: { failure: PreviewFailure; onRetry: () => void }) {
@@ -105,11 +105,11 @@ export function ChatPdfPreview(props: PreviewProps) {
 
   useEffect(() => {
     if (!visible) return;
-    let live = true;
-    loadPdfInfo(id).then((result) => {
-      if (live) setInfo(result);
+    const controller = new AbortController();
+    loadPdfInfo(id, controller.signal).then((result) => {
+      if (!controller.signal.aborted) setInfo(result);
     });
-    return () => { live = false; };
+    return () => controller.abort();
   }, [id, visible, infoAttempt]);
 
   const pages = info && "pages" in info ? info.pages : null;

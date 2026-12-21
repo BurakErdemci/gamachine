@@ -23,6 +23,7 @@ import threading
 import time
 import uuid
 from contextlib import closing
+from functools import lru_cache
 from mmap import ACCESS_READ, mmap
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -566,7 +567,36 @@ def stored_file_details(db_path: str, record: Dict[str, Any]) -> Tuple[str, int,
     return path, info.st_size, mime
 
 
-def _gif_inline_ok(data: mmap) -> bool:
+# Header walks over millions of records took 2-16 s in the parser audit.
+# This allows a 30 MiB GIF's full-size data sub-blocks (about 123,000).
+_IMAGE_HEADER_WORK_LIMIT = 131_072
+# Browsers decode an animation frame by frame, so MAX_PIXELS guards memory and this only stops
+# absurd totals. 160 million refused ordinary screen recordings: 1920x1080 with 407 frames in
+# 8 MB (28 of 378 real GIFs, 21 Dec 2026).
+_MAX_ANIMATION_PIXELS = 50 * MAX_PIXELS
+
+
+class _HeaderBudget:
+    def __init__(self):
+        self.remaining = _IMAGE_HEADER_WORK_LIMIT
+
+    def use(self, units=1):
+        if self.remaining < units:
+            raise ValueError("Image header work limit exceeded")
+        self.remaining -= units
+
+
+class _JpegHeaderReader(io.BufferedReader):
+    def __init__(self, raw, budget):
+        super().__init__(raw)
+        self.budget = budget
+
+    def read(self, size=-1):
+        self.budget.use()
+        return super().read(size)
+
+
+def _gif_inline_ok(data: mmap, budget: _HeaderBudget) -> bool:
     width, height = int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
     pixels = width * height
     if not 0 < pixels <= MAX_PIXELS:
@@ -580,6 +610,7 @@ def _gif_inline_ok(data: mmap) -> bool:
     offset = 13 + color_table_size(data[10])
     frames = 0
     while offset < len(data):
+        budget.use()
         block = data[offset]
         offset += 1
         if block == 0x3B:  # trailer
@@ -589,10 +620,14 @@ def _gif_inline_ok(data: mmap) -> bool:
         elif block == 0x2C:
             left, top, cols, rows = (
                 int.from_bytes(data[pos:pos + 2], "little") for pos in range(offset, offset + 8, 2))
-            if not (cols and rows and left + cols <= width and top + rows <= height):
+            if not (cols and rows):
                 return False
+            # Some encoders leave the logical screen smaller than the actual frame.
+            width = max(width, left + cols)
+            height = max(height, top + rows)
+            pixels = width * height
             frames += 1
-            if frames * pixels > 4 * MAX_PIXELS:
+            if pixels > MAX_PIXELS or frames * pixels > _MAX_ANIMATION_PIXELS:
                 return False
             offset += 9 + color_table_size(data[offset + 8]) + 1  # skip LZW code size
             if data[offset] == 0:
@@ -600,13 +635,15 @@ def _gif_inline_ok(data: mmap) -> bool:
         else:
             return False
         while data[offset]:
+            budget.use()
             offset += data[offset] + 1
         offset += 1
-    return False
+    return frames > 0
 
 
-def _webp_chunks(data: mmap, offset: int, end: int):
+def _webp_chunks(data: mmap, offset: int, end: int, budget: _HeaderBudget):
     while offset + 8 <= end:
+        budget.use()
         size = int.from_bytes(data[offset + 4:offset + 8], "little")
         start = offset + 8
         next_chunk = start + size + (size & 1)
@@ -630,7 +667,7 @@ def _webp_frame_size(data: mmap, tag: bytes, start: int, size: int):
     return 0, 0
 
 
-def _webp_inline_ok(data: mmap) -> bool:
+def _webp_inline_ok(data: mmap, budget: _HeaderBudget) -> bool:
     # Pillow's WebP animation decoder can allocate the canvas at Image.open().
     # Read the RIFF and frame headers directly to avoid touching that buffer.
     end = 8 + int.from_bytes(data[4:8], "little")
@@ -643,7 +680,7 @@ def _webp_inline_ok(data: mmap) -> bool:
     canvas = None
     animated = False
     frames = 0
-    for tag, start, size in _webp_chunks(data, 12, end):
+    for tag, start, size in _webp_chunks(data, 12, end, budget):
         if tag == b"VP8X":
             if start != 20 or size != 10:
                 return False
@@ -659,13 +696,13 @@ def _webp_inline_ok(data: mmap) -> bool:
                 return False
             frame_sizes = [
                 _webp_frame_size(data, inner, pos, length)
-                for inner, pos, length in _webp_chunks(data, start + 16, start + size)
+                for inner, pos, length in _webp_chunks(data, start + 16, start + size, budget)
                 if inner in (b"VP8 ", b"VP8L")
             ]
             if frame_sizes != [(width, height)]:
                 return False
             frames += 1
-            if frames * canvas[0] * canvas[1] > 4 * MAX_PIXELS:
+            if frames * canvas[0] * canvas[1] > _MAX_ANIMATION_PIXELS:
                 return False
         elif tag in (b"VP8 ", b"VP8L"):
             if animated or frames:
@@ -677,18 +714,38 @@ def _webp_inline_ok(data: mmap) -> bool:
     return frames > 0
 
 
-def _png_frame_count(source) -> int:
-    source.seek(8)  # skip the signature
+def _png_frame_count(data: mmap, budget: _HeaderBudget) -> int:
+    offset = 8
+    declared = None
     frames = 0
-    while chunk := source.read(8):
-        size = int.from_bytes(chunk[:4], "big")
-        tag = chunk[4:]
-        if tag == b"IEND":
-            return frames
-        if tag == b"fcTL":
+    has_image_data = False
+    separate_default = False
+    while offset + 12 <= len(data):
+        # Pillow also interprets the metadata and verifies chunk CRCs.
+        budget.use(8)
+        size = int.from_bytes(data[offset:offset + 4], "big")
+        tag = data[offset + 4:offset + 8]
+        start = offset + 8
+        offset = start + size + 4  # payload and CRC
+        if offset > len(data):
+            break
+        if tag == b"acTL":
+            if declared is not None or has_image_data or size != 8:
+                raise ValueError("Invalid PNG animation control")
+            declared = int.from_bytes(data[start:start + 4], "big")
+        elif tag == b"fcTL":
+            if frames == 0:
+                separate_default = has_image_data
             frames += 1
-        source.seek(size + 4, os.SEEK_CUR)  # payload and CRC
-    return frames
+        elif tag == b"IDAT":
+            has_image_data = True
+        elif tag == b"IEND":
+            if has_image_data and declared is None and frames == 0:
+                return 1
+            if has_image_data and frames > 0 and declared == frames:
+                return frames + int(separate_default)
+            break
+    raise ValueError("Incomplete PNG image or animation")
 
 
 def image_inline_ok(path: str, mime: str) -> bool:
@@ -698,35 +755,51 @@ def image_inline_ok(path: str, mime: str) -> bool:
     from PIL import Image
 
     try:
-        with open(path, "rb") as source:
+        budget = _HeaderBudget()
+        with open(path, "rb", buffering=0) as source:
+            if not 0 < os.fstat(source.fileno()).st_size <= MAX_FILE_BYTES:
+                return False
             head = source.read(24)
             if sniff_mime(head) != mime:
                 return False
-            if mime == "image/png":
+            if mime == "image/jpeg":
+                source.seek(0)
+                with _JpegHeaderReader(source, budget) as reader, Image.open(reader, formats=["JPEG"]) as image:
+                    image.verify()
+                    return 0 < image.width * image.height <= MAX_PIXELS
+
+            with mmap(source.fileno(), 0, access=ACCESS_READ) as data:
+                if mime == "image/gif":
+                    return _gif_inline_ok(data, budget)
+                if mime == "image/webp":
+                    return _webp_inline_ok(data, budget)
                 if len(head) < 24 or head[8:16] != b"\x00\x00\x00\x0dIHDR":
                     return False
-                width, height = int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
-                if not 0 < width * height <= MAX_PIXELS:
+                width = int.from_bytes(head[16:20], "big")
+                height = int.from_bytes(head[20:24], "big")
+                pixels = width * height
+                if not 0 < pixels <= MAX_PIXELS or pixels * _png_frame_count(data, budget) > _MAX_ANIMATION_PIXELS:
                     return False
-            source.seek(0)
-            if mime in ("image/gif", "image/webp"):
-                with mmap(source.fileno(), 0, access=ACCESS_READ) as data:
-                    return _gif_inline_ok(data) if mime == "image/gif" else _webp_inline_ok(data)
-            with Image.open(source, formats=["PNG" if mime == "image/png" else "JPEG"]) as image:
-                pixels = image.width * image.height
-                if not 0 < pixels <= MAX_PIXELS or pixels * getattr(image, "n_frames", 1) > 4 * MAX_PIXELS:
-                    return False
-                image.verify()
-                if mime == "image/png" and "loop" in image.info:
-                    return _png_frame_count(source) == image.n_frames - int(image.default_image)
-                return True
+                with Image.open(data, formats=["PNG"]) as image:
+                    image.verify()
+                    return True
     except (OSError, ValueError, SyntaxError, IndexError, Image.DecompressionBombError, Image.DecompressionBombWarning):
         return False
 
 
+@lru_cache(maxsize=256)
+def _stored_image_inline_ok(path: str, size: int, mtime_ns: int, mime: str) -> bool:
+    return image_inline_ok(path, mime)
+
+
 def stored_file_metadata(db_path: str, record: Dict[str, Any]) -> Tuple[str, bool]:
     path, size, mime = stored_file_details(db_path, record)
-    return mime, size <= MAX_FILE_BYTES and image_inline_ok(path, mime)
+    if mime not in _EXT or not 0 < size <= MAX_FILE_BYTES:
+        return mime, False
+    info = os.stat(path, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or _is_reparse_point(info):
+        return mime, False
+    return mime, _stored_image_inline_ok(path, info.st_size, info.st_mtime_ns, mime)
 
 
 def stored_pdf_path(db_path: str, record: Dict[str, Any]) -> str:

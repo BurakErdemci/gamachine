@@ -4,7 +4,9 @@ import struct
 import zlib
 
 import pytest
-from PIL import Image
+from PIL import Image, PngImagePlugin
+
+import chat_files
 
 from .test_chat_files import H, env, _write  # noqa: F401 (shared route fixture)
 
@@ -69,12 +71,86 @@ def test_small_animated_images_are_inline(env, fmt):
     assert _metadata(env, "animated." + fmt.lower(), _image(fmt, frames=3))["inline_ok"] is True
 
 
-def test_gif_frame_budget_counts_the_whole_canvas(env):
-    assert _metadata(env, "within.gif", _large_canvas_gif(4))["inline_ok"] is True
-    assert _metadata(env, "over.gif", _large_canvas_gif(5))["inline_ok"] is False
+def test_animation_total_allows_a_long_screen_recording(env, monkeypatch):
+    # 5 frames of 6000x6000 declare 180 million pixels, like 90 frames of a 1080p recording.
+    assert _metadata(env, "recording.gif", _large_canvas_gif(5))["inline_ok"] is True
+    monkeypatch.setattr(chat_files, "_MAX_ANIMATION_PIXELS", 4 * 36_000_000)
+    assert _metadata(env, "huge.gif", _large_canvas_gif(5))["inline_ok"] is False
 
 
 def test_show_image_keeps_its_metadata_contract(env):
     meta = _metadata(env, "capture.png", _image("PNG"), kind="image")
     assert meta["kind"] == "image"
     assert "inline_ok" not in meta
+
+
+def test_static_png_with_loop_text_is_inline(env):
+    info = PngImagePlugin.PngInfo()
+    info.add_text("loop", "0")
+    with io.BytesIO() as output:
+        Image.new("RGB", (8, 8)).save(output, "PNG", pnginfo=info)
+        assert _metadata(env, "still.png", output.getvalue())["inline_ok"] is True
+
+
+def test_gif_with_a_complete_frame_does_not_require_a_trailer(env):
+    data = _image("GIF")
+    assert data[-2:] == b"\0;"
+    assert _metadata(env, "complete.gif", data[:-1])["inline_ok"] is True
+    assert _metadata(env, "truncated.gif", data[:-2])["inline_ok"] is False
+
+
+def test_gif_frame_can_extend_beyond_the_advertised_screen(env):
+    data = _image("GIF")
+    smaller_screen = data[:6] + struct.pack("<HH", 4, 4) + data[10:]
+    assert _metadata(env, "smaller-screen.gif", smaller_screen)["inline_ok"] is True
+
+
+def test_apng_frame_count_comes_from_animation_chunks(env):
+    with io.BytesIO() as output:
+        still = Image.new("RGB", (8, 8), "green")
+        first = Image.new("RGB", (8, 8), "red")
+        second = Image.new("RGB", (8, 8), "blue")
+        still.save(output, "PNG", save_all=True, append_images=[first, second], default_image=True)
+        data = output.getvalue()
+    assert _metadata(env, "default.png", data)["inline_ok"] is True
+
+    animation = data.index(b"acTL")
+    bad_count = b"acTL" + struct.pack(">II", 3, 0)
+    mismatch = data[:animation] + bad_count + struct.pack(">I", zlib.crc32(bad_count)) + data[animation + 16:]
+    assert _metadata(env, "mismatch.png", mismatch)["inline_ok"] is False
+
+
+@pytest.mark.parametrize("fmt", ["PNG", "JPEG", "GIF", "WEBP"])
+def test_header_work_uses_one_budget(env, monkeypatch, fmt):
+    data = _image(fmt, frames=2) if fmt == "WEBP" else _image(fmt)
+    monkeypatch.setattr(chat_files, "_IMAGE_HEADER_WORK_LIMIT", 1, raising=False)
+    assert _metadata(env, "budget." + fmt.lower(), data)["inline_ok"] is False
+
+
+def test_inline_metadata_is_cached_and_invalidated_by_stored_file_changes(env, monkeypatch):
+    path = _write(env, "cache.gif", _image("GIF"))
+    sent = env.client.post("/chat-files", headers=H, json={
+        "conversation_id": env.db.create_conversation(1, "Cached image"), "path": path, "kind": "file",
+    })
+    assert sent.status_code == 200
+    file_id = sent.json()["id"]
+    route = f"/chat-files/{file_id}/meta"
+    parse = chat_files._gif_inline_ok
+    calls = []
+
+    def count(*args):
+        calls.append(None)
+        return parse(*args)
+
+    monkeypatch.setattr(chat_files, "_gif_inline_ok", count)
+    assert env.client.get(route, headers=H).json()["inline_ok"] is True
+    assert env.client.get(route, headers=H).json()["inline_ok"] is True
+    assert len(calls) == 1
+
+    stored = chat_files.file_path(env.db.db_path, chat_files.get_file(env.db, file_id))
+    with open(stored, "r+b") as source:
+        source.seek(6)
+        source.write(b"\x00\x00")
+    assert env.client.get(route, headers=H).json()["inline_ok"] is False
+    assert env.client.get(route, headers=H).json()["inline_ok"] is False
+    assert len(calls) == 2

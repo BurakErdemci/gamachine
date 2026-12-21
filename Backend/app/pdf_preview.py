@@ -15,6 +15,7 @@ MIN_WIDTH = 200
 MAX_WIDTH = 2000
 DEFAULT_WIDTH = 1000
 CHILD_TIMEOUT = 20
+CHILD_SELF_TIMEOUT = 25
 # A child takes about 0.25 s a page (8 real PDFs, 21 Dec 2026): two cards on screen or a page
 # fetched ahead should wait their turn, not fail.
 BUSY_WAIT = 3
@@ -183,14 +184,21 @@ def _read_pdf(path, request, width, max_bytes):
 
 def child_main():
     """Write one JSON result or JPEG to stdout for the parent process."""
+    # The parent's subprocess timeout cannot reap this child after the parent exits.
+    watchdog = threading.Timer(CHILD_SELF_TIMEOUT, os._exit, args=(1,))
+    watchdog.daemon = True
+    watchdog.start()
     try:
-        path, request, width, *args = sys.argv[1:]
-        width = max(MIN_WIDTH, min(MAX_WIDTH, int(width)))
-        max_bytes = int(args[0]) if args else None
-        result = _read_pdf(path, request, width, max_bytes)
-    except Exception:
-        result = {"error": "unreadable"}
-    stdout = sys.stdout.buffer
-    stdout.write(result if isinstance(result, bytes) else json.dumps(result).encode("ascii"))
-    stdout.flush()
-    return 0
+        try:
+            path, request, width, *args = sys.argv[1:]
+            width = max(MIN_WIDTH, min(MAX_WIDTH, int(width)))
+            max_bytes = int(args[0]) if args else None
+            result = _read_pdf(path, request, width, max_bytes)
+        except Exception:
+            result = {"error": "unreadable"}
+        stdout = sys.stdout.buffer
+        stdout.write(result if isinstance(result, bytes) else json.dumps(result).encode("ascii"))
+        stdout.flush()
+        return 0
+    finally:
+        watchdog.cancel()

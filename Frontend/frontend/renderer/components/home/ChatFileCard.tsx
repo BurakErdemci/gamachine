@@ -132,13 +132,21 @@ function releaseMeta(id: string, slot: MetaSlot) {
 }
 
 function fetchRemoteFile(id: string, request: RemoteFileRequest): Promise<Blob> {
-  return retryMedia(() => queueRemoteFile(async () => {
-    const res = await fetch(`${REMOTE_BASE}/chat-files/${id}/stream`, { signal: request.signal });
+  return retryMedia(() => queueRemoteFile(async (signal, receivedBytes) => {
+    const res = await fetch(`${REMOTE_BASE}/chat-files/${id}/stream`, { signal });
+    signal.throwIfAborted();
     if (!res.ok) {
       await res.body?.cancel();
       throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
     }
-    return res.blob();
+    if (!res.body) return res.blob();
+    const body = res.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        if (chunk.byteLength > 0) receivedBytes();
+        controller.enqueue(chunk);
+      },
+    }));
+    return new Response(body, { headers: res.headers }).blob();
   }, request), isStreamLimit, request.signal);
 }
 

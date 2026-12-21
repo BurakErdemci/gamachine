@@ -92,6 +92,35 @@ async function openPreview() {
 }
 
 describe('send_file PDF previews', () => {
+  it('cancels busy PDF info retries when the card unmounts', async () => {
+    vi.useFakeTimers()
+    const info = vi.fn(async () => ({ error: 'busy' }))
+    serve({ info })
+    const view = wrapper()
+    await act(async () => {})
+    expect(info).toHaveBeenCalledTimes(1)
+    view.unmount()
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+    expect(info).toHaveBeenCalledTimes(1)
+  })
+
+  it('cancels busy page retries when the dialog closes', async () => {
+    vi.useFakeTimers()
+    const page = vi.fn(async (n: number, width: number) => {
+      if (width === 1600) throw { response: { status: 503 } }
+      return jpeg(n, width)
+    })
+    serve({ page })
+    wrapper()
+    await act(async () => {})
+    fireEvent.click(screen.getByRole('button', { name: OPEN }))
+    await act(async () => {})
+    expect(page.mock.calls).toEqual([[1, 1000], [1, 1600]])
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+    expect(page.mock.calls).toEqual([[1, 1000], [1, 1600]])
+  })
+
   it('waits for intersection, then shows the first page and count in the same media frame', async () => {
     vi.stubGlobal('IntersectionObserver', Observer)
     const { container } = wrapper()

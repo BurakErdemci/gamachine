@@ -7,8 +7,11 @@ import re
 from typing import Optional
 from urllib.parse import quote
 
-from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 
 import chat_files
 import pdf_preview
@@ -18,6 +21,7 @@ from remote import desktop_channel
 logger = logging.getLogger(__name__)
 
 _STREAM_CHUNK = 64 * 1024
+_NO_STORE = {"Cache-Control": "no-store"}
 
 
 def _content_disposition(name: str) -> str:
@@ -53,8 +57,26 @@ def _file_chunks(path: str):
         yield chunk
 
 
+class _ChatFilesRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def with_uncached_refusals(request: Request):
+            try:
+                return await handle(request)
+            except HTTPException as refusal:
+                refusal.headers = {**(refusal.headers or {}), **_NO_STORE}
+                raise
+            except RequestValidationError as refusal:
+                response = await request_validation_exception_handler(request, refusal)
+                response.headers.update(_NO_STORE)
+                return response
+
+        return with_uncached_refusals
+
+
 def create_chat_files_router(db):
-    router = APIRouter()
+    router = APIRouter(route_class=_ChatFilesRoute)
 
     @router.post("/chat-files")
     async def add_chat_file(body: dict, x_session_token: str = Header(alias="X-Session-Token", default="")):
@@ -169,10 +191,11 @@ def create_chat_files_router(db):
     @router.get("/chat-files/{file_id}/pdf")
     async def get_chat_pdf(file_id: str, x_session_token: str = Header(alias="X-Session-Token", default="")):
         record, pages, error = await _preview_pdf(file_id, None, pdf_preview.DEFAULT_WIDTH, None, x_session_token)
-        return JSONResponse(
-            {"error": error} if error else {"pages": pages},
-            headers=_attachment_headers(os.path.splitext(record["name"])[0] + ".json"),
-        )
+        headers = _attachment_headers(os.path.splitext(record["name"])[0] + ".json")
+        if error:
+            headers.update(_NO_STORE)
+            return JSONResponse({"error": error}, headers=headers)
+        return JSONResponse({"pages": pages}, headers=headers)
 
     @router.get("/chat-files/{file_id}/pdf/{page}")
     async def get_chat_pdf_page(file_id: str, page: str, width: int = Query(default=pdf_preview.DEFAULT_WIDTH),
