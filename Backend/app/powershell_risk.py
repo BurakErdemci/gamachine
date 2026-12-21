@@ -400,14 +400,15 @@ def ps_filter(verb: str, tail: str, variables: dict[str, str], cwd: str) -> bool
         # expressions, and no expansion in the literal inside the block.
         if tail.startswith("{"):
             return bool(_PROPERTY_BLOCK.fullmatch(tail)) and "$" not in tail[tail.index("_.") + 2:]
-        options = {"property": "value"}
-        if verb == "where-object":
-            options |= {"value": "value", "eq": "switch", "ne": "switch",
-                        "like": "switch", "match": "switch"}
+        if verb == "foreach-object":
+            # `| % Delete` calls the method of that name on every item.
+            return False
+        options = {"property": "value", "value": "value", "eq": "switch", "ne": "switch",
+                   "like": "switch", "match": "switch"}
         args, positional = ps_arguments(ps_words(tail, variables, cwd), options)
         properties = args.get("property") or positional[:1]
         return (bool(properties) and bool(re.fullmatch(r"\w+", properties[0]))
-                and len(positional) <= (3 if verb == "where-object" else 1))
+                and len(positional) <= 3)
     if verb in {"get-command", "get-process"}:
         args, positional = ps_arguments(ps_words(tail, variables, cwd), {"name": "value"})
         names = args.get("name", positional)

@@ -229,3 +229,18 @@ def test_card_names_the_critical_stage_in_a_chain(tmp_path):
     risk = classify_shell(_PS + '"Get-ChildItem; git push; git status"', cwd=base, workspace=base)
     assert risk.critical
     assert risk.detail == "git push"
+
+
+@pytest.mark.parametrize("command", (
+    "Get-ChildItem Assets | ForEach-Object Delete",
+    "gci Assets -r | % Delete",
+    "gci Assets | % -MemberName Delete",
+    "gci Assets | foreach MoveTo x",
+    "Get-Process | % Kill",
+))
+def test_foreach_member_name_can_call_a_method(tmp_path, command):
+    workspace = tmp_path / "project"
+    (workspace / "Assets").mkdir(parents=True)
+    base = str(workspace)
+    assert classify_shell(_PS + f'"{command}"', cwd=base, workspace=base).critical
+    assert not classify_shell(_PS + '"gci Assets | % { $_.Name }"', cwd=base, workspace=base).critical
