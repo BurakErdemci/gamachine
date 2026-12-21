@@ -58,6 +58,9 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
         private bool IsTarget(string path) => string.Equals(path, target, Application.platform == RuntimePlatform.WindowsEditor
             ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
+        private static bool IsBuiltInResource(string path) => path is
+            "Library/unity editor resources" or "Library/unity default resources" or "Resources/unity_builtin_extra";
+
         internal void DetectChanges()
         {
             foreach (var obj in DirtyPersistentObjects())
@@ -69,7 +72,7 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
                 if (string.IsNullOrEmpty(path) && obj == tagManager)
                     path = TagManagerPath;
                 // Unity also dirties pathless per-user objects when scenes and selection change.
-                if (string.IsNullOrEmpty(path) || IsTarget(path))
+                if (string.IsNullOrEmpty(path) || IsTarget(path) || IsBuiltInResource(path))
                     continue;
 
                 if (!dirtyAssets.TryGetValue(path, out var objects))
@@ -182,7 +185,7 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
                 if (active.IsTarget(path))
                     allowed.Add(path);
                 // Saving the target also offers Unity's pre-existing dirty assets.
-                else if (!active.savingTarget || !active.initiallyDirtyPaths.Contains(path))
+                else if (!IsBuiltInResource(path) && (!active.savingTarget || !active.initiallyDirtyPaths.Contains(path)))
                     Refuse(path);
             }
             return allowed.ToArray();

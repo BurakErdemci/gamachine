@@ -564,6 +564,51 @@ namespace MCPForUnityTests.Editor.Tools
         }
 
         [Test]
+        public void DirtyBuiltInMeshDoesNotBlockSavingOnlyTheTarget()
+        {
+            string target = MakeScene("Target");
+            var scene = Open(target);
+            var primitive = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            var mesh = primitive.GetComponent<MeshFilter>().sharedMesh;
+            UnityEngine.Object.DestroyImmediate(primitive);
+            Assert.IsTrue(EditorSceneManager.SaveScene(scene));
+            Open(UserScene);
+            byte[] userBefore = File.ReadAllBytes(UserScene);
+            byte[] targetBefore = File.ReadAllBytes(target);
+
+            Assert.IsTrue(EditorUtility.IsPersistent(mesh));
+            CollectionAssert.Contains(new[]
+            {
+                "Library/unity editor resources", "Library/unity default resources", "Resources/unity_builtin_extra"
+            }, AssetDatabase.GetAssetPath(mesh));
+            bool wasDirty = EditorUtility.IsDirty(mesh);
+            EditorUtility.ClearDirty(mesh);
+            try
+            {
+                var reply = WithHandler("find_gameobjects", _ =>
+                {
+                    EditorUtility.SetDirty(mesh);
+                    Assert.IsTrue(EditorUtility.IsDirty(mesh));
+                    return new { success = true };
+                }, null, () => Call(EditRequest(target, Create("SavedObject"), Step("find_gameobjects", ""))));
+
+                Succeeds(reply);
+                Assert.IsTrue((bool)reply["data"]["saved"]);
+                Assert.AreEqual(UserScene, SceneManager.GetActiveScene().path);
+                CollectionAssert.AreEqual(userBefore, File.ReadAllBytes(UserScene));
+                CollectionAssert.AreNotEqual(targetBefore, File.ReadAllBytes(target));
+                Assert.AreEqual("SavedObject", Open(target).GetRootGameObjects().Single().name);
+            }
+            finally
+            {
+                if (wasDirty)
+                    EditorUtility.SetDirty(mesh);
+                else
+                    EditorUtility.ClearDirty(mesh);
+            }
+        }
+
+        [Test]
         public void NewlyDirtyAssetIsReloadedAndPreexistingDirtyAssetIsPreserved()
         {
             string target = MakeScene("Target");
