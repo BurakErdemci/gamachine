@@ -6,8 +6,9 @@ source-root's own .cs files, and invokes Unity's bundled Roslyn and .NET host
 from DotNetSdk or NetCoreRuntime/DotNetSdkRoslyn in a fresh temp directory.
 
 Never writes into any Unity project's Library, Assets, or ProjectSettings.
-Never raises to model callers: any condition the check cannot trust returns
-verdict ``"unity_needed"`` with an explicit reason.
+The editor replay is required. An unavailable player replay is reported with
+the editor verdict when the shared inputs and editor cache are usable.
+Never raises to model callers. A refusal returns ``"unity_needed"`` with a reason.
 """
 
 from __future__ import annotations
@@ -43,10 +44,10 @@ VERDICT_NO_ERRORS = "no_errors_found"
 VERDICT_ERRORS = "errors"
 VERDICT_UNITY_NEEDED = "unity_needed"
 
+_REFRESH_NOTE = "Before tests or merge, run refresh_unity on these changes and wait for compile_status = clean."
 CHECK_NOTE = (
     "Checked a snapshot of Assets C# against cached Unity editor and player inputs. "
-    "Packages, settings and target may be stale. Before tests or merge, run "
-    "refresh_unity on these changes and wait for compile_status = clean."
+    f"Packages, settings and target may be stale. {_REFRESH_NOTE}"
 )
 
 MAX_CONCURRENT_CHECKS = 2
@@ -189,6 +190,10 @@ def _checkpoint(reserve: float = 0) -> None:
             raise _RefusedTree("compile check timed out")
 
 
+class _MissingReplayInput(str):
+    """A replay dependency is missing from an otherwise supported response."""
+
+
 class _RefusedTree(Exception):
     """A scanned tree holds something the check must not follow (a link)."""
 
@@ -249,7 +254,7 @@ class CompileCheckResult:
                 f"assembly: {self.failed_assembly or 'unknown'}, "
                 f"{len(errors)} error(s), {self.wall_s:.2f}s)"
             )
-            lines = [header, CHECK_NOTE]
+            lines = [header, self.note or CHECK_NOTE]
             shown = errors[:max_diagnostics]
             for d in shown:
                 lines.append(format_diagnostic(d))
@@ -531,6 +536,7 @@ def discover_dags(reference_project: str) -> Tuple[Dict[str, str], Optional[str]
         return {}, "reference Library/Bee/artifacts not found; compile once in Unity first"
 
     platforms: Dict[str, Set[str]] = {}
+    editor_only_dags = set()
     candidates: Dict[str, List[Tuple[float, bool, bool, str, str]]] = {
         "editor": [],
         "player": [],
@@ -566,6 +572,9 @@ def discover_dags(reference_project: str) -> Tuple[Dict[str, str], Optional[str]
         if kind is None:
             continue
 
+        if kind == "editor" and "Assembly-CSharp-Editor.rsp" in rsps:
+            editor_only_dags.add(dag_path)
+
         # Newest compile wins: Unity leaves old *.dag folders behind, and an old
         # one still holding Assembly-CSharp.rsp used to beat the current DAG.
         is_fallback = entry == _FALLBACK_DAGS[kind]
@@ -575,6 +584,10 @@ def discover_dags(reference_project: str) -> Tuple[Dict[str, str], Optional[str]
     for kind in ("editor", "player"):
         if candidates[kind]:
             ranked = sorted(candidates[kind], reverse=True)
+            if kind == "editor" and not candidates["player"] and editor_only_dags:
+                # A player response that declares UNITY_EDITOR can look like
+                # an editor cache. Prefer a DAG with an editor-only assembly.
+                ranked = [item for item in ranked if item[4] in editor_only_dags]
             if kind == "player" and "editor" in found:
                 editor_platform = platforms.get(found["editor"], set())
                 ranked = [item for item in ranked if platforms[item[4]] == editor_platform]
@@ -877,11 +890,12 @@ def check_staleness(
     dags: Dict[str, str],
     targets: Sequence[str],
     snapshot: Optional[str] = None,
-) -> Tuple[Optional[Dict[str, Dict[str, List[str]]]], Optional[Dict[str, List[str]]], Optional[str]]:
+) -> Tuple[Optional[Dict[str, Dict[str, List[str]] | str]], Optional[Dict[str, List[str]]], Optional[str]]:
     """Prepare a replay, declining known incompatible inputs.
 
-    Returns (response lines by target and assembly, source paths by assembly, reason).
-    When ``staleness_reason`` is not None, the caller MUST return ``unity_needed``.
+    Returns (responses by target, source paths by assembly, refusal reason).
+    Player-only response issues are returned as a string in place of that
+    target's responses. A refusal reason prevents replay of either target.
     A symlink/junction under Assets/, Packages/ or ProjectSettings/ of either
     project is a staleness reason: the check never reads through links.
     """
@@ -899,7 +913,7 @@ def _check_staleness(
     dags: Dict[str, str],
     targets: Sequence[str],
     snapshot: Optional[str],
-) -> Tuple[Optional[Dict[str, Dict[str, List[str]]]], Optional[Dict[str, List[str]]], Optional[str]]:
+) -> Tuple[Optional[Dict[str, Dict[str, List[str]] | str]], Optional[Dict[str, List[str]]], Optional[str]]:
     for project in {source_root, reference_project}:
         for top, name in (("ProjectSettings", "ProjectVersion.txt"), ("ProjectSettings", "ProjectSettings.asset"),
                           ("Packages", "manifest.json"), ("Packages", "packages-lock.json")):
@@ -1048,37 +1062,20 @@ def _check_staleness(
                 and _settings_match_prior_commit(reference_project, settings, compiled_at)):
             newer = _newer_than_compile({k: v for k, v in structural.items() if k != settings}, compiled_at)
         if newer:
-            return None, None, f"reference project's {newer} changed after its last Unity {target} compile"
+            reason = f"reference project's {newer} changed after its last Unity {target} compile"
+            if target == "editor":
+                return None, None, reason
+            # A player build is often weeks older than the editor compile that vouches for
+            # these same inputs, so only the player replay is given up.
+            responses[target] = reason
+            continue
 
-        # Deleting Assets/csc.rsp updates its parent, not any surviving file.
-        possible_deletion = not csc and os.path.getmtime(os.path.join(reference_project, "Assets")) > compiled_at
-        injected = _unity_package_defines(dag_dir) if possible_deletion else None
-        responses[target] = {}
-        for name in _target_sources(sources, target, editor_only):
-            rsp_path = _project_path(dag_dir, f"{name}.rsp")
-            if not os.path.isfile(rsp_path):
-                return None, None, f"no reference rsp for assembly {name} in {target} target"
-            lines = _parse_rsp(rsp_path)
-            if target == "player" and "UNITY_EDITOR" in _rsp_defined_symbols(lines):
-                return None, None, f"player response defines UNITY_EDITOR for {name}"
-            extra = _project_path(dag_dir, f"{name}.rsp2")
-            if os.path.isfile(extra) and _parse_rsp(extra):
-                return None, None, f"additional compiler response is not supported: {name}.rsp2"
-            responses[target][name] = lines
-            mismatch = _response_mismatch(
-                lines, expected, unsafe if name == "Assembly-CSharp" else None, csc_lines,
-                injected.get(name in editor_only, set()) if injected is not None else None,
-            )
-            if mismatch:
-                return None, None, f"{mismatch} in last Unity {target} response for {name}"
-
-        # Comparing two live trees cannot reveal an assembly removed from
-        # both. Never substitute its old Bee reference for a fresh build.
-        for rsp in _list_dag_rsps(dag_dir):
-            _checkpoint()
-            name = rsp[:-4]
-            if name not in responses[target] and not _package_response(_parse_rsp(_project_path(dag_dir, rsp))):
-                return None, None, f"unmatched assembly {name} in last Unity {target} compile"
+        target_sources = _target_sources(sources, target, editor_only)
+        cached = _cached_responses(dag_dir, target, target_sources, editor_only, expected, unsafe, csc_lines,
+                                   not csc and os.path.getmtime(os.path.join(reference_project, "Assets")) > compiled_at)
+        if isinstance(cached, str) and target == "editor":
+            return None, None, cached
+        responses[target] = cached
 
     if snapshot:
         previous_cost = 0.0
@@ -1092,6 +1089,40 @@ def _check_staleness(
                 previous_cost = time.monotonic() - start
         _checkpoint()
     return responses, sources, None
+
+
+def _cached_responses(
+    dag_dir, target, sources, editor_only, expected, unsafe, csc_lines, possible_deletion,
+) -> Dict[str, List[str]] | str:
+    # Deleting Assets/csc.rsp updates its parent, not any surviving file.
+    injected = _unity_package_defines(dag_dir) if possible_deletion else None
+    responses = {}
+    for name in sources:
+        rsp_path = _project_path(dag_dir, f"{name}.rsp")
+        if not os.path.isfile(rsp_path):
+            return f"no reference rsp for assembly {name} in {target} target"
+        lines = _parse_rsp(rsp_path)
+        if target == "player" and "UNITY_EDITOR" in _rsp_defined_symbols(lines):
+            return f"player response defines UNITY_EDITOR for {name}"
+        extra = _project_path(dag_dir, f"{name}.rsp2")
+        if os.path.isfile(extra) and _parse_rsp(extra):
+            raise _RefusedTree(f"additional compiler response is not supported: {name}.rsp2")
+        responses[name] = lines
+        mismatch = _response_mismatch(
+            lines, expected, unsafe if name == "Assembly-CSharp" else None, csc_lines,
+            injected.get(name in editor_only, set()) if injected is not None else None,
+        )
+        if mismatch:
+            return f"{mismatch} in last Unity {target} response for {name}"
+
+    # Comparing two live trees cannot reveal an assembly removed from both.
+    # Never substitute its old Bee reference for a fresh build.
+    for rsp in _list_dag_rsps(dag_dir):
+        _checkpoint()
+        name = rsp[:-4]
+        if name not in responses and not _package_response(_parse_rsp(_project_path(dag_dir, rsp))):
+            return f"unmatched assembly {name} in last Unity {target} compile"
+    return responses
 
 
 def _snapshot_source(root: str, rel: str, snapshot: str) -> None:
@@ -1350,7 +1381,7 @@ def rewrite_rsp_lines(
                 ), path
             return None, f"disallowed path outside allowed roots in flag {prefix} ({path})", path
         if must_exist and not os.path.exists(resolved):
-            return None, f"missing input in reference project for flag {prefix} ({path})", path
+            return None, _MissingReplayInput(f"missing input in reference project for flag {prefix} ({path})"), path
         return resolved, None, path
 
     for raw in rsp_lines:
@@ -1409,7 +1440,7 @@ def rewrite_rsp_lines(
                     out.append(f'{prefix}{alias}"{tmp_ref}"')
                     continue
                 if not os.path.isfile(resolved):
-                    return [], f"missing reference assembly in reference project: {path}"
+                    return [], _MissingReplayInput(f"missing reference assembly in reference project: {path}")
                 out.append(f'{prefix}{alias}"{_to_posix(resolved)}"')
                 continue
 
@@ -1605,9 +1636,10 @@ def compile_check(
 ) -> CompileCheckResult:
     """Run an editorless C# compile check for ``source_root`` against ``reference_project``.
 
-    Checks both ``editor`` and ``player`` targets (stopping at the first failing
-    assembly/target). Never writes to any Unity project's Library, Assets, or
-    ProjectSettings. Locked temporary outputs are retried after return.
+    Checks the required ``editor`` target and replays ``player`` when its cache is
+    usable, stopping at the first failing assembly. Never writes to any Unity
+    project's Library, Assets, or ProjectSettings. Locked temporary outputs
+    are retried after return.
     Never raises to callers: unexpected issues return ``verdict="unity_needed"``.
 
     ``timeout_s`` caps the whole call, including the wait for a free slot.
@@ -1689,13 +1721,15 @@ def _compile_check_impl(
         return need(tc_err or "Unity bundled compiler toolchain not found")
 
     dags, dag_err = discover_dags(ref)
-    if dag_err:
-        return need(dag_err)
+    if "editor" not in dags:
+        return need(dag_err or "no editor Bee response files found in reference Library; compile in Unity first")
 
-    targets = ["editor", "player"]
-    for t in targets:
-        if t not in dags:
-            return need(f"no {t} Bee response files found in reference Library; compile in Unity first")
+    targets = ["editor"]
+    player_skip = dag_err
+    if "player" in dags:
+        targets.append("player")
+    elif player_skip is None:
+        player_skip = "no player Bee response files found in reference Library"
 
     reference_writable = is_within(os.path.realpath(ref), os.path.realpath(caller_root or src))
     with ExitStack() as cleanup:
@@ -1706,6 +1740,18 @@ def _compile_check_impl(
         responses, sources, stale_reason = check_staleness(src, ref, dags, targets, snapshot)
         if stale_reason or sources is None or responses is None:
             return need(stale_reason or "project state differs from reference Library")
+
+        player_responses = responses.get("player")
+        if isinstance(player_responses, str):
+            player_skip = player_responses
+        elif player_responses == {}:
+            player_skip = "no applicable Assets C# sources for the player target"
+
+        def player_note():
+            if player_skip:
+                return (f"The player target was skipped ({player_skip}). "
+                        f"This check cannot catch UnityEditor calls in runtime code. {_REFRESH_NOTE}")
+            return ""
 
         sem = _COMPILE_SEMAPHORE if semaphore is None else semaphore
         wait_until = min(deadline, time.monotonic() + float(acquire_timeout_s))
@@ -1726,9 +1772,10 @@ def _compile_check_impl(
                 "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
             }
         )
+        replays = {}
         for target in targets:
             rsps = responses[target]
-            if not rsps:
+            if not rsps or isinstance(rsps, str):
                 continue
             target_tmp = os.path.join(tmp_root, target)
             os.makedirs(target_tmp, exist_ok=True)
@@ -1752,17 +1799,24 @@ def _compile_check_impl(
                     dependencies=deps[asm_name],
                 )
                 if missing_err:
+                    if target == "player" and isinstance(missing_err, _MissingReplayInput):
+                        player_skip = missing_err
+                        break
                     return need(missing_err)
 
                 tmp_rsp = os.path.join(target_tmp, f"{asm_name}.rsp")
                 with open(tmp_rsp, "w", encoding="utf-8") as fh:
                     fh.write("\n".join(rewritten) + "\n")
 
+            if target == "player" and player_skip:
+                continue
             try:
                 order = list(graphlib.TopologicalSorter(deps).static_order())
             except graphlib.CycleError as exc:
                 return need(f"circular assembly reference: {exc}")
+            replays[target] = target_tmp, order
 
+        for target, (target_tmp, order) in replays.items():
             for asm_name in order:
                 tmp_rsp = os.path.join(target_tmp, f"{asm_name}.rsp")
 
@@ -1835,6 +1889,7 @@ def _compile_check_impl(
                         assemblies=assemblies_report,
                         diagnostics=all_diagnostics,
                         wall_s=round(time.perf_counter() - t_start, 3),
+                        note=player_note(),
                     )
 
             targets_checked.append(target)
@@ -1847,5 +1902,5 @@ def _compile_check_impl(
             assemblies=assemblies_report,
             diagnostics=all_diagnostics,
             wall_s=round(time.perf_counter() - t_start, 3),
-            note=CHECK_NOTE,
+            note=player_note() or CHECK_NOTE,
         )

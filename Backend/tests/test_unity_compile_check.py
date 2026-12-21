@@ -777,10 +777,64 @@ def test_player_must_reflect_scripting_options(monkeypatch, tmp_path, option):
             with (rsp.parent / "Assembly-CSharp-Editor.rsp").open("a") as stream:
                 stream.write(option + "\n")
         result = ucc.compile_check(str(lane), runner=_ok_runner())
+        assert result.verdict == "no_errors_found", result.format_text()
         if dag == "abcd1111.dag":
-            assert result.verdict == "unity_needed" and "player" in result.reason
+            assert result.targets_checked == ["editor"]
+            assert "player target was skipped" in result.note
+            expected = "allowUnsafeCode" if option == "-unsafe+" else "missing defines: FOO"
+            assert expected in result.note
+            assert "UnityEditor calls in runtime code" in result.note
         else:
-            assert result.verdict == "no_errors_found"
+            assert result.targets_checked == ["editor", "player"]
+
+
+@pytest.mark.parametrize(("cache", "reason"), [
+    ("missing", "no player Bee response files"),
+    ("other platform", "platforms do not match"),
+    ("missing reference", "missing reference assembly"),
+])
+def test_unusable_player_cache_returns_editor_verdict(monkeypatch, tmp_path, cache, reason):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, ref = _make_lane_pair(tmp_path)
+    rsp = ref / "Library/Bee/artifacts/efgh2222.dag/Assembly-CSharp.rsp"
+    if cache == "missing":
+        rsp.unlink()
+    else:
+        line = ('-define:UNITY_ANDROID' if cache == "other platform"
+                else '-r:"Library/Bee/artifacts/efgh2222.dag/Missing.ref.dll"')
+        with rsp.open("a", encoding="utf-8") as stream:
+            stream.write(line + "\n")
+
+    calls = []
+    result = ucc.compile_check(str(lane), runner=_ok_runner(calls))
+    assert result.verdict == "no_errors_found", result.format_text()
+    assert result.targets_checked == ["editor"]
+    assert len(calls) == 2
+    assert reason in result.note and "UnityEditor calls in runtime code" in result.note
+
+
+@pytest.mark.parametrize(("missing", "reason"), [
+    ("response", "no player Bee response files"),
+    ("reference", "missing reference assembly"),
+])
+def test_editor_errors_show_missing_player_note_in_tool_text(monkeypatch, tmp_path, missing, reason):
+    _patch_fake_hub(monkeypatch, tmp_path)
+    lane, ref = _make_lane_pair(tmp_path)
+    rsp = ref / "Library/Bee/artifacts/efgh2222.dag/Assembly-CSharp.rsp"
+    if missing == "response":
+        rsp.unlink()
+    else:
+        with rsp.open("a", encoding="utf-8") as stream:
+            stream.write('-r:"Library/Bee/artifacts/efgh2222.dag/Missing.ref.dll"\n')
+    output = "Assets/Scripts/Player.cs(1,1): error CS1002: ; expected"
+    monkeypatch.setattr(ucc, "_run_csc", lambda *args, **kwargs: (1, output, 0.01, False))
+
+    result = ucc.compile_check(str(lane))
+    assert result.verdict == "errors" and result.targets_checked == ["editor"]
+    assert reason in result.note
+    text = _call_mcp_text(create_unityai_server(str(lane)), {})
+    assert "verdict: errors (target: editor" in text and "error CS1002" in text
+    assert result.note in text and "UnityEditor calls in runtime code" in text
 
 
 def test_self_settings_save_invalidates_cache(monkeypatch, tmp_path):

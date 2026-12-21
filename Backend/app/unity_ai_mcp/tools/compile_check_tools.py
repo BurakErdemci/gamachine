@@ -27,7 +27,8 @@ TOOL_COMPILE_CHECK = "compile_check"
 
 _DESCRIPTION = (
     "Fast, read-only C# feedback without opening Unity. Checks a snapshot of Assets scripts "
-    "against the main project's cached Bee editor and player inputs. "
+    "against the main project's cached Bee editor inputs and player inputs when available. "
+    "The verdict explains when and why the player cache was skipped. "
     "'no_errors_found' means csc found no errors in the reported checks. "
     "'errors' gives diagnostics for the first failing assembly. Both results can differ from "
     "Unity because packages, platform and settings can be stale. "

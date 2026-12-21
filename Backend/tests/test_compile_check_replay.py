@@ -38,6 +38,15 @@ def _refuse(root):
     return result.reason
 
 
+def _editor_only(root, reason):
+    result = ucc.compile_check(str(root), runner=_ok_runner())
+    assert result.verdict == "no_errors_found", result.format_text()
+    assert result.targets_checked == ["editor"]
+    assert "player target was skipped" in result.note
+    assert reason in result.note
+    assert "UnityEditor calls in runtime code" in result.note
+
+
 @pytest.mark.parametrize("setting", [
     "activeInputHandler: 2", "apiCompatibilityLevel: 3",
     "additionalCompilerArguments:\n    Standalone: -warnaserror+", "futureCompilerOption: 1",
@@ -47,7 +56,7 @@ def test_settings_changed_since_only_player_build(project, setting):
     settings.write_text("PlayerSettings:\n  " + setting + "\n")
     os.utime(_responses(project)[0], None)
     os.utime(_responses(project, "Assembly-CSharp-Editor")[0], None)
-    assert "player" in _refuse(project)
+    _editor_only(project, "changed after its last Unity player compile")
 
 
 @pytest.mark.parametrize("key", ["Android", "1", "Standalone"])
@@ -81,7 +90,7 @@ def test_missing_platform_define_even_with_matching_times(project, key, asm_only
 def test_player_define_spelling(project, flag):
     player = _responses(project)[1]
     player.write_text(player.read_text() + flag + "\n")
-    _refuse(project)
+    _editor_only(project, "no player Bee response files")
 
 
 @pytest.mark.parametrize("deleted", [False, True])
@@ -378,7 +387,7 @@ def test_unity_injected_symbols_follow_target_and_assembly_profile(project):
     for symbol in ("HAS_Physics", "ENABLE_MY_FEATURE", "UNITY_EDITOR_64", "NET_UNITY_4_8"):
         player.write_text(original + f"-define:{symbol}\n")
         _backdate(project)
-        assert symbol in _refuse(project)
+        _editor_only(project, f"unverified defines: {symbol}")
 
 
 def test_player_settings_resaved_unchanged_before_editor_build(project, monkeypatch):
@@ -402,10 +411,10 @@ def test_player_settings_resaved_unchanged_before_editor_build(project, monkeypa
     assert result.verdict == "no_errors_found", result.reason
 
     recorded_at = player_time + 1
-    assert "player" in _refuse(project)
+    _editor_only(project, "changed after its last Unity player compile")
     recorded_at = player_time - 100
     settings.write_bytes(original + b"  activeInputHandler: 2\n")
     os.utime(settings, (player_time + 10,) * 2)
-    assert "player" in _refuse(project)
+    _editor_only(project, "changed after its last Unity player compile")
     settings.write_bytes(original)
     assert "editor" in _refuse(project)
