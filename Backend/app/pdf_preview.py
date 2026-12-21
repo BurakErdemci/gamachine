@@ -10,6 +10,8 @@ from collections import OrderedDict
 from contextlib import closing
 from pathlib import Path
 
+from spawn_env import build_spawn_env
+
 MAX_PIXELS = 8_000_000
 MIN_WIDTH = 200
 MAX_WIDTH = 2000
@@ -106,6 +108,7 @@ def _run_child(path, page, width, max_bytes):
             _child_command(path, page, width, max_bytes),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=CHILD_TIMEOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            env=build_spawn_env(),
         )
         if child.returncode != 0:
             return None, "unreadable"
