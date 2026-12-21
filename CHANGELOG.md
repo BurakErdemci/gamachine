@@ -9,7 +9,7 @@ Bu dosya kullanıcıya görünen değişiklikleri taşır. Tam geçmiş için `g
 
 ## v4.2.1 — 20 December 2026
 
-Sign in to every CLI from inside Gamachine, install Codex and the other npm-based CLIs without installing Node.js yourself, see the videos, pictures, PDFs and 3D models your agents send right in the chat, and get steadier agent browsing, Unity lane merges and message queues.
+Sign in to every CLI from inside Gamachine, install Codex and the other npm-based CLIs without installing Node.js yourself, see the videos, pictures, PDFs and 3D models your agents send right in the chat, let several agents build scenes in the one Unity editor you have open, and get steadier agent browsing, lane merges and message queues.
 
 ### Sign in from the app
 - **Gamachine shows whether each CLI is signed in.** Claude Code, Codex and Antigravity report signed in, signed out or unknown in the model menu and in Settings → Models. Every installed CLI that is not confirmed signed in offers **Sign in**.
@@ -32,9 +32,19 @@ Sign in to every CLI from inside Gamachine, install Codex and the other npm-base
 - **Pages and popups behave at any window zoom.** The browser view keeps its bounds when the app is zoomed, popup-started downloads finish without native dialogs, and paused popup downloads are cancelled when their opener closes.
 - **Refused local pages say why.** The agent and the panel see which origins a local page was refused, once per document.
 
+### Several agents, one Unity editor
+- **Agents edit their own scenes in the editor you already have open.** An agent sends its whole edit in one go. Unity opens that scene alone, applies the steps, saves only that scene, gives the agent a picture of the result and puts your scenes back. If a step fails, nothing is saved.
+- **Two agents can work on the same scene.** Each edits its own copy and publishes it back; Unity's own merge tool combines the changes, and a conflict leaves both files untouched.
+- **Agents do not get in each other's way.** A scene belongs to the agent working on it, and while one agent plays the game the others wait. Your unsaved scene changes are never touched: a visit is refused until you save them.
+- **Closing one Unity no longer cuts off the others.** An editor that quits leaves the shared Unity server running.
+
+### Approvals
+- **Safe Auto asks only before critical commands.** Terminal commands are judged by what they do, so reading, searching, building, testing and committing run without a card. Deleting, publishing, installing, stopping programs and hidden code still ask, however the command is written.
+- **Helpers' questions and approval cards appear in the main chat.** Each card names the helper that asks; before, they were not shown on the desktop and timed out.
+
 ### Unity lanes
 - **Lane merges accept new assets that Unity gives meta files**, survive interruptions without losing your concurrent saves, and keep customized script importer settings.
-- **Lane merges work on Unity 6000.0 projects.** Unity reordering `packages-lock.json` no longer blocks a merge, and a refused merge names the files behind it.
+- **Lane merges work on Unity 6000.0 projects.** Unity reordering `packages-lock.json`, or listing Gamachine's own package in it, no longer blocks a merge, and a refused merge names the files behind it.
 - **Your own uncommitted work no longer blocks a lane merge.** Files you had changed or added before the merge stay exactly as they are, stay uncommitted, and are named in the result. A file that changes during the merge still stops it.
 - **Lanes check their C# on Unity 6000.0 without opening an editor.** Without a usable player build, Gamachine checks editor code only and says so in the result.
 - **Gamachine's own provider files stay out of your repository.** They no longer add lines to a lane's `.gitignore` or enter its commits.
@@ -45,6 +55,9 @@ Sign in to every CLI from inside Gamachine, install Codex and the other npm-base
 - **Queued messages are marked sent only when the provider takes them.** Queue identities survive a restart, and an abandoned queued opening comes back with its attachments.
 
 ### Known, not fixed
+- A lane merge does not see changes inside a separate Git repository nested under `Assets`.
+- Adding a file to an empty folder that Unity has not imported yet can refuse a lane merge. Let Unity import the folder, then merge again.
+- Safe Auto judges the command that starts a script file, not the script's contents.
 - A video in a format the built-in player cannot decode shows a message instead of playing; save it to watch it.
 - 3D previews load only what is inside the sent file. Models that point to separate texture files open without them.
 - If only an old Antigravity folder is on your PATH, Gamachine uses that old copy, as your terminal does. Update it or remove it from PATH.
