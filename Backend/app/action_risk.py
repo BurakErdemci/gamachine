@@ -1540,10 +1540,11 @@ _EXPLICIT_PS = re.compile(r"(?:get-content|get-childitem|get-item|test-path|reso
                           r"add-content|out-file|copy-item|invoke-webrequest|invoke-restmethod)")
 _AWK_PROGRAMS = frozenset({"awk", "gawk", "mawk", "nawk"})
 _TEXT_PROGRAMS = _AWK_PROGRAMS | {"sed"}
-_PATTERN_PROGRAMS = frozenset({"rg", "grep", "egrep", "fgrep", "findstr", "git"})
+_PATTERN_PROGRAMS = frozenset({"rg", "grep", "egrep", "fgrep", "findstr"})
 # These programs read `awk` or `sed` as text, not as a program to run.
-_TEXT_ARGUMENT_HEADS = _TEXT_PROGRAMS | {"rg", "grep", "egrep", "fgrep", "findstr", "echo", "git", "which",
+_TEXT_ARGUMENT_HEADS = _TEXT_PROGRAMS | {"rg", "grep", "egrep", "fgrep", "findstr", "echo", "which",
                                          "where", "ls", "cat"}
+_GIT_TEXT_SUBCOMMANDS = frozenset({"grep", "log", "show", "diff", "status", "add", "commit", "blame"})
 _PS_NATIVE = (_TEXT_PROGRAMS | _POWERSHELLS | _POSIX_SHELLS | _SCRIPT_HOSTS | _DELETE_MOVE | _INLINE_VERBS
               | _NETWORK | _HTTP_CLIENTS | _PACKAGE_MANAGERS | _SYSTEM_INSTALLERS | _PERMISSION
               | _CONTAINER_ENGINES | frozenset({
@@ -1782,7 +1783,9 @@ def _trigger(words: list, *, inline: bool = False) -> Optional[Risk]:
     for v in verbs:
         if v in _INLINE_VERBS:
             return _critical("shell_inline_code", v)
-    if verbs and verbs[0] not in _TEXT_ARGUMENT_HEADS and any(v in _TEXT_PROGRAMS for v in verbs[1:]):
+    if verbs and any(v in _TEXT_PROGRAMS for v in verbs[1:]) and (
+            "=" in words[0] or verbs[0] not in _TEXT_ARGUMENT_HEADS
+            and not (verbs[0] == "git" and verbs[1] in _GIT_TEXT_SUBCOMMANDS)):
         # A launcher or NAME=value prefix may run awk or sed, whose program text is judged only
         # when they lead the command.
         return _critical("shell_inline_code", verbs[0])
@@ -1886,6 +1889,20 @@ def _sends(verb: str, args: list) -> bool:
     return False
 
 
+_GIT_RISKY_OPTIONS = ("--hard", "--force", "--delete", "--discard-changes", "--worktree", "--prune", "--global",
+                      "--system", "--abort", "--exec", "--extcmd", "--open-files-in-pager", "--upload-pack",
+                      "--receive-pack")
+
+
+def _git_long_option(arg: str) -> str:
+    """The full name of a risky option that git would accept abbreviated. Safe options such as
+    --dry-run and --staged count only when spelled out."""
+    name, sep, value = arg.lower().partition("=")
+    if len(name) > 2:
+        name = next((option for option in _GIT_RISKY_OPTIONS if option.startswith(name)), name)
+    return name + sep + value
+
+
 def _git_risk(args: list, operands: bool = False) -> Optional[Risk]:
     """Irreversible git, a global config change, or an option that runs a program. `operands`: `args` are
     one command's own words (not the trigger scan, which repeats them), so they may be counted."""
@@ -1900,11 +1917,17 @@ def _git_risk(args: list, operands: bool = False) -> Optional[Risk]:
     if i >= len(args):
         return None
     sub = _verb(args[i])
-    rest = [a.lower() if a.startswith("--") else a for a in args[i + 1:]]
+    rest = [_git_long_option(a) if a.startswith("--") else a for a in args[i + 1:]]
     shorts = "".join(a[1:] for a in rest if re.fullmatch(r"-[A-Za-z]+", a))
     detail = f"git {sub}"
     if sub in {"push", "pull", "fetch", "clone", "mv"} or sub in _GIT_HISTORY:
         return _critical("shell_git_write", detail)
+    # These hand their arguments to a shell or to a named program.
+    if ((sub == "bisect" and "run" in rest) or (sub == "submodule" and "foreach" in rest)
+            or (sub == "difftool" and any(a.startswith(("-x", "--extcmd")) for a in rest))
+            or (sub == "grep" and any(a.startswith(("-O", "--open-files-in-pager")) for a in rest))
+            or any(a.startswith(("--exec", "--upload-pack", "--receive-pack")) for a in rest)):
+        return _critical("shell_inline_code", detail)
     if (sub == "merge" and "--abort" in rest) or (sub == "remote" and rest[:1] in (["remove"], ["rm"], ["rename"], ["set-url"])):
         return _critical("shell_git_write", detail + " " + rest[0])
     if sub == "reset" and "--hard" in rest:
@@ -1915,8 +1938,7 @@ def _git_risk(args: list, operands: bool = False) -> Optional[Risk]:
     force = "f" in shorts or "--force" in rest
     if sub == "worktree" and rest[:1] == ["remove"]:
         flags = rest[1:rest.index("--")] if "--" in rest else rest[1:]
-        # git accepts any unambiguous prefix of a long option.
-        if any(flag.startswith("--f") or re.fullmatch(r"-f+", flag) for flag in flags):
+        if any(flag == "--force" or re.fullmatch(r"-f+", flag) for flag in flags):
             return _critical("shell_git_write", f"{detail} remove")
     if sub == "checkout" and ("--" in rest or "." in rest or force
                               or (operands and len(_checkout_operands(rest)) >= 2)):
@@ -2099,7 +2121,8 @@ def _shell_reason(raw: str, tokens: Optional[list], cwd_ok: bool, root: Optional
         return _critical("shell_unparseable", head)
     # PowerShell's lexer already validated and bound each native argument, so a dollar sign left in
     # a search pattern is a regex anchor. Programs such as make expand it themselves.
-    raw_metacharacters = "`\n\r" if powershell_words and head in _PATTERN_PROGRAMS else "$`\n\r"
+    raw_metacharacters = "`\n\r" if powershell_words and (
+        head in _PATTERN_PROGRAMS or verbs[:2] == ["git", "grep"]) else "$`\n\r"
     if (any(ch in unquoted for ch in command_safety._CONTROL_CHARS)
             or any(ch in raw for ch in raw_metacharacters)):
         return _critical("shell_metachar", head)
