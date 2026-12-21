@@ -109,6 +109,91 @@ def test_play_and_copy_receipts_only_release_on_observed_outcome(workspace):
     assert check(workspace, parent, playing=False, receipts={"play": {"success": True}})["ok"]
 
 
+@pytest.mark.parametrize(("tool", "params"), [
+    ("manage_editor", {"ACTION_": "play"}),
+    ("run_tests", {"Mode_": "PlayMode"}),
+    ("execute_menu_item", {"menuPath": "Edit/Play"}),
+    ("execute_menu_item", {"menu_path": "Edit/Play Mode/Play"}),
+])
+def test_spelled_play_starts_reserve_lease(workspace, tool, params):
+    _, _, _, _, a, b = workspace
+    batch = {"Commands_": [{"Tool": tool, "Params_": params}]}
+    assert check(workspace, a["child_conv"], "batch_execute", args=batch)["ok"]
+    reply = check(workspace, b["child_conv"], "play_session", "start")
+    assert not reply["ok"]
+    assert "Builder A" in reply["detail"]
+
+
+@pytest.mark.parametrize("path", [
+    "Edit/Play", "Edit/Pause", "Edit/Step", "Edit/Stop",
+    "Edit/Play Mode/Play", "edit/play mode/pause", "Edit/Play Mode/Step", "Edit/Play Mode/Stop",
+])
+def test_play_control_menu_items_require_the_lease(workspace, path):
+    _, _, _, _, a, b = workspace
+    assert check(workspace, a["child_conv"], "play_session", "start")["ok"]
+    menu = {"MenuPath_": path}
+    reply = check(workspace, b["child_conv"], "execute_menu_item", args=menu)
+    assert not reply["ok"]
+    assert "Builder A" in reply["detail"]
+    harmless = check(workspace, b["child_conv"], "execute_menu_item",
+                     args={"menu_path": "GameObject/Align With View"})
+    assert harmless["ok"]
+
+
+def test_stop_menu_releases_the_lease_on_a_successful_receipt(workspace):
+    _, _, _, _, a, b = workspace
+    assert check(workspace, a["child_conv"], "play_session", "start")["ok"]
+    stop = check(workspace, a["child_conv"], "execute_menu_item", operation_id="stop",
+                 args={"menu_path": "Edit/Stop"})
+    assert stop["receipt_expected"]
+    assert not check(workspace, b["child_conv"], "play_session", "start")["ok"]
+    assert check(workspace, b["child_conv"], "play_session", "start",
+                 receipts={"stop": {"success": True}})["ok"]
+
+
+def test_folded_scene_paths_are_checked_for_ownership(workspace):
+    _, _, _, _, a, b = workspace
+    assert check(workspace, a["child_conv"], args={"Action_": "edit", "Target_": SCENE})["ok"]
+    reply = check(workspace, b["child_conv"], "play_session", args={"Action_": "START", "Scene_": SCENE})
+    assert not reply["ok"]
+    assert "Builder A" in reply["detail"]
+
+
+@pytest.mark.parametrize(("tool", "params", "field"), [
+    ("manage_editor", {"action": "play", "action_": "stop"}, "action"),
+    ("execute_menu_item", {"menu_path": "Edit/Play", "menuPath": "Edit/Pause"}, "menupath"),
+    ("scene_visit", {"action": "copy", "source": SCENE, "Source_": "Assets/Other.unity"}, "source"),
+    ("scene_visit", {"Action_": "edit", "Target": SCENE, "Steps_": [
+        {"tool": "manage_scene", "params": {"action": "get_hierarchy", "Action_": "validate"}},
+    ]}, "action"),
+    ("batch_execute", {"commands": [
+        {"tool": "manage_editor", "params": {"action": "play"}},
+        {"tool": "run_tests", "params": {"mode": "PlayMode", "Mode_": "EditMode"}},
+    ]}, "mode"),
+])
+def test_conflicting_parameter_spellings_refuse_the_whole_call(workspace, tool, params, field):
+    _, _, _, _, a, b = workspace
+    reply = check(workspace, a["child_conv"], tool, args=params)
+    assert not reply["ok"]
+    assert reply["detail"] == f"Conflicting spellings for '{field}'."
+    assert check(workspace, b["child_conv"], "play_session", "start")["ok"]
+
+
+@pytest.mark.parametrize("spelling", [f" {SCENE} ", SCENE.replace("Assets/", "Assets/./", 1),
+                                      SCENE.replace("Assets/", "Assets//", 1)])
+def test_other_spellings_of_an_owned_scene_cannot_be_played(workspace, spelling):
+    _, _, _, _, a, b = workspace
+    assert check(workspace, a["child_conv"], args={"action": "edit", "target": SCENE})["ok"]
+    assert not check(workspace, b["child_conv"], "play_session", args={"action": "start", "scene": spelling})["ok"]
+
+
+def test_identical_parameter_spellings_are_unambiguous(workspace):
+    _, _, _, _, a, b = workspace
+    request = {"action": "play", "Action_": "play"}
+    assert check(workspace, a["child_conv"], "manage_editor", args=request)["ok"]
+    assert not check(workspace, b["child_conv"], "play_session", "start")["ok"]
+
+
 def test_editorless_helper_routes_its_tools_to_its_main_project(workspace, tmp_path):
     client, db, game, parent, *_ = workspace
     lane = os.path.join(game, ".gamachine", "lanes", "helper")

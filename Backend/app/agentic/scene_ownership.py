@@ -1,10 +1,12 @@
 """Shared scene and play ownership for Unity MCP chats."""
 from dataclasses import dataclass, field
+import json
 import os
 from threading import RLock
 
 import unity_lanes
 import unity_tool_policy
+from action_risk import _fold
 
 EDITORLESS_TOOLS = frozenset({
     "scene_visit", "play_session", "play_step", "play_run", "play_capture", "game_hooks", "read_console",
@@ -83,23 +85,64 @@ def lane_claim_refusal(db, project: str, claims: list, chat: int | None) -> str 
     return None
 
 
+class _ConflictingParameters(ValueError):
+    pass
+
+
+def _fold_params(params: dict) -> dict:
+    folded = {}
+    for key, value in params.items():
+        name = _fold(key)
+        if name is None:
+            continue
+        if name in folded and json.dumps(folded[name], sort_keys=True) != json.dumps(value, sort_keys=True):
+            raise _ConflictingParameters(f"Conflicting spellings for '{name}'.")
+        folded[name] = value
+    return folded
+
+
+def _fold_step(step: dict) -> dict:
+    command = _fold_params(step)
+    if isinstance(command.get("params"), dict):
+        command["params"] = _fold_params(command["params"])
+    return command
+
+
 def _commands(tool: str, params: dict, depth: int = 0):
     yield tool, params
     if tool != "batch_execute" or depth >= 8:
         return
-    for command in params.get("commands") or []:
-        if isinstance(command, dict) and isinstance(command.get("tool"), str):
-            inner = command.get("params")
-            yield from _commands(command["tool"], inner if isinstance(inner, dict) else {}, depth + 1)
+    commands = params.get("commands")
+    if not isinstance(commands, list):
+        return
+    for step in commands:
+        if isinstance(step, dict):
+            command = _fold_step(step)
+            name, inner = command.get("tool"), command.get("params")
+            if isinstance(name, str):
+                yield from _commands(name, inner if isinstance(inner, dict) else {}, depth + 1)
+
+
+def _action(params: dict) -> str | None:
+    action = params.get("action")
+    return action.lower() if isinstance(action, str) else None
 
 
 def _play_intent(tool: str, params: dict) -> tuple[bool, bool, bool]:
-    action = params.get("action")
-    action = action.lower() if isinstance(action, str) else None
+    action = _action(params)
     action_reference = bool(action and action.startswith("$["))
     if tool == "manage_editor":
         starts = action == "play" or action_reference
         return starts or action in ("pause", "stop"), starts, action == "stop"
+    if tool == "execute_menu_item":
+        path = params.get("menupath")
+        if isinstance(path, str):
+            path = path.strip().casefold()
+            if path.startswith("$["):
+                return True, True, False
+            parent, _, item = path.rpartition("/")
+            if parent in ("edit", "edit/play mode"):
+                return item in ("play", "pause", "step", "stop"), item == "play", item == "stop"
     if tool == "run_tests":
         mode = str(params.get("mode", "")).casefold()
         enters = mode == "playmode" or mode.startswith("$[")
@@ -139,7 +182,14 @@ def admit(db, project: str, chat: int, tool: str, params: dict, *,
           ticket: str | None = None, playing: bool | None = None,
           receipts: dict | None = None) -> tuple[str | None, bool]:
     """Apply finished call outcomes and reserve ownership before approval."""
-    steps = params.get("steps") if tool == "scene_visit" and params.get("action") == "edit" else None
+    try:
+        params = _fold_params(params)
+        commands = list(_commands(tool, params))
+        steps = params.get("steps") if tool == "scene_visit" and _action(params) == "edit" else None
+        if isinstance(steps, list):
+            steps = [_fold_step(step) if isinstance(step, dict) else step for step in steps]
+    except _ConflictingParameters as exc:
+        return str(exc), False
     if steps is not None:
         if not isinstance(steps, list):
             return "scene_visit: 'steps' must be a list.", False
@@ -162,7 +212,7 @@ def admit(db, project: str, chat: int, tool: str, params: dict, *,
         play_start = play_stop = False
         scene = None
         release_scene = False
-        for name, arguments in _commands(tool, params):
+        for name, arguments in commands:
             if name == "scene_visit" and tool == "batch_execute":
                 return "Call scene_visit directly so its scene can be reserved and its picture returned.", False
             relevant, starts, stops = _play_intent(name, arguments)
@@ -171,11 +221,17 @@ def admit(db, project: str, chat: int, tool: str, params: dict, *,
             play_start |= starts
             play_stop |= stops
             if name == "play_session" and starts:
-                path = _scene_key(arguments.get("scene"))
+                named = arguments.get("scene")
+                named = named.strip() if isinstance(named, str) else named
+                path = _scene_key(named)
+                if named and path is None:
+                    # Unity would resolve this spelling to a scene that may belong to someone else.
+                    return "play_session: use the plain scene path, such as Assets/Scenes/Main.unity.", False
                 refusal = _scene_refusal(db, project, path, chat) if path else None
                 if refusal:
                     return refusal, False
-            if name == "scene_visit" and arguments.get("action") in ("edit", "copy", "publish", "discard"):
+            action = _action(arguments)
+            if name == "scene_visit" and action in ("edit", "copy", "publish", "discard"):
                 # Unity validates the path again, including links.
                 path = _scene_key(arguments.get("target"))
                 if path is None:
@@ -184,7 +240,7 @@ def admit(db, project: str, chat: int, tool: str, params: dict, *,
                 if refusal:
                     return refusal, False
                 scene = path
-                release_scene = arguments["action"] in ("publish", "discard")
+                release_scene = action in ("publish", "discard")
 
         if not (scene or play_start or play_stop):
             return None, False

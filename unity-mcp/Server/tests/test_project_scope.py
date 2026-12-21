@@ -193,6 +193,25 @@ def test_reads_are_checked_too(scope, monkeypatch):
         _run(mw.on_call_tool(_Ctx("read_console", {"action": "get"}), AsyncMock()))
 
 
+def test_harmless_menu_uses_one_project_check_without_querying_unity(scope, monkeypatch):
+    playing = AsyncMock()
+    monkeypatch.setattr(project_scope, "_editor_playing", playing)
+    mw = _middleware(monkeypatch)
+    monkeypatch.setattr(mw, "_require_approval", AsyncMock())
+    dispatch = AsyncMock(return_value="done")
+
+    request = _Ctx("execute_menu_item", {"menu_path": "GameObject/Align With View"})
+    assert _run(mw.on_call_tool(request, dispatch)) == "done"
+
+    dispatch.assert_awaited_once()
+    playing.assert_not_awaited()
+    assert len(scope.posts) == 1
+    _, body, _ = scope.posts[0]
+    assert body["tool"] == "execute_menu_item"
+    assert body["args"] == {"menu_path": "GameObject/Align With View"}
+    assert body["playing"] is None
+
+
 def test_resource_reads_are_checked_too(scope, monkeypatch):
     scope.answer = lambda: _reply({"ok": False, "detail": "başka proje"})
     mw = _middleware(monkeypatch)

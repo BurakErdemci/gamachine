@@ -35,7 +35,7 @@ _UNREACHABLE = "Gamachine'e ulaşılamadı; Unity projesi doğrulanamadı, istek
 _cache: dict[tuple[int, str], tuple[float, str | None]] = {}
 _SCOPE_TOOLS = frozenset({
     "scene_visit", "play_session", "play_step", "play_run", "play_capture", "game_hooks", "read_console",
-    "manage_editor", "run_playtest", "run_tests", "batch_execute",
+    "manage_editor", "run_playtest", "run_tests", "batch_execute", "execute_menu_item",
 })
 _RECEIPTS: dict[str, dict[str, dict]] = {}
 _RECEIPT_LOCK = RLock()
@@ -71,52 +71,81 @@ class ProjectCheck:
             _RECEIPTS.setdefault(self.project, {})[self.operation_id] = receipt
 
 
-def _scope_args(tool: str, params: Mapping, depth: int = 0) -> dict:
-    """Keep only fields needed to decide ownership, including nested play calls."""
-    fields = {"action", "target", "scene", "mode"}
-    args = {}
-    commands = []
-    # BatchExecute can rename nested parameters before Unity dispatches them.
-    for key, value in params.items():
-        if not isinstance(key, str):
-            continue
-        folded = _key_folded(key)
-        name = folded if depth else key
-        if name in fields:
-            if name in args:
-                raise ValueError(f"batch_execute: use one spelling for '{name}'.")
-            args[name] = value
-        if tool == "batch_execute" and folded == "commands":
-            commands.append(value)
-    args = {name: value for name, value in args.items() if isinstance(value, str)}
+_SCOPE_FIELDS = frozenset({"action", "target", "scene", "mode", "menupath", "source"})
 
-    if tool == "scene_visit" and depth == 0 and args.get("action") == "edit":
-        steps = params.get("steps")
-        if isinstance(steps, list):
-            validate_scene_visit_step_tools(steps)
-            args["steps"] = [{"tool": step["tool"]} for step in steps]
 
-    if tool != "batch_execute":
-        return args
+def _aliases(params: Mapping, name: str) -> dict:
+    return {key: value for key, value in params.items()
+            if isinstance(key, str) and _key_folded(key) == name}
+
+
+def _project_aliases(aliases: dict, project) -> dict:
+    if len(aliases) < 2:
+        return {key: project(value) for key, value in aliases.items()}
+
+    originals = {key: json.dumps(value, sort_keys=True) for key, value in aliases.items()}
+    conflict = len(set(originals.values())) > 1
+    try:
+        projected = {key: project(value) for key, value in aliases.items()}
+    except ValueError:
+        if not conflict:
+            raise
+        projected = {}
+    if conflict and len({json.dumps(value, sort_keys=True) for value in projected.values()}) < 2:
+        # Pruning an unused payload must not hide a conflict between container spellings.
+        ids = {value: index for index, value in enumerate(dict.fromkeys(originals.values()))}
+        return {key: ids[value] for key, value in originals.items()}
+    return projected
+
+
+def _scope_steps(steps, depth: int, *, batch: bool, validate_visit: bool) -> list:
     if depth >= _MAX_DEPTH:
-        raise ValueError(f"batch_execute: nesting exceeds {_MAX_DEPTH} levels.")
-    if len(commands) > 1:
-        raise ValueError("batch_execute: use one spelling for 'commands'.")
-    if not commands or (depth == 0 and "commands" not in params):
-        raise ValueError("batch_execute: 'commands' is required.")
-    if not isinstance(commands[0], list) or not commands[0]:
+        raise ValueError(f"Tool call nesting exceeds {_MAX_DEPTH} levels.")
+    if batch and (not isinstance(steps, list) or not steps):
         raise ValueError("batch_execute: 'commands' must be a non-empty list.")
+    if validate_visit:
+        validate_scene_visit_step_tools(steps)
 
-    scoped_commands = []
-    for index, step in enumerate(commands[0]):
+    scoped = []
+    for index, step in enumerate(steps):
         name = step.get("tool") if isinstance(step, Mapping) else None
         if not isinstance(name, str) or not name.strip():
-            raise ValueError(f"batch_execute: command {index} must have a tool name.")
-        inner = step.get("params")
-        if inner is not None and not isinstance(inner, Mapping):
-            raise ValueError(f"batch_execute: command {index} needs a params object.")
-        scoped_commands.append({"tool": name, "params": _scope_args(name, inner or {}, depth + 1)})
-    args["commands"] = scoped_commands
+            if batch:
+                raise ValueError(f"batch_execute: command {index} must have a tool name.")
+            # The scene-visit tool validates its step envelopes before dispatch.
+            scoped.append({})
+            continue
+
+        def scope_params(params):
+            if batch and params is not None and not isinstance(params, Mapping):
+                raise ValueError(f"batch_execute: command {index} needs a params object.")
+            return _scope_args(name, params, depth + 1) if isinstance(params, Mapping) else params
+
+        command = _aliases(step, "tool")
+        params = _aliases(step, "params")
+        command.update(_project_aliases(params, scope_params))
+        if batch and not params:
+            command["params"] = {}
+        scoped.append(command)
+    return scoped
+
+
+def _scope_args(tool: str, params: Mapping, depth: int = 0) -> dict:
+    """Keep ownership fields and their spellings, omitting tool payloads."""
+    args = {key: value for key, value in params.items()
+            if isinstance(key, str) and _key_folded(key) in _SCOPE_FIELDS}
+    if tool == "batch_execute":
+        commands = _aliases(params, "commands")
+        if not commands:
+            raise ValueError("batch_execute: 'commands' is required.")
+        args.update(_project_aliases(commands, lambda value: _scope_steps(
+            value, depth, batch=True, validate_visit=False)))
+    elif tool == "scene_visit":
+        edit = any(isinstance(value, str) and value.lower() == "edit"
+                   for value in _aliases(params, "action").values())
+        args.update(_project_aliases(_aliases(params, "steps"), lambda value: _scope_steps(
+            value, depth, batch=False, validate_visit=depth == 0 and edit)
+            if isinstance(value, list) else value))
     return args
 
 
@@ -124,6 +153,19 @@ def project_check(tool: str | None, params) -> ProjectCheck | None:
     if tool in _SCOPE_TOOLS:
         return ProjectCheck(tool, _scope_args(tool, params if isinstance(params, Mapping) else {}))
     return None
+
+
+def _menu_needs_play_state(args: dict) -> bool:
+    # Match the backend's menu intents so only play controls query the editor.
+    for value in _aliases(args, "menupath").values():
+        if not isinstance(value, str):
+            continue
+        path = value.strip().casefold()
+        parent, _, item = path.rpartition("/")
+        if path.startswith("$[") or (parent in ("edit", "edit/play mode") and
+                                     item in ("play", "pause", "step", "stop")):
+            return True
+    return False
 
 
 async def _editor_playing(ctx) -> bool | None:
@@ -238,7 +280,10 @@ async def project_scope_refusal(ctx, conversation_id: int | None,
         ticket = uuid.uuid4().hex
         with _RECEIPT_LOCK:
             receipts = dict(_RECEIPTS.get(check.project, {}))
-        playing = None if check.tool == "read_console" else await _editor_playing(ctx)
+        needs_play_state = check.tool != "read_console" and (
+            check.tool != "execute_menu_item" or _menu_needs_play_state(check.args)
+        )
+        playing = await _editor_playing(ctx) if needs_play_state else None
         request.update(tool=check.tool, args=check.args, operation_id=ticket,
                        receipts=receipts, playing=playing)
     try:
