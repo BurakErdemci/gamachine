@@ -1,9 +1,13 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Threading.Tasks;
 using MCPForUnity.Editor.Helpers;
 using MCPForUnity.Editor.Tools;
 using MCPForUnity.Editor.Tools.SceneVisits;
+using MCPForUnity.Runtime.Helpers;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using UnityEditor;
@@ -335,6 +339,8 @@ namespace MCPForUnityTests.Editor.Tools
                 EditorSceneManager.sceneOpened -= RequestOutsideSave;
             }
 
+            clip = AssetDatabase.LoadAssetAtPath<AnimationClip>(asset);
+            Assert.IsFalse(EditorUtility.IsDirty(clip));
             clip.frameRate = 48;
             EditorUtility.SetDirty(clip);
             AssetDatabase.SaveAssets();
@@ -425,6 +431,275 @@ namespace MCPForUnityTests.Editor.Tools
             Assert.That((int)reply["data"]["imageHeight"], Is.InRange(1, 96));
             Assert.IsNull(Call(request)["data"]["imageBase64"]);
             Assert.IsFalse(Open(target).GetRootGameObjects().Any(obj => obj.GetComponentInChildren<Camera>(true)));
+        }
+
+        [TestCase("sharedMaterial.color", "object")]
+        [TestCase("sharedMaterials[0].color", "json")]
+        [TestCase("sharedMaterials[0].color", "reference")]
+        public void GameObjectPropertiesRefuseSharedAssetTraversal(string path, string input)
+        {
+            string target = MakeScene("Target");
+            var scene = Open(target);
+            var cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            var material = new Material(Shader.Find("Standard")) { color = Color.white };
+            string assetPath = Folder + "/Shared.mat";
+            AssetDatabase.CreateAsset(material, assetPath);
+            cube.GetComponent<Renderer>().sharedMaterial = material;
+            EditorSceneManager.SaveScene(scene);
+            Open(UserScene);
+            byte[] outside = File.ReadAllBytes(assetPath);
+            byte[] before = File.ReadAllBytes(target);
+            var properties = new JObject
+            {
+                ["MeshRenderer"] = new JObject { [path] = new JObject { ["r"] = 1, ["g"] = 0, ["b"] = 1, ["a"] = 1 } }
+            };
+            object propertiesInput = input switch
+            {
+                "json" => properties.ToString(),
+                "reference" => "$[0].data.properties",
+                _ => properties
+            };
+            var edit = Step("manage_gameobject", "modify", ("target", "Cube"), ("componentProperties", propertiesInput));
+            var reply = input == "reference"
+                ? WithHandler("find_gameobjects", _ => new { success = true, data = new { properties } }, null,
+                    () => Call(EditRequest(target, Step("find_gameobjects", ""), edit)))
+                : Call(EditRequest(target, edit));
+
+            Refused(reply, "step_failed");
+            StringAssert.Contains(path, (string)reply["data"]["steps"].Last["error"]);
+            Assert.AreEqual(Color.white, AssetDatabase.LoadAssetAtPath<Material>(assetPath).color);
+            CollectionAssert.AreEqual(outside, File.ReadAllBytes(assetPath));
+            CollectionAssert.AreEqual(before, File.ReadAllBytes(target));
+        }
+
+        [Test]
+        public void ComponentPropertyRefusesTraversalAfterResolvingThePropertyName()
+        {
+            string target = MakeScene("Target");
+            const string path = "sharedMaterial.color";
+            var reply = WithHandler("find_gameobjects", _ => new { success = true, data = new { property = path } }, null,
+                () => Call(EditRequest(target,
+                    Step("find_gameobjects", ""),
+                    Step("manage_gameobject", "create", ("name", "Cube"), ("primitiveType", "Cube")),
+                    Step("manage_components", "set_property", ("target", "Cube"), ("componentType", "MeshRenderer"),
+                        ("property", "$[0].data.property"), ("value", new JArray(1, 0, 1, 1))))));
+
+            Refused(reply, "step_failed");
+            StringAssert.Contains(path, (string)reply["data"]["steps"].Last["error"]);
+        }
+
+        [TestCase("create", "tag")]
+        [TestCase("modify", "tag")]
+        [TestCase("create", "layer")]
+        public void UnknownTagOrLayerIsRefused(string action, string parameter)
+        {
+            string target = MakeScene("Target", "Existing");
+            string unknown = "SceneVisit" + Guid.NewGuid().ToString("N");
+            const string settings = "ProjectSettings/TagManager.asset";
+            byte[] before = File.ReadAllBytes(settings);
+            try
+            {
+                var reply = Call(EditRequest(target, Step("manage_gameobject", action,
+                    ("name", "NewName"), ("target", "Existing"), (parameter, unknown))));
+
+                Refused(reply, "bad_step");
+                StringAssert.Contains(unknown, (string)reply["message"]);
+                CollectionAssert.AreEqual(before, File.ReadAllBytes(settings));
+            }
+            finally
+            {
+                if (UnityEditorInternal.InternalEditorUtility.tags.Contains(unknown))
+                    UnityEditorInternal.InternalEditorUtility.RemoveTag(unknown);
+                if (!File.ReadAllBytes(settings).SequenceEqual(before))
+                    File.WriteAllBytes(settings, before);
+            }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void CameraRefusesPersistentObjectResolvedFromAnEarlierStep(bool follow)
+        {
+            string target = MakeScene("Target");
+            string asset = Folder + "/Camera.prefab";
+            var template = new GameObject("Template", typeof(Camera));
+            var prefab = PrefabUtility.SaveAsPrefabAsset(template, asset);
+            UnityEngine.Object.DestroyImmediate(template);
+            EditorSceneManager.SaveScene(SceneManager.GetActiveScene());
+            byte[] before = File.ReadAllBytes(asset);
+            const string reference = "$[0].data.id";
+            var step = follow
+                ? Step("manage_camera", "set_target", ("target", "LocalCamera"),
+                    ("properties", new JObject { ["follow"] = reference }))
+                : Step("manage_camera", "set_lens", ("target", reference),
+                    ("properties", new JObject { ["fieldOfView"] = 30 }));
+            var reply = WithHandler("find_gameobjects", _ => new { success = true, data = new { id = prefab.GetInstanceIDCompat() } }, null,
+                () => Call(EditRequest(target, Step("find_gameobjects", ""),
+                    Step("manage_gameobject", "create", ("name", "LocalCamera"), ("componentsToAdd", new JArray("Camera"))), step)));
+
+            Refused(reply, "outside_target");
+            CollectionAssert.Contains((JArray)reply["data"]["paths"], new JValue(asset));
+            Assert.AreEqual(60f, AssetDatabase.LoadAssetAtPath<GameObject>(asset).GetComponent<Camera>().fieldOfView);
+            CollectionAssert.AreEqual(before, File.ReadAllBytes(asset));
+        }
+
+        [Test]
+        public void ComponentPropertyRefusesAnAssetReferenceResolvedFromAnEarlierStep()
+        {
+            string target = MakeScene("Target");
+            string asset = Folder + "/Outside.anim";
+            AssetDatabase.CreateAsset(new AnimationClip { legacy = true }, asset);
+            byte[] before = File.ReadAllBytes(target);
+            var reference = new JObject { ["guid"] = AssetDatabase.AssetPathToGUID(asset) };
+
+            var reply = WithHandler("find_gameobjects", _ => new { success = true, data = new { reference } }, null,
+                () => Call(EditRequest(target,
+                    Step("find_gameobjects", ""),
+                    Step("manage_gameobject", "create", ("name", "Animated"), ("componentsToAdd", new JArray("Animation"))),
+                    Step("manage_components", "set_property", ("target", "Animated"), ("componentType", "Animation"),
+                        ("property", "clip"), ("value", "$[0].data.reference")))));
+
+            Refused(reply, "outside_target");
+            CollectionAssert.Contains((JArray)reply["data"]["paths"], new JValue(asset));
+            CollectionAssert.AreEqual(before, File.ReadAllBytes(target));
+        }
+
+        [Test]
+        public void NewlyDirtyAssetIsReloadedAndPreexistingDirtyAssetIsPreserved()
+        {
+            string target = MakeScene("Target");
+            string asset = Folder + "/Outside.anim";
+            string alreadyDirtyAsset = Folder + "/AlreadyDirty.anim";
+            var clip = new AnimationClip { frameRate = 30 };
+            var alreadyDirty = new AnimationClip { frameRate = 25 };
+            AssetDatabase.CreateAsset(clip, asset);
+            AssetDatabase.CreateAsset(alreadyDirty, alreadyDirtyAsset);
+            AssetDatabase.SaveAssets();
+            alreadyDirty.frameRate = 20;
+            EditorUtility.SetDirty(alreadyDirty);
+            byte[] outside = File.ReadAllBytes(asset);
+            byte[] before = File.ReadAllBytes(target);
+
+            var reply = WithHandler("find_gameobjects", _ =>
+            {
+                clip.frameRate = 24;
+                EditorUtility.SetDirty(clip);
+                return new { success = true };
+            }, null, () => Call(EditRequest(target, Create("DoNotSave"), Step("find_gameobjects", ""))));
+
+            Refused(reply, "outside_target");
+            CollectionAssert.AreEqual(new[] { asset }, reply["data"]["paths"].Values<string>());
+            Assert.AreEqual(UserScene, SceneManager.GetActiveScene().path);
+            var reloaded = AssetDatabase.LoadAssetAtPath<AnimationClip>(asset);
+            Assert.IsFalse(EditorUtility.IsDirty(reloaded));
+            Assert.AreEqual(30f, reloaded.frameRate);
+            Assert.IsTrue(EditorUtility.IsDirty(alreadyDirty));
+            Assert.AreEqual(20f, alreadyDirty.frameRate);
+            AssetDatabase.SaveAssets();
+            CollectionAssert.AreEqual(outside, File.ReadAllBytes(asset));
+            CollectionAssert.AreEqual(before, File.ReadAllBytes(target));
+        }
+
+        [Test]
+        public void NewlyDirtyPrefabComponentIsReloadedFromDisk()
+        {
+            string target = MakeScene("Target");
+            string asset = Folder + "/Outside.prefab";
+            var template = new GameObject("Template", typeof(Camera));
+            var prefab = PrefabUtility.SaveAsPrefabAsset(template, asset);
+            UnityEngine.Object.DestroyImmediate(template);
+            EditorSceneManager.SaveScene(SceneManager.GetActiveScene());
+            var camera = prefab.GetComponent<Camera>();
+            byte[] before = File.ReadAllBytes(asset);
+
+            var reply = WithHandler("find_gameobjects", _ =>
+            {
+                camera.fieldOfView = 30;
+                EditorUtility.SetDirty(camera);
+                return new { success = true };
+            }, null, () => Call(EditRequest(target, Step("find_gameobjects", ""))));
+
+            Refused(reply, "outside_target");
+            CollectionAssert.Contains((JArray)reply["data"]["paths"], new JValue(asset));
+            var reloaded = AssetDatabase.LoadAssetAtPath<GameObject>(asset).GetComponent<Camera>();
+            Assert.AreEqual(60f, reloaded.fieldOfView);
+            Assert.IsFalse(EditorUtility.IsDirty(reloaded));
+            AssetDatabase.SaveAssets();
+            CollectionAssert.AreEqual(before, File.ReadAllBytes(asset));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ProjectSettingsChangeFailsAndRestoresOriginalState(bool changeLiveTags)
+        {
+            string target = MakeScene("Target");
+            const string settings = "ProjectSettings/TagManager.asset";
+            byte[] outside = File.ReadAllBytes(settings);
+            byte[] before = File.ReadAllBytes(target);
+            string tag = "SceneVisit" + Guid.NewGuid().ToString("N");
+            try
+            {
+                var reply = WithHandler("find_gameobjects", _ =>
+                {
+                    if (changeLiveTags)
+                        UnityEditorInternal.InternalEditorUtility.AddTag(tag);
+                    else
+                        File.AppendAllText(settings, "\n# Scene visit test write\n");
+                    return new { success = true };
+                }, null, () => Call(EditRequest(target, Create("DoNotSave"), Step("find_gameobjects", ""))));
+
+                Refused(reply, "outside_target");
+                CollectionAssert.Contains((JArray)reply["data"]["paths"], new JValue(settings));
+                CollectionAssert.AreEqual(outside, File.ReadAllBytes(settings));
+                Assert.IsFalse(UnityEditorInternal.InternalEditorUtility.tags.Contains(tag));
+                CollectionAssert.AreEqual(before, File.ReadAllBytes(target));
+            }
+            finally
+            {
+                if (UnityEditorInternal.InternalEditorUtility.tags.Contains(tag))
+                    UnityEditorInternal.InternalEditorUtility.RemoveTag(tag);
+                if (!File.ReadAllBytes(settings).SequenceEqual(outside))
+                    File.WriteAllBytes(settings, outside);
+            }
+        }
+
+        [Test]
+        public void PendingToolTaskFailsTheStepAndRestoresTheUserScene()
+        {
+            string target = MakeScene("Target");
+            byte[] before = File.ReadAllBytes(target);
+            var pending = new TaskCompletionSource<object>();
+            bool invoked = false;
+            var reply = WithHandler("find_gameobjects", null, _ =>
+            {
+                invoked = true;
+                return pending.Task;
+            }, () => Call(EditRequest(target, Create("DoNotSave"), Step("find_gameobjects", ""))));
+
+            Assert.IsTrue(invoked);
+            Assert.IsFalse(pending.Task.IsCompleted);
+            Refused(reply, "step_failed");
+            StringAssert.Contains("finish synchronously", (string)reply["data"]["steps"].Last["error"]);
+            Assert.AreEqual(UserScene, SceneManager.GetActiveScene().path);
+            Assert.IsFalse(SceneVisitJournal.Pending);
+            CollectionAssert.AreEqual(before, File.ReadAllBytes(target));
+            Succeeds(Call(EditRequest(target, Create("CanRetry"))));
+        }
+
+        private static JObject WithHandler(string tool, Func<JObject, object> sync, Func<JObject, Task<object>> async,
+            Func<JObject> visit)
+        {
+            var field = typeof(CommandRegistry).GetField("_handlers", BindingFlags.Static | BindingFlags.NonPublic);
+            var handlers = (Dictionary<string, HandlerInfo>)field.GetValue(null);
+            var original = handlers[tool];
+            handlers[tool] = new HandlerInfo(tool, sync, async);
+            try
+            {
+                return visit();
+            }
+            finally
+            {
+                handlers[tool] = original;
+            }
         }
 
         [Test]

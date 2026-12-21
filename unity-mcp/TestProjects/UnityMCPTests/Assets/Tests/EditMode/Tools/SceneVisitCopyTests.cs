@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Newtonsoft.Json.Linq;
@@ -26,17 +27,42 @@ namespace MCPForUnityTests.Editor.Tools
         {
             string source = MakeScene("Source", "First");
             string guid = AssetDatabase.AssetPathToGUID(source);
+            byte[] original = File.ReadAllBytes(source);
             byte[] meta = File.ReadAllBytes(source + ".meta");
             string copy = MakeCopy(source);
             Succeeds(Call(EditRequest(copy, Create("Second"))));
             byte[] bytes = File.ReadAllBytes(copy);
 
-            Succeeds(Call(Request("publish", copy)));
+            var reply = Call(Request("publish", copy));
+            Succeeds(reply);
+            string backup = (string)reply["data"]["backup"];
+            Assert.That(backup, Does.Match("^Library/Gamachine/scene-backups/" + guid + "-[^/]+[.]unity$"));
+            CollectionAssert.AreEqual(original, File.ReadAllBytes(backup));
 
             Assert.IsFalse(File.Exists(copy));
             Assert.AreEqual(guid, AssetDatabase.AssetPathToGUID(source));
             CollectionAssert.AreEqual(meta, File.ReadAllBytes(source + ".meta"));
             CollectionAssert.AreEqual(bytes, File.ReadAllBytes(source));
+        }
+
+        [Test]
+        public void PublishKeepsTheTenNewestBackupsAcrossSources()
+        {
+            var paths = new List<string>();
+            string sourceA = MakeScene("SourceA", "A");
+            string sourceB = MakeScene("SourceB", "B");
+            for (int i = 0; i < 11; i++)
+            {
+                string source = i % 2 == 0 ? sourceA : sourceB;
+                string copy = MakeCopy(source);
+                var reply = Call(Request("publish", copy));
+                Succeeds(reply);
+                paths.Add((string)reply["data"]["backup"]);
+            }
+
+            Assert.IsFalse(File.Exists(paths[0]));
+            Assert.That(paths.Skip(1).All(File.Exists), Is.True);
+            Assert.AreEqual(10, Directory.GetFiles(Path.GetDirectoryName(paths[1]), "*.unity").Length);
         }
 
         [Test]

@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -102,7 +103,9 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
             if (published == null)
                 return SceneVisitCommand.Refuse(id, "conflict", "UnityYAMLMerge could not merge both scene versions.");
 
-            SceneVisitStore.WriteAtomic(Path.Combine(record, "backup.unity"), before);
+            const string backupDirectory = "Library/Gamachine/scene-backups";
+            string timestamp = DateTime.UtcNow.ToString("yyyyMMddTHHmmssfffffffZ", CultureInfo.InvariantCulture);
+            string backup = $"{backupDirectory}/{info.SourceGuid}-{timestamp}.unity";
             var journal = SceneVisitJournal.Capture(id, hash, source, before);
             try
             {
@@ -112,6 +115,7 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
                 if (!scene.IsValid() || !scene.isLoaded)
                     throw new IOException("The merged scene did not load.");
                 journal.Restore();
+                SceneVisitStore.WriteAtomic(backup, before);
             }
             catch (Exception ex)
             {
@@ -126,13 +130,36 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
                 journal.RollBack();
                 journal.Restore();
                 SceneVisitJournal.Clear();
+                File.Delete(backup);
                 return SceneVisitCommand.Refuse(id, "publish_failed", "Could not delete the published scene copy.");
             }
 
-            var result = Complete(id, hash, target, source, "publish", saved: true);
+            var result = Complete(id, hash, target, source, "publish", saved: true, backup: backup);
             SceneVisitJournal.Clear();
             Directory.Delete(record, recursive: true);
+            PruneBackups(backupDirectory);
             return result;
+        }
+
+        private static void PruneBackups(string directory)
+        {
+            try
+            {
+                var backups = Directory.EnumerateFiles(directory, "*.unity")
+                    .Select(path => (Path: path, Name: Path.GetFileNameWithoutExtension(path)))
+                    .Where(file => file.Name.Length > 33 && file.Name[32] == '-' &&
+                        Guid.TryParseExact(file.Name.Substring(0, 32), "N", out _))
+                    .OrderByDescending(file => file.Name.Substring(33), StringComparer.Ordinal)
+                    .ThenByDescending(file => file.Name, StringComparer.Ordinal)
+                    .Skip(10).ToArray();
+
+                foreach (var file in backups)
+                    File.Delete(file.Path);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                UnityEngine.Debug.LogWarning($"Could not prune scene backups: {ex.Message}");
+            }
         }
 
         private static byte[] Merge(string record, string baseFile, string theirs, string mine)
@@ -173,7 +200,7 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
 
         private static string RecordFolder(string guid) => Path.Combine(SceneVisitStore.Folder, "scene-copies", guid);
 
-        private static JObject Complete(string id, string hash, string target, string source, string action, bool saved)
+        private static JObject Complete(string id, string hash, string target, string source, string action, bool saved, string backup = null)
         {
             var data = new JObject
             {
@@ -185,6 +212,8 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
             };
             if (source != null)
                 data["source"] = source;
+            if (backup != null)
+                data["backup"] = backup;
             var reply = SceneVisitCommand.Reply(true, $"Scene {action} completed.", data);
             SceneVisitStore.Put(id, hash, reply);
             return reply;

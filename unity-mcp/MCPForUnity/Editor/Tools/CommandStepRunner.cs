@@ -12,7 +12,8 @@ namespace MCPForUnity.Editor.Tools
     internal static class CommandStepRunner
     {
         internal static async Task<(List<object> Results, int SuccessCount, int FailureCount)> RunAsync(
-            JArray commandsToken, bool failFast, Action<string, JObject> beforeInvoke = null, Func<bool> outsideSave = null)
+            JArray commandsToken, bool failFast, Action<string, JObject> beforeInvoke = null, Func<bool> outsideSave = null,
+            bool requireCompleted = false)
         {
             var commandResults = new List<object>(commandsToken.Count);
             // Serialized result per executed command, in lockstep with command index —
@@ -132,12 +133,15 @@ namespace MCPForUnity.Editor.Tools
                 {
                     beforeInvoke?.Invoke(toolName, commandParams);
                     var invocation = CommandRegistry.InvokeCommandAsync(toolName, commandParams);
-                    if (beforeInvoke != null && !invocation.IsCompleted)
+                    if (requireCompleted && !invocation.IsCompleted)
                     {
                         throw new InvalidOperationException("A scene visit step must finish synchronously.");
                     }
                     var result = await invocation.ConfigureAwait(true);
-                    bool callSucceeded = DetermineCallSucceeded(result) && !(outsideSave?.Invoke() ?? false);
+                    var serializedResult = requireCompleted ? SerializeResultForReferences(result) : null;
+                    bool callSucceeded = DetermineCallSucceeded(result) &&
+                        (serializedResult is not JObject response || DetermineCallSucceeded(response)) &&
+                        !(outsideSave?.Invoke() ?? false);
                     if (callSucceeded)
                     {
                         invocationSuccessCount++;
@@ -153,7 +157,7 @@ namespace MCPForUnity.Editor.Tools
                         callSucceeded,
                         result
                     });
-                    serializedResults.Add(callSucceeded ? SerializeResultForReferences(result) : null);
+                    serializedResults.Add(callSucceeded ? serializedResult ?? SerializeResultForReferences(result) : null);
 
                     if (!callSucceeded && failFast)
                     {
@@ -185,6 +189,8 @@ namespace MCPForUnity.Editor.Tools
         /// Matches whole-string reference values like "$[0]" or "$[0].data.instanceID".
         /// </summary>
         private static readonly Regex RefPattern = new(@"^\$\[(\d+)\](?:\.(.+))?$", RegexOptions.Compiled);
+
+        internal static bool IsReference(string value) => RefPattern.IsMatch(value);
 
         /// <summary>
         /// Serializes a command result to a JToken so later commands can reference into it.

@@ -177,6 +177,7 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
 
             string kind = null;
             string problem = null;
+            bool checkedForOutsideChanges = false;
             Application.logMessageReceived += RecordError;
             try
             {
@@ -184,10 +185,15 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
                 if (!scene.IsValid() || !scene.isLoaded)
                     throw new IOException("Target scene did not open.");
 
-                var run = CommandStepRunner.RunAsync(steps, failFast: true,
-                    beforeInvoke: (tool, args) => SceneVisitPolicy.CheckResolvedStep(scene.path, tool, args),
-                    outsideSave: () => guard.RefusedPaths.Count != 0).GetAwaiter().GetResult();
+                var pending = CommandStepRunner.RunAsync(steps, failFast: true,
+                    beforeInvoke: (tool, args) => SceneVisitPolicy.CheckResolvedStep(scene, tool, args),
+                    outsideSave: () => guard.RefusedPaths.Count != 0, requireCompleted: true);
+                if (!pending.IsCompleted)
+                    throw new InvalidOperationException("The scene visit step runner did not finish synchronously.");
+                var run = pending.GetAwaiter().GetResult();
                 data["steps"] = JArray.FromObject(run.Results);
+                guard.DetectChanges();
+                checkedForOutsideChanges = true;
                 if (run.FailureCount != 0)
                 {
                     kind = "step_failed";
@@ -197,12 +203,16 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
                 {
                     var count = Count(scene);
                     data["hierarchy"] = JObject.FromObject(new { roots = count.Roots, objects = count.Objects });
-                    if (!EditorSceneManager.SaveScene(scene))
+                    checkedForOutsideChanges = false;
+                    bool saved = guard.SaveTarget(scene);
+                    guard.DetectChanges();
+                    checkedForOutsideChanges = true;
+                    if (!saved)
                     {
                         kind = "save_failed";
                         problem = "The target scene could not be saved.";
                     }
-                    else
+                    else if (guard.RefusedPaths.Count == 0)
                     {
                         scene = EditorSceneManager.OpenScene(target, OpenSceneMode.Single);
                         if (!scene.IsValid() || !scene.isLoaded || Count(scene) != count)
@@ -229,12 +239,23 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
                 {
                     try
                     {
-                        if (kind != null || guard.RefusedPaths.Count != 0)
+                        if (!checkedForOutsideChanges)
+                            guard.DetectChanges();
+                        if (guard.RefusedPaths.Count != 0)
+                            kind = "outside_target";
+                        if (kind != null)
                             journal.RollBack();
                     }
                     finally
                     {
-                        journal.Restore();
+                        try
+                        {
+                            guard.RestoreOutsideChanges();
+                        }
+                        finally
+                        {
+                            journal.Restore();
+                        }
                     }
                     data["restored"] = true;
                 }
@@ -256,8 +277,10 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
                     journal.RollBack();
                     journal.Restore();
                 }
+                if (kind == "restore_failed")
+                    data["restoreError"] = problem;
                 kind = "outside_target";
-                problem = "A step attempted to save an asset outside the target scene.";
+                problem = "A scene visit step touched an object or file outside the target scene.";
                 data["paths"] = new JArray(guard.RefusedPaths.OrderBy(path => path, StringComparer.Ordinal));
             }
 
