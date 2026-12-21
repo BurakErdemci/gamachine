@@ -236,6 +236,20 @@ class TestCodexSessionNamesItsChat(unittest.IsolatedAsyncioTestCase):
                 "env_vars": ["GAMACHINE_CONVERSATION_ID"],
             })
 
+    async def test_tools_receive_the_token_directory_without_the_token(self):
+        token_dir = "test-token-directory"
+        token = "test-local-app-token"
+        with patch.dict(os.environ, {"GAMACHINE_TOKEN_DIR": token_dir, "LOCAL_APP_TOKEN": token}):
+            env, config = await self._start(7)
+        self.assertEqual(env["GAMACHINE_TOKEN_DIR"], token_dir)
+        self.assertNotIn("LOCAL_APP_TOKEN", env)
+        self.assertNotIn(token, env.values())
+        for name in ("unityai", "unityMCP"):
+            forwarded = config["mcp_servers"][name]["env_vars"]
+            self.assertIn("GAMACHINE_TOKEN_DIR", forwarded)
+            self.assertNotIn("LOCAL_APP_TOKEN", forwarded)
+        self.assertNotIn(token, repr(config))
+
     async def test_editorless_helper_gets_its_compile_workspace_and_no_editor(self):
         with patch("agentic.subagents.editorless_workspace", return_value="lane-worktree"):
             env, config = await self._start(8)
