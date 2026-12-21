@@ -35,7 +35,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import process_tree
 import unity_lanes
-from package_lock import PACKAGE_LOCK, package_locks_equal
+from package_lock import MCP_PACKAGE_NAME, PACKAGE_LOCK, embedded_mcp_in_lock, package_locks_equal
 from path_containment import is_within
 from spawn_env import build_spawn_env
 
@@ -785,12 +785,13 @@ def _package_input(rel: str) -> bool:
     return rel.lower().endswith(_PACKAGE_INPUT_SUFFIXES) or rel.rsplit("/", 1)[-1] == "package.json"
 
 
-def _package_inputs(project: str) -> Dict[str, str]:
-    """{posix rel: abs} of compile inputs under Packages/ (embedded package sources, asmdefs, dlls, package.json)."""
+def _package_inputs(project: str, *, exclude_mcp: bool) -> Dict[str, str]:
+    """{posix rel: abs} of compile inputs under Packages/."""
+    mcp_prefix = os.path.normcase(os.path.join("Packages", MCP_PACKAGE_NAME, ""))
     return {
         rel: path
         for rel, path in _walk_files(project, os.path.join(project, "Packages")).items()
-        if _package_input(rel)
+        if _package_input(rel) and not (exclude_mcp and os.path.normcase(rel).startswith(mcp_prefix))
     }
 
 
@@ -936,38 +937,42 @@ def _check_staleness(
     if src_ver_txt.strip() != ref_ver_txt.strip():
         return None, None, "ProjectSettings/ProjectVersion.txt differs from reference project"
 
-    # Unity can resave the lock with different object key order.
     src_lock, ref_lock = (
         unity_lanes._tracked_lock_path(project) if os.path.lexists(_project_path(project, ".git")) else PACKAGE_LOCK
         for project in (source_root, reference_project)
     )
     manifest = "Packages/manifest.json"
-    for src_rel, ref_rel in ((manifest, manifest), (src_lock, ref_lock)):
-        src_p = _project_path(source_root, src_rel)
-        ref_p = _project_path(reference_project, ref_rel)
-        src_exists = os.path.isfile(src_p)
-        ref_exists = os.path.isfile(ref_p)
-        if ref_rel == manifest and not (src_exists and ref_exists):
-            return None, None, f"{manifest} missing"
-        if src_exists != ref_exists:
-            return None, None, f"{ref_rel} differs from reference project"
-        if src_exists and not _same_content(src_p, ref_p):
-            if ref_rel != manifest:
-                with open(src_p, "rb") as src, open(ref_p, "rb") as ref:
-                    if package_locks_equal(src.read(), ref.read()):
-                        continue
-            return None, None, f"{ref_rel} differs from reference project"
+    src_manifest = _project_path(source_root, manifest)
+    ref_manifest = _project_path(reference_project, manifest)
+    if not (os.path.isfile(src_manifest) and os.path.isfile(ref_manifest)):
+        return None, None, f"{manifest} missing"
+    if not _same_content(src_manifest, ref_manifest):
+        return None, None, f"{manifest} differs from reference project"
+
+    src_path = _project_path(source_root, src_lock)
+    ref_path = _project_path(reference_project, ref_lock)
+    src_exists, ref_exists = os.path.isfile(src_path), os.path.isfile(ref_path)
+    if src_exists != ref_exists:
+        return None, None, f"{ref_lock} differs from reference project"
+    exclude_mcp = False
+    if src_exists:
+        with open(src_path, "rb") as src, open(ref_path, "rb") as ref:
+            src_bytes, ref_bytes = src.read(), ref.read()
+        if (src_bytes.replace(b"\r\n", b"\n") != ref_bytes.replace(b"\r\n", b"\n")
+                and not package_locks_equal(src_bytes, ref_bytes)):
+            return None, None, f"{ref_lock} differs from reference project"
+        exclude_mcp = embedded_mcp_in_lock(ref_bytes) or embedded_mcp_in_lock(src_bytes)
 
     # Embedded packages are compiled by Unity from their sources; the check only
     # reuses the reference's compiled package dlls, so any source difference
     # would give a false verdict (audit C1/C2).
-    manifest_text = _norm_text(os.path.join(reference_project, "Packages", "manifest.json")) or ""
-    src_pkg_inputs = _package_inputs(source_root)
+    manifest_text = _norm_text(ref_manifest) or ""
+    src_pkg_inputs = _package_inputs(source_root, exclude_mcp=exclude_mcp)
     src_pkg_inputs.update(_local_package_inputs(source_root, manifest_text))
     if source_root == reference_project:
         ref_pkg_inputs = src_pkg_inputs
     else:
-        ref_pkg_inputs = _package_inputs(reference_project)
+        ref_pkg_inputs = _package_inputs(reference_project, exclude_mcp=exclude_mcp)
         ref_pkg_inputs.update(_local_package_inputs(reference_project, manifest_text))
     pkg_diff = _first_content_difference(src_pkg_inputs, ref_pkg_inputs)
     if pkg_diff:

@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 import process_tree
-from package_lock import PACKAGE_LOCK as _PACKAGE_LOCK, package_locks_equal
+from package_lock import MCP_PACKAGE_NAME, PACKAGE_LOCK as _PACKAGE_LOCK, embedded_mcp_in_lock, package_locks_equal
 from providers.workspace_config import PROVIDER_LOCAL_PATHS, is_provider_local_path
 from spawn_env import build_spawn_env
 
@@ -433,9 +433,8 @@ def _has_worktree_at(project: str, directory: str) -> bool:
 
 
 def _copy_embedded_bridge(project: str, directory: str) -> None:
-    # The package is usually excluded by Git. Bee checks its sources against
-    # the main project. Installing a different version would invalidate them.
-    rel = os.path.join("Packages", "com.coplaydev.unity-mcp")
+    # Git usually excludes the installed package.
+    rel = os.path.join("Packages", MCP_PACKAGE_NAME)
     source, target = (os.path.join(os.path.realpath(root), rel) for root in (project, directory))
     if not os.path.isdir(source) or os.path.lexists(target):
         return
@@ -2175,6 +2174,12 @@ def _apply_editorless(project, record, ctx, base, head, timeout_s):
         original_lock = _matching_lock_bytes(project, base, lock_path) if separate_lock else None
         if original_lock is None:
             return _main_diff_refusal({lock_path: {"changed"}}, files)
+    elif not lock_worktree and lock_path in files:
+        # Unity can re-add the embedded bridge even when it was already committed on main.
+        clean_lock = _matching_lock_bytes(project, base, lock_path)
+        if clean_lock is not None and embedded_mcp_in_lock(clean_lock):
+            original_lock = clean_lock
+            separate_lock = True
     preserve_lock = separate_lock and original_lock is None
 
     try:

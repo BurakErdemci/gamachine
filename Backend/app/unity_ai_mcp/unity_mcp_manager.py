@@ -28,6 +28,7 @@ from git_exclude import (
     require_plain,
     resolve_git_exclude,
 )
+from package_lock import MCP_PACKAGE_NAME as _PACKAGE_NAME
 from spawn_env import build_spawn_env
 from .mcp_identity import Occupant, ServerIdentity, probe_port_identity
 from . import unity_project_presence
@@ -38,7 +39,6 @@ logger = logging.getLogger(__name__)
 _GENERATED_DIR_PATTERNS = ("__pycache__", "*.egg-info", "build", ".venv")
 _DIGEST_FILE = ".gamachine-source-digest"  # marks Gamachine's own resource copy
 _FILES_RECORD = ".gamachine-files.json"  # {sourceDigest, files: {relative path: sha256}} of what we copied
-_PACKAGE_NAME = "com.coplaydev.unity-mcp"
 # Written by every Gamachine before 2 Nov 2026 as the first line of Assets/Editor/UnityArchitectAIMCPSetup.cs.
 _LEGACY_SCRIPT_HEADER = "// Gamachine — MCP bağlantı yapılandırması"
 # Self-healing: a dead server is restarted at most _RESTART_CAP times per _RESTART_WINDOW_S.
