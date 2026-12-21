@@ -1598,8 +1598,8 @@ _TEXT_POSIX_WORD = r"""(?:'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n])*"|\\[^\r\n]
 _TEXT_POSIX_TAIL = re.compile(_TEXT_POSIX_WORD + r"(?:[ \t]+" + _TEXT_POSIX_WORD + r")*")
 _AWK_STRING = re.compile(r'"(?:[^"\\\r\n]|\\[^\r\n])*"')
 _AWK_TEXT = re.compile(r"[\w$ \t\r\n.,;:(){}\[\]=+*?%!^-]+", re.ASCII)
-# With a slash or a quote whose reading depends on the shell, strings cannot be told from code, so the
-# whole program must be harmless in either reading: no pipe, redirection or extension.
+# With a slash, strings cannot be told from regex literals, so the whole program must be harmless in
+# either reading: no pipe, redirection or extension.
 _AWK_ANY_READING = re.compile(r"[\w$ \t\r\n.,;:(){}\[\]=+*?%!^/\"-]+", re.ASCII)
 _AWK_COMPARISON = re.compile(r">(?=[= \t]*[0-9])")
 _AWK_UNSAFE_NAME = re.compile(r"\b(?:system|load|extension|getline|ARGV|ARGC|ENVIRON)\b")
@@ -1688,11 +1688,12 @@ def _text_program_risk(head: str, tail: str, tokens: Optional[list], dialect: st
     for program in programs:
         if not program.strip() or len(program) > 16_384:
             return _critical("shell_inline_code", head)
-        if awk and ("/" in program or (dialect != "posix" and '"' in program)):
-            allowed = _AWK_ANY_READING.fullmatch(program) and not _AWK_UNSAFE_NAME.search(program)
-        elif dialect != "posix" and '"' in program:
-            # Native Windows argument binding can change embedded quotes.
+        if dialect != "posix" and '"' in program:
+            # Native Windows argument binding can end the program at an embedded quote and turn the
+            # rest into further options or files.
             return _critical("shell_inline_code", head)
+        if awk and "/" in program:
+            allowed = _AWK_ANY_READING.fullmatch(program) and not _AWK_UNSAFE_NAME.search(program)
         elif awk:
             # Restrict the unquoted syntax. A slash or comment would make
             # string boundaries ambiguous without a full awk lexer.
@@ -1903,7 +1904,7 @@ def _sends(verb: str, args: list) -> bool:
 
 
 _GIT_BISECT_SAFE = frozenset({"start", "good", "bad", "old", "new", "skip", "reset", "log", "terms", "next"})
-_GIT_RISKY_OPTIONS = ("--hard", "--force", "--delete", "--discard-changes", "--worktree", "--prune", "--global",
+_GIT_RISKY_OPTIONS = ("--hard", "--force", "--force-create", "--delete", "--discard-changes", "--worktree", "--prune", "--global",
                       "--system", "--abort", "--exec", "--extcmd", "--open-files-in-pager", "--upload-pack",
                       "--receive-pack")
 
@@ -1961,7 +1962,7 @@ def _git_risk(args: list, operands: bool = False) -> Optional[Risk]:
                               or (operands and len(_checkout_operands(rest)) >= 2)):
         # `git checkout <ref> <path>` overwrites the working copy of that path.
         return _critical("shell_git_write", detail)
-    if sub == "switch" and (force or "--discard-changes" in rest):
+    if sub == "switch" and (force or "C" in shorts or "--force-create" in rest or "--discard-changes" in rest):
         return _critical("shell_git_write", detail)
     if sub == "restore" and not (("--staged" in rest or "S" in shorts)
                                  and "--worktree" not in rest and "W" not in shorts):
