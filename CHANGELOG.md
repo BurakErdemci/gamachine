@@ -16,6 +16,7 @@ Sign in to every CLI from inside Gamachine, install Codex and the other npm-base
 - **Sign in without opening a terminal.** Sign in opens a panel with a built-in terminal that runs the CLI's own sign-in command. Finish in the browser window it opens, or paste a code when asked. The panel checks the result, closes itself after a confirmed sign-in, and offers Retry or Open in external terminal otherwise.
 - **Recover from an expired sign-in in the chat.** When Claude Code or Kimi reports that its sign-in expired, the failed message shows **Sign in again**. The chat unlocks as soon as the CLI is signed in.
 - **Antigravity no longer opens sign-in tabs in the background.** While Antigravity is signed out, Gamachine skips its usage check and chat titles instead of starting it, and Settings shows it as signed out.
+- **An old Antigravity copy no longer hides the current one on Windows.** Gamachine follows the order of your own PATH, so sign-in status and usage come from the same `agy` your terminal runs.
 
 ### Install CLIs without Node.js
 - **Gamachine now ships its own Node.js (v24 LTS).** Installing Codex, and on Windows Copilot and OpenCode, works on a computer without Node.js, WinGet or administrator rights. CLIs installed this way live in Gamachine's own folder and are found by the app and its terminal. A Node.js you installed yourself keeps priority.
@@ -32,6 +33,12 @@ Sign in to every CLI from inside Gamachine, install Codex and the other npm-base
 ### Sessions and queues
 - **Idle CLI sessions are released for every provider**, without touching background work, and a released Codex helper resumes its saved thread.
 - **Queued messages are marked sent only when the provider takes them.** Queue identities survive a restart, and an abandoned queued opening comes back with its attachments.
+
+### Known, not fixed
+- If only an old Antigravity folder is on your PATH, Gamachine uses that old copy, as your terminal does. Update it or remove it from PATH.
+- OpenCode always shows as signed in, and Kimi's sign-in status shows as unknown.
+- The side chat has no **Sign in again** button; use the main chat or Settings → Models.
+- The phone remote shows sign-in buttons, but signing in works only on the computer.
 
 ## v4.2.0 — 19 December 2026
 
