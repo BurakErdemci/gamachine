@@ -10,6 +10,7 @@ import { parseContextReport } from '../../lib/contextReport';
 import { backendWorkspacePath } from '../../lib/backendWorkspacePath';
 import { apiHataMesaji } from '../../lib/apiError';
 import { stripBidi } from '../../lib/modelText';
+import { streamDraw } from '../../lib/streamDraw';
 import { isBranchIn, leftTabOf } from '../../lib/convFamily';
 import {
   claimRemoteMessage, deliverEffortRequest, onCardClosed, parseEffortRequest, parseChatModelChanged, parseModeChanged, parseRemoteMessage, phoneDeviceName,
@@ -298,11 +299,27 @@ export const useChat = (
   const runtimesRef = useRef<Record<number, ConvRuntime>>({});
   const [runtimes, setRuntimes] = useState<Record<number, ConvRuntime>>({});
   const rt = useCallback((id: number) => runtimesRef.current[id] ?? EMPTY_RUNTIME, []);
-  const patchConv = useCallback((id: number, fn: (r: ConvRuntime) => Partial<ConvRuntime>) => {
+  const drawRef = useRef<{ at: number; timer?: ReturnType<typeof setTimeout> }>({ at: 0 });
+  // `piece`: a piece of streamed text. The ref has it at once; the page draws it at most every
+  // streamDraw.everyMs, together with what arrived meanwhile. Any other change draws at once.
+  const patchConv = useCallback((id: number, fn: (r: ConvRuntime) => Partial<ConvRuntime>, piece = false) => {
     const cur = runtimesRef.current[id] ?? EMPTY_RUNTIME;
     runtimesRef.current = { ...runtimesRef.current, [id]: { ...cur, ...fn(cur) } };
+    const draw = drawRef.current;
+    const wait = piece ? draw.at + streamDraw.everyMs - Date.now() : 0;
+    // More than the whole wait means the clock was set back.
+    if (wait > 0 && wait <= streamDraw.everyMs) {
+      draw.timer ??= setTimeout(() => {
+        drawRef.current = { at: Date.now() };
+        setRuntimes(runtimesRef.current);
+      }, wait);
+      return;
+    }
+    clearTimeout(draw.timer);
+    drawRef.current = { at: Date.now() };
     setRuntimes(runtimesRef.current);
   }, []);
+  useEffect(() => () => clearTimeout(drawRef.current.timer), []);
   // A wake receipt can arrive before earlier frames on our own stream.
   // Remove the tag now, but split that stream only at its ordered receipt.
   const earlySplits = useRef(new Map<number, Map<string, QueuedMessage>>());
@@ -1162,8 +1179,8 @@ export const useChat = (
       pendingCommand: null, commandQueue: [], pendingQuestion: null, questionQueue: [],
       unread: false, unsynced: false,
     }));
-    const updateMessages = (fn: (prev: Message[]) => Message[]) =>
-      patchConv(targetConvId, r => ({ messages: fn(r.messages) }));
+    const updateMessages = (fn: (prev: Message[]) => Message[], piece = false) =>
+      patchConv(targetConvId, r => ({ messages: fn(r.messages) }), piece);
     const onScreen = () => activeConvIdRef.current === targetConvId;
     // File cards go straight to useFileSystem's slot only while this chat is
     // on screen; otherwise they wait in this chat's entry (see `parkedCards`).
@@ -1373,6 +1390,7 @@ export const useChat = (
                 }
                 continue;
               }
+              const isPiece = data.type === 'text' || data.type === 'thinking';
               updateMessages(prev => prev.map(msg => {
                 if (msg.id === aiMsgId) {
                   const updated = { ...msg };
@@ -1504,10 +1522,10 @@ export const useChat = (
                   return updated;
                 }
                 return msg;
-              }));
+              }), isPiece);
               // Canlı aktivite göstergesi: status event'leri + türev sinyaller.
               const setActivity = (fn: (prev: ChatActivity | null) => ChatActivity | null) =>
-                patchConv(targetConvId, r => ({ activity: fn(r.activity) }));
+                patchConv(targetConvId, r => ({ activity: fn(r.activity) }), isPiece);
               if (data.type === 'status') {
                 // Different agy chats run their turns at the same time;
                 // `agy_queued` means this turn waits (behind this chat's own

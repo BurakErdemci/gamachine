@@ -16,6 +16,11 @@
  */
 import { beforeEach } from 'vitest'
 import { aktifDilAyarla } from './renderer/lib/i18n'
+import { streamDraw } from './renderer/lib/streamDraw'
+
+// Streamed text reaches the state at once, so a test can read it right after a frame.
+// __tests__/stream-draw.test.tsx covers the real interval.
+streamDraw.everyMs = 0
 
 const createStorage = (): Storage => {
   const map = new Map<string, string>()
