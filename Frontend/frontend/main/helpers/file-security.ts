@@ -196,12 +196,28 @@ export function hasDotDotSegment(p: string): boolean {
 }
 
 /**
+ * True for a network or device path (`\\server\share`, `\\?\`, `\\.\`) on another root than the
+ * workspace. Every gate asks this BEFORE resolving: resolving stats the path, and on Windows a stat of a
+ * foreign share already sends the user's NTLM sign-in to that server, so a refusal afterwards is too late.
+ * The path may come from a tool's reply with no click in between (the play test card's picture).
+ */
+function isOnForeignShare(filePath: string, workspacePath: string): boolean {
+  if (process.platform !== 'win32') return false
+  const rootOf = (p: string) => path.parse(path.resolve(p)).root.toLowerCase()
+  const root = rootOf(filePath)
+  if (!root.startsWith('\\\\') || root === rootOf(workspacePath)) return false
+  // A project on a mapped drive resolves to its share, so both spellings name the same place.
+  const resolvedWorkspace = safeResolve(workspacePath)
+  return resolvedWorkspace === null || root !== rootOf(resolvedWorkspace)
+}
+
+/**
  * Yazma/okuma izni sadece workspace içindeki Assets/Scripts/*.cs dosyalarına verilir.
  * Path traversal, symlink ve dışarı çıkış girişimlerini engeller.
  */
 export function isAllowedUnityScriptPath(filePath: string, workspacePath: string): boolean {
   try {
-    if (!filePath || !workspacePath || hasDotDotSegment(filePath)) return false
+    if (!filePath || !workspacePath || hasDotDotSegment(filePath) || isOnForeignShare(filePath, workspacePath)) return false
 
     // Eğer yol absolute değilse, önce workspace ile birleştirip öyle kontrol etmeliyiz
     const absoluteFilePath = path.isAbsolute(filePath) ? filePath : path.resolve(workspacePath, filePath)
@@ -234,7 +250,7 @@ export function isAllowedUnityScriptPath(filePath: string, workspacePath: string
  */
 export function isAllowedWorkspacePath(targetPath: string, workspacePath: string): boolean {
   try {
-    if (!targetPath || !workspacePath || hasDotDotSegment(targetPath)) return false
+    if (!targetPath || !workspacePath || hasDotDotSegment(targetPath) || isOnForeignShare(targetPath, workspacePath)) return false
 
     const resolvedTarget = safeResolve(targetPath)
     const resolvedWorkspace = safeResolve(workspacePath)
@@ -264,7 +280,7 @@ export function isInsideWorkspace(
   platform: string = process.platform,
 ): boolean {
   try {
-    if (!targetPath || !workspacePath || hasDotDotSegment(targetPath)) return false
+    if (!targetPath || !workspacePath || hasDotDotSegment(targetPath) || isOnForeignShare(targetPath, workspacePath)) return false
 
     let resolvedTarget = safeResolve(targetPath)
     let resolvedWorkspace = safeResolve(workspacePath)
@@ -362,7 +378,7 @@ export function okumaKarariVer(
   const reddet = (yol: string, sebep: RedSebebi = 'denied'): OkumaKarari =>
     ({ izinli: false, cozulmusYol: yol, sebep })
   try {
-    if (!filePath || !workspacePath || hasDotDotSegment(filePath)) return reddet('')
+    if (!filePath || !workspacePath || hasDotDotSegment(filePath) || isOnForeignShare(filePath, workspacePath)) return reddet('')
 
     const cozulmus = safeResolve(filePath)
     const cozulmusWs = safeResolve(workspacePath)
@@ -570,7 +586,7 @@ export function readBinaryFileFromWorkspace(
  */
 export function isAllowedWorkspaceWriteFile(filePath: string, workspacePath: string): boolean {
   try {
-    if (!filePath || !workspacePath || hasDotDotSegment(filePath)) return false
+    if (!filePath || !workspacePath || hasDotDotSegment(filePath) || isOnForeignShare(filePath, workspacePath)) return false
 
     const absoluteFilePath = path.isAbsolute(filePath) ? filePath : path.resolve(workspacePath, filePath)
     const resolvedForExt = safeResolve(absoluteFilePath)
