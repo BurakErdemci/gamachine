@@ -691,12 +691,13 @@ export const useChat = (
     pending: number; succeeded: boolean; before: Conversation['title_source']; wasMarked: boolean;
   }>());
 
-  const fetchConversations = useCallback(async (userId: number) => {
-    if (!API) return;
+  // False when this read put no list on screen: it failed, or a newer read overtook it.
+  const fetchConversations = useCallback(async (userId: number): Promise<boolean> => {
+    if (!API) return false;
     const seq = ++listSeqRef.current;
     try {
       const res = await axios.get(`${API}/conversations/${userId}`);
-      if (seq !== listSeqRef.current) return;
+      if (seq !== listSeqRef.current) return false;
       const pending = pendingHiddenRef.current;
       const titles = liveTitlesRef.current;
       const userTitled = userTitledRef.current;
@@ -713,7 +714,8 @@ export const useChat = (
         for (const [id, live] of titles) if (live.seq < seq) titles.delete(id);
       }
       setConversations(list);
-    } catch (err) { console.error("Sohbet listesi hatası:", err); }
+      return true;
+    } catch (err) { console.error("Sohbet listesi hatası:", err); return false; }
   }, [API]);
 
   // The server never writes an AI title over a user title, so a frame for a

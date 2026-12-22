@@ -66,7 +66,8 @@ export function useRemoteConversationRefresh(
   }, [transport]);
 }
 
-/** Wait for the initial list, then give a missing notification chat one fresh list read. */
+/** Wait for the initial list, then give a missing notification chat one fresh list read. A read that
+ *  brought no list (`false`: the phone was still waking up) does not count; the next list asks again. */
 export function useNotificationChat(
   session: SessionLike | null,
   conversations: Conversation[],
@@ -96,8 +97,11 @@ export function useNotificationChat(
     } else if (!retried) {
       const next = { session, id };
       attempt.current = next;
-      const finish = () => { if (attempt.current === next) setFinished(next); };
-      void refresh().then(finish, finish);
+      void refresh().catch(() => false).then((read) => {
+        if (attempt.current !== next) return;
+        if (read === false) attempt.current = null;
+        else setFinished(next);
+      });
     }
   }, [id, session, conversations, conversationsReady, open, refresh, finished]);
 }
