@@ -1,0 +1,490 @@
+/* Gamachine 4.2.1 polish layer. Load LAST, after every styles/gm/*.css file.
+   Additive: no control is removed, reordered or moved to another place; no new colour is introduced (only tokens).
+   Each section names the file it belongs to when it is split. Numbers (#1..) match the table in CILA.md.
+   Checked on the default theme (arena), Windows, 1266x843 / 1600x1000 / 1920x1080, Turkish. Rules that are plain bug fixes have no theme scope; the rest is scoped to arena
+   so that Sade / Pafta / Atolye / Ozel stay as they are until somebody has looked at them. */
+
+/* =====================================================================================
+   A. BUG FIXES (every theme)
+   ===================================================================================== */
+
+/* #1 thread.css, settings.css: a 10 px scroll bar appeared only on long content and pushed the whole column 5 px left,
+   away from its own title and message box. Both edges are reserved, so the column never moves. */
+.thread, .set-main, .wl-main { scrollbar-gutter: stable both-edges; }
+/* in a narrow chat the two reserved edges would narrow the column; it keeps the width of the title and the message box */
+.thread { overflow-x: hidden; }
+.thread-col { width: min(800px, 100cqi); max-width: none; margin-inline: calc((100% - min(800px, 100cqi)) / 2); }
+
+/* #2 settings.css .set-prov: a row with usage has four children in a three column grid, so the button fell into the
+   28 px icon column and its text ran out over the card edge. */
+.set-prov { grid-template-columns: 28px minmax(0, 1fr) auto auto; }
+.set-prov > .btn { justify-self: end; }
+.set-prov > :nth-child(3):last-child { grid-column: 3 / -1; }
+
+/* #3 workspace.css .ft-head: a long project path ran 240 px out of the panel and gave it a sideways scroll bar.
+   One line, cut at the START: the end of a path is the part that says which project it is. */
+.ftree .ft-head .ws-label { overflow: hidden; }
+.ftree .ft-head .ws-label > span:first-child {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left;
+  font-family: var(--font-body); font-size: var(--fs-meta); font-weight: 500; text-transform: none; letter-spacing: 0;
+}
+.wl-proj-path { direction: rtl; text-align: left; }
+/* a left-to-right mark in front keeps the first "/" of a macOS path at the front */
+.ftree .ft-head .ws-label > span:first-child::before, .wl-proj-path::before { content: "\200e"; }
+.ftree .ft-head .ws-label::after { display: none; }
+.ws-pane[data-pane="dosyalar"] { overflow-x: hidden; }
+
+/* #4 shell.css .chat: on hover the number was replaced by two buttons, so the title was cut at another letter under the
+   pointer. The buttons now lie over the end of the row. */
+.chat { --chat-over: var(--shell-bg-2); }
+.chat.is-active { --chat-over: var(--shell-bg-active); }
+.chat:hover .chat-meta, .chat:focus-within .chat-meta { display: inline; visibility: hidden; }
+.chat .chat-actions {
+  position: absolute; right: 6px; top: 6px; padding-left: 20px;
+  background: linear-gradient(to right, transparent, var(--chat-over) 18px);
+}
+
+/* #5 thread.css .composer textarea: the focus ring was drawn twice, a box inside a box. One ring, on the whole field. */
+.stage .composer textarea:focus-visible { outline: none; }
+
+/* #6 connectors page: the only native disclosure triangle in the app; drawn like the approval card's "+". */
+.set-card details.set-row > summary { list-style: none; cursor: pointer; display: flex; align-items: center; justify-content: space-between; font-size: 14px; line-height: 20px; color: var(--ink-dim); }
+.set-card details.set-row > summary::-webkit-details-marker { display: none; }
+.set-card details.set-row > summary::after { content: ""; width: 7px; height: 7px; margin-right: 5px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg); }
+.set-card details.set-row[open] > summary::after { transform: translateY(2px) rotate(225deg); }
+
+/* settings.css .tc-art: the theme previews had shrunk to a 20 px strip (a grid inside a flex column without a width). */
+.theme-card > .tc-art { width: 100%; }
+
+/* hub.css .ar-refresh: "Refresh" sat 7 px lower than the button beside it. */
+[data-hub="arena"] .hub-head-acts .ar-refresh { margin-top: 0; }
+
+/* workspace.css: "not connected" is a state, not an error and not a request. */
+.connection-row[data-online="false"] .connection-dot { background: var(--term-dim); }
+.connection-row[data-online="false"] .connection-status { color: var(--term-dim); }
+
+/* =====================================================================================
+   B. ONE SCALE (tokens.css, [data-theme="arena"])
+   ===================================================================================== */
+:root[data-theme="arena"] {
+  /* #7 one scale: 12 / 13 / 14 / 15 / 20 / 24 / 30 (46 only for the welcome title and the level), whole-pixel line heights.
+     The half sizes (11, 11.5, 12.5, 13.5, 14.5) go; the last stragglers are gathered in section K. */
+  --fs-meta: 12px; --fs-small: 13px; --fs-body: 15px; --fs-title: 24px;
+  --lh-body: 24px;
+  --label-track: .1em;
+  /* #8 three text tones instead of five near-equal greys */
+  --shell-text-dim: #A2A9B9; --ink-faint: #8C95AB; --ink-dim: #BEC3CF;
+  /* #9 one curve, two lengths */
+  --c-quick: 160ms; --c-move: 240ms; --c-ease: cubic-bezier(.2, .7, .2, 1);
+}
+
+:root[data-theme="arena"] {
+  /* ----------------- shared: every control answers in the same way (#9) ----------------- */
+  & :is(button, a, summary, input, textarea, .chat, .file-row, .ft-row, .wl-proj, .qc, .set-row, .composer) {
+    transition: background-color var(--c-quick) var(--c-ease), color var(--c-quick) var(--c-ease), border-color var(--c-quick) var(--c-ease),
+      box-shadow var(--c-quick) var(--c-ease), opacity var(--c-quick) var(--c-ease), transform var(--c-quick) var(--c-ease);
+  }
+  & :is(.icon-btn, .btn, .pick, .project, .tb-act, .scene-chip, .ft-tool, .ws-w, .send, .side-profile, .chat-nav-btn, .foot-btn, .new-chat):active:not(:disabled) {
+    transform: translateY(1px);
+  }
+  & :is(.icon-btn, .strip-item, .foot-btn, .ws-w, .btn) :is(svg) { flex: none; }
+
+  /* a ring outside a cut shape would be cut with it: draw it inside */
+  & :is(.project, .crew-pill, .chat-nav-btn, .unity > button.underline, .hub-tab, .send):focus-visible { outline-offset: -3px; }
+  &[data-motion="reduced"] :is(button, a, summary, input, textarea, .chat, .file-row, .ft-row, .wl-proj, .qc, .set-row, .composer) { transition: none; }
+  @media (prefers-reduced-motion: reduce) { & :is(button, a, summary, input, textarea, .chat, .file-row, .ft-row, .wl-proj, .qc, .set-row, .composer) { transition: none; } }
+
+  /* =====================================================================================
+     C. SHELL (shell.css): two left edges, 24 for icons and labels, 52 for text (#10)
+     ===================================================================================== */
+  & .brand:not(.wl-brand) { padding: 0 8px 0 10px; }
+  & .project { background: var(--shell-bg-2); border-color: transparent; padding: 8px 11px; gap: 10px; clip-path: var(--clip-sm); border-radius: 0; }
+  & .project:hover { background: var(--shell-bg-active); }
+  & .project-text { line-height: 18px; }
+  & .project-name { font-size: 14px; line-height: 20px; }
+  & .project-meta { line-height: 16px; }
+  & .new-chat { height: 36px; padding: 0 12px; font-size: 14px; }
+  & .new-chat kbd, & .set-back kbd { font-family: var(--font-body); font-size: 12px; color: var(--ink-faint); }
+  & .side-label { margin: 24px 12px 8px; line-height: 16px; color: var(--ink-faint); }
+  & .side-label::after { display: none; }
+  & .side-count { font-family: var(--font-body); font-weight: 500; }
+  & .chat { padding: 0 12px; gap: 10px; }
+  & .chat .status { margin: 0 6px 0 5px; }
+  & .chat .status-running, & .chat .status-pending { width: 8px; height: 8px; margin: 0 5px; }
+  & .status-idle { width: 7px; height: 7px; border: 0; background: var(--paper-line-strong); opacity: .75; transform: scale(.72); }
+  & .chat-title { line-height: 20px; }
+  & .chat-no { font-family: var(--font-body); font-variant-numeric: tabular-nums; color: var(--ink-faint); }
+  & .chat.is-active { box-shadow: inset 2px 0 0 var(--row-mark); }
+  & .chat.is-active .chat-title { font-weight: 500; }
+  & .chat-quest { min-height: 52px; padding: 8px 12px; }
+  & .chat-quest .status { margin-top: 6px; }
+  & .chat-sub { line-height: 16px; }
+  & .chat-quest .badge { margin-top: 0; align-self: center; }
+  /* when the "!" arrives it takes the number's place; the number used to jump 20 px to the left */
+  & .chat:has(.badge) .chat-no { display: none; }
+  & .side-profile { border-color: transparent; background: none; padding: 8px 8px; gap: 10px; }
+  & .side-profile:hover { background: var(--shell-bg-2); }
+  & .side-profile-text { line-height: 18px; }
+  & .side-profile-meta { line-height: 16px; }
+  & .xp-mini { height: 2px; margin-top: 6px; }
+  & .side-foot { margin-top: 4px; padding-top: 8px; gap: 4px; }
+  & .foot-btn { height: 36px; padding: 0 12px; gap: 10px; }
+  & .foot-help { width: 36px; padding: 0; justify-content: center; }
+
+  /* top bar: one row of quiet controls (#11). The bay keeps its switch; its words sit on one centre line. */
+  & .topbar { padding-right: 12px; }
+  & .unity { background: none; border-right-color: transparent; gap: 10px; min-width: min(468px, 46cqi); }
+  & .unity[data-unity="off"] .us-leds { opacity: .55; }
+  & .unity-read { grid-template-columns: max-content minmax(0, 1fr) auto; align-items: baseline; column-gap: 6px; row-gap: 0; }
+  & .unity-k { grid-row: 1; grid-column: 1; font-size: 14px; line-height: 20px; text-transform: none; letter-spacing: 0; color: var(--shell-text); }
+  & .unity-word { grid-row: 1; grid-column: 2; font-size: 14px; line-height: 20px; font-weight: 500; }
+  & .unity-hint { font-size: 12px; line-height: 16px; color: var(--ink-faint); }
+  & .unity[data-unity="off"] .unity-hint { grid-row: 2; grid-column: 1 / -1; }
+  & .unity[data-unity="off"] .unity-hint::before { content: none; }
+  & .unity > button.underline { margin-left: auto; text-decoration: none; padding: 6px 12px; font-size: 13px; line-height: 20px; color: var(--shell-text); background: var(--shell-bg-active); clip-path: var(--clip-sm); }
+  & .unity > button.underline:hover { background: var(--shell-line); }
+  & .topbar .pick { border-color: transparent; background: none; height: 36px; border-radius: 2px; }
+  & .topbar .pick:hover, & .topbar .pick[aria-expanded="true"] { background: var(--shell-bg-2); }
+  & .topbar-right { gap: 4px; }
+  & .model-name { font-size: 14px; line-height: 20px; letter-spacing: 0; }
+  & .mode-pick { font-size: 14px; line-height: 20px; color: var(--shell-text-dim); }
+
+  /* =====================================================================================
+     D. CONVERSATION (thread.css)
+     ===================================================================================== */
+  /* #12 chat header: the title is the headline, everything that only repeats the sidebar becomes one quiet line under
+     it. The chip and the two buttons keep their row and side. A new "Approval" cell joins the quiet line, so the header
+     no longer re-flows when a card arrives. */
+  & .title-block {
+    display: grid; grid-template-columns: auto auto auto minmax(0, 1fr) auto auto; column-gap: 0; row-gap: 6px; align-items: center;
+    padding: 18px 40px 16px; border-bottom: 0;
+  }
+  & .title-block::after { content: ""; position: absolute; left: 40px; right: 40px; bottom: 0; height: 1px; background: var(--paper-line); }
+  & .tb-cell { gap: 5px; align-items: center; }
+  & .tb-scene, & .tb-scene-val { display: contents; }
+  & .tb-title { grid-row: 1; grid-column: 1 / 5; margin: 0; padding-right: 16px; }
+  & .tb-title .tb-v { line-height: 32px; font-size: 24px; letter-spacing: -.005em; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  & .scene-mode { grid-row: 1; grid-column: 5; }
+  & .tb-date { grid-row: 1; grid-column: 6; margin-left: 12px; }
+  & .tb-no { grid-row: 2; grid-column: 1; }
+  & .tb-scene .tb-v { grid-row: 2; grid-column: 2; }
+  & .tb-rev { grid-row: 2; grid-column: 3; }
+  & .tb-actions { grid-row: 2; grid-column: 4 / -1; justify-self: end; margin: 0; }
+  & .tb-scene > .tb-k, & .tb-proj-sep { display: none; }
+  & .title-block .tb-k { font-family: var(--font-body); font-size: 13px; line-height: 20px; text-transform: none; letter-spacing: 0; color: var(--ink-faint); }
+  & .title-block .tb-cell:not(.tb-title) .tb-v { font-family: var(--font-body); font-size: 13px; line-height: 20px; font-weight: 400; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+  & .title-block .tb-rev .tb-v { color: var(--accent-text); }
+  & .tb-scene .tb-v::before, & .tb-rev::before { content: "\00b7"; margin: 0 7px; color: var(--paper-line-strong); }
+  @container stage (max-width: 520px) { & .tb-scene .tb-v::before { content: none; } }
+  & .tb-rev::before { margin-right: 2px; }
+  & .tb-actions .tb-act, & .scene-chip {
+    height: 30px; padding: 0 10px; gap: 7px; font-size: 13px; line-height: 20px; font-weight: 500; border-color: transparent;
+    background: var(--paper-raised); color: var(--ink-dim); border-radius: 2px;
+  }
+  & .tb-actions .tb-act:hover:not(:disabled), & .scene-chip:hover { background: var(--paper-sunk); border-color: transparent; color: var(--ink); }
+  & .scene-chip-v { font-weight: 500; }
+
+  /* the text fades out before it meets the message box instead of being cut by it */
+  & .thread { --cut: linear-gradient(to bottom, transparent 0, black 16px, black calc(100% - 28px), transparent 100%); -webkit-mask-image: var(--cut); mask-image: var(--cut); }
+
+  /* #13 reading rhythm: 28 between turns, 12 inside one, 24 px lines; nothing shouts above an answer */
+  & .thread-col { padding: 24px 40px 32px; gap: 28px; }
+  & .msg-ai, & .msg-stack { gap: 12px; }
+  & .msg-who { text-transform: none; letter-spacing: .01em; font-size: 14px; line-height: 20px; font-weight: 600; margin-bottom: 4px; color: var(--ink-dim); }
+  & .msg-ai > .msg-who { margin-bottom: -6px; }
+  & .msg-who time { font-family: var(--font-body); font-size: 12px; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+  & .msg-user .msg-who { font-size: 0; gap: 0; }
+  & .msg-user .msg-who time { font-size: 12px; }
+  & .msg-body { font-size: 15px; line-height: 24px; }
+  & .msg-user .msg-body { border: 0; border-radius: 0; padding: 12px 16px; clip-path: polygon(0 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%); }
+  & .msg-body p + p, & .msg-body p + ul, & .msg-body p + ol { margin-top: 12px; }
+  & .msg-body :is(ul, ol) { gap: 6px; margin-top: 10px; }
+  & .msg-body :is(ul, ol) + p { margin-top: 14px; }
+  & .msg-body :is(h1, h2, h3) { border: 0; padding: 0; margin: 24px 0 8px; font-family: var(--font-title); font-size: 20px; line-height: 28px; }
+  & .msg-body h3 { font-size: 15px; line-height: 24px; }
+  & .msg-body .md-pre { margin: 16px 0; }
+  & .msg-body code { font-size: 13px; padding: 2px 5px; }
+  & .stage .chat-table { margin: 16px 0; border: 0; border-top: 1px solid var(--paper-line); border-bottom: 1px solid var(--paper-line); border-radius: 0; }
+  & .stage .chat-table table { font-size: 14px; line-height: 20px; }
+  & .stage .chat-table th { background: none; font-family: var(--font-body); font-size: 13px; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--ink-faint); padding: 8px 12px; }
+  & .stage .chat-table td { padding: 10px 12px; }
+  & .stage .chat-table :is(th, td):first-child { padding-left: 0; }
+  & .stage .chat-table tr { background: none; }
+
+  /* #14 code: the code is what you look at, its frame steps back; the last line is no longer faded out */
+  & .stage .code { border-color: transparent; border-radius: 0; clip-path: var(--clip-md); }
+  & .code-head { height: 36px; padding: 0 8px 0 16px; background: none; border-bottom: 0; font-family: var(--font-body); }
+  & .code-path b { color: var(--code-dim); font-weight: 500; font-family: var(--font-body); font-size: 12px; }
+  & .stage .thread .code-body { -webkit-mask-image: none; mask-image: none; padding: 2px 0 16px; font-size: 13px; line-height: 20px; }
+  & .code-copy { height: 28px; }
+
+  /* tool line (#15): an ordinary line of work, not a framed box; a failed step is marked by its word, the frame stays */
+  & .stage .tool summary { border-color: transparent; background: none; padding: 4px 8px 4px 0; margin-left: 0; line-height: 20px; border-radius: 2px; color: var(--ink-faint); }
+  & .stage .tool summary:hover { background: none; color: var(--ink); }
+  & .working { min-height: 24px; line-height: 20px; }
+  & .working-meta { font-variant-numeric: tabular-nums; }
+
+  /* #16 composer: one field, one ring, no 3 px shadow that made its right edge miss the column; a dead Send is grey */
+  & .composer-wrap { padding: 4px 40px 14px; }
+  & .composer { box-shadow: none; border-color: transparent; background: var(--paper-raised); border-radius: 0; clip-path: var(--clip-sm); padding: 6px; min-height: 52px; }
+  & .composer:focus-within { background: var(--paper-sunk); border-color: transparent; box-shadow: inset 0 -2px 0 var(--ink-faint); }
+  & .composer textarea { font-size: 15px; line-height: 24px; }
+  & .composer:focus-within textarea::placeholder { color: var(--shell-text-dim); }
+  & .send { clip-path: var(--clip-sm); border-radius: 0; box-shadow: none; }
+  & .send.is-stop, & .send.is-stop:hover { background: var(--row-mark); color: var(--shell-bg); filter: none; }
+  & .send:disabled { opacity: 1; background: var(--paper-line); color: var(--ink-faint); }
+  & .composer:focus-within .send:disabled { background: var(--paper-line-strong); color: var(--paper-bg); }
+  & .strip { padding: 10px 0 0; gap: 18px; line-height: 16px; }
+  & .strip-sep { display: none; }
+  & .strip .strip-item { padding: 2px 0; font-size: 12px; line-height: 16px; color: var(--ink-faint); }
+  & .strip .strip-item:hover { background: none; color: var(--ink); }
+  & .strip .strip-item b { font-weight: 500; }
+  & .strip-more { margin-left: auto; }
+
+  /* #17 previous / next message: orange belongs to "you must decide"; these are plain tools */
+  & .chat-nav { right: 12px; }   /* in a small window it stood on the answer's right edge */
+  & .chat-nav-btn { background: var(--paper-raised); color: var(--ink-dim); border-radius: 0; clip-path: var(--clip-sm); box-shadow: none; opacity: 1; }
+  & .chat-nav-btn:hover, & .chat-nav-btn:focus-visible { background: var(--paper-sunk); color: var(--ink); }
+
+  /* #18 approval card: the one loud thing in the window, now set in order. Main and second button share weight. */
+  & .approval[data-state="pending"] { padding: 0 24px 24px; row-gap: 8px; }
+  & .approval[data-state="pending"] > .approval-head { margin: 0 -24px 12px; padding: 0 24px 0 22px; }
+  & .approval .approval-name { font-size: 24px; line-height: 32px; letter-spacing: -.005em; }
+  & .approval[data-state="pending"] .approval-sentence { font-size: 15px; line-height: 24px; margin-top: 0; }
+  & .approval .btn, & .confirm .btn { font-weight: 600; letter-spacing: .06em; font-size: 14px; }
+  & :is(.approval, .confirm, .wl-actions) .btn-primary { font-weight: 700; }
+  & .approval .btn-ghost, & .confirm .btn-ghost { box-shadow: inset 0 0 0 1px var(--paper-line-strong); }
+  & .approval .btn-ghost:hover { box-shadow: inset 0 0 0 1px var(--ink); }
+
+  /* #19 helpers: the round pill joins the family; the strip stands on the column's two edges */
+  & .crew-pill { border-radius: 0; clip-path: var(--clip-sm); border-color: transparent; background: var(--paper-raised); box-shadow: none; height: 30px; padding: 0 12px; font-size: 13px; line-height: 20px; }
+  & .thread-wrap > .crew { width: min(720px, calc(100% - 80px)); border-color: transparent; border-radius: 0; background: var(--paper-raised); padding: 8px; margin-top: 12px; box-shadow: none; }
+  & .thread-wrap > .crew:has(.crew-list) { max-height: 62%; }
+  & .crew-list { gap: 0; }
+  & .crew-list .h > span { font-size: 12px; text-transform: none; letter-spacing: 0; }
+  & .crew-said { font-size: 12px; font-style: normal; }
+  & .crew-foot .btn { font-family: var(--font-body); font-size: 13px; font-weight: 500; text-transform: none; letter-spacing: 0; }
+  & .crew-chip { background: none; padding: 4px 8px; }
+  & .crew-chip:hover { background: var(--paper-sunk); }
+  & .crew-doing { font-size: 12px; line-height: 16px; }
+  & .st[data-s="running"] .st-l { box-shadow: none; width: 7px; height: 7px; }
+
+  /* #20 side question: it was rounded, blurred and wider than the column, the only such window in the app */
+  & .stage .absolute.rounded-xl.shadow-2xl { left: 40px; right: 40px; max-width: 720px; margin-inline: auto; border-radius: 0; border-color: var(--quest-edge); box-shadow: var(--shadow-card); }
+  & .stage .absolute.rounded-xl.shadow-2xl > div { border-color: transparent; padding-inline: 16px; }
+  & .stage .absolute.rounded-xl.shadow-2xl > div:first-child { height: 44px; background: var(--quest-strip); }
+  & .stage .absolute.rounded-xl.shadow-2xl .font-bold { font-family: var(--font-title); font-size: 14px; font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--ink); }
+  & .stage .absolute.rounded-xl.shadow-2xl p { font-size: 13px; line-height: 20px; }
+  & .stage .absolute.rounded-xl.shadow-2xl > div:last-child { padding-block: 0 16px; }
+  & .stage .absolute.rounded-xl.shadow-2xl textarea { border-radius: 2px; font-size: 14px; line-height: 20px; padding: 10px 12px; border-color: transparent; }
+  & .stage .absolute.rounded-xl.shadow-2xl textarea:focus { outline: 0; border-color: var(--shell-text-dim); }
+  & .stage .absolute.rounded-xl.shadow-2xl button { border-radius: 2px; }
+
+  /* branch tabs above the thread: same family (ChatTabs.tsx carries its own utility classes) */
+  & .thread-tabs .rounded-md { border-radius: 2px; }
+  & .thread-tabs .rounded-full { border-radius: 0; }
+  & .thread-tabs .font-mono { font-family: var(--font-body); font-variant-numeric: tabular-nums; }
+  & .thread-tabs > div { border-bottom-color: transparent; }
+
+  /* =====================================================================================
+     E. WORKSPACE (workspace.css): every row starts on the same line, 20 px in (#21)
+     ===================================================================================== */
+  & .ws-head { height: 52px; padding: 0 12px 0 20px; }
+  & .ws-title { font-family: var(--font-title); font-size: 20px; line-height: 28px; text-transform: none; letter-spacing: 0; }
+  & .ws-widths { border-color: transparent; padding: 0; gap: 2px; }
+  & .ws-w[aria-pressed="true"] { box-shadow: none; background: var(--paper-sunk); }
+  & .ws-tabs { padding: 0 12px; gap: 0; }
+  & .ws-tab { font-size: 12px; font-weight: 600; letter-spacing: .06em; height: 40px; }
+  /* the mark under the chosen tab leans 12 degrees like the tags do */
+  & .ws-tab[aria-selected="true"]::after { height: 3px; transform: skewX(-12deg); }
+  & .ws-sec { padding: 20px 20px 8px; }
+  & .ws-label { line-height: 16px; margin-bottom: 8px; color: var(--ink-faint); }
+  & .ws-label::after { display: block; background: none; }
+  & .ws-ack { text-decoration: none; color: var(--ink-dim); }
+  & .ws-count { font-family: var(--font-body); font-weight: 500; }
+  & .file-row { padding: 6px 8px; margin: 0 -8px; width: calc(100% + 16px); gap: 10px; }
+  & button.file-row:hover { box-shadow: none; }
+  & .file-name { font-family: var(--font-body); font-size: 14px; line-height: 20px; }
+  & .file-dir { line-height: 16px; }
+  & .tag { border-color: transparent; background: none; padding: 0; font-family: var(--font-body); font-weight: 500; text-transform: none; letter-spacing: 0; line-height: 16px; color: var(--ink-faint); }
+  & .tag.tag-new { color: var(--ok-text); }
+  & .workspace .ftree { padding: 12px 20px 16px; }
+  & .ft-tools { gap: 8px; margin-bottom: 16px; }
+  & .ft-tool { height: 32px; font-size: 13px; font-weight: 500; border-color: transparent; background: var(--paper-raised); border-radius: 2px; }
+  & .ft-tool:hover { background: var(--paper-sunk); }
+  & .ft-head { margin-bottom: 4px; min-height: 24px; align-items: center; }
+  & .ft-head .ws-label { margin: 0; }
+  & .ft-row { min-height: 30px; padding-left: calc(var(--lv, 0) * 16px); margin: 0 -6px; padding-inline-start: calc(var(--lv, 0) * 16px + 4px); }
+  & .ft-row .ft-name, & .ft-dir .ft-name { font-family: var(--font-body); font-size: 14px; line-height: 20px; }
+  & .ft-dir, & .ft-dir[aria-expanded="false"] { font-weight: 400; color: var(--ink-dim); }
+  & .ft-row[data-git="contains"] .ft-note { color: var(--ink-faint); font-size: 8px; }
+  & .term-bar { height: 40px; padding: 0 12px; }
+  & .term-tab { font-size: 13px; font-weight: 500; }
+  & .term-tab .ic { display: none; }
+  & .term-tab[aria-selected="true"] { font-weight: 500; }
+
+  & .term-pane[data-term="konsol"], & .prob-note { font-family: var(--font-body); font-size: 13px; line-height: 20px; }
+  & .connection-row, & .connection-row * { font-family: var(--font-body); }
+  & .term-in { padding-inline: 20px; }
+
+  /* empty rooms: every one of them has the same shape: centred, one sentence, 14 / 22, at most 34 characters wide (#22) */
+  & .ws-empty { flex: 1; display: grid; place-content: center; padding: 24px; text-align: center; font-size: 14px; line-height: 22px; color: var(--ink-faint); }
+  & .ws-empty p { max-width: 280px; margin: 0; text-wrap: balance; }
+
+  /* =====================================================================================
+     F. EMPTY CHAT (thread.css .empty)
+     ===================================================================================== */
+  & .stage[data-empty] .empty { gap: 24px; }
+  & .empty-title { font-size: 24px; line-height: 32px; letter-spacing: -.005em; }
+  & .empty-sub { font-size: 15px; line-height: 24px; margin-top: 6px; }
+  & .empty-say { padding: 40px 28px 24px; }
+  & .empty-kicker { left: 24px; color: var(--ink); letter-spacing: .1em; }
+  & .empty-kicker::before { background: var(--paper-sunk); }
+  & .empty-board-k { font-size: 12px; line-height: 16px; letter-spacing: .1em; color: var(--ink-faint); }
+  & .qc { padding: 18px 20px 16px; }
+  & .qc::before { background: var(--paper-raised); }
+  & .qc:hover::before { background: var(--paper-line-strong); }
+  & .qc-tag { padding: 0 9px; margin-left: 2px; letter-spacing: .1em; font-weight: 600; line-height: 20px; color: var(--ink-dim); }
+  & .qc-tag::before { box-shadow: none; background: var(--paper-sunk); }
+  & .qc:hover .qc-tag { color: var(--accent-ink); }
+  & .qc:hover .qc-tag::before { background: var(--row-mark); }
+  & .qc-title { font-size: 20px; line-height: 28px; margin-top: 6px; }
+  & .qc-text { font-size: 14px; line-height: 20px; }
+  & .qc-xp { font-family: var(--font-body); font-weight: 600; }
+  & .empty > .btn-ghost, & .empty .btn-ghost { border-color: transparent; background: var(--paper-raised); font-size: 14px; letter-spacing: .06em; }
+  & .empty .btn-ghost:hover { background: var(--paper-sunk); }
+
+  /* a low window: the board keeps its old, tighter measure so that "import a session" stays in sight */
+  @media (max-height: 900px) {
+    & .stage[data-empty] .empty { gap: 16px; }
+    & .empty-say { padding: 32px 24px 18px; margin-bottom: 8px; }
+    & .qc { padding: 14px 18px 12px; }
+    & .qc-title { font-size: 17px; line-height: 24px; margin-top: 4px; }
+    & .qc-text { font-size: 13px; line-height: 18px; }
+  }
+
+  /* =====================================================================================
+     G. SETTINGS (settings.css)
+     ===================================================================================== */
+  & .set-main .set-card, & .set-main .mode-card, & .set-main .theme-card { box-shadow: none; }
+  & .set-card { border-color: transparent; border-radius: 0; clip-path: var(--clip-md); }
+  & .set-card > * + *, & .set-more > * + * { border-top-color: var(--paper-line); }
+  & .set-h1 { font-size: 30px; line-height: 36px; font-weight: 600; letter-spacing: -.01em; }
+  & .set-lede { font-size: 15px; line-height: 24px; margin-top: 6px; color: var(--ink-dim); }
+  & .set-head { padding: 0 0 32px; }
+  & .set-group { margin-top: 36px; }
+  & :is(.set-head + .set-group, .set-head + .mode-list, .set-head + div > .set-group:first-child) { margin-top: 0; }
+  & details.set-row { display: block; }
+  & :is(.set-card + .set-hint, .set-group > .set-hint) { margin-top: 12px; color: var(--ink-faint); }
+  & .set-card:has(+ .set-card) { clip-path: none; }
+  & .set-card + .set-card { border-top: 1px solid var(--paper-line); }
+  & .set-card.cu-notice { box-shadow: none; }
+  & .mode-card, & .theme-card { border-color: transparent; border-radius: 0; }
+  & :is(.mode-card, .theme-card)[aria-checked="true"] { border-color: var(--set-sel); box-shadow: none; }
+  & .mode-tag { border-radius: 0; box-shadow: none; padding: 0; font-family: var(--font-body); }
+  & .set-name, & .mode-title { font-weight: 600; }
+  & .set-gk { margin: 0 0 12px; line-height: 16px; color: var(--ink-faint); }
+  & .set-gk-note { font-size: 13px; color: var(--ink-faint); }
+  & .set-row { min-height: 64px; padding: 16px 20px; }
+  & .set-name { font-size: 15px; line-height: 20px; }
+  & .set-hint { font-size: 13px; line-height: 20px; }
+  /* leaving a project or resetting numbers is not "waiting for you": the warning colour comes with the pointer */
+  & .set-main .btn-ghost:not(:hover, :focus-visible) { color: var(--ink); }
+  & .set-main .btn-ghost { font-family: var(--font-body); font-size: 13px; font-weight: 500; text-transform: none; letter-spacing: 0; border-color: var(--paper-line-strong); }
+  & .set-rail-title { font-family: var(--font-title); font-weight: 600; font-size: 20px; line-height: 28px; text-transform: none; letter-spacing: 0; margin: 16px 12px 12px; }
+  & .set-back, & .set-nav-i { padding: 0 12px; }
+  & .set-nav-i { height: 36px; }
+  & .set-nav-i[aria-current="page"] { box-shadow: inset 2px 0 0 var(--row-mark); }
+  & .gm-seg { border-color: transparent; }
+
+  /* =====================================================================================
+     H. MENUS AND DIALOGS
+     ===================================================================================== */
+  & .confirm { min-width: 400px; padding: 28px 24px 20px; }
+  & .confirm-msg { font-family: var(--font-title); font-size: 20px; line-height: 28px; font-weight: 600; }
+  & .confirm-mark { margin-top: 2px; }
+  & .confirm-actions { margin-top: 12px; }
+  & :is(.strip-pop, .scene-pop, .model-menu, .wl-menu) { border-radius: 2px; }
+  & .strip-pop { padding: 12px; }
+  & .strip-more-pop { padding: 6px; }
+  & .strip-pop-note { line-height: 18px; }
+  & .strip-effort { width: 316px; }
+  & .seg-btn { font-weight: 500; padding: 6px 2px; line-height: 20px; }
+  & .menu-sec-h, & .scene-pop-k, & .strip-pop-k { line-height: 16px; color: var(--ink-faint); }
+  & .strip-more-pop .menu-sec-h { padding: 8px 10px 6px; }
+  & .strip-more-pop .menu-row { padding: 8px 10px; }
+  & .strip-more-pop .menu-row-t, & .scene-opt-name { font-size: 14px; line-height: 20px; }
+  & .strip-more-pop .menu-row-d, & .scene-opt-desc { line-height: 18px; }
+  & .strip-more-pop .menu-row-ic { padding-top: 3px; }
+  & .mm-prov-name { font-size: 14px; line-height: 20px; text-transform: none; letter-spacing: 0; }
+  & .mm-prov-sub { line-height: 16px; }
+  & .mm-list .model-opt-name { font-family: var(--font-body); font-size: 14px; line-height: 20px; font-weight: 500; letter-spacing: 0; }
+  & .mm-search:focus-within, & .set-find:focus-within { outline: 0; border-color: var(--shell-text-dim); }
+  & .model-menu .btn-ghost { text-transform: none; letter-spacing: 0; font-family: var(--font-body); font-weight: 500; }
+
+  /* =====================================================================================
+     I. WELCOME (welcome.css, hub.css)
+     ===================================================================================== */
+  /* #23 the figure stands on the same left edge as the words under it */
+  & .wl-figure { transform: translateX(26px); }
+  & .wl-title { letter-spacing: -.01em; line-height: 52px; }
+  & .wl-sub { font-size: 15px; line-height: 24px; margin-top: 6px; }
+  & .wl-actions .btn { font-size: 14px; font-weight: 600; letter-spacing: .06em; height: 44px; }
+  & .wl-side .btn-ghost { border-color: var(--paper-line-strong); }
+  /* #24 selected = ivory (as in every other selector of the app), orange = the one thing to do next */
+  & [data-hub="arena"] .hub-tab.is-on::before { background: var(--row-mark); }
+  & [data-hub="arena"] .hub-tab-new:not(.is-on) { color: var(--ink); }
+  & [data-hub="arena"] .hub-tabs { border-bottom-width: 1px; border-bottom-color: var(--paper-line); }
+  /* with a game to go back to, "Continue" is the one orange thing; "Open folder" is the second choice */
+  & .welcome:not([data-wl-first]) .wl-side .btn-primary { background: var(--shell-bg-active); color: var(--shell-text); box-shadow: none; }
+  & .welcome:not([data-wl-first]) .wl-side .btn-primary:hover { background: var(--shell-line); }
+  & .wl-open kbd { font-family: var(--font-body); font-weight: 500; letter-spacing: 0; text-transform: none; opacity: .65; }
+  /* the tag lay over the project's name; it now stands at the foot of the card, where the hand goes */
+  & .wl-proj-tag { top: auto; bottom: 16px; right: 20px; line-height: 24px; padding: 0 12px; letter-spacing: .1em; }
+  & .wl-proj.is-last .wl-proj-name { padding-right: 28px; }
+  & .wl-proj { padding: 18px 20px 16px; }
+  & .ar-engine::before, & .ar-engine.is-top::before { background: var(--paper-raised); }
+  & .ar-plate { color: var(--ink-dim); font-size: 12px; letter-spacing: .1em; }
+  & .ar-plate::before { background: var(--paper-sunk); }
+  & .ar-engine-path { font-family: var(--font-body); font-size: 13px; }
+  & .hub-panel :is(.btn-primary, .ar-start):is(:disabled, [aria-disabled="true"]) { opacity: 1; background: var(--paper-line); color: var(--ink-faint); box-shadow: none; }
+  & .wl-proj::before { background: var(--paper-raised); }
+  & .wl-proj:hover::before { background: var(--paper-line-strong); }
+  & .wl-proj-name { font-size: 20px; line-height: 28px; font-weight: 600; }
+  & .wl-proj-path { font-family: var(--font-body); font-size: 13px; line-height: 20px; margin-top: 0; }
+  & .wl-ver { border-color: transparent; padding: 0; }
+
+  /* the project path and the empty foot line of a card without chats */
+  & .wl-proj-foot { border-top-color: transparent; }
+  & .wl-proj-meta { margin-top: 16px; }
+  & .wl-drop { border-radius: 0; border-color: var(--paper-line-strong); }
+  & .wl-search { border-color: transparent; background: var(--paper-raised); }
+  & .wl-ver-foot { color: var(--ink-faint); }
+
+  /* =====================================================================================
+     J. GUIDE AND PROFILE (guide.css, profile.css): cards are surfaces, not outlines
+     ===================================================================================== */
+  & .gd-topic::before { background: var(--paper-raised); }
+  & .gd-topic:hover::before { background: var(--paper-line-strong); }
+  & .gd-core, & .gd-search { border-color: transparent; border-radius: 0; }
+  & .gd-search:focus-within { outline: 0; border-color: var(--shell-text-dim); }
+  & .gd-t-title { font-size: 15px; line-height: 20px; font-weight: 600; }
+  & .gd-core .btn-ghost { font-family: var(--font-body); font-size: 13px; font-weight: 500; text-transform: none; letter-spacing: 0; }
+  & .pf-card { border-color: transparent; border-radius: 0; clip-path: var(--clip-md); }
+  & .pf-stat { border-top-color: transparent; }
+  & .achv-tile { border-color: transparent; border-radius: 0; background: var(--paper-bg-2); }
+  & .pf-back kbd, & .gd-back kbd { font-family: var(--font-body); color: var(--ink-faint); }
+
+  /* =====================================================================================
+     K. LAST STRAGGLERS OF THE SCALE (each belongs in its own file)
+     ===================================================================================== */
+  & :is(.gm-seg-sm > button, .set-more-names, .hub-tpl-desc, .con-filters *, .prob-text b, .tm, .connection-status) { font-size: 12px; }
+  & :is(.set-more-t, .mode-desc, .cu-empty, .gd-back, .gd-core-t, .pf-fav-name, .chip-file) { font-size: 13px; }
+  & .set-more-t { font-size: 14px; line-height: 20px; }
+  & :is(.cu-notice-h, .gd-core-t b, .set-avatar-lg) { font-size: 15px; }
+  & .gd-title { font-size: 30px; line-height: 36px; }
+  & :is(.hub-tpl-name, .ar-hero-cls, .ar-engine-lv b) { font-size: 24px; }
+  & .ar-engine-lv { font-size: 15px; }
+  & .pf-name-t { font-size: 30px; }
+  & :is(.pf-card dd, .pf-card dd .num) { font-size: 20px; }
+}
