@@ -86,6 +86,16 @@ const PICTURE_MS = 700;
 /** Width by height of the picture's room: never taller than 260 px at its full width of 296. */
 const LOWEST = 296 / 260;
 
+/** From (dx, dy) and `scale` to rest: down first, then to the left, so the title goes round the tag and not over it. */
+const carry = (dx: number, dy: number, scale: number): Keyframe[] => {
+  const soft = (t: number) => { const c = Math.min(1, Math.max(0, t)); return c * c * (3 - 2 * c); };
+  return Array.from({ length: 17 }, (_, i) => {
+    const down = soft(i / 16 / 0.55);
+    const left = soft((i / 16 - 0.3) / 0.7);
+    return { transformOrigin: '0 0', transform: `translate(${dx * (1 - left)}px, ${dy * (1 - down)}px) scale(${scale + (1 - scale) * left})` };
+  });
+};
+
 /** The words that stay when the line becomes a card go to their new place instead of appearing there. */
 function useCarry(slot: React.RefObject<HTMLElement>, full: boolean) {
   const at = useRef(new Map<string, { x: number; y: number; size: number }>());
@@ -103,10 +113,7 @@ function useCarry(slot: React.RefObject<HTMLElement>, full: boolean) {
       const now = { x: r.left - base.left, y: r.top - base.top, size: parseFloat(getComputedStyle(word).fontSize) || 1 };
       const from = at.current.get(part);
       at.current.set(part, now);
-      if (turned && from) word.animate([
-        { transformOrigin: '0 0', transform: `translate(${from.x - now.x}px, ${from.y - now.y}px) scale(${from.size / now.size})` },
-        { transformOrigin: '0 0', transform: 'none' },
-      ], { duration: 280, easing: 'cubic-bezier(.3, 0, .2, 1)' });
+      if (turned && from) word.animate(carry(from.x - now.x, from.y - now.y, from.size / now.size), { duration: 320 });
     }
     if (turned) el.querySelectorAll('.play-text > :not(.tag-cut, .play-title), .play-steps').forEach(part =>
       part.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 200, delay: 140, easing: 'ease-out', fill: 'backwards' }));
