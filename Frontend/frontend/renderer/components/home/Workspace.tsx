@@ -362,7 +362,7 @@ export const ChangedFiles: React.FC<ChangedFilesProps> = ({ change, changed, cha
     <>
       <section className="ws-sec" data-guide="changed-files">
         <h3 className="ws-label">
-          <span>{t('ws.changed')}</span> <span className="ws-count">{count}</span>
+          <span>{t('ws.changed')}</span> {isRepo && <span className="ws-count">{count}</span>}
           {changedTotal > 0 && onAck && (
             <button type="button" className="ws-ack" title={t('ws.ackTitle')} aria-label={t('ws.ackTitle')} onClick={onAck}>{t('ws.ack')}</button>
           )}

@@ -151,6 +151,13 @@ describe.each(['tr', 'en'] as const)('ChangedFiles seen actions (%s)', lang => {
     expect(onShowChange).toHaveBeenCalledOnce()
   })
 
+  it('counts nothing when the list cannot be made', () => {
+    const { container } = pane({ isRepo: false })
+    expect(container.querySelector('h3')!.textContent).not.toMatch(/\d/)
+    cleanup()
+    expect(pane({ isRepo: true }).container.querySelector('h3')!.textContent).toMatch(/0/)
+  })
+
   it('preserves the no-repository message without the new props', () => {
     pane({ isRepo: false })
     expect(screen.getByText(ceviriUygula(lang, 'ws.changedNoRepo'))).toBeTruthy()
