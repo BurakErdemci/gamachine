@@ -32,7 +32,7 @@ export function removeFileCard<T extends FileRequest>(set: FileSetter<T>, id: st
 export function useFileQueue<T extends FileRequest>() {
   const [cards, setCards] = useState<FileCard<T>[]>([]);
   const set = useCallback((value: T | Update<T>) => {
-    if (typeof value === 'function') setCards(list => list.filter(card => value(card) !== null));
+    if (typeof value === 'function') setCards(list => list.map(card => value(card)).filter(card => card !== null));
     else if (value) {
       const card = fileCard(value);
       setCards(list => list.some(c => c.id === card.id) ? list : [...list, card]);

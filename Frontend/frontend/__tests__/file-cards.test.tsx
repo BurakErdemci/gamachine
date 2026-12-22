@@ -231,3 +231,127 @@ it('discards an outstanding MCP reply when the owner is deleted', async () => {
   expect(decisionsOf(id)).toEqual([])
 })
 
+const block = (name: string) => '```csharp\npublic class ' + name + ' {}\n```'
+const meta = { type: 'turn_meta', provider: 'api-openai' }
+const dispatch = () => chat.sendMessage('files', '', 'tr', 'auto', 'off', fs.setPendingGenFiles, fs.setPendingDelete)
+
+async function apiAnswer(content: string) {
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller } })
+  const push = (event: object) => stream.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(event) + '\n\n'))
+  vi.mocked(fetch).mockResolvedValueOnce(new Response(body))
+  push(meta)
+  push({ type: 'response', content })
+  let sending!: Promise<void>
+  await act(async () => {
+    sending = dispatch()
+    await vi.waitFor(() => expect(ipc.invoke).toHaveBeenCalledWith('read-file', 'First.cs', '/ws'))
+  })
+  const id = screen.getByTestId('create-approval').closest<HTMLElement>('[data-card]')!.dataset.card
+  const finish = async (replacement?: string) => act(async () => {
+    if (replacement) push({ type: 'response', content: replacement })
+    push({ type: 'done' })
+    stream.close()
+    await sending
+  })
+  return { id, finish }
+}
+
+it.each(['approval.apply', 'approval.cancel', 'approval.close'] as const)(
+  'does not reopen an API answer on done after %s', async action => {
+    const { finish } = await apiAnswer(block('First'))
+    if (action === 'approval.close') await click('approval.skip')
+    await click(action)
+    await finish()
+    expect(screen.queryByTestId('create-approval')).toBeNull()
+    expect(writes()).toEqual(action === 'approval.apply' ? ['First.cs'] : [])
+    expect(decisionsOf(chat.messages.at(-1)!.id)).toHaveLength(action === 'approval.apply' ? 1 : 0)
+  })
+
+it('updates the same untouched API card when the answer changes', async () => {
+  const { id, finish } = await apiAnswer(block('First') + '\n' + block('Second'))
+  fireEvent.click(screen.getByText('Second.cs'))
+  await finish(block('Final'))
+  expect(screen.getByTestId('create-approval').textContent).toContain('Final.cs')
+  expect(screen.getByTestId('create-approval').closest<HTMLElement>('[data-card]')!.dataset.card).toBe(id)
+  await click('approval.apply')
+  expect(writes()).toEqual(['Final.cs'])
+  expect(fs.pendingGenFiles).toBeNull()
+})
+
+it.each(['busy', 'partial'])('keeps the original files of a %s API card through done', async state => {
+  const { finish } = await apiAnswer(block('First') + '\n' + block('Second'))
+  let resolve!: (result: unknown) => void
+  if (state === 'busy') ipc.invoke.mockImplementationOnce(() => new Promise(r => { resolve = r }))
+  await click('approval.apply')
+  await finish(block('Final'))
+  if (state === 'busy') await act(async () => { resolve({ success: true }) })
+  expect(screen.getByTestId('create-approval').textContent).toContain('Second.cs')
+  await click('approval.apply')
+  expect(writes()).toEqual(['First.cs', 'Second.cs'])
+  expect(fs.pendingGenFiles).toBeNull()
+})
+
+it.each(['create', 'delete'])('keeps a waiting %s through compaction before a local and a bridge card', async kind => {
+  const creating = kind === 'create'
+  const local = (name: string) => creating ? send([name]) : send([], [name + '.cs'])
+  const first = await local('First')
+  const card = () => screen.getByTestId(creating ? 'create-approval' : 'delete-approval')
+  const accept = () => click(creating ? 'approval.apply' : 'deleteApproval.yes')
+  const key = card().closest<HTMLElement>('[data-card]')!.dataset.card
+  const row = { ...chat.messages.at(-1)!, id: 501, content: 'Summary' }
+  const base = axios.defaults.adapter as import('axios').AxiosAdapter
+  axios.defaults.adapter = async config => {
+    const res = await base(config)
+    if (config.url?.endsWith('/compact')) res.data = { status: 'success', summary: 'Summary' }
+    if (config.url?.endsWith('/messages')) res.data = [row]
+    return res
+  }
+  await act(async () => { await chat.compactConversation() })
+  expect(chat.messages.map(m => m.id)).toEqual([501])
+  expect(card().textContent).toContain('First.cs')
+  const second = await local('Second')
+  pending = { bridge: { ...gate, tool: creating ? 'write_file' : 'delete_file' } }
+  await poll()
+  expect(card().closest<HTMLElement>('[data-card]')!.dataset.card).toBe(key)
+  await accept()
+  expect(decisionsOf(first)).toEqual([])
+  expect(decisionsOf(501).map(d => d.key)).toEqual([key])
+  expect(screen.getByTestId('decision-line').textContent).toContain('First.cs')
+  expect(card().textContent).toContain('Second.cs')
+  await accept()
+  expect(decisionsOf(second)).toHaveLength(1)
+  expect(card().textContent).toContain('Gate.cs')
+  await accept()
+  expect(respond).toHaveBeenCalledTimes(1)
+  expect(document.querySelector('[data-card]')).toBeNull()
+})
+
+it('offers a read completed after Stop only if the chat still exists', async () => {
+  for (const deleted of [true, false]) {
+    await open(deleted ? 11 : 10)
+    let release!: (result: unknown) => void
+    ipc.invoke.mockImplementation(async channel => channel === 'read-file'
+      ? new Promise(r => { release = r }) : { success: true })
+    events = [meta, { type: 'response', content: block('Late') }, { type: 'done' }]
+    let sending!: Promise<void>
+    await act(async () => {
+      sending = dispatch()
+      await vi.waitFor(() => expect(release).toBeDefined())
+    })
+    await act(async () => { await chat.stopMessage() })
+    if (deleted) {
+      vi.spyOn(window, 'confirm').mockReturnValue(true)
+      await act(async () => { await chat.deleteConversation({ stopPropagation: noop } as any, 11) })
+    }
+    await act(async () => { release({ success: true }); await sending })
+    if (deleted) {
+      expect(chat.convStatus[11]).toBeUndefined()
+      expect(fs.pendingGenFiles).toBeNull()
+    } else {
+      expect(screen.getByTestId('create-approval').textContent).toContain('Late.cs')
+      await click('approval.apply')
+      expect(writes()).toEqual(['Late.cs'])
+    }
+  }
+})

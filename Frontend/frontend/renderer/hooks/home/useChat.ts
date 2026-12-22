@@ -235,8 +235,15 @@ const keyOf = (id: number | null | undefined) => id ?? NO_CONV;
 // 28 Sep 2026). Server ids are small row numbers, so these never meet them.
 let lastClientMsgId = 0;
 const nextClientMsgId = () => (lastClientMsgId = Math.max(Date.now(), lastClientMsgId + 1));
+
 // Client ids start at Date.now(); server ids are row numbers far below this.
 const LIVE_ID_MIN = 1e12;
+
+// Update the same queue position in the chat and, if present, on screen.
+function replaceFileCard(entry: ConvRuntime['fileCards'][number], card: FileCard) {
+  entry.set(current => current?.id === card.id ? card : current);
+  return { ...entry, card };
+}
 
 const hasClientState = (r: ConvRuntime) =>
   r.loading || !!r.pendingCommand || !!r.pendingQuestion || r.fileCards.length > 0
@@ -305,6 +312,21 @@ export const useChat = (
     const cur = runtimesRef.current[id] ?? EMPTY_RUNTIME;
     const patch = fn(cur);
     const next = { ...cur, ...patch };
+    // A reload can replace the answer's id or compact it away. Only local cards
+    // live here. Anchor each displaced card once, before later answers arrive.
+    if (!piece && next.fileCards.length && (patch.messages || next.fileCards.length > cur.fileCards.length)) {
+      const answers = next.messages.filter(m => m.role === 'assistant');
+      next.fileCards = next.fileCards.map(entry => {
+        const { card } = entry;
+        if (answers.some(m => m.id === card.messageId)) return entry;
+        const old = cur.messages.find(m => m.id === card.messageId);
+        const target = answers.findLast(m => m.content === old?.content) ?? answers.at(-1);
+        if (target) return replaceFileCard(entry, { ...card, messageId: target.id });
+        // An empty reload has no other row where the decision could land.
+        if (old && !next.messages.includes(old)) next.messages = [...next.messages, old];
+        return entry;
+      });
+    }
     if (next.loading !== cur.loading) next.startedAt = next.loading ? patch.startedAt ?? Date.now() : null;
     runtimesRef.current = { ...runtimesRef.current, [id]: next };
     const draw = drawRef.current;
@@ -1160,10 +1182,27 @@ export const useChat = (
     const updateMessages = (fn: (prev: Message[]) => Message[], piece = false) =>
       patchConv(targetConvId, r => ({ messages: fn(r.messages) }), piece);
     const onScreen = () => activeConvIdRef.current === targetConvId;
+    // A response and its done event share an offer, even after it has closed.
+    let createOffer: { messageId: number; id: string } | undefined;
     const offerFile = (request: FileRequest) => {
-      if (!ownsTurn()) return;
+      const chat = rt(targetConvId);
+      // Stop can end the stream while read-file is pending. Deletion drops the answer too.
+      if (!ownsTurn() && !chat.messages.some(m => m.id === request.messageId)) return;
+      if ('files' in request && createOffer?.messageId === request.messageId) {
+        const entry = chat.fileCards.find(e => e.card.id === createOffer.id);
+        if (!entry) return;
+        // The user could have acted during the replacement's own IPC reads.
+        const { busy, results, current } = entry.card.progress.read();
+        if (busy || results.length) return;
+        if (!request.files.length) { entry.card.close?.(); return; }
+        if (current >= request.files.length) entry.card.progress.update({ current: 0 });
+        const updated = replaceFileCard(entry, { ...entry.card, files: request.files });
+        patchConv(targetConvId, r => ({ fileCards: r.fileCards.map(e => e === entry ? updated : e) }));
+        return;
+      }
       const set: FileSetter = 'files' in request ? setPendingGenFiles : setPendingDelete;
       const card = fileCard(request);
+      if ('files' in request) createOffer = { messageId: request.messageId, id: card.id };
       card.close = () => {
         if (!rt(targetConvId).fileCards.some(entry => entry.card.id === card.id)) return false;
         removeFileCard(set, card.id);
@@ -1174,8 +1213,8 @@ export const useChat = (
         }));
         return true;
       };
-      patchConv(targetConvId, r => ({ fileCards: [...r.fileCards, { card, set }], lastCard: ++eventSeqRef.current }));
       if (onScreen()) set(card);
+      patchConv(targetConvId, r => ({ fileCards: [...r.fileCards, { card, set }], lastCard: ++eventSeqRef.current }));
     };
     // Anything the server copy will not carry (notice, error text, slash card)
     // makes an off-screen refresh lossy; then the live copy is kept instead.
@@ -1593,7 +1632,16 @@ export const useChat = (
                 const { parseGeneratedFiles } = await import('../../components/home/export-utils');
                 // currentAiMsg o anki en güncel mesaj içeriğini tutmalı
                 const parsed = parseGeneratedFiles(currentAiMsg.content);
-                if (workspacePath && parsed.length > 0) {
+                const previous = createOffer?.messageId === aiMsgId ? createOffer : undefined;
+                if (previous) {
+                  const card = rt(targetConvId).fileCards.find(e => e.card.id === previous.id)?.card;
+                  if (!card || !('files' in card)) continue;
+                  const { busy, results } = card.progress.read();
+                  if (busy || results.length) continue;
+                  if (card.files.length === parsed.length && parsed.every((f, i) =>
+                    f.name === card.files[i].name && f.code === card.files[i].code)) continue;
+                }
+                if (workspacePath && (parsed.length > 0 || previous)) {
                   const withPaths: PendingFile[] = [];
                   for (const f of parsed) {
                     const suggestedPath = suggestFilePath(f.name);
