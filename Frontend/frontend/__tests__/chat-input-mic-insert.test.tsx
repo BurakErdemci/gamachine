@@ -79,7 +79,7 @@ const mount = () => {
 
 const micButton = () => document.querySelector('[data-mic-button]') as HTMLButtonElement
 const sendButton = () =>
-  Array.from(document.querySelectorAll('button')).find(b => b.textContent === 'Send') as HTMLButtonElement
+  Array.from(document.querySelectorAll('button')).find(b => b.textContent === 'Gönder') as HTMLButtonElement
 
 /** Press the mic, then let the stub report that recording really started. */
 const startRecording = (ctx: { bump: () => void }) => {
@@ -380,7 +380,7 @@ describe('live dictation in the box', () => {
       const setValue = vi.fn()
       React.useLayoutEffect(() => {
         if (!voice.error) return
-        const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent === 'Send') as HTMLButtonElement | undefined
+        const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent === 'Gönder') as HTMLButtonElement | undefined
         if (btn) observations.push({ disabled: btn.disabled })
       })
       return <AnimatedChatInput value="" setValue={setValue} onSendMessage={vi.fn()} isLoading={false} api={API} />

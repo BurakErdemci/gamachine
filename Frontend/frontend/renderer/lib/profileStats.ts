@@ -3,7 +3,7 @@
  * mapping from it to what each profile section draws. Nothing here invents a number: a value the
  * backend did not send (null) stays null and the view shows its own "not yet" text.
  */
-import { messageAgent } from '../components/home/messageAgent';
+import { messageAgent, type MessageModelCatalog } from '../components/home/messageAgent';
 import type { ModelFamily } from './modelFamily';
 import type { Lang } from './i18n';
 
@@ -326,8 +326,8 @@ export function mixRows(mix: ProfileStats['models']['mix'], max = 5): MixRow[] {
 }
 
 /** The favourite model's name and logo. */
-export function favouriteView(fav: NonNullable<ProfileStats['models']['favourite']>) {
-  const agent = fav.family ? messageAgent(fav.family, fav.model) : null;
+export function favouriteView(fav: NonNullable<ProfileStats['models']['favourite']>, catalog?: MessageModelCatalog) {
+  const agent = fav.family ? messageAgent(fav.family, fav.model, catalog) : null;
   return {
     agentName: agent?.name ?? null,
     brand: agent?.brand ?? null,

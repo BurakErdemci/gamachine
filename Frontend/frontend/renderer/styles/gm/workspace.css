@@ -314,16 +314,16 @@ button.file-row:hover { background: var(--paper-sunk); box-shadow: 0 0 0 4px var
 .term { flex: none; border-top: var(--line-w) solid var(--paper-line); background: var(--paper-bg-2); position: relative; }
 .term-bar { display: flex; align-items: center; gap: 6px; height: 34px; padding: 0 6px 0 10px; }
 .term-bar > * { flex-shrink: 0; }
-/* a narrow panel shrinks the tab list first (it scrolls sideways); the action buttons stay pinned on the right */
+/* Give the status only the space left by the tabs and buttons. Scroll the tabs if they still do not fit. */
 .term-bar > .term-tabs { flex: 0 1 auto; min-width: 0; display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; }
-.term-bar > .term-last { flex-shrink: 1; }
+.term-bar > .term-last { flex: 1 1 0px; text-align: right; }
 .term-tabs::-webkit-scrollbar { display: none; }
-.term-tab { flex: none; }
-@container ws (max-width: 440px) { .term-tab { padding: 0 5px; gap: 4px; } }
 .term-tab {
+  flex: none; white-space: nowrap;
   height: 26px; padding: 0 8px; display: inline-flex; align-items: center; gap: 6px; border-radius: var(--radius-sm);
   font-size: var(--fs-meta); font-weight: 600; color: var(--ink-faint);
 }
+@container ws (max-width: 440px) { .term-tab { padding: 0 5px; gap: 4px; } }
 .term-tab .ic { width: 14px; height: 14px; }
 .term-tab:hover { color: var(--ink); }
 .term[data-open="true"] .term-tab[aria-selected="true"] { color: var(--ink); background: var(--paper-sunk); }

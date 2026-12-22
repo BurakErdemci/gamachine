@@ -177,7 +177,7 @@ describe('model selector pick', () => {
   it('sets the model of the chat on screen', async () => {
     const post = vi.fn(async () => ({ data: {} }))
     render(<ModelSelector {...(props(7, post) as any)} />)
-    await act(async () => { fireEvent.click(screen.getByText('Claude Sonnet 5 (CLI)')) })
+    await act(async () => { fireEvent.click(screen.getByText('Claude Sonnet 5')) })
     expect(post).toHaveBeenCalledTimes(1)
     expect((post.mock.calls[0] as any[])[1]).toMatchObject({
       provider_type: 'subscription', model_name: 'claude-sonnet-5', conversation_id: 7, user_id: 1 })
@@ -186,7 +186,7 @@ describe('model selector pick', () => {
   it('with no chat on screen sets only the default', async () => {
     const post = vi.fn(async () => ({ data: {} }))
     render(<ModelSelector {...(props(null, post) as any)} />)
-    await act(async () => { fireEvent.click(screen.getByText('Claude Sonnet 5 (CLI)')) })
+    await act(async () => { fireEvent.click(screen.getByText('Claude Sonnet 5')) })
     expect((post.mock.calls[0] as any[])[1]).not.toHaveProperty('conversation_id')
   })
 
@@ -194,7 +194,7 @@ describe('model selector pick', () => {
     const post = vi.fn(async () => { throw Object.assign(new Error('x'), { response: { status: 404, data: { detail: 'unknown_chat' } } }) })
     const toast = vi.fn()
     render(<ModelSelector {...(props(7, post, toast) as any)} />)
-    await act(async () => { fireEvent.click(screen.getByText('Claude Sonnet 5 (CLI)')) })
+    await act(async () => { fireEvent.click(screen.getByText('Claude Sonnet 5')) })
     expect(toast).toHaveBeenCalledTimes(1)
     expect(toast.mock.calls[0][1]).toBe('error')
   })

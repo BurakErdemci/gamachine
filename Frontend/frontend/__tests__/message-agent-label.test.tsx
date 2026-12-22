@@ -76,8 +76,15 @@ describe('ChatPanel message header', () => {
       { id: 3, role: 'user', content: 'soru 2', smells: [], timestamp: 't' },
       { id: 4, role: 'assistant', content: 'codex cevabı', smells: [], timestamp: 't',
         provider: 'codex', model: 'gpt-6-luna' },
-    ], { effectiveProvider: 'subscription', modelName: 'gpt-6-luna' })
-    expect(labels()).toEqual(['OpenCode · big-pickle', 'Codex · gpt-6-luna'])
+    ], {
+      effectiveProvider: 'subscription', modelName: 'gpt-6-luna',
+      modelCatalog: {
+        local: [], cloud: [],
+        subscription: [{ id: 'gpt-6-luna', name: 'Codex (GPT-6 Luna)', provider: 'subscription' }],
+        dynamic: { opencode: [{ id: 'opencode:opencode/big-pickle', name: 'Big Pickle' }] },
+      },
+    })
+    expect(labels()).toEqual(['OpenCode · Big Pickle', 'Codex · GPT-6 Luna'])
   })
 
   it('a legacy answer without a recorded agent shows no model name, not the current one', () => {

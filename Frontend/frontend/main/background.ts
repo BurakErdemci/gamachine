@@ -680,7 +680,7 @@ handleSecure('read-directory', async (_event, dirPath: string, workspacePath?: s
 // VSCode tarzı git durum rozetleri: workspace bir git reposuysa değişen/yeni/
 // silinen dosyaların mutlak-yol → durum haritasını döner (dosya ağacı boyar).
 handleSecure('git-status', async (_event, workspacePath?: string) => {
-  const empty = { isRepo: false, files: {}, dirs: {}, mtimes: {} }
+  const empty = { isRepo: false, files: {}, dirs: {}, mtimes: {}, originalPaths: {} }
   try {
     if (!workspacePath || !fs.existsSync(workspacePath)) return empty
     // Kök doğrulanmasaydı `git -C <herhangi bir dizin>` çalıştırılabilirdi:
@@ -708,6 +708,7 @@ handleSecure('git-status', async (_event, workspacePath?: string) => {
 
     const files: Record<string, string> = {}
     const dirs: Record<string, string> = {}
+    const originalPaths: Record<string, string> = {}
     const statEntries: Array<[string, string]> = []
     const parts = raw.split('\0')
     let count = 0
@@ -728,6 +729,7 @@ handleSecure('git-status', async (_event, workspacePath?: string) => {
       const originalAbs = path.join(toplevel, rel)
       const abs = path.normalize(originalAbs).toLowerCase()
       files[abs] = status
+      originalPaths[abs] = originalAbs
       statEntries.push([abs, originalAbs])
       count++
       // Üst klasörleri işaretle (workspace köküne kadar) — klasörde nokta rozeti.
@@ -743,7 +745,7 @@ handleSecure('git-status', async (_event, workspacePath?: string) => {
       }
     }
     const mtimes = await collectMtimes(statEntries, p => fs.promises.stat(p))
-    return { isRepo: true, files, dirs, mtimes }
+    return { isRepo: true, files, dirs, mtimes, originalPaths }
   } catch {
     return empty // git yok / repo değil / timeout → rozetsiz devam
   }
