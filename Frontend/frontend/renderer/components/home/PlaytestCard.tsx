@@ -86,19 +86,20 @@ const PICTURE_MS = 700;
 /** Width by height of the picture's room: never taller than 260 px at its full width of 296. */
 const LOWEST = 296 / 260;
 
-/** From (dx, dy) and `scale` to rest: down first, then to the left, so the title goes round the tag and not over it. */
-const carry = (dx: number, dy: number, scale: number): Keyframe[] => {
+/** From (dx, dy) and `scale` to rest: down first, then to the left, so the title goes round the tag and not over it. `hidden` px at its end, which the line had no room for, come out on the way. */
+const carry = (dx: number, dy: number, scale: number, hidden: number): Keyframe[] => {
   const soft = (t: number) => { const c = Math.min(1, Math.max(0, t)); return c * c * (3 - 2 * c); };
   return Array.from({ length: 17 }, (_, i) => {
     const down = soft(i / 16 / 0.55);
     const left = soft((i / 16 - 0.3) / 0.7);
-    return { transformOrigin: '0 0', transform: `translate(${dx * (1 - left)}px, ${dy * (1 - down)}px) scale(${scale + (1 - scale) * left})` };
+    return { transformOrigin: '0 0', transform: `translate(${dx * (1 - left)}px, ${dy * (1 - down)}px) scale(${scale + (1 - scale) * left})`, ...(hidden > 1 ? { clipPath: `inset(-4px ${hidden * (1 - left)}px -4px -4px)` } : {}) };
   });
 };
 
-/** The words that stay when the line becomes a card go to their new place instead of appearing there. */
+/** What the line already shows goes to its new place when the line becomes a card, and is seen all the way. */
+const CARRIED = ['.tag-cut', '.play-title', '.play-pips', '.play-small'];
 function useCarry(slot: React.RefObject<HTMLElement>, full: boolean) {
-  const at = useRef(new Map<string, { x: number; y: number; size: number }>());
+  const at = useRef(new Map<string, { x: number; y: number; size: number; width: number }>());
   const was = useRef(full);
   useLayoutEffect(() => {
     const el = slot.current;
@@ -106,17 +107,23 @@ function useCarry(slot: React.RefObject<HTMLElement>, full: boolean) {
     const base = el.getBoundingClientRect();
     const turned = full && !was.current && !calm();
     was.current = full;
-    for (const part of ['.tag-cut', '.play-title']) {
+    const carried = new Set<Element>();
+    for (const part of CARRIED) {
       const word = el.querySelector<HTMLElement>(part);
       if (!word) continue;
       const r = word.getBoundingClientRect();
-      const now = { x: r.left - base.left, y: r.top - base.top, size: parseFloat(getComputedStyle(word).fontSize) || 1 };
+      const now = { x: r.left - base.left, y: r.top - base.top, size: parseFloat(getComputedStyle(word).fontSize) || 1, width: word.offsetWidth };
       const from = at.current.get(part);
       at.current.set(part, now);
-      if (turned && from) word.animate(carry(from.x - now.x, from.y - now.y, from.size / now.size), { duration: 320 });
+      if (!turned || !from) continue;
+      carried.add(word);
+      // The title is bolder on the card: it starts as wide as it was, or it would touch the marks beside it.
+      const size = from.size / now.size;
+      const fit = from.width / (now.width || 1);
+      const scale = fit < size && fit > size * 0.8 ? fit : size;
+      word.animate(carry(from.x - now.x, from.y - now.y, scale, now.width - from.width / scale), { duration: 320 });
     }
-    if (turned) el.querySelectorAll('.play-text > :not(.tag-cut, .play-title), .play-steps').forEach(part =>
-      part.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 200, delay: 140, easing: 'ease-out', fill: 'backwards' }));
+    if (turned) el.querySelectorAll('.play-text > *').forEach(part => !carried.has(part) && part.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 200, delay: 140, easing: 'ease-out', fill: 'backwards' }));
   });
 }
 
@@ -158,8 +165,11 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
   }, [drawn]); // eslint-disable-line react-hooks/exhaustive-deps
   // It grows with what it learns; each growth opens at the reading pace instead of snapping.
   const tall = useRef<number | null>(null);
+  const had = useRef(drawn);
   useLayoutEffect(() => {
     const el = slot.current;
+    const fresh = drawn && !had.current;
+    had.current = drawn;
     if (!el || !inner.current) return;
     const now = inner.current.offsetHeight;
     const before = tall.current;
@@ -167,7 +177,13 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
     if (before === null || Math.abs(before - now) < 2 || calm()) return;
     const from = el.getAnimations().some(a => a.id === 'glide') ? el.offsetHeight : before;
     el.getAnimations().forEach(a => { if (a.id === 'glide') a.cancel(); });
-    glideHeight(el, from, now);
+    const move = glideHeight(el, from, now);
+    if (!full || !move) return;
+    // The number of steps stands on the card's lower edge and rides it, and a new picture is uncovered behind it.
+    const timing = { duration: Number(move.effect?.getTiming().duration) || 0, easing: move.effect?.getTiming().easing };
+    const steps = el.querySelector<HTMLDetailsElement>('.play-steps');
+    if (steps && !steps.open) steps.animate([{ transform: `translateY(${from - now}px)` }, { transform: 'none' }], timing);
+    if (fresh && now > from) el.querySelector('.play-shot')?.animate([{ clipPath: `inset(0 0 ${now - from}px 0)` }, { clipPath: 'inset(0 0 0 0)' }], timing);
   });
 
   const seconds = facts.runs.reduce((n, r) => n + (r.seconds ?? 0), 0);

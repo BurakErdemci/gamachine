@@ -97,6 +97,32 @@ describe('the card', () => {
     expect(card().querySelector('.play-shot')).toBeNull()
   })
 
+  it('takes the marks, the time and the number of steps along when the line becomes a card', async () => {
+    URL.createObjectURL = vi.fn(() => 'blob:frame'); URL.revokeObjectURL = vi.fn()
+    const played: { el: Element; frames: any[] }[] = []
+    ;(Element.prototype as any).animate = function (frames: any[], options: any) { played.push({ el: this, frames }); return { effect: { getTiming: () => options } } }
+    ;(Element.prototype as any).getAnimations = () => []
+    // jsdom has no layout: a line is 42 px tall, a card 200.
+    const tall = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) { return this.closest('.play-slot')?.querySelector('[data-full]') ? 200 : 42 })
+    try {
+      let arrive = (_: unknown) => {}
+      ;(window as any).ipc = { invoke: () => new Promise(r => { arrive = r }) }
+      render(
+        <NewsContext.Provider value={{ current: true }}>
+          <ToolGroup live tools={[steps[0], steps[1], call('play_run', { action: 'wait' }, done([run(1)], { status: 'running', runs: 3 }))]} workspacePath="C:\\G" />
+        </NewsContext.Provider>
+      )
+      played.length = 0
+      await act(async () => { arrive({ data: new Uint8Array([1]) }) })
+      await waitFor(() => expect(screen.getByTestId('playtest-card').hasAttribute('data-full')).toBe(true))
+      for (const part of ['play-pips', 'play-small', 'play-steps']) {
+        const own = played.filter(a => a.el.classList.contains(part))
+        expect(own.some(a => 'transform' in a.frames[0]), part).toBe(true)
+        expect(own.some(a => a.frames.some(f => 'opacity' in f)), part).toBe(false)
+      }
+    } finally { tall.mockRestore(); delete (Element.prototype as any).animate; delete (Element.prototype as any).getAnimations }
+  })
+
   it('knows when the card at the end of the answer already says that the game is being played', () => {
     const playing = [call('play_run', START, '{"success":true,"data":{"status":"running","runs":3}}', { at: 5 })]
     expect(playGoing(playing, 'Oynuyorum'.slice(0, 5))?.asked).toBe(3)

@@ -106,7 +106,7 @@ code.decided-what { font-size: 13px; color: var(--ink); }
 .play-slot { min-width: 0; }
 .play { position: relative; border-radius: var(--radius-md); background: var(--paper-raised); clip-path: var(--clip-md); }
 .play:not([data-full]) { display: flex; align-items: flex-start; }
-.play-main { display: flex; gap: 20px; padding: 16px 16px 12px; min-width: 0; flex: 1; }
+.play-main { display: flex; gap: 20px; padding: 16px 16px 4px; min-width: 0; flex: 1; }
 .play:not([data-full]) .play-main { padding: 9px 16px 9px 14px; }
 /* The picture stands beside the words in a column kept free from the start: whenever it comes, no word moves. */
 .play-shot { flex: none; width: var(--play-shot); align-self: flex-start; }
@@ -122,6 +122,10 @@ code.decided-what { font-size: 13px; color: var(--ink); }
 .play-title { font-family: var(--font-title); font-size: 20px; line-height: 28px; font-weight: 600; color: var(--ink); text-wrap: balance; }
 .play:not([data-full]) .play-title { font-family: var(--font-body); font-size: 14px; line-height: 22px; font-weight: 400; color: var(--ink-dim); }
 .play-small { font-size: 13px; line-height: 20px; color: var(--ink-dim); }
+/* one line stays one line: where it is narrow the facts give way first, then the title */
+.play:not([data-full]) :is(.play-title, .play-small) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.play:not([data-full]) .play-small { flex-shrink: 1000; }
+.play:not([data-full]) .play-pips { flex: none; flex-wrap: nowrap; }
 .play-error { max-width: 100%; padding-left: 10px; border-left: 2px solid var(--ink-faint); font-size: 13px; line-height: 20px; color: var(--ink); overflow-wrap: anywhere; }
 .play:not([data-full]) .play-error { padding: 0; border: 0; color: var(--ink-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* one mark for each run: filled when it got there */
@@ -135,8 +139,9 @@ code.decided-what { font-size: 13px; color: var(--ink); }
 .play-state > div { display: flex; gap: 6px; min-width: 0; }
 .play-state dt { color: var(--ink-faint); overflow-wrap: anywhere; }
 .play-state dd { margin: 0; color: var(--ink); font-weight: 500; }
-.play-steps > summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; padding: 0 16px 12px; font-size: 13px; line-height: 20px; color: var(--ink-faint); }
-.play:not([data-full]) .play-steps > summary { padding: 10px 14px 10px 0; }
+.play-steps > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 6px; width: fit-content; margin-left: auto; padding: 10px 16px; font-size: 13px; line-height: 20px; color: var(--ink-faint); }
+/* on the line and on the card it stands the same distance from the right and the lower edge: it only rides down */
+.play:not([data-full]) .play-steps > summary { padding-left: 0; }
 .play:not([data-full]):has(.play-steps[open]) { display: block; }
 .play:not([data-full]) .play-steps[open] > summary { padding-left: 17px; padding-top: 0; }
 .play-steps > summary::-webkit-details-marker { display: none; }
