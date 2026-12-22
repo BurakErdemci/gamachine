@@ -92,18 +92,17 @@ export const mostUrgent = (convStatus: Record<number, ConvStatus> | undefined, i
   return PRIORITY.find(s => present.has(s));
 };
 
-/** The status a root's row shows: the most urgent one in its family (the root and its branches). */
-export const familyStatusOf = (
-  conversations: Conversation[], convStatus: Record<number, ConvStatus> | undefined, rootId: number,
-): ConvStatus | undefined =>
-  mostUrgent(convStatus, [rootId, ...conversations.filter(c => c.parent_id === rootId).map(c => c.id)]);
-
-/** `familyStatusOf` for every id that has one, in one pass over the list. */
+/** The most urgent status in each family (the root and its branches), in one pass over the list. */
 export const familyStatusesOf = (
   conversations: Conversation[], convStatus: Record<number, ConvStatus> | undefined,
 ): Map<number, ConvStatus> => {
   const members = new Map<number, number[]>();
-  const join = (root: number, id: number) => { if (convStatus?.[id]) members.set(root, [...(members.get(root) ?? []), id]); };
+  const join = (root: number, id: number) => {
+    if (!convStatus?.[id]) return;
+    const ids = members.get(root);
+    if (ids) ids.push(id);
+    else members.set(root, [id]);
+  };
   for (const c of conversations) {
     join(c.id, c.id);
     if (c.parent_id != null) join(c.parent_id, c.id);

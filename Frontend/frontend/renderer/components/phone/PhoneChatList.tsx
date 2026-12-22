@@ -1,8 +1,8 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { useLang } from '../../lib/i18n';
 import type { Conversation } from '../home/types';
 import { type ConvStatus, useBgTasks } from '../../hooks/home/useChat';
-import { STATUS_DOT, familyRootId, familyStatusOf, rootsOf } from '../../lib/convFamily';
+import { STATUS_DOT, familyRootId, familyStatusesOf, rootsOf } from '../../lib/convFamily';
 import { shortDate } from '../home/ThreadHeader';
 import { AwaitingChip, ChatStatusLamp } from './ChatRow';
 
@@ -71,9 +71,9 @@ export function PhoneChatList(props: PhoneChatListProps) {
   const { t } = useLang();
   // Branches live inside their chat (as on the desktop): a row stands for its whole family.
   const roots = rootsOf(conversations);
-  const statusOf = (id: number) => familyStatusOf(conversations, convStatus, id);
+  const familyStatuses = useMemo(() => familyStatusesOf(conversations, convStatus), [conversations, convStatus]);
   const activeRootId = familyRootId(conversations, activeConvId);
-  const awaitingRoots = roots.filter(c => statusOf(c.id) === 'awaiting');
+  const awaitingRoots = roots.filter(c => familyStatuses.get(c.id) === 'awaiting');
   // The phone has no branch tabs: a family with a waiting branch opens that branch, where its card is.
   const openTarget = (root: Conversation) =>
     conversations.find(c => convStatus[c.id] === 'awaiting' && (c.id === root.id || c.parent_id === root.id)) ?? root;
@@ -113,7 +113,7 @@ export function PhoneChatList(props: PhoneChatListProps) {
           : (
             <ul className="phone-rows">
               {roots.map(c => (
-                <Row key={c.id} conv={c} status={statusOf(c.id)} active={c.id === activeRootId} onOpen={() => onOpenChat(openTarget(c))} />
+                <Row key={c.id} conv={c} status={familyStatuses.get(c.id)} active={c.id === activeRootId} onOpen={() => onOpenChat(openTarget(c))} />
               ))}
             </ul>
           )}
