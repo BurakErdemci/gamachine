@@ -1,11 +1,7 @@
 import re
 import time
-import ollama
-import openai
-from google import genai
-from google.genai import types as gtypes
-import anthropic
 from typing import Optional, List
+from lazy_sdk import anthropic, genai, genai_types as gtypes, ollama, openai
 from .agy_model_ids import DEFAULT_GROQ_MODEL, api_model_replacement
 from .base import AIProvider, ThinkingResult
 from .effort_caps import claude_version as _claude_version

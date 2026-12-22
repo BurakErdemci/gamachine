@@ -34,10 +34,7 @@ from agentic.chat_model import subscription_family
 from agentic.side_prompt import SideTurn, API_SYSTEM_CONTEXT as _SIDE_API_CONTEXT
 
 
-from google import genai
-from google.genai import types as gtypes
-import anthropic
-import openai
+from lazy_sdk import anthropic, genai, genai_types as gtypes, openai
 
 from tools.tool_registry import (
     TOOL_DEFINITIONS, execute_tool, execute_tool_async, is_async_tool,
