@@ -22,6 +22,7 @@ from services.registry import DEFAULT_ENABLED_GROUPS, TOOL_GROUPS, get_registere
 from services.registry.tool_actions import READ, WRITE, classify
 from services.tools.game_hooks import game_hooks
 from services.tools.play_capture import play_capture
+from services.tools.play_run import play_run
 from services.tools.play_session import START_TIMEOUT_S, STOP_TIMEOUT_S, play_session
 from services.tools.play_step import MAX_FRAMES, play_step, step_timeout_s
 from services.tools.run_playtest import run_playtest
@@ -369,7 +370,8 @@ def test_play_step_without_image_returns_plain_dict(unity):
 def test_play_step_capture_end_returns_one_image_and_no_base64_in_text(unity):
     """Contract: play_step carries the capture fields under data.image, not flat in data."""
     image = {"frame": 60, "path": "Library/GamachineCaptures/a.png", "width": 640, "height": 360,
-             "image_base64": JPEG_B64, "mime": "image/jpeg"}
+             "image_base64": JPEG_B64, "mime": "image/jpeg", "blank": True,
+             "blank_reason": ["Camera Main has culling mask 0."]}
     data = {"frame": 60, "time": 1.0, "stopped_by": "until", "state": {"level.won": True},
             "errors": 0, "warnings": 1, "first_errors": [],
             "captures": [{"frame": 60, "path": "Library/GamachineCaptures/a.png"}], "image": image}
@@ -406,6 +408,16 @@ def _assert_image_result(result, b64, mime, expect_keys=()):
     return payload
 
 
+def test_play_run_compact_completed_results_keep_final_capture_and_diagnosis(unity):
+    final = {"why": "end", "path": "last.png", "blank": True, "blank_reason": ["No enabled renderer."]}
+    unity.responses = [{"success": True, "data": {
+        "status": "running",
+        "completed_results": [{"captures": [{"why": "interval", "path": "earlier.png"}, final]}],
+    }}]
+    result = run(play_run(CTX, action="status"))
+    assert result["data"]["completed_results"] == [{"capture_count": 2, "captures": [final]}]
+
+
 def test_play_capture_defaults(unity):
     run(play_capture(CTX))
     assert unity.calls == [("play_capture", {"max_size": 640, "format": "jpeg"})]
@@ -434,10 +446,12 @@ def test_play_capture_rejects_bad_params(unity, kwargs, fragment):
 
 def test_play_capture_image_uses_mime_from_unity(unity):
     data = {"frame": 12, "path": "Library/GamachineCaptures/f12.png", "width": 1920, "height": 1080,
-            "image_base64": PNG_B64, "mime": "image/png"}
+            "image_base64": PNG_B64, "mime": "image/png", "blank": True,
+            "blank_reason": ["Camera Main has culling mask 0."]}
     unity.responses = [{"success": True, "message": "captured", "data": data}]
     result = run(play_capture(CTX, format="png"))
-    _assert_image_result(result, PNG_B64, "image/png", expect_keys={"frame", "path", "width", "height", "mime"})
+    payload = _assert_image_result(result, PNG_B64, "image/png", expect_keys={"frame", "path", "width", "height", "mime"})
+    assert payload["data"]["blank_reason"] == data["blank_reason"]
 
 
 def test_play_capture_without_mime_sniffs_the_bytes(unity):
@@ -447,7 +461,7 @@ def test_play_capture_without_mime_sniffs_the_bytes(unity):
 
 
 def test_play_capture_failure_is_plain_dict(unity):
-    failure = {"success": False, "error": "play_capture needs play mode; call play_session start first."}
+    failure = {"success": False, "error": "no enabled camera in the scene"}
     unity.responses = [failure]
     assert run(play_capture(CTX)) == failure
 

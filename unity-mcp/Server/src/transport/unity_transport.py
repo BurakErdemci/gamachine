@@ -4,8 +4,12 @@ from __future__ import annotations
 import contextvars
 import functools
 import inspect
+import json
 import logging
 from typing import Any, Awaitable, Callable, TypeVar
+
+from fastmcp.tools import ToolResult
+from mcp.types import ImageContent, TextContent
 
 from transport.plugin_hub import PluginHub
 from core.config import config
@@ -34,7 +38,21 @@ def _record_action_meta(response: Any) -> None:
 
 
 def _merge_action_meta(result: Any, meta: dict[str, Any]) -> Any:
-    if not meta or not isinstance(result, dict):
+    if not meta:
+        return result
+    if isinstance(result, ToolResult) and any(isinstance(block, ImageContent) for block in result.content):
+        for block in result.content:
+            if not isinstance(block, TextContent):
+                continue
+            try:
+                payload = json.loads(block.text)
+            except ValueError:
+                continue
+            if isinstance(payload, dict):
+                _merge_action_meta(payload, meta)
+                block.text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+                return result
+    if not isinstance(result, dict):
         return result
     if "undo" in meta:
         result.setdefault("undo", meta["undo"])

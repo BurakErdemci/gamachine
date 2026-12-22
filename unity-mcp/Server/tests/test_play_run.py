@@ -166,6 +166,26 @@ def test_compact_batch_keeps_verdict_and_one_preview_with_full_available(sender,
     assert len(full.content) == 3
 
 
+def test_compact_status_keeps_last_frame_diagnosis(sender):
+    sender.return_value = _batch()
+    data = sender.return_value["data"]
+    data["results"][0]["captures"][0]["blank_reason"] = ["Different seed."]
+    diagnosis = {
+        "blank": True, "blank_reason": ["Camera 'Main' has culling mask 0."],
+        "shader_errors": ["Material 'Broken' has a shader error."], "ui_panels": 1,
+        "hud_note": "UI Toolkit omitted 1 panel: 'Missing'.",
+    }
+    data["last_frame"].update(diagnosis)
+    text, image = asyncio.run(tool.play_run(CTX, action="status")).content
+
+    compact = json.loads(text.text)["data"]
+    assert compact["last_frame"] == {
+        "path": "end.png", "mime": "image/jpeg", **diagnosis,
+    }
+    assert image.data == "/9j/end"
+    assert "captures" not in compact["results"][-1]
+
+
 def test_in_progress_and_failed_runs_keep_diagnostics(sender):
     row = {"stopped_by": "error", "errors": 1, "first_errors": [{"message": "missing player"}],
            "captures": [{"error": "camera lost"}], "stop_reason": "exception"}

@@ -118,7 +118,10 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 else if (mode != "none") return "'capture' must be \"none\", \"end\" or a list of frames.";
             }
 
-            if (TryReadSeconds(p["timeout_seconds"], out var to) && to > 0) spec.TimeoutS = to;
+            var parameters = new ToolParams(p);
+            var maxSize = parameters.GetRaw("max_size");
+            if (maxSize != null) spec.ImageMaxSize = Math.Max(16, Math.Min(1280, maxSize.Value<int>()));
+            if (TryReadSeconds(parameters.GetRaw("timeout_seconds"), out var to) && to > 0) spec.TimeoutS = to;
             return null;
         }
 
@@ -259,7 +262,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 if (!EditorApplication.isPaused || PlaytestDriver.Armed || Time.frameCount <= r.SegmentStart) return;
 
                 int f = Time.frameCount;
-                if (r.CaptureAt.Remove(f)) r.Captures.Add(CaptureEntry(r, 0));
+                if (r.CaptureAt.Remove(f)) r.Captures.Add(CaptureEntry(r, 0, out _));
                 if (PlaytestDriver.ErrorBreak) Complete("error", null);
                 else if (PlaytestDriver.UntilHit) Complete("until", null);
                 else if (f >= r.Target) Complete("frames", null);
@@ -271,21 +274,25 @@ namespace MCPForUnity.Editor.Tools.Playtest
             }
         }
 
-        private static JObject CaptureEntry(Run r, int inlineSize)
+        private static JObject CaptureEntry(Run r, int inlineSize, out JObject inlineImage)
         {
+            inlineImage = null;
             var cam = PlaytestCapture.FindCamera(r.Spec.Camera, out var err);
             if (cam == null) return new JObject { ["frame"] = Time.frameCount, ["error"] = err };
-            var c = PlaytestCapture.Capture(cam, CaptureDir, r.Spec.CaptureLabel, inlineSize, r.Spec.Jpeg);
-            var o = new JObject { ["frame"] = c.Frame, ["path"] = c.Path, ["hud_canvases"] = c.HudCanvases };
-            if (c.HudNote != null) o["hud_note"] = c.HudNote;
-            if (inlineSize > 0)
+            var o = new JObject();
+            var c = CaptureDiagnosis.Capture(cam, CaptureDir, r.Spec.CaptureLabel, inlineSize, r.Spec.Jpeg, o);
+            o["frame"] = c.Frame;
+            o["path"] = c.Path;
+            o["hud_canvases"] = c.HudCanvases;
+            if (c.ImageBase64 != null)
             {
-                o["width"] = c.ImageWidth;
-                o["height"] = c.ImageHeight;
-                o["full_width"] = c.Width;
-                o["full_height"] = c.Height;
-                o["image_base64"] = c.ImageBase64;
-                o["mime"] = c.Mime;
+                inlineImage = (JObject)o.DeepClone();
+                inlineImage["width"] = c.ImageWidth;
+                inlineImage["height"] = c.ImageHeight;
+                inlineImage["full_width"] = c.Width;
+                inlineImage["full_height"] = c.Height;
+                inlineImage["image_base64"] = c.ImageBase64;
+                inlineImage["mime"] = c.Mime;
             }
             return o;
         }
@@ -341,9 +348,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 }
                 if (r.Spec.CaptureEnd && EditorApplication.isPlaying)
                 {
-                    var end = CaptureEntry(r, r.Spec.InlineImage ? r.Spec.ImageMaxSize : 0);
-                    if (end["image_base64"] != null) data["image"] = end;
-                    r.Captures.Add(new JObject { ["frame"] = end["frame"], ["path"] = end["path"] });
+                    r.Captures.Add(CaptureEntry(r, r.Spec.InlineImage ? r.Spec.ImageMaxSize : 0, out var inlineImage));
+                    if (inlineImage != null) data["image"] = inlineImage;
                 }
                 data["captures"] = r.Captures;
             }

@@ -46,6 +46,7 @@ def test_seed_semantics_documented():
 def test_capture_path_is_full_resolution():
     description = _description("play_capture")
     assert "full-resolution" in description and "path" in description
+    assert "blank_reason" in description
 
 
 def test_hook_listing_hint():

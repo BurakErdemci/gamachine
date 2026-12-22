@@ -30,6 +30,7 @@ namespace MCPForUnity.Runtime.Playtest
             public string Camera;
             public double RenderMs;
             public int HudCanvases;
+            public int UiPanels;
             public string HudNote;
         }
 
@@ -62,7 +63,11 @@ namespace MCPForUnity.Runtime.Playtest
         /// <summary>
         /// Captures <paramref name="cam"/>. <paramref name="inlineMaxSize"/> &lt;= 0 skips the inline image (path only).
         /// </summary>
-        public static Result Capture(Camera cam, string directory, string label, int inlineMaxSize, bool jpeg)
+        public static Result Capture(Camera cam, string directory, string label, int inlineMaxSize, bool jpeg) =>
+            Capture(cam, directory, label, inlineMaxSize, jpeg, null);
+
+        public static Result Capture(Camera cam, string directory, string label, int inlineMaxSize, bool jpeg,
+            Action<Texture2D> inspectImage)
         {
             if (cam == null) throw new ArgumentNullException(nameof(cam));
             int w = Mathf.Max(1, cam.pixelWidth > 0 ? cam.pixelWidth : Screen.width);
@@ -85,11 +90,15 @@ namespace MCPForUnity.Runtime.Playtest
                     if (!canvas.isRootCanvas || !canvas.isActiveAndEnabled) continue;
                     if (canvas.renderMode != RenderMode.ScreenSpaceOverlay
                         && (canvas.renderMode != RenderMode.ScreenSpaceCamera || canvas.worldCamera == cam)) continue;
+                    var canvasCamera = canvas.worldCamera;
+                    int canvasDisplay = canvas.renderMode == RenderMode.ScreenSpaceCamera && canvasCamera != null
+                        ? canvasCamera.targetDisplay : canvas.targetDisplay;
+                    if (canvasDisplay != cam.targetDisplay) continue;
                     canvasStates.Add(new CanvasState
                     {
                         Canvas = canvas,
                         RenderMode = canvas.renderMode,
-                        WorldCamera = canvas.worldCamera,
+                        WorldCamera = canvasCamera,
                         PlaneDistance = canvas.planeDistance,
                         SortingLayerID = canvas.sortingLayerID,
                         SortingOrder = canvas.sortingOrder,
@@ -106,21 +115,11 @@ namespace MCPForUnity.Runtime.Playtest
                 foreach (var state in canvasStates) RebuildGraphics(state.Canvas);
                 Canvas.ForceUpdateCanvases();
 
-                string hudNote = null;
-                var uiDocumentType = Type.GetType("UnityEngine.UIElements.UIDocument, UnityEngine.UIElementsModule");
-                if (uiDocumentType != null)
-                {
-                    var documents = UnityFindObjectsCompat.FindAll(uiDocumentType);
-                    foreach (var document in documents)
-                    {
-                        if (document is Behaviour behaviour && behaviour.enabled && behaviour.isActiveAndEnabled)
-                        {
-                            hudNote = "UI Toolkit panels are not included in captures.";
-                            break;
-                        }
-                    }
-                }
                 Render(cam, rt);
+                int uiPanels = 0;
+                string hudNote;
+                try { uiPanels = PanelCapture.Draw(rt, cam.targetDisplay, out hudNote); }
+                catch (Exception ex) { hudNote = $"UI Toolkit capture failed: {ex.GetBaseException().Message}"; }
                 RenderTexture.active = rt;
                 tex = new Texture2D(w, h, TextureFormat.RGBA32, false);
                 tex.ReadPixels(new Rect(0, 0, w, h), 0, 0);
@@ -130,11 +129,12 @@ namespace MCPForUnity.Runtime.Playtest
                 int frame = Time.frameCount;
                 Directory.CreateDirectory(directory);
                 string safe = string.IsNullOrEmpty(label) ? "capture" : string.Join("_", label.Split(System.IO.Path.GetInvalidFileNameChars()));
-                string path = System.IO.Path.GetFullPath(System.IO.Path.Combine(directory, $"{safe}_f{frame}.png"));
-                File.WriteAllBytes(path, tex.EncodeToPNG());
+                string path = WriteCapture(directory, $"{safe}_f{frame}", tex.EncodeToPNG());
+                CaptureFolder.AfterWrite(directory);
 
                 var result = new Result { Frame = frame, Path = path, Width = w, Height = h, Camera = cam.name, RenderMs = renderMs,
-                    HudCanvases = canvasStates.Count, HudNote = hudNote };
+                    HudCanvases = canvasStates.Count, UiPanels = uiPanels, HudNote = hudNote };
+                inspectImage?.Invoke(tex);
                 if (inlineMaxSize > 0)
                 {
                     var source = tex;
@@ -186,6 +186,22 @@ namespace MCPForUnity.Runtime.Playtest
                 catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not destroy the capture texture: {ex.Message}"); }
                 try { if (small != null) UnityEngine.Object.DestroyImmediate(small); }
                 catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not destroy the downscaled texture: {ex.Message}"); }
+                try { RenderTexture.active = prevActive; }
+                catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not restore RenderTexture.active: {ex.Message}"); }
+            }
+        }
+
+        private static string WriteCapture(string directory, string stem, byte[] png)
+        {
+            string prefix = System.IO.Path.GetFullPath(System.IO.Path.Combine(directory, stem));
+            for (int index = 0; ; index++)
+            {
+                string path = index == 0 ? $"{prefix}.png" : $"{prefix}_{index}.png";
+                FileStream stream;
+                try { stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write); }
+                catch (IOException) when (File.Exists(path)) { continue; }
+                using (stream) stream.Write(png, 0, png.Length);
+                return path;
             }
         }
 
@@ -224,6 +240,7 @@ namespace MCPForUnity.Runtime.Playtest
                 sheet.Apply();
                 Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
                 File.WriteAllBytes(path, sheet.EncodeToJPG(85));
+                CaptureFolder.AfterWrite(System.IO.Path.GetDirectoryName(path));
                 return InlineImage(sheet, path, 1280);
             }
             finally
