@@ -60,7 +60,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             public JArray Results = new JArray();
             public JObject Current;
             public int RunIndex, StartFrame;
-            public bool Done;
+            public bool Done, ActorHintShown;
             public string EndBy, EndReason;
             public JObject Images = new JObject();
             public readonly object LogLock = new object();
@@ -223,7 +223,11 @@ namespace MCPForUnity.Editor.Tools.Playtest
         private static void OnReload()
         {
             try { End(s_Job, "aborted", "Scripts reloaded while play_run was running."); }
-            finally { Application.logMessageReceivedThreaded -= OnLog; }
+            finally
+            {
+                PlaytestDriver.StopObserving();
+                Application.logMessageReceivedThreaded -= OnLog;
+            }
         }
 
         private static void RecordError(Job job, string message, int frame, bool exact)
@@ -367,6 +371,9 @@ namespace MCPForUnity.Editor.Tools.Playtest
             int frames = 0, nextSample = spec.SampleFrames, timed = 0;
             long nextCapture = spec.CaptureFrames;
             string stoppedBy = "seconds", reason = null;
+            var motion = spec.Headless ? null : new MotionRecorder(spec.Camera);
+            using var frameClock = new RunClock(spec.Frames);
+            IDisposable frameObserver = null;
             try
             {
                 try { PlaytestInput.ReleaseAll(); }
@@ -378,6 +385,11 @@ namespace MCPForUnity.Editor.Tools.Playtest
                         throw new InvalidOperationException("level.restart: " + restartError);
                 }
                 if (!StopForErrors(job, ref stoppedBy, ref reason)) Sample(result, spec, 0);
+                frameObserver = PlaytestDriver.ObserveFrames(frameClock.BeginFrame, motion == null ? (Action)null : () =>
+                {
+                    motion.Sample(Time.frameCount, Time.deltaTime, PlaytestDriver.ActorDriven);
+                    if (motion.HasPendingCapture) PlaytestDriver.PauseForObservation();
+                }, frameClock.EndFrame);
                 while (frames < spec.Frames && job.EndBy == null)
                 {
                     if (StopForErrors(job, ref stoppedBy, ref reason)) break;
@@ -387,7 +399,15 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     var step = new StepSpec { Frames = segment, Autopilot = spec.Step.Autopilot,
                         Input = frames == 0 ? spec.Step.Input : null, UntilHook = spec.Step.UntilHook,
                         UntilOp = spec.Step.UntilOp, UntilValue = spec.Step.UntilValue, Watch = new List<string>(),
-                        TimeoutS = Math.Min(25 + segment / 30.0, Math.Max(0.1, 3600 - job.Clock.Elapsed.TotalSeconds)) };
+                        TimeoutS = Math.Min(25 + segment / 30.0, Math.Max(0.1, 3600 - job.Clock.Elapsed.TotalSeconds)),
+                        OnDiagnosticPause = () =>
+                        {
+                            frameClock.Pause();
+                            if (motion == null || !motion.HasPendingCapture) return;
+                            int played = Math.Max(0, Time.frameCount - job.StartFrame);
+                            string path = Capture(job, result, played, "fault", motion.PendingNumber, motion.Camera);
+                            motion.Captured(path);
+                        } };
                     int before = Time.frameCount;
                     var data = await PlaytestStepper.Start(step);
                     frames += Math.Max(0, Time.frameCount - before);
@@ -437,6 +457,19 @@ namespace MCPForUnity.Editor.Tools.Playtest
             }
             finally
             {
+                frameObserver?.Dispose();
+                frameClock.Report(result);
+                if (motion != null)
+                {
+                    result["motion"] = motion.Report();
+                    var faults = motion.Faults();
+                    if (faults.Count > 0) result["motion_faults"] = faults;
+                    if (result["motion"]["actor"].Type == JTokenType.Null && !job.ActorHintShown)
+                    {
+                        job.ActorHintShown = true;
+                        result["motion_note"] = "Register an actor state hook returning the actor's name or scene path.";
+                    }
+                }
                 frames = Math.Max(frames, Math.Max(0, Time.frameCount - job.StartFrame));
                 result["stopped_by"] = job.EndBy ?? stoppedBy;
                 if ((job.EndReason ?? reason) != null) result["stop_reason"] = job.EndReason ?? reason;
@@ -477,14 +510,15 @@ namespace MCPForUnity.Editor.Tools.Playtest
             timeline.Add(new JObject { ["t"] = frames * spec.Dt, ["frame"] = Time.frameCount, ["values"] = PlaytestStepper.ReadState(spec.Watch) });
         }
 
-        private static void Capture(Job job, JObject result, int frames, string why)
+        private static string Capture(Job job, JObject result, int frames, string why, int fault = 0, Camera chosen = null)
         {
-            if (job.Spec.Headless) return;
-            if (!EditorApplication.isPlaying) return;
+            if (job.Spec.Headless || !EditorApplication.isPlaying) return null;
             var entry = new JObject { ["frame"] = Time.frameCount, ["t"] = frames * job.Spec.Dt, ["why"] = why };
+            if (fault != 0) entry["fault"] = fault;
             try
             {
-                var camera = PlaytestCapture.FindCamera(job.Spec.Camera, out string error);
+                string error = null;
+                var camera = chosen != null ? chosen : PlaytestCapture.FindCamera(job.Spec.Camera, out error);
                 if (camera == null) throw new InvalidOperationException(error);
                 string seed = result["seed"].Type == JTokenType.Null ? "current" : result["seed"].ToString();
                 var capture = CaptureDiagnosis.Capture(camera, PlaytestStepper.CaptureDir,
@@ -493,15 +527,18 @@ namespace MCPForUnity.Editor.Tools.Playtest
             }
             catch (Exception ex) { entry["error"] = ex.Message; }
             ((JArray)result["captures"]).Add(entry);
+            return entry["path"]?.Value<string>();
         }
 
         private static void BuildImages(Job job)
         {
             var captures = job.Results.OfType<JObject>().SelectMany(r => ((JArray)r["captures"]).OfType<JObject>())
-                .Where(c => c["path"] != null && (job.Spec.Runs == 1 || c["why"].ToString() == "end")).ToList();
-            // In batch mode the run order is also the chronological frame order, even if a restart resets game time.
-            if (job.Spec.Runs == 1) captures = captures.OrderBy(c => c["frame"].Value<int>()).ToList();
-            var selected = captures.Take(12).ToList();
+                .Where(c => c["path"] != null && (job.Spec.Runs == 1 || c["why"].ToString() == "end" || c["why"].ToString() == "fault")).ToList();
+            // Reserve sheet space for diagnostics while preserving the order of the selected frames.
+            var faultCaptures = new HashSet<JObject>(captures.Where(c => c["why"].ToString() == "fault").Take(3));
+            int otherSlots = 12 - faultCaptures.Count;
+            var selected = captures.Where(c => faultCaptures.Contains(c)
+                || (c["why"].ToString() != "fault" && otherSlots-- > 0)).ToList();
             if (selected.Count > 0)
             {
                 string path = Path.Combine(PlaytestStepper.CaptureDir, $"playrun_{job.Id}_sheet.jpg");
@@ -543,10 +580,24 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     && !double.IsNaN(t.Value<double>()) && !double.IsInfinity(t.Value<double>())))
                     hooks[name] = Stats(tokens.Select(t => t.Value<double>()));
             }
-            return new JObject { ["runs"] = results.Count, ["by_stopped_by"] = counts,
+            var summary = new JObject { ["runs"] = results.Count, ["by_stopped_by"] = counts,
                 ["game_seconds"] = results.Count > 0 ? Stats(results.Select(r => r["game_seconds"]?.Value<double>() ?? 0)) : null,
                 ["errors_total"] = results.Sum(r => r["errors"].Value<int>()),
                 ["runs_with_errors"] = results.Count(r => r["errors"].Value<int>() > 0), ["final_state"] = hooks };
+            var faults = new JArray(results.SelectMany(r => (r["motion_faults"] as JArray ?? new JArray())
+                .OfType<JObject>().Select(f => (Fault: f, Seed: r["seed"])))
+                .GroupBy(item => (Kind: item.Fault["kind"].Value<string>(), Path: item.Fault["object"].Value<string>()))
+                .Select(group =>
+                {
+                    var worst = (JObject)group.OrderByDescending(item => item.Fault["severity"].Value<double>()).First().Fault.DeepClone();
+                    worst.Remove("number");
+                    worst.Remove("path");
+                    worst["count"] = group.Sum(item => item.Fault["count"]?.Value<int>() ?? 1);
+                    worst["seeds"] = new JArray(group.Select(item => item.Seed).Distinct(JToken.EqualityComparer));
+                    return worst;
+                }).OrderByDescending(f => f["severity"].Value<double>()).Take(10));
+            if (faults.Count > 0) summary["motion_faults"] = faults;
+            return summary;
         }
 
         public static JObject Status()

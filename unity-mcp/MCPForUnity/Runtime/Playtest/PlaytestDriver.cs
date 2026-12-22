@@ -4,6 +4,8 @@ using System.Linq;
 using Newtonsoft.Json.Linq;
 using Unity.Profiling;
 using UnityEngine;
+using UnityEngine.LowLevel;
+using UnityEngine.PlayerLoop;
 
 namespace MCPForUnity.Runtime.Playtest
 {
@@ -16,6 +18,80 @@ namespace MCPForUnity.Runtime.Playtest
     public static class PlaytestDriver
     {
         private static GameObject s_Host;
+        private static FrameObserver s_Observer;
+
+        // Insert only for play_run. These callbacks bracket simulation and rendering, and sample poses
+        // after the entire LateUpdate phase even when another script uses the gate's execution order.
+        private sealed class FrameObserver : IDisposable
+        {
+            public Action Begin, Pose, End;
+            public int Frame = -1;
+            public bool AutopilotDrives;
+
+            public void Dispose()
+            {
+                if (s_Observer != this) return;
+                s_Observer = null;
+                var loop = PlayerLoop.GetCurrentPlayerLoop();
+                var children = new List<PlayerLoopSystem>(loop.subSystemList);
+                children.RemoveAll(item => item.type == typeof(FrameObserver));
+                loop.subSystemList = children.ToArray();
+                PlayerLoop.SetPlayerLoop(loop);
+                Begin = Pose = End = null;
+            }
+        }
+
+        internal static int ObserverCount => s_Observer == null ? 0 : 1;
+        internal static bool ActorDriven => (s_Observer?.AutopilotDrives ?? false) || PlaytestInput.MovementHeld;
+
+        internal static IDisposable ObserveFrames(Action begin, Action pose, Action end)
+        {
+            if (s_Observer != null) throw new InvalidOperationException("A play_run frame observer is already installed.");
+            var loop = PlayerLoop.GetCurrentPlayerLoop();
+            var children = new List<PlayerLoopSystem>(loop.subSystemList);
+            int early = children.FindIndex(item => item.type == typeof(EarlyUpdate));
+            int late = children.FindIndex(item => item.type == typeof(PostLateUpdate));
+            if (early < 0 || late <= early)
+                throw new InvalidOperationException("The player loop has no regular frame boundaries.");
+            children.Insert(late, new PlayerLoopSystem { type = typeof(FrameObserver), updateDelegate = ObservePose });
+            children.Insert(early, new PlayerLoopSystem { type = typeof(FrameObserver), updateDelegate = BeginObservation });
+            children.Add(new PlayerLoopSystem { type = typeof(FrameObserver), updateDelegate = EndObservation });
+            loop.subSystemList = children.ToArray();
+            PlayerLoop.SetPlayerLoop(loop);
+            return s_Observer = new FrameObserver { Begin = begin, Pose = pose, End = end };
+        }
+
+        internal static void StopObserving() => s_Observer?.Dispose();
+
+        private static void BeginObservation()
+        {
+            var observer = s_Observer;
+            if (!Armed || observer == null) return;
+            observer.AutopilotDrives = false;
+            observer.Frame = Time.frameCount;
+            observer.Begin?.Invoke();
+        }
+
+        private static void ObservePose()
+        {
+            var observer = s_Observer;
+            if (observer != null && observer.Frame == Time.frameCount) observer.Pose?.Invoke();
+        }
+
+        private static void EndObservation()
+        {
+            var observer = s_Observer;
+            if (observer == null || observer.Frame != Time.frameCount) return;
+            observer.Frame = -1;
+            observer.End?.Invoke();
+        }
+
+        internal static void PauseForObservation()
+        {
+            if (!Armed) return;
+            Armed = false;
+            Debug.Break();
+        }
 
         public static bool Installed => s_Host != null;
 
@@ -47,6 +123,7 @@ namespace MCPForUnity.Runtime.Playtest
         public static void Uninstall()
         {
             Disarm();
+            StopObserving();
             PlaytestPerf.Stop();
             if (s_Host != null) UnityEngine.Object.Destroy(s_Host);
             s_Host = null;
@@ -89,6 +166,10 @@ namespace MCPForUnity.Runtime.Playtest
                 Debug.LogError("[Playtest] autopilot: " + error);
                 return null;
             }
+            // A hook returning null can drive the game directly. Hooks that return input are
+            // assessed from the dispatched locomotion controls instead.
+            if (s_Observer != null) s_Observer.AutopilotDrives = result == null || result.Type == JTokenType.Null
+                || result.Type == JTokenType.Boolean && result.Value<bool>();
             return result as JArray;
         }
 

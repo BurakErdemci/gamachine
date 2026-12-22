@@ -45,17 +45,22 @@ def _summary(row, *, keep_final_capture):
         return row
     result = {k: v for k, v in row.items()
               if k not in ("timeline", "captures", "timing_source", "memory_source", "gc_alloc_mb")}
+    if not result.get("motion_faults"):
+        result.pop("motion_faults", None)
     captures = row.get("captures") or []
     if captures:
         result["capture_count"] = len(captures)
         failures = [item for item in captures if isinstance(item, dict) and item.get("error")]
         if failures:
             result["capture_errors"] = failures
+        faults = [item for item in captures if isinstance(item, dict) and item.get("why") == "fault"]
+        if faults:
+            result["captures"] = faults
         if keep_final_capture:
             final = next((item for item in reversed(captures) if isinstance(item, dict)
                           and item.get("why") == "end" and item.get("path") and not item.get("error")), None)
             if final is not None:
-                result["captures"] = [final]
+                result.setdefault("captures", []).append(final)
     return result
 
 
@@ -73,7 +78,9 @@ def _summary(row, *, keep_final_capture):
         "Input is applied only in each run's first segment (at most 600 frames, "
         "possibly shorter at the first sample or capture). "
         "capture_every_seconds applies to a single run; a batch captures each run's final frame. "
-        "During a batch, completed_results lists finished runs with final capture paths when available."
+        "During a batch, completed_results lists finished runs with final capture paths when available. "
+        "Camera runs report motion faults and may include fault captures. All runs report frame_ms and mark "
+        "untrustworthy timing with a reason; busy_with names other processes using noticeable CPU."
     ),
     annotations=ToolAnnotations(title="Play Run", destructiveHint=True),
 )

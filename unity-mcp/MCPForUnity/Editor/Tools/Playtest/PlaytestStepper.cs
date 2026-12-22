@@ -29,6 +29,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
         public string Camera;
         public string CaptureLabel = "step";
         public double TimeoutS = 25;
+        public Action OnDiagnosticPause;
     }
 
     /// <summary>
@@ -262,6 +263,9 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 if (!EditorApplication.isPaused || PlaytestDriver.Armed || Time.frameCount <= r.SegmentStart) return;
 
                 int f = Time.frameCount;
+                // Resume the same step target after diagnostic captures. The input queue and held
+                // controls belong to the run and must survive a pause inside its first segment.
+                r.Spec.OnDiagnosticPause?.Invoke();
                 if (r.CaptureAt.Remove(f)) r.Captures.Add(CaptureEntry(r, 0, out _));
                 if (PlaytestDriver.ErrorBreak) Complete("error", null);
                 else if (PlaytestDriver.UntilHit) Complete("until", null);

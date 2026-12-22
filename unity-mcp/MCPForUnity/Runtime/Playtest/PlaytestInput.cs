@@ -31,6 +31,34 @@ namespace MCPForUnity.Runtime.Playtest
         private static int s_LastPrologueFrame = -1;
         private static bool s_WarnedUnsupportedAutopilotInput;
 
+        internal static bool MovementHeld
+        {
+            get
+            {
+#if MCP_FOR_UNITY_INPUT_SYSTEM
+                foreach (var held in s_HeldControls)
+                {
+                    if (Mathf.Abs(held.Value) < 0.15f) continue;
+                    if (held.Key is KeyControl key)
+                    {
+                        switch (key.keyCode)
+                        {
+                            case Key.W: case Key.A: case Key.S: case Key.D:
+                            case Key.UpArrow: case Key.LeftArrow: case Key.DownArrow: case Key.RightArrow:
+                                return true;
+                        }
+                    }
+                    else if (held.Key.device == s_Gamepad)
+                    {
+                        for (var parent = held.Key.parent; parent != null && parent != s_Gamepad; parent = parent.parent)
+                            if (parent == s_Gamepad.leftStick || parent == s_Gamepad.dpad) return true;
+                    }
+                }
+#endif
+                return false;
+            }
+        }
+
         public const string UnsupportedMessage =
             "The Input System package (com.unity.inputsystem >= 1.1) is not installed, so key/button/axis input " +
             "is unsupported; drive input through the game's input.* hooks instead.";

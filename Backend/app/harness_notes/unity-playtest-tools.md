@@ -10,6 +10,8 @@ These Unity MCP tools let the agent play the game it built. Core and playtest gr
 - play_capture views returns a numbered sheet of up to 12 named cameras, free eyes or seeded reachable viewpoints, with a full-resolution PNG path or error for each view.
 - play_run starts a background job in an active play_session. Use action="wait" to get per-seed results, timing, errors, final state and a final preview. Use action="status", full=true on the same job for timelines and available images before starting another run.
 - For speed tests use play_run action="play_bench" (equivalent to start with headless=true). This skips camera lookup, captures and sheet creation in the editor. Compare speed_x and editor_ms_per_frame across seeds. It does not measure player build FPS. Check visuals separately.
+- Camera runs report visible motion faults and may include fault captures. If no actor is found, register an actor state hook returning its name or scene path.
+- frame_ms describes played editor frames; check trust_reason and busy_with before comparing runs.
 - Seeds require a level.restart action hook. play_run seeds UnityEngine.Random, so never seed it from the clock.
 - game_hooks: read state hooks and call action hooks the game exposes with [GameHook("name")]; a hook named autopilot returns each frame's input so a bot can play.
 - run_playtest: runs *.playtest.json scenario files, each in a fresh play session. For side-by-side helper tests use fixtures=[...] and read the side-by-side playtest note first.
