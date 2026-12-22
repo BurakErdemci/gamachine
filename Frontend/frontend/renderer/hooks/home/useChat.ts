@@ -12,7 +12,7 @@ import { apiHataMesaji } from '../../lib/apiError';
 import { stripBidi } from '../../lib/modelText';
 import { streamDraw } from '../../lib/streamDraw';
 import { keepPlaces } from '../../lib/answerFlow';
-import { keepLiveFacts } from '../../lib/liveFacts';
+import { keepLiveFacts, matchAnswers } from '../../lib/liveFacts';
 import { decisionsOf, forgetDecisions, hasPendingDecision } from '../../lib/decisions';
 import { isBranchIn, leftTabOf } from '../../lib/convFamily';
 import {
@@ -316,11 +316,14 @@ export const useChat = (
     // live here. Anchor each displaced card once, before later answers arrive.
     if (!piece && next.fileCards.length && (patch.messages || next.fileCards.length > cur.fileCards.length)) {
       const answers = next.messages.filter(m => m.role === 'assistant');
+      let matches: Map<Message, number> | undefined;
       next.fileCards = next.fileCards.map(entry => {
         const { card } = entry;
         if (answers.some(m => m.id === card.messageId)) return entry;
         const old = cur.messages.find(m => m.id === card.messageId);
-        const target = answers.findLast(m => m.content === old?.content) ?? answers.at(-1);
+        matches ??= matchAnswers(cur.messages, next.messages);
+        const index = old && matches.get(old);
+        const target = index == null ? answers.at(-1) : next.messages[index];
         if (target) return replaceFileCard(entry, { ...card, messageId: target.id });
         // An empty reload has no other row where the decision could land.
         if (old && !next.messages.includes(old)) next.messages = [...next.messages, old];

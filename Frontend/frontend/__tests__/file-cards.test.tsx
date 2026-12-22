@@ -292,6 +292,36 @@ it.each(['busy', 'partial'])('keeps the original files of a %s API card through 
   expect(fs.pendingGenFiles).toBeNull()
 })
 
+async function compactWith(rows: typeof chat.messages) {
+  const base = axios.defaults.adapter as import('axios').AxiosAdapter
+  axios.defaults.adapter = async config => {
+    const res = await base(config)
+    if (config.url?.endsWith('/compact')) res.data = { status: 'success', summary: 'Summary' }
+    if (config.url?.endsWith('/messages')) res.data = rows
+    return res
+  }
+  await act(async () => { await chat.compactConversation() })
+}
+
+it.each(['trimmed', 'repeated'])('pairs a waiting card and its decision with the first %s answer', async kind => {
+  const content = block('First') + (kind === 'trimmed' ? '\n' : '')
+  events = [{ type: 'text', content }, { type: 'done' }]
+  await act(async () => { await dispatch() })
+  const first = chat.messages.at(-1)!
+  expect(first.content).toBe(content)
+  const key = screen.getByTestId('create-approval').closest<HTMLElement>('[data-card]')!.dataset.card
+  await send(kind === 'repeated' ? ['First'] : [])
+  const second = chat.messages.at(-1)!
+  await compactWith([{ ...first, id: 501, content: content.trimEnd() }, { ...second, id: 502 }])
+  expect(chat.messages.map(m => m.id)).toEqual([501, 502])
+  expect.soft(fs.pendingGenFiles?.messageId).toBe(501)
+  await click('approval.apply')
+  expect(decisionsOf(501).map(d => d.key)).toEqual([key])
+  expect(decisionsOf(502)).toEqual([])
+  expect(screen.getByTestId('decision-line').textContent).toContain('First.cs')
+  if (kind === 'repeated') expect(fs.pendingGenFiles?.messageId).toBe(502)
+})
+
 it.each(['create', 'delete'])('keeps a waiting %s through compaction before a local and a bridge card', async kind => {
   const creating = kind === 'create'
   const local = (name: string) => creating ? send([name]) : send([], [name + '.cs'])
@@ -300,14 +330,7 @@ it.each(['create', 'delete'])('keeps a waiting %s through compaction before a lo
   const accept = () => click(creating ? 'approval.apply' : 'deleteApproval.yes')
   const key = card().closest<HTMLElement>('[data-card]')!.dataset.card
   const row = { ...chat.messages.at(-1)!, id: 501, content: 'Summary' }
-  const base = axios.defaults.adapter as import('axios').AxiosAdapter
-  axios.defaults.adapter = async config => {
-    const res = await base(config)
-    if (config.url?.endsWith('/compact')) res.data = { status: 'success', summary: 'Summary' }
-    if (config.url?.endsWith('/messages')) res.data = [row]
-    return res
-  }
-  await act(async () => { await chat.compactConversation() })
+  await compactWith([row])
   expect(chat.messages.map(m => m.id)).toEqual([501])
   expect(card().textContent).toContain('First.cs')
   const second = await local('Second')

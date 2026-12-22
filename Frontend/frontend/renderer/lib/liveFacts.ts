@@ -1,6 +1,27 @@
 import type { Message } from '../components/home/types';
 import { decisionsOf, moveDecisions } from './decisions';
 
+/** Map each live answer to its stored index, reserving exact ids before pairing repeated text. */
+export function matchAnswers(before: Message[], stored: Message[]): Map<Message, number> {
+  const matches = new Map<Message, number>();
+  const liveAnswers = before.filter(m => m.role === 'assistant');
+  const byId = new Map(liveAnswers.map(m => [m.id, m]));
+  const storedIds = new Set(stored.filter(m => m.role === 'assistant').map(m => m.id));
+  const unmatched = liveAnswers.filter(m => !storedIds.has(m.id) && typeof m.content === 'string');
+  // Work backwards so the newest matching answer gets the newest unclaimed row.
+  for (let i = stored.length - 1; i >= 0; i--) {
+    const row = stored[i];
+    if (row.role !== 'assistant') continue;
+    let live = byId.get(row.id);
+    if (!live) {
+      const k = unmatched.findLastIndex(m => m.content.startsWith(row.content) && !m.content.slice(row.content.length).trim());
+      if (k >= 0) [live] = unmatched.splice(k, 1);
+    }
+    if (live) matches.set(live, i);
+  }
+  return matches;
+}
+
 /**
  * The backend stores an answer's text and nothing of how it came about: no steps, no play test, no
  * decided cards. A chat is read again every time it is opened, so all of that used to be gone after one
@@ -10,23 +31,12 @@ import { decisionsOf, moveDecisions } from './decisions';
  */
 export function keepLiveFacts(before: Message[], stored: Message[]): Message[] {
   if (!Array.isArray(stored)) return stored;
-  const liveAnswers = before.filter(m => m.role === 'assistant');
   const hasFacts = (m: Message) => decisionsOf(m.id).length || (m.content && (m.tool_calls?.length || m.took_ms != null || m.thinking));
-  if (!liveAnswers.some(hasFacts)) return stored;
-  const byId = new Map(liveAnswers.map(m => [m.id, m]));
-  const storedIds = new Set(stored.filter(m => m.role === 'assistant').map(m => m.id));
-  const unmatched = liveAnswers.filter(m => !storedIds.has(m.id) && typeof m.content === 'string');
+  if (!before.some(m => m.role === 'assistant' && hasFacts(m))) return stored;
   const out = [...stored];
-  // A repeated answer can claim an unmatched row only after exact ids are reserved.
-  for (let i = out.length - 1; i >= 0; i--) {
-    const row = out[i];
-    if (row.role !== 'assistant') continue;
-    let live = byId.get(row.id);
-    if (!live) {
-      const k = unmatched.findLastIndex(m => m.content.startsWith(row.content) && !m.content.slice(row.content.length).trim());
-      if (k >= 0) [live] = unmatched.splice(k, 1);
-    }
-    if (!live || !hasFacts(live)) continue;
+  for (const [live, i] of matchAnswers(before, stored)) {
+    if (!hasFacts(live)) continue;
+    const row = stored[i];
     moveDecisions(live.id, row.id);
     out[i] = {
       ...row,
