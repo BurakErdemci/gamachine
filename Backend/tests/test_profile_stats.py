@@ -544,3 +544,15 @@ def test_profile_handlers_are_sync_and_keep_get_post_behavior(db):
             **H, "X-Gamachine-UI-Secret": "profile-sync-secret"})
         assert response.status_code == 200 and response.json() == {"cleared": 1}
         assert client.get("/profile/stats", headers=H).json()["counts"]["tasks"] == 0
+
+
+@pytest.mark.parametrize("at", ["2026-12-22 08:09:10", "2026-1-2 3:4:5", "2026-W01-1 10:00:00", "2026-12-22T08:09:10",
+                                "2026-13-01 00:00:00", "2026-12-22 08:09:60", "2026-12-22 08:09:1", "", None, 5])
+def test_parse_at_agrees_with_strptime(at):
+    def outcome(parse):
+        try:
+            return parse(at)
+        except (ValueError, TypeError) as error:
+            return type(error)
+    assert outcome(ps._parse_at) == outcome(
+        lambda value: datetime.strptime(value, ps.TIME_FORMAT))
