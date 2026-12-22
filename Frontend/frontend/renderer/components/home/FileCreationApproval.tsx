@@ -31,7 +31,7 @@ interface FileCreationApprovalProps {
   onAcceptAll: (files: PendingFile[]) => Promise<boolean>;
   /** Kararlar bittikten SONRA kartı kapatır ("Kapat"). Bir karar DEĞİLDİR. */
   onDone: () => void;
-  /** Every file was written: the caller folds the card into one line. Without it the card shows its own summary and waits for "Close". */
+  /** All selected files were written. The caller can fold the card into a line listing the writes. */
   onAllWritten?: (names: string[]) => void;
   /**
    * Kullanıcı karar vermeden kartı kapattı ("İptal") — bu bir KARARDIR.
@@ -119,7 +119,7 @@ export const FileCreationApproval = ({
 
   const handleAccept = async (idx: number) => {
     const file = files[idx];
-    if (!file || processing || done.has(idx)) return;
+    if (!file || processing || done.has(idx) || skipped.has(idx) || failed.has(idx)) return;
     setProcessing(true);
     // Eskiden burada `.catch()` + KOŞULSUZ `setDone` vardı. Yazma yolu hiç throw
     // etmediği için `.catch` ölü koddu ve reddedilen dosya "oluşturuldu"
@@ -127,16 +127,23 @@ export const FileCreationApproval = ({
     // olabilir) ama artık bir DEĞERE — `false`'a — çevriliyor.
     const ok = await onAcceptOne(file).catch(err => { console.error(err); return false; });
     setProcessing(false);
-    if (ok && onAllWritten && done.size + 1 === files.length) { onAllWritten(files.map(f => f.name)); return; }
-    if (ok) setDone(prev => new Set([...prev, idx]));
-    else setFailed(prev => new Set([...prev, idx]));
+    if (ok) {
+      const written = new Set([...done, idx]);
+      if (onAllWritten && written.size + skipped.size === files.length) {
+        onAllWritten(files.filter((_, i) => written.has(i)).map(f => f.name));
+        return;
+      }
+      setDone(written);
+    } else setFailed(prev => new Set([...prev, idx]));
     advance(idx);
   };
 
   const handleSkip = (idx: number) => {
     const file = files[idx];
-    if (!file || done.has(idx)) return;
+    if (!file || done.has(idx) || skipped.has(idx) || failed.has(idx)) return;
+    // Let the MCP gate report a suppressed skip while a write is in flight.
     onSkipOne(file);
+    if (processing) return;
     setSkipped(prev => new Set([...prev, idx]));
     advance(idx);
   };
@@ -168,17 +175,29 @@ export const FileCreationApproval = ({
 
   const handleAcceptAll = async () => {
     if (processing) return;
+    const written = new Set(done);
+    const selected = files.filter((_, i) => {
+      if (done.has(i) || skipped.has(i)) return false;
+      written.add(i);
+      return true;
+    });
+    if (!selected.length) return;
     setProcessing(true);
-    const ok = await onAcceptAll(files).catch(err => { console.error(err); return false; });
+    const ok = await onAcceptAll(selected).catch(err => { console.error(err); return false; });
     setProcessing(false);
     // Kısmi başarı `false` sayılıyor. Ama başarısızlıkta dosyalar TEK TEK
     // "yazılamadı" diye işaretlenmiyor: bu bileşen hangisinin yazıldığını
     // bilmiyor ve yazılmış bir dosyaya "yazılamadı" demek, kapattığımız yalanın
     // ayna görüntüsü olurdu. Bilinen tek şey "hepsi başarılı değil" — kart da
     // yalnız onu söyler.
-    if (ok && onAllWritten) { onAllWritten(files.map(f => f.name)); return; }
-    if (ok) setDone(new Set(files.map((_, i) => i)));
-    else setBulkFailed(true);
+    if (ok && onAllWritten) {
+      onAllWritten(files.filter((_, i) => written.has(i)).map(f => f.name));
+      return;
+    }
+    if (ok) {
+      setDone(written);
+      setFailed(new Set());
+    } else setBulkFailed(true);
     setAllDone(true);
     setDiffFile(null);
   };
