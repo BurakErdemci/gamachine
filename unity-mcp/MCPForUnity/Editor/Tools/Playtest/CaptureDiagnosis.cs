@@ -25,7 +25,12 @@ namespace MCPForUnity.Editor.Tools.Playtest
 
             if (capture.UiPanels > 0) fields["ui_panels"] = capture.UiPanels;
             if (capture.HudNote != null) fields["hud_note"] = capture.HudNote;
-            AddSceneDiagnosis(camera, blank, fields);
+            AddSceneDiagnosis(camera, blank && capture.BlankReason == null, fields);
+            if (capture.BlankReason != null)
+            {
+                fields["blank"] = true;
+                fields["blank_reason"] = new JArray(capture.BlankReason);
+            }
             return capture;
         }
 

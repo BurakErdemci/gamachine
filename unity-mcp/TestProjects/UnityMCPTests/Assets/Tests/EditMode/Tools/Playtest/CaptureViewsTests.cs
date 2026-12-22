@@ -241,6 +241,210 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
             Assert.That(after.Eyes.Contains(before.Eyes[0]), Is.False);
         }
 
+        [TestCase(0.3f)]
+        [TestCase(0.6f)]
+        public void WalkClimbsStairsThatTheCharacterControllerCanClimb(float tread)
+        {
+            Box("Ground", new Vector3(-5, -0.5f, 0), new Vector3(10, 1, 4));
+            for (int step = 1; step <= 8; step++)
+                Box($"Step {step}", new Vector3(tread * (step - 0.5f), 0.1f * step, 0),
+                    new Vector3(tread, 0.2f * step, 4));
+            Box("Landing", new Vector3(tread * 8 + 5, 0.8f, 0), new Vector3(10, 1.6f, 4));
+            var body = new GameObject("Walker").AddComponent<CharacterController>();
+            body.transform.position = new Vector3(-3, 1, 0);
+            body.height = 2;
+            body.radius = 0.5f;
+            body.skinWidth = 0.02f;
+            body.stepOffset = 0.3f;
+            camera.transform.position = new Vector3(-3, 1.6f, 0);
+            var original = body.transform.position;
+
+            var result = ReachableSpots.Find(camera, 8, 1);
+            Assert.That(body.transform.position, Is.EqualTo(original));
+            for (int step = 0; step < 400; step++)
+                body.Move(new Vector3(0.03f, -0.05f, 0));
+            Assert.That(body.bounds.min.y, Is.EqualTo(1.6f).Within(0.08f));
+            Assert.That(result.Eyes.Max(eye => eye.y) - 1.75f, Is.EqualTo(body.bounds.min.y).Within(0.08f));
+        }
+
+        [Test]
+        public void WalkRejectsARampOutsideTheControllersSlopeLimit()
+        {
+            Box("Ground", new Vector3(-3, -0.25f, 0), new Vector3(8, 0.5f, 6));
+            Box("Ramp", new Vector3(1, 1, 0), new Vector3(2.83f, 0.1f, 6))
+                .transform.rotation = Quaternion.Euler(0, 0, 45);
+            Box("Landing", new Vector3(6, 1.75f, 0), new Vector3(8, 0.5f, 6));
+            var body = new GameObject("Walker").AddComponent<CharacterController>();
+            body.transform.position = new Vector3(-3, 1, 0);
+            body.stepOffset = 0.5f;
+            body.slopeLimit = 30;
+            camera.transform.position = new Vector3(-3, 1.6f, 0);
+
+            var restricted = ReachableSpots.Find(camera, 8, 1);
+            Assert.That(restricted.Eyes, Is.Not.Empty);
+            Assert.That(restricted.Eyes.All(eye => eye.x < 1), Is.True);
+            body.slopeLimit = 55;
+            var unrestricted = ReachableSpots.Find(camera, 8, 1);
+            Assert.That(unrestricted.Eyes.Any(eye => eye.x > 2), Is.True);
+        }
+
+        [Test]
+        public void TaggedColliderSetsTheStartAndClearanceBeforeOtherControllers()
+        {
+            Box("Ground", new Vector3(0, -0.25f, 0), new Vector3(16, 0.5f, 6));
+            Box("Ceiling", new Vector3(4, 2.1f, 0), new Vector3(8, 0.2f, 6));
+            var tagged = new GameObject("Hero").AddComponent<CapsuleCollider>();
+            tagged.tag = "Player";
+            tagged.height = 2.4f;
+            tagged.radius = 0.4f;
+            tagged.transform.position = new Vector3(-3, 1.2f, 0);
+            var decoy = new GameObject("NPC").AddComponent<CharacterController>();
+            decoy.transform.position = new Vector3(-2, 1, 0);
+            camera.transform.position = new Vector3(-2, 1.6f, -1);
+
+            var tall = ReachableSpots.Find(camera, 6, 3);
+            Assert.That(tall.From, Is.EqualTo("Hero"));
+            Assert.That(tall.Eyes.Count, Is.EqualTo(6));
+            Assert.That(tall.Eyes.All(eye => eye.x < 0), Is.True);
+            tagged.height = 1.8f;
+            tagged.transform.position = new Vector3(-3, 0.9f, 0);
+            var shortBody = ReachableSpots.Find(camera, 6, 3);
+            Assert.That(shortBody.Area, Is.GreaterThan(tall.Area + 20));
+        }
+
+        [Test]
+        public void DestinationFitChecksHeadroomWhereTheFloorTilts()
+        {
+            Box("Ground", new Vector3(-2, -0.25f, 0), new Vector3(4, 0.5f, 3));
+            Box("Ramp", new Vector3(0.5f, 0.5f, 0), new Vector3(1.42f, 0.1f, 3))
+                .transform.rotation = Quaternion.Euler(0, 0, 45);
+            var ceiling = Box("Ceiling", new Vector3(0, 2.2f, 0), new Vector3(2, 0.2f, 3))
+                .GetComponent<Collider>();
+            UnityEngine.Physics.SyncTransforms();
+            Assert.That(UnityEngine.Physics.Raycast(new Vector3(-0.2f, 0.25f, 0), Vector3.down, out var from), Is.True);
+
+            const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
+            var walker = typeof(ReachableSpots).GetMethod("FindWalker", flags).Invoke(null, new object[] { camera });
+            var advance = typeof(ReachableSpots).GetMethod("Advance", flags);
+            bool Move() => (bool)advance.Invoke(null, new object[]
+            {
+                from, Vector3.right * 0.3f, walker, 0.35f, 0.7f, new RaycastHit[32], new Collider[32],
+                new System.Collections.Generic.Dictionary<Collider, Vector3>(), null,
+            });
+
+            Assert.That(Move(), Is.False);
+            ceiling.enabled = false;
+            Assert.That(Move(), Is.True);
+        }
+
+        [Test]
+        public void ChoosesTheControllerNearestTheCameraView()
+        {
+            Box("Ground", new Vector3(0, -0.25f, 0), new Vector3(16, 0.5f, 16));
+            var behind = new GameObject("Behind").AddComponent<CharacterController>();
+            behind.transform.position = new Vector3(0, 1, -4);
+            var ahead = new GameObject("Ahead").AddComponent<CharacterController>();
+            ahead.transform.position = new Vector3(0, 1, 2);
+            Assert.That(ReachableSpots.Find(camera, 1, 1).From, Is.EqualTo("Ahead"));
+        }
+
+        [Test]
+        public void AHighCameraSamplesTheNavMeshFromTheFloor()
+        {
+            Box("Ground", new Vector3(0, -0.2f, -3), new Vector3(10, 0.2f, 10));
+            camera.transform.position = new Vector3(0, 8, -3);
+            var mesh = NavMeshBuilder.BuildNavMeshData(NavMesh.GetSettingsByIndex(0),
+                new System.Collections.Generic.List<NavMeshBuildSource> { NavBox(new Vector3(0, -0.2f, -3)) },
+                new Bounds(Vector3.zero, new Vector3(40, 8, 40)), Vector3.zero, Quaternion.identity);
+            var instance = NavMesh.AddNavMeshData(mesh);
+            try
+            {
+                var result = ReachableSpots.Find(camera, 3, 1);
+                Assert.That(result.Source, Is.EqualTo("navmesh"));
+                Assert.That(result.Eyes.Count, Is.EqualTo(3), result.Error);
+                Assert.That(result.Eyes.All(eye => eye.y < 2), Is.True);
+            }
+            finally
+            {
+                instance.Remove();
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void ALocalVisualDoesNotHideTheDrawnCompoundSibling(bool disabled)
+        {
+            var root = new GameObject("House");
+            var sibling = Box("Drawn wall", Vector3.up, new Vector3(4, 2, 4));
+            Object.DestroyImmediate(sibling.GetComponent<Collider>());
+            sibling.transform.SetParent(root.transform);
+            var solid = Box("Collision", Vector3.up, new Vector3(4, 2, 4));
+            solid.transform.SetParent(root.transform);
+            var collider = solid.GetComponent<Collider>();
+            var renderer = solid.GetComponent<Renderer>();
+            if (disabled) renderer.enabled = false;
+            else
+            {
+                Object.DestroyImmediate(renderer);
+                var decal = Box("Small decal", Vector3.up * 2.1f, Vector3.one * 0.2f);
+                Object.DestroyImmediate(decal.GetComponent<Collider>());
+                decal.transform.SetParent(solid.transform);
+            }
+            UnityEngine.Physics.SyncTransforms();
+            var contact = collider.bounds.min + Vector3.up;
+            Assert.That(UnseenColliders.HasUnseenPart(collider), Is.False);
+            Assert.That(UnseenColliders.HasUnseenPart(collider, contact), Is.False);
+            sibling.GetComponent<Renderer>().enabled = false;
+            Assert.That(UnseenColliders.HasUnseenPart(collider), Is.True);
+            Assert.That(UnseenColliders.HasUnseenPart(collider, contact), Is.True);
+        }
+
+        [Test]
+        public void FreeViewsCopyUrpPostProcessing()
+        {
+            var urp = Type.GetType("UnityEngine.Rendering.Universal.UniversalAdditionalCameraData, Unity.RenderPipelines.Universal.Runtime");
+            if (urp == null) Assert.Ignore("This project does not contain URP.");
+            var source = camera.gameObject.AddComponent(urp);
+            var postProcessing = urp.GetProperty("renderPostProcessing");
+            postProcessing.SetValue(source, true);
+            var seam = typeof(PlaytestCapture).Assembly.GetType("MCPForUnity.Runtime.Helpers.ProvenRender")
+                .GetField("RenderFrame", BindingFlags.Static | BindingFlags.NonPublic);
+            var previous = seam.GetValue(null);
+            try
+            {
+                bool copiedPostProcessing = false;
+                seam.SetValue(null, (Action<Camera, RenderTexture>)((temporary, _) =>
+                {
+                    var copy = temporary.GetComponent(urp);
+                    copiedPostProcessing = copy != null && copy != source && (bool)postProcessing.GetValue(copy);
+                    GL.Clear(true, true, Color.gray);
+                }));
+                var reply = Handle("{'views':[{'eye':[0,2,-3],'yaw':30,'pitch':0}]}");
+                Assert.That(reply["views"][0]["error"], Is.Null);
+                Assert.That(copiedPostProcessing, Is.True);
+            }
+            finally { seam.SetValue(null, previous); }
+        }
+
+        [Test]
+        public void MultipleRandomGroupsShareOneFiveBlockerLimit()
+        {
+            var first = new ReachableSpots.Result { Source = "walk" };
+            var second = new ReachableSpots.Result { Source = "walk", CutShort = true, TimeLimit = true };
+            for (int i = 0; i < 5; i++)
+            {
+                first.Blocked.Add(new JObject { ["path"] = $"First/{i}" });
+                second.Blocked.Add(new JObject { ["path"] = $"Second/{i}" });
+            }
+            var reply = new JObject();
+            var addReach = typeof(CaptureViews).GetMethod("AddReach", BindingFlags.Static | BindingFlags.NonPublic);
+            addReach.Invoke(null, new object[] { reply, first });
+            addReach.Invoke(null, new object[] { reply, second });
+            Assert.That(((JArray)reply["blocked_by_unseen"]).Count, Is.EqualTo(5));
+            Assert.That(reply["reach"].Value<string>("cut_short_reason"), Is.EqualTo("time_limit"));
+        }
+
         [Test]
         public void NavMeshDoesNotSampleADisconnectedIsland()
         {

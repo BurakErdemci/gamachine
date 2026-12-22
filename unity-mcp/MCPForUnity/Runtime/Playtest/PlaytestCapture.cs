@@ -6,7 +6,6 @@ using System.Linq;
 using MCPForUnity.Runtime.Helpers;
 using UnityEngine;
 
-
 namespace MCPForUnity.Runtime.Playtest
 {
     /// <summary>
@@ -32,6 +31,7 @@ namespace MCPForUnity.Runtime.Playtest
             public int HudCanvases;
             public int UiPanels;
             public string HudNote;
+            public string BlankReason;
         }
 
         private sealed class CanvasState
@@ -74,7 +74,6 @@ namespace MCPForUnity.Runtime.Playtest
             int h = Mathf.Max(1, cam.pixelHeight > 0 ? cam.pixelHeight : Screen.height);
             var sw = Stopwatch.StartNew();
             var rt = RenderTexture.GetTemporary(w, h, 24, RenderTextureFormat.ARGB32);
-            var prevTarget = cam.targetTexture;
             var prevActive = RenderTexture.active;
             int prevCullingMask = cam.cullingMask;
             var canvasStates = new List<CanvasState>();
@@ -88,7 +87,8 @@ namespace MCPForUnity.Runtime.Playtest
                 }
                 int uiPanels = 0;
                 string hudNote = null;
-                tex = ProvenRender.Capture(cam, rt, includeOverlay ? new Func<bool>(DrawUiPanels) : null);
+                tex = ProvenRender.CaptureWithDiagnosis(cam, rt, out var blankReason,
+                    includeOverlay ? new Func<bool>(DrawUiPanels) : null);
 
                 bool DrawUiPanels()
                 {
@@ -105,7 +105,7 @@ namespace MCPForUnity.Runtime.Playtest
                 CaptureFolder.AfterWrite(directory);
 
                 var result = new Result { Frame = frame, Path = path, Width = w, Height = h, Camera = cam.name, RenderMs = renderMs,
-                    HudCanvases = canvasStates.Count, UiPanels = uiPanels, HudNote = hudNote };
+                    HudCanvases = canvasStates.Count, UiPanels = uiPanels, HudNote = hudNote, BlankReason = blankReason };
                 inspectImage?.Invoke(tex);
                 if (inlineMaxSize > 0)
                 {
@@ -146,10 +146,6 @@ namespace MCPForUnity.Runtime.Playtest
                 // Each step runs even if an earlier one threw.
                 try { cam.cullingMask = prevCullingMask; }
                 catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not restore cullingMask: {ex.Message}"); }
-                try { cam.targetTexture = prevTarget; }
-                catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not restore targetTexture: {ex.Message}"); }
-                try { RenderTexture.active = prevActive; }
-                catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not restore RenderTexture.active: {ex.Message}"); }
                 try { if (includeOverlay) Canvas.ForceUpdateCanvases(); }
                 catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] ForceUpdateCanvases failed: {ex.Message}"); }
                 try { RenderTexture.ReleaseTemporary(rt); }

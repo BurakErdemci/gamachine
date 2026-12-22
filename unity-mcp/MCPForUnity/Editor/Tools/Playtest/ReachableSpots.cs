@@ -18,10 +18,10 @@ namespace MCPForUnity.Editor.Tools.Playtest
     internal static class ReachableSpots
     {
         private const string Hook = "level.spots";
-        private const int WalkLimit = 65536;
+        private const int FineWalkCells = 5000;
+        private const int CoarseWalkCells = 19000;
         private const int NavLimit = 512;
-        private const double BudgetMs = 950;
-        private const double FineWalkBudgetMs = 175;
+        private const double BudgetMs = 1250;
         private const float CoarseGrid = 2.5f;
         private const float Skin = 0.04f;
         private const float NearView = 1.2f;
@@ -41,21 +41,31 @@ namespace MCPForUnity.Editor.Tools.Playtest
             internal string From;
             internal float Area;
             internal bool CutShort;
+            internal bool TimeLimit;
             internal string Error;
 
-            internal JObject Reach => new JObject
+            internal JObject Reach
             {
-                ["source"] = Source,
-                ["from"] = From,
-                ["area_m2"] = Math.Round(Area, 2),
-                ["cut_short"] = CutShort,
-            };
+                get
+                {
+                    var reach = new JObject
+                    {
+                        ["source"] = Source,
+                        ["from"] = From,
+                        ["area_m2"] = Math.Round(Area, 2),
+                        ["cut_short"] = CutShort,
+                    };
+                    if (TimeLimit) reach["cut_short_reason"] = "time_limit";
+                    return reach;
+                }
+            }
         }
 
         private sealed class Walker
         {
             internal Vector3 Origin;
             internal Collider Body;
+            internal Transform PlayerRoot;
             internal string Name;
             internal float Radius = 0.35f;
             internal float Height = 1.8f;
@@ -65,7 +75,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             internal int Mask = Physics3D.DefaultRaycastLayers;
 
             internal bool Solid(Collider other) => other != null && other != Body
-                && (Body == null || !(other.transform == Body.transform || other.transform.IsChildOf(Body.transform)
+                && (Body == null || !(other.transform == PlayerRoot || other.transform.IsChildOf(PlayerRoot)
                     || (Body.attachedRigidbody != null && Body.attachedRigidbody == other.attachedRigidbody)
                     || Physics3D.GetIgnoreCollision(Body, other)));
         }
@@ -127,33 +137,36 @@ namespace MCPForUnity.Editor.Tools.Playtest
 
         private static Walker FindWalker(Camera camera)
         {
-            var controllers = UnityFindObjectsCompat.FindAll<CharacterController>().Where(c => c.enabled);
-            var controller = controllers.OrderBy(c => camera == null ? 0 : (c.bounds.center - camera.transform.position).sqrMagnitude)
-                .ThenBy(c => c.GetInstanceIDCompat()).FirstOrDefault();
             var walker = new Walker();
-            if (controller != null)
+            var player = GameObject.FindGameObjectsWithTag("Player")
+                .SelectMany(root => root.GetComponentsInChildren<Collider>().Select(body => (Root: root, Body: body)))
+                .Where(candidate => candidate.Body.enabled && !candidate.Body.isTrigger)
+                .OrderBy(candidate => DistanceToView(candidate.Body))
+                .ThenBy(candidate => candidate.Body.GetInstanceIDCompat()).FirstOrDefault();
+            walker.Body = player.Body;
+            walker.PlayerRoot = player.Root != null ? player.Root.transform : null;
+            if (walker.Body == null)
             {
-                walker.Body = controller;
-                walker.Origin = controller.bounds.center - Vector3.up * controller.bounds.extents.y;
-                walker.Radius = Mathf.Max(Skin, Mathf.Max(controller.bounds.extents.x, controller.bounds.extents.z));
-                walker.Height = Mathf.Max(2 * walker.Radius, controller.bounds.size.y);
-                walker.Step = controller.stepOffset * Mathf.Abs(controller.transform.lossyScale.y);
-                walker.Slope = Mathf.Min(80, controller.slopeLimit);
+                walker.Body = UnityFindObjectsCompat.FindAll<CharacterController>().Where(c => c.enabled)
+                    .OrderBy(DistanceToView).ThenBy(c => c.GetInstanceIDCompat()).FirstOrDefault();
+                if (walker.Body != null) walker.PlayerRoot = walker.Body.transform;
             }
-            else
+            if (walker.Body != null)
             {
-                walker.Body = GameObject.FindGameObjectsWithTag("Player")
-                    .SelectMany(go => go.GetComponentsInChildren<Collider>())
-                    .Where(c => c.enabled && !c.isTrigger)
-                    .OrderBy(c => camera == null ? 0 : (c.bounds.center - camera.transform.position).sqrMagnitude)
-                    .ThenBy(c => c.GetInstanceIDCompat()).FirstOrDefault();
-                if (walker.Body != null)
-                    walker.Origin = walker.Body.bounds.center - Vector3.up * walker.Body.bounds.extents.y;
-                else if (camera != null) walker.Origin = camera.transform.position;
-                else return null;
+                var bounds = walker.Body.bounds;
+                walker.Origin = bounds.center - Vector3.up * bounds.extents.y;
+                walker.Radius = Mathf.Max(Skin, Mathf.Max(bounds.extents.x, bounds.extents.z));
+                walker.Height = Mathf.Max(2 * walker.Radius, bounds.size.y);
+                if (walker.Body is CharacterController controller)
+                {
+                    walker.Step = controller.stepOffset * Mathf.Abs(controller.transform.lossyScale.y);
+                    walker.Slope = Mathf.Min(80, controller.slopeLimit);
+                }
             }
+            else if (camera != null) walker.Origin = camera.transform.position;
+            else return null;
 
-            walker.Name = walker.Body != null ? walker.Body.name : camera.name;
+            walker.Name = player.Root != null ? player.Root.name : walker.Body != null ? walker.Body.name : camera.name;
             if (walker.Body != null)
             {
                 int layer = walker.Body.gameObject.layer;
@@ -162,6 +175,18 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     if (!Physics3D.GetIgnoreLayerCollision(layer, other)) walker.Mask |= 1 << other;
             }
             return walker;
+
+            float DistanceToView(Collider collider)
+            {
+                if (camera == null) return 0;
+                var position = camera.transform.position;
+                var bounds = collider.bounds;
+                if (bounds.Contains(position)) return 0;
+                var view = camera.WorldToViewportPoint(bounds.center);
+                bool inView = view.z > 0 && view.x >= 0 && view.x <= 1 && view.y >= 0 && view.y <= 1;
+                float distance = (bounds.center - position).sqrMagnitude;
+                return inView ? distance : distance + camera.farClipPlane * camera.farClipPlane;
+            }
         }
 
         private static void FindNavMesh(Walker walker, NavMeshTriangulation mesh, int count, Random random, Result result)
@@ -175,7 +200,9 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 areaMask = areaMask,
                 agentTypeID = agent != null ? agent.agentTypeID : NavMesh.GetSettingsByIndex(0).agentTypeID,
             };
-            if (!NavMesh.SamplePosition(walker.Origin, out var start, walker.Body != null ? 0.75f : 2.5f, filter)) return;
+            var origin = walker.Origin;
+            if (walker.Body == null && Floor(origin, 0, 100, walker, new RaycastHit[32], out var floor)) origin = floor.point;
+            if (!NavMesh.SamplePosition(origin, out var start, walker.Body != null ? 0.75f : 2.5f, filter)) return;
 
             int triangles = mesh.indices.Length / 3;
             int scanned = Math.Min(triangles, NavLimit);
@@ -186,6 +213,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 if (clock.Elapsed.TotalMilliseconds >= BudgetMs)
                 {
                     result.CutShort = true;
+                    result.TimeLimit = true;
                     break;
                 }
                 int triangle = (int)((long)i * triangles / scanned);
@@ -218,8 +246,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
 
         private sealed class WalkCoverage
         {
-            internal readonly List<Vector3> Points = new();
-            internal readonly List<Vector3> OpenPoints = new();
+            internal readonly List<(Vector3 Point, int Steps)> Points = new();
+            internal readonly List<(Vector3 Point, int Steps)> OpenPoints = new();
             internal float FarthestSquared;
             internal float Area;
             internal bool CutShort;
@@ -238,20 +266,22 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 || !Fits(start, walker, overlaps, blockers)) return;
 
             float grid = Mathf.Clamp(walker.Radius * 2, 0.4f, 0.9f);
-            var coverage = WalkGrid(grid, FineWalkBudgetMs);
-            if (coverage.CutShort)
+            var coverage = WalkGrid(grid, FineWalkCells, Mathf.Min(walker.Radius, 0.25f));
+            if (coverage.CutShort && !result.TimeLimit)
             {
                 // Coarser endpoints reach farther in open areas. Keep the finer
                 // result when narrow or winding passages prevent the coarse walk from spreading.
-                var coarse = WalkGrid(CoarseGrid, BudgetMs);
+                var coarse = WalkGrid(CoarseGrid, CoarseWalkCells, walker.Radius);
                 if (coarse.FarthestSquared > coverage.FarthestSquared) coverage = coarse;
             }
 
             result.Area = coverage.Area;
-            result.CutShort = coverage.CutShort;
+            result.CutShort = coverage.CutShort || result.TimeLimit;
             var meshes = ViewMeshes(camera);
-            Pick(coverage.OpenPoints.Count >= count ? coverage.OpenPoints : coverage.Points,
-                count, random, walker.EyeHeight, walker, result, meshes);
+            var candidates = coverage.OpenPoints.Count >= count ? coverage.OpenPoints : coverage.Points;
+            Pick(candidates.Select(candidate => candidate.Point).ToList(),
+                count, random, walker.EyeHeight, walker, result, meshes,
+                candidates.Select(candidate => candidate.Steps).ToArray());
             foreach (var blocker in blockers)
             {
                 if (UnseenColliders.HasUnseenPart(blocker.Key, blocker.Value))
@@ -259,28 +289,29 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 if (result.Blocked.Count == 5) break;
             }
 
-            WalkCoverage WalkGrid(float spacing, double deadlineMs)
+            WalkCoverage WalkGrid(float spacing, int cellLimit, float maxStepLength)
             {
                 var walked = new WalkCoverage();
                 var seen = new HashSet<Vector2Int> { Vector2Int.zero };
-                var pending = new Queue<(Vector2Int Cell, RaycastHit Floor)>();
-                int steps = Mathf.Max(2, Mathf.CeilToInt(spacing / walker.Radius));
+                var pending = new Queue<(Vector2Int Cell, RaycastHit Floor, int Steps)>();
+                int steps = Mathf.Max(2, Mathf.CeilToInt(spacing / maxStepLength));
                 float stepLength = spacing / steps;
-                pending.Enqueue((Vector2Int.zero, start));
-                while (pending.Count > 0)
+                pending.Enqueue((Vector2Int.zero, start, 0));
+                while (pending.Count > 0 && walked.Points.Count < cellLimit)
                 {
-                    if (seen.Count >= WalkLimit || clock.Elapsed.TotalMilliseconds >= deadlineMs)
+                    if (clock.Elapsed.TotalMilliseconds >= BudgetMs)
                     {
-                        walked.CutShort = true;
+                        result.TimeLimit = true;
                         break;
                     }
 
                     var current = pending.Dequeue();
-                    walked.Points.Add(current.Floor.point);
+                    var point = (current.Floor.point, current.Steps);
+                    walked.Points.Add(point);
                     walked.FarthestSquared = Mathf.Max(walked.FarthestSquared, current.Cell.sqrMagnitude * spacing * spacing);
                     // Low overhangs can hide the whole view. Keep covered spots as a fallback.
                     var eye = current.Floor.point + Vector3.up * walker.EyeHeight;
-                    if (!Floor(eye, 2f, 0, walker, rayHits, out _)) walked.OpenPoints.Add(current.Floor.point);
+                    if (!Floor(eye, 2f, 0, walker, rayHits, out _)) walked.OpenPoints.Add(point);
                     foreach (var direction in Directions)
                     {
                         var next = current.Cell + direction;
@@ -294,10 +325,11 @@ namespace MCPForUnity.Editor.Tools.Playtest
                         if (step != steps) continue;
 
                         seen.Add(next);
-                        pending.Enqueue((next, destination));
+                        pending.Enqueue((next, destination, current.Steps + 1));
                     }
                 }
 
+                walked.CutShort = pending.Count > 0;
                 walked.Area = walked.Points.Count * spacing * spacing;
                 return walked;
             }
@@ -340,8 +372,13 @@ namespace MCPForUnity.Editor.Tools.Playtest
         private static void Capsule(Vector3 at, float normalY, Walker walker, out Vector3 bottom, out Vector3 top)
         {
             float incline = walker.Radius * (1 / Mathf.Max(0.2f, normalY) - 1);
-            bottom = at + Vector3.up * (walker.Radius + Skin + incline);
-            top = bottom + Vector3.up * (walker.Height - 2 * walker.Radius);
+            float middle = walker.Height - 2 * walker.Radius;
+            // The controller can step over a riser under its leading edge. Lift the
+            // lower sphere within the step allowance while keeping the head at full height.
+            float lift = Mathf.Clamp(walker.Step - Skin, 0, middle);
+            var footSphere = at + Vector3.up * (walker.Radius + Skin + incline);
+            bottom = footSphere + Vector3.up * lift;
+            top = footSphere + Vector3.up * middle;
         }
 
         private static bool Fits(RaycastHit floor, Walker walker, Collider[] overlaps, Dictionary<Collider, Vector3> blockers)
@@ -383,13 +420,15 @@ namespace MCPForUnity.Editor.Tools.Playtest
         }
 
         private static void Pick(List<Vector3> points, int count, Random random, float eyeHeight, Walker walker,
-            Result result, (Mesh Mesh, Matrix4x4 Matrix, Bounds Bounds)[] viewMeshes = null)
+            Result result, (Mesh Mesh, Matrix4x4 Matrix, Bounds Bounds)[] viewMeshes = null, int[] walkedSteps = null)
         {
             if (points.Count == 0) return;
             const float minimumSpacing = 1.4f;
+            const float minimumSpacingSquared = minimumSpacing * minimumSpacing;
             var distances = new float[points.Count];
             for (int i = 0; i < distances.Length; i++) distances[i] = float.PositiveInfinity;
-            int next = random.Next(points.Count);
+            int median = walkedSteps?.OrderBy(steps => steps).ElementAt(points.Count / 2) ?? 0;
+            int next = NextPoint();
             int obstructed = 0;
             while (result.Eyes.Count < count && next >= 0)
             {
@@ -410,17 +449,28 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     result.Eyes.Add(eye);
                     result.Yaws.Add(yaw);
                 }
-                next = -1;
-                float farthest = minimumSpacing * minimumSpacing;
+                if (!boxedIn)
+                    for (int i = 0; i < points.Count; i++)
+                        distances[i] = Mathf.Min(distances[i], (pick - points[i]).sqrMagnitude);
+                next = NextPoint();
+            }
+
+            int NextPoint()
+            {
+                int preferred = -1, other = -1;
+                bool preferNear = result.Eyes.Count % 2 == 0;
                 int start = random.Next(points.Count);
                 for (int i = 0; i < points.Count; i++)
                 {
                     int index = (start + i) % points.Count;
-                    if (!boxedIn) distances[index] = Mathf.Min(distances[index], (pick - points[index]).sqrMagnitude);
-                    if (distances[index] <= farthest) continue;
-                    farthest = distances[index];
-                    next = index;
+                    if (distances[index] <= minimumSpacingSquared) continue;
+                    if (walkedSteps == null || (walkedSteps[index] <= median) == preferNear)
+                    {
+                        if (preferred < 0 || distances[index] > distances[preferred]) preferred = index;
+                    }
+                    else if (other < 0 || distances[index] > distances[other]) other = index;
                 }
+                return preferred >= 0 ? preferred : other;
             }
         }
 

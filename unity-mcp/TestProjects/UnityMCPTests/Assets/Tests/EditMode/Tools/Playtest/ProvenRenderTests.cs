@@ -1,6 +1,9 @@
 using System;
 
 using System.Reflection;
+using System.Threading;
+using MCPForUnity.Editor.Tools.Playtest;
+using Newtonsoft.Json.Linq;
 using MCPForUnity.Runtime.Helpers;
 using MCPForUnity.Runtime.Playtest;
 using NUnit.Framework;
@@ -117,23 +120,116 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
 
         [TestCase(CameraClearFlags.Nothing)]
         [TestCase(CameraClearFlags.Depth)]
-        public void UntouchedColorIsBlack(CameraClearFlags flags)
+        public void UntouchedColorIsTransparentAndExplicitlyUnproven(CameraClearFlags flags)
         {
             var seam = Seam("RenderFrame");
             var previous = seam.GetValue(null);
             Texture2D image = null;
             try
             {
-                seam.SetValue(null, (Action<Camera, RenderTexture>)((_, __) => { }));
+                int attempts = 0;
+                seam.SetValue(null, (Action<Camera, RenderTexture>)((_, __) => attempts++));
                 camera.clearFlags = flags;
-                image = ScreenshotUtility.RenderCameraToTexture(camera);
+                var fields = new JObject();
+                var capture = CaptureDiagnosis.Capture(camera, MCPForUnity.Editor.Tools.Playtest.PlaytestStepper.CaptureDir,
+                    "undrawn", 48, false, fields, includeOverlay: false);
+                image = new Texture2D(2, 2);
+                Assert.That(image.LoadImage(Convert.FromBase64String(capture.ImageBase64)), Is.True);
                 Assert.That((Color32)image.GetPixel(24, 16), Is.EqualTo(new Color32(0, 0, 0, 0)));
+                Assert.That(attempts, Is.EqualTo(3));
+                Assert.That(fields.Value<bool>("blank"), Is.True);
+                Assert.That(fields["blank_reason"][0].Value<string>(), Is.EqualTo(
+                    "The camera does not clear and nothing was drawn; either it sees nothing or the card dropped the frame."));
             }
             finally
             {
                 if (image != null) Object.DestroyImmediate(image);
                 seam.SetValue(null, previous);
             }
+        }
+
+        [TestCase(CameraClearFlags.Nothing)]
+        [TestCase(CameraClearFlags.Depth)]
+        [TestCase(CameraClearFlags.SolidColor)]
+        public void PartialDrawingIsProvenAndRedrawnOverBlack(CameraClearFlags flags)
+        {
+            var seam = Seam("RenderFrame");
+            var previous = seam.GetValue(null);
+            Texture2D image = null;
+            try
+            {
+                int renders = 0;
+                camera.rect = new Rect(0, 0, 0.5f, 1);
+                camera.clearFlags = flags;
+                string reason;
+                var pixel = new Texture2D(1, 1, target.graphicsFormat, UnityEngine.Experimental.Rendering.TextureCreationFlags.None);
+                try
+                {
+                    pixel.SetPixel(0, 0, Color.gray);
+                    pixel.Apply();
+                    seam.SetValue(null, (Action<Camera, RenderTexture>)((_, destination) =>
+                    {
+                        renders++;
+                        Graphics.CopyTexture(pixel, 0, 0, 0, 0, 1, 1, destination, 0, 0, 0, 0);
+                    }));
+                    image = ScreenshotUtility.RenderCameraToTexture(camera, out reason);
+                }
+                finally { Object.DestroyImmediate(pixel); }
+                Assert.That(reason, Is.Null);
+                Assert.That(renders, Is.EqualTo(2));
+                Assert.That(image.GetPixel(0, 0).r, Is.EqualTo(0.5f).Within(0.02f));
+                int alpha = flags == CameraClearFlags.SolidColor ? 255 : 0;
+                Assert.That((Color32)image.GetPixel(image.width - 1, image.height - 1),
+                    Is.EqualTo(new Color32(0, 0, 0, (byte)alpha)));
+            }
+            finally
+            {
+                if (image != null) Object.DestroyImmediate(image);
+                seam.SetValue(null, previous);
+            }
+        }
+
+        [Test]
+        public void CompositePixelsAreReadAfterDrawingUi()
+        {
+            var seam = Seam("RenderFrame");
+            var previous = seam.GetValue(null);
+            Texture2D image = null;
+            try
+            {
+                seam.SetValue(null, (Action<Camera, RenderTexture>)((_, __) => GL.Clear(true, true, Color.gray)));
+                var helper = seam.DeclaringType.GetMethod("Capture", BindingFlags.NonPublic | BindingFlags.Static);
+                Func<bool> composite = () =>
+                {
+                    GL.Clear(true, true, Color.white);
+                    return true;
+                };
+                image = (Texture2D)helper.Invoke(null, new object[] { camera, target, composite });
+                Assert.That(image.GetPixel(2, 2), Is.EqualTo(Color.white));
+            }
+            finally
+            {
+                if (image != null) Object.DestroyImmediate(image);
+                seam.SetValue(null, previous);
+            }
+        }
+
+        [Test]
+        public void ASlowFailureDoesNotStartAnotherRenderAttempt()
+        {
+            var seam = Seam("RenderFrame");
+            var previous = seam.GetValue(null);
+            int renders = 0;
+            try
+            {
+                seam.SetValue(null, (Action<Camera, RenderTexture>)((_, __) =>
+                {
+                    if (++renders == 1) Thread.Sleep(2000);
+                }));
+                Assert.Throws<InvalidOperationException>(() => ScreenshotUtility.RenderCameraToTexture(camera));
+                Assert.That(renders, Is.EqualTo(1));
+            }
+            finally { seam.SetValue(null, previous); }
         }
 
         [Test]

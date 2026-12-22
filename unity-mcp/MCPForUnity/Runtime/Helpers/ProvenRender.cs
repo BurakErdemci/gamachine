@@ -11,6 +11,8 @@ namespace MCPForUnity.Runtime.Helpers
     {
         private const int MaxAttempts = 3;
         private static uint markerIndex;
+        private const string UndrawnReason =
+            "The camera does not clear and nothing was drawn; either it sees nothing or the card dropped the frame.";
 
         // Tests can simulate both a dropped render and a stalled CPU read without relying on GPU load.
         internal static Action<Camera, RenderTexture> RenderFrame = Render;
@@ -18,7 +20,12 @@ namespace MCPForUnity.Runtime.Helpers
 
         // The caller owns the returned RGBA texture and the render target.
         internal static Texture2D Capture(Camera camera, RenderTexture target, Func<bool> composite = null)
+            => CaptureWithDiagnosis(camera, target, out _, composite);
+
+        internal static Texture2D CaptureWithDiagnosis(Camera camera, RenderTexture target,
+            out string blankReason, Func<bool> composite = null)
         {
+            blankReason = null;
             var previousTarget = camera.targetTexture;
             var previousActive = RenderTexture.active;
             var deadline = Stopwatch.StartNew();
@@ -37,6 +44,10 @@ namespace MCPForUnity.Runtime.Helpers
                 var pixel = new Rect(0, 0, 1, 1);
                 var frame = new Rect(0, 0, target.width, target.height);
                 bool preservesColor = camera.clearFlags == CameraClearFlags.Depth || camera.clearFlags == CameraClearFlags.Nothing;
+                bool needsBlack = preservesColor || camera.rect != new Rect(0, 0, 1, 1);
+                var black = preservesColor ? Color.clear : Color.black;
+                uint blackPixel = preservesColor ? 0u : 0xFF000000u;
+                int undrawnReads = 0;
                 while (attempts < MaxAttempts && (attempts == 0 || deadline.ElapsedMilliseconds < 1950))
                 {
                     attempts++;
@@ -53,23 +64,50 @@ namespace MCPForUnity.Runtime.Helpers
                     ReadPixels(image, pixel);
                     if (image.GetRawTextureData<uint>()[0] == expected)
                     {
-                        // Depth-only cameras can leave the entire color buffer untouched. Start them
-                        // with transparent black after proving the target instead of leaking the marker.
-                        if (preservesColor) GL.Clear(true, true, Color.clear);
                         RenderFrame(camera, target);
                         RenderTexture.active = target;
-                        if (ReadFrame(image, frame, sequence) && (preservesColor || HasDrawing(image, expected)) && ReadComposite())
+                        if (ReadFrame(image, frame, sequence))
                         {
-                            image.Apply(false);
-                            success = true;
-                            return image;
+                            if (!HasDrawing(image, expected)) undrawnReads++;
+                            else
+                            {
+                                // A partial viewport or a camera that preserves color can leave the
+                                // probe visible. Re-render over black without rewriting scene pixels.
+                                bool blackIsValid = needsBlack && !HasOtherColor(image, expected, blackPixel);
+                                if ((!needsBlack || ReadOverBlack(blackIsValid)) && ReadComposite())
+                                {
+                                    image.Apply(false);
+                                    success = true;
+                                    return image;
+                                }
+                            }
                         }
                     }
 
                     if (attempts < MaxAttempts && deadline.ElapsedMilliseconds < 1950) Thread.Sleep(25);
                 }
 
+                if (preservesColor && undrawnReads == MaxAttempts)
+                {
+                    blankReason = UndrawnReason;
+                    // The last full read was live and saw only the probe. Every output pixel is known.
+                    var pixels = image.GetRawTextureData<uint>();
+                    for (int i = 0; i < pixels.Length; i++) pixels[i] = 0;
+                    image.Apply(false);
+                    success = true;
+                    return image;
+                }
+
                 throw new InvalidOperationException($"No picture: the graphics card did not draw the frame ({attempts} attempts). Something else is probably using it; try again.");
+
+                bool ReadOverBlack(bool blackIsValid)
+                {
+                    GL.Clear(true, true, black);
+                    RenderFrame(camera, target);
+                    RenderTexture.active = target;
+                    return ReadFrame(image, frame, markerIndex)
+                        && (blackIsValid || HasDrawing(image, blackPixel));
+                }
 
                 bool ReadComposite()
                 {
@@ -103,11 +141,13 @@ namespace MCPForUnity.Runtime.Helpers
             return pixels[0] != firstPoison && (last == 0 || pixels[last] != lastPoison);
         }
 
-        private static bool HasDrawing(Texture2D image, uint marker)
+        private static bool HasDrawing(Texture2D image, uint marker) => HasOtherColor(image, marker, marker);
+
+        private static bool HasOtherColor(Texture2D image, uint first, uint second)
         {
             var pixels = image.GetRawTextureData<uint>();
             for (int i = 0; i < pixels.Length; i++)
-                if (pixels[i] != marker) return true;
+                if (pixels[i] != first && pixels[i] != second) return true;
             return false;
         }
 

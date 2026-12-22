@@ -22,10 +22,13 @@ namespace MCPForUnity.Editor.Tools.Physics
             return renderer is SpriteRenderer sprite ? sprite.sprite != null : !(renderer is ParticleSystemRenderer);
         }
 
+        internal static bool IsTerrain(Collider collider) =>
+            collider.GetType().FullName == "UnityEngine.TerrainCollider";
+
         internal static bool HasUnseenPart(Collider collider, Vector3? contact = null)
         {
             if (collider == null || !collider.enabled || collider.isTrigger || !collider.gameObject.activeInHierarchy
-                || collider is TerrainCollider) return false;
+                || IsTerrain(collider)) return false;
             var bounds = collider.bounds;
             var size = bounds.size;
             float extent = Mathf.Max(size.x, size.y, size.z);
@@ -34,30 +37,38 @@ namespace MCPForUnity.Editor.Tools.Physics
             var root = collider.attachedRigidbody != null ? collider.attachedRigidbody.transform : collider.transform;
             var renderers = new List<Renderer>();
             root.GetComponentsInChildren(false, renderers);
-            // Static compound pieces are often siblings of the mesh. Include the closest common parent,
-            // but only count renderer bounds that actually touch the collider's neighbourhood.
-            if (renderers.Count == 0 && root.parent != null)
-                root.parent.GetComponentsInChildren(false, renderers);
+            if (Covered()) return false;
 
-            bool found = false;
-            Bounds drawn = default;
-            var nearby = bounds;
-            nearby.Expand(2 * Tolerance);
-            foreach (var renderer in renderers)
+            // A local decal or disabled visual must not hide the mesh of a static compound sibling.
+            if (root.parent != null)
             {
-                if (!IsDrawn(renderer) || !nearby.Intersects(renderer.bounds)) continue;
-                if (renderer is SkinnedMeshRenderer && (collider is CharacterController || collider is CapsuleCollider))
-                    return false;
-                if (contact.HasValue && renderer.bounds.SqrDistance(contact.Value) <= Tolerance * Tolerance)
-                    return false;
-                if (found) drawn.Encapsulate(renderer.bounds);
-                else drawn = renderer.bounds;
-                found = true;
+                root.parent.GetComponentsInChildren(false, renderers);
+                if (Covered()) return false;
             }
+            return true;
 
-            if (!found || contact.HasValue) return true;
-            drawn.Expand(2 * Tolerance);
-            return !drawn.Contains(bounds.min) || !drawn.Contains(bounds.max);
+            bool Covered()
+            {
+                bool found = false;
+                Bounds drawn = default;
+                var nearby = bounds;
+                nearby.Expand(2 * Tolerance);
+                foreach (var renderer in renderers)
+                {
+                    if (!IsDrawn(renderer) || !nearby.Intersects(renderer.bounds)) continue;
+                    if (renderer is SkinnedMeshRenderer && (collider is CharacterController || collider is CapsuleCollider))
+                        return true;
+                    if (contact.HasValue && renderer.bounds.SqrDistance(contact.Value) <= Tolerance * Tolerance)
+                        return true;
+                    if (found) drawn.Encapsulate(renderer.bounds);
+                    else drawn = renderer.bounds;
+                    found = true;
+                }
+
+                if (!found || contact.HasValue) return false;
+                drawn.Expand(2 * Tolerance);
+                return drawn.Contains(bounds.min) && drawn.Contains(bounds.max);
+            }
         }
 
         internal static JObject Describe(Collider collider)

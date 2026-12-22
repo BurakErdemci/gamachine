@@ -204,7 +204,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             Array.Sort(hits, (a, b) => a.distance.CompareTo(b.distance));
             foreach (var hit in hits)
             {
-                if (hit.collider is TerrainCollider && hit.collider.TryGetComponent<Terrain>(out var terrain)
+                if (UnseenColliders.IsTerrain(hit.collider) && hit.collider.TryGetComponent<Terrain>(out var terrain)
                     && terrain.enabled && terrain.drawHeightmap)
                     return Center(terrain.name, camera.transform.position, hit.point);
 
@@ -228,6 +228,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             if (response["reach"] is JObject reach)
             {
                 reach["cut_short"] = reach.Value<bool>("cut_short") || spots.CutShort;
+                if (spots.TimeLimit) reach["cut_short_reason"] = "time_limit";
             }
             else response["reach"] = spots.Reach;
 

@@ -22,6 +22,12 @@ namespace MCPForUnity.Runtime.Helpers
 
         public ScreenshotCaptureResult(string fullPath, string projectRelativePath, int superSize, bool isAsync,
             string imageBase64, int imageWidth, int imageHeight)
+            : this(fullPath, projectRelativePath, superSize, isAsync, imageBase64, imageWidth, imageHeight, null)
+        {
+        }
+
+        public ScreenshotCaptureResult(string fullPath, string projectRelativePath, int superSize, bool isAsync,
+            string imageBase64, int imageWidth, int imageHeight, string blankReason)
         {
             FullPath = fullPath;
             ProjectRelativePath = projectRelativePath;
@@ -30,6 +36,7 @@ namespace MCPForUnity.Runtime.Helpers
             ImageBase64 = imageBase64;
             ImageWidth = imageWidth;
             ImageHeight = imageHeight;
+            BlankReason = blankReason;
         }
 
         public string FullPath { get; }
@@ -41,6 +48,7 @@ namespace MCPForUnity.Runtime.Helpers
         public string ImageBase64 { get; }
         public int ImageWidth { get; }
         public int ImageHeight { get; }
+        public string BlankReason { get; }
     }
 
     public static class ScreenshotUtility
@@ -195,16 +203,15 @@ namespace MCPForUnity.Runtime.Helpers
             width *= size;
             height *= size;
 
-            RenderTexture prevRT = camera.targetTexture;
-            RenderTexture prevActive = RenderTexture.active;
             var rt = RenderTexture.GetTemporary(width, height, 24, RenderTextureFormat.ARGB32);
             Texture2D tex = null;
             Texture2D downscaled = null;
             string imageBase64 = null;
             int imgW = 0, imgH = 0;
+            string blankReason;
             try
             {
-                tex = ProvenRender.Capture(camera, rt);
+                tex = ProvenRender.CaptureWithDiagnosis(camera, rt, out blankReason);
 
                 byte[] png = tex.EncodeToPNG();
                 File.WriteAllBytes(result.FullPath, png);
@@ -230,20 +237,14 @@ namespace MCPForUnity.Runtime.Helpers
             }
             finally
             {
-                camera.targetTexture = prevRT;
-                RenderTexture.active = prevActive;
                 RenderTexture.ReleaseTemporary(rt);
                 DestroyTexture(tex);
                 DestroyTexture(downscaled);
             }
 
-            if (includeImage && imageBase64 != null)
-            {
-                return new ScreenshotCaptureResult(
-                    result.FullPath, result.ProjectRelativePath, result.SuperSize, false,
-                    imageBase64, imgW, imgH);
-            }
-            return result;
+            return new ScreenshotCaptureResult(
+                result.FullPath, result.ProjectRelativePath, result.SuperSize, false,
+                imageBase64, imgW, imgH, blankReason);
         }
 
 #if UNITY_EDITOR
@@ -380,20 +381,22 @@ namespace MCPForUnity.Runtime.Helpers
         /// Returns the base64-encoded PNG, downscaled to fit within <paramref name="maxResolution"/>.
         /// </summary>
         public static (string base64, int width, int height) RenderCameraToBase64(Camera camera, int maxResolution = 640)
+            => RenderCameraToBase64(camera, out _, maxResolution);
+
+        public static (string base64, int width, int height) RenderCameraToBase64(Camera camera,
+            out string blankReason, int maxResolution = 640)
         {
             if (camera == null) throw new ArgumentNullException(nameof(camera));
 
             int width = Mathf.Max(1, camera.pixelWidth > 0 ? camera.pixelWidth : Screen.width);
             int height = Mathf.Max(1, camera.pixelHeight > 0 ? camera.pixelHeight : Screen.height);
 
-            RenderTexture prevRT = camera.targetTexture;
-            RenderTexture prevActive = RenderTexture.active;
             var rt = RenderTexture.GetTemporary(width, height, 24, RenderTextureFormat.ARGB32);
             Texture2D tex = null;
             Texture2D downscaled = null;
             try
             {
-                tex = ProvenRender.Capture(camera, rt);
+                tex = ProvenRender.CaptureWithDiagnosis(camera, rt, out blankReason);
 
                 int targetMax = maxResolution > 0 ? maxResolution : 640;
                 if (width > targetMax || height > targetMax)
@@ -410,8 +413,6 @@ namespace MCPForUnity.Runtime.Helpers
             }
             finally
             {
-                camera.targetTexture = prevRT;
-                RenderTexture.active = prevActive;
                 RenderTexture.ReleaseTemporary(rt);
                 DestroyTexture(tex);
                 DestroyTexture(downscaled);
@@ -423,19 +424,20 @@ namespace MCPForUnity.Runtime.Helpers
         /// Caller owns the returned texture and must destroy it.
         /// </summary>
         public static Texture2D RenderCameraToTexture(Camera camera, int maxResolution = 640)
+            => RenderCameraToTexture(camera, out _, maxResolution);
+
+        public static Texture2D RenderCameraToTexture(Camera camera, out string blankReason, int maxResolution = 640)
         {
             if (camera == null) throw new ArgumentNullException(nameof(camera));
 
             int width = Mathf.Max(1, camera.pixelWidth > 0 ? camera.pixelWidth : Screen.width);
             int height = Mathf.Max(1, camera.pixelHeight > 0 ? camera.pixelHeight : Screen.height);
 
-            RenderTexture prevRT = camera.targetTexture;
-            RenderTexture prevActive = RenderTexture.active;
             var rt = RenderTexture.GetTemporary(width, height, 24, RenderTextureFormat.ARGB32);
             Texture2D tex = null;
             try
             {
-                tex = ProvenRender.Capture(camera, rt);
+                tex = ProvenRender.CaptureWithDiagnosis(camera, rt, out blankReason);
 
                 int targetMax = maxResolution > 0 ? maxResolution : 640;
                 if (width > targetMax || height > targetMax)
@@ -451,8 +453,6 @@ namespace MCPForUnity.Runtime.Helpers
             }
             finally
             {
-                camera.targetTexture = prevRT;
-                RenderTexture.active = prevActive;
                 RenderTexture.ReleaseTemporary(rt);
                 DestroyTexture(tex);
             }
@@ -473,10 +473,11 @@ namespace MCPForUnity.Runtime.Helpers
             int count = tiles.Count;
 
             // The numbered sheet uses fixed-size cells; other callers supply pre-sized tiles.
+            var firstTile = tiles.Find(tile => tile != null);
             int cols = columns > 0 ? columns : Mathf.CeilToInt(Mathf.Sqrt(count));
             int rows = Mathf.CeilToInt((float)count / cols);
-            int tileW = maxSize > 0 ? Mathf.CeilToInt((Mathf.Max(128, maxSize) - (cols + 1) * padding) / (float)cols) : tiles[0].width;
-            int tileH = maxSize > 0 ? Mathf.Max(1, Mathf.RoundToInt(tileW * 9f / 16f)) : tiles[0].height;
+            int tileW = maxSize > 0 ? Mathf.CeilToInt((Mathf.Max(128, maxSize) - (cols + 1) * padding) / (float)cols) : firstTile != null ? firstTile.width : 320;
+            int tileH = maxSize > 0 ? Mathf.Max(1, Mathf.RoundToInt(tileW * 9f / 16f)) : firstTile != null ? firstTile.height : 180;
 
             int labelHeight = Mathf.Max(14, tileH / 12);
             int cellW = tileW + padding;
@@ -556,7 +557,7 @@ namespace MCPForUnity.Runtime.Helpers
                 // Draw label text on top (small glyph-based writes, negligible cost)
                 foreach (var (text, lx, ly, lh) in labelDraws)
                 {
-                    DrawText(sheet, text, lx, ly, lh, Color.white);
+                    DrawText(sheet, text, lx, ly, lh, lx - 3 + tileW, Color.white);
                 }
 
                 sheet.Apply();
@@ -575,7 +576,7 @@ namespace MCPForUnity.Runtime.Helpers
             }
         }
 
-        private static void DrawText(Texture2D tex, string text, int startX, int startY, int charHeight, Color color)
+        private static void DrawText(Texture2D tex, string text, int startX, int startY, int charHeight, int maxX, Color color)
         {
             // Simple 5x7 bitmap font for basic ASCII characters
             int charWidth = Mathf.Max(4, charHeight * 5 / 7);
@@ -584,7 +585,7 @@ namespace MCPForUnity.Runtime.Helpers
 
             foreach (char c in text)
             {
-                if (x + charWidth > tex.width) break;
+                if (x + charWidth > maxX) break;
                 ulong glyph = GetGlyph(c);
                 if (glyph != 0)
                 {
