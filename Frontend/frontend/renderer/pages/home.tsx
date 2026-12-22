@@ -999,6 +999,11 @@ export default function Home() {
     );
   }
 
+  // The window opens before the backend is up (main/background.ts). Until then the empty frame
+  // stands under the intro: the project picker here would flash "which game?" before the last
+  // project opens by itself.
+  if (!backendReady) return <div className="app" aria-busy="true"><Head><title>Gamachine</title></Head></div>;
+
   if (!fs.workspacePath) {
     return (
       <LangContext.Provider value={langCtxValue}>

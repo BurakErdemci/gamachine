@@ -1263,7 +1263,13 @@ handleSecure('host-workspace-path', (_event, backendPath: unknown) => {
   // restating the containment rule here — one home for the rule, one for the IO.
   return toBackendPath(real, root) ? real : ''
 })
-handleSecure('get-backend-base-url', () => getBackendBaseUrl())
+// The window opens while the backend is still starting; the page's first question waits here for it.
+// Settles once the start succeeded or failed; a failed start then throws below, as it always did.
+let backendStarted: Promise<unknown> = Promise.resolve()
+handleSecure('get-backend-base-url', async () => {
+  await backendStarted
+  return getBackendBaseUrl()
+})
 
 // `Notification` is read inside the closures, not here: test harnesses load
 // this module with an `electron` mock that has no such export.
@@ -1300,21 +1306,20 @@ function findAvailablePort(): Promise<number> {
 }
 
 async function waitForBackendHealth(timeoutMs: number): Promise<void> {
-  const interval = 500
-  const maxAttempts = timeoutMs / interval
+  const started = Date.now()
 
-  for (let i = 0; i < maxAttempts; i++) {
+  while (Date.now() - started < timeoutMs) {
     try {
-      const response = await axios.get(`${getBackendBaseUrl()}/health`, { timeout: interval })
+      const response = await axios.get(`${getBackendBaseUrl()}/health`, { timeout: 500 })
       if (response.data?.status === 'ok' && response.data?.service === 'gamachine') {
-        console.log(`--- BACKEND HAZIR (${(i * interval / 1000).toFixed(1)}s) ${getBackendBaseUrl()} ---`)
+        console.log(`--- BACKEND HAZIR (${((Date.now() - started) / 1000).toFixed(1)}s) ${getBackendBaseUrl()} ---`)
         return
       }
     } catch {
       // backend henüz hazır değil
     }
 
-    await new Promise(resolve => setTimeout(resolve, interval))
+    await new Promise(resolve => setTimeout(resolve, 100))
   }
 
   throw new Error(`Backend ${timeoutMs}ms içinde hazır olmadı.`)
@@ -1608,7 +1613,8 @@ async function startPythonBackend() {
   })
 
   try {
-    await waitForBackendHealth(30000)
+    // One minute: the old loop counted attempts and really waited up to this long on a slow machine.
+    await waitForBackendHealth(60000)
   } catch (err) {
     // Sağlık kontrolü başarısız — port'u sıfırla, pencere yine de açılacak
     backendPort = null
@@ -1656,14 +1662,21 @@ if (!gotTheLock) {
         app.setAppUserModelId('com.gamachine.app')
       }
 
-      try {
+      // The window does not wait for this (22 Dec 2026: nothing was on screen for the backend's whole
+      // start, 6-9 s measured, and the intro only began after it).
+      const starting = (async () => {
         await startPythonBackend()
         remoteControl.start()
         computerUse.beginPolling()
         computerLive.beginPolling()
-      } catch (err) {
+      })()
+      backendStarted = starting.catch((err) => {
         console.error('--- BACKEND BAŞLATILAMADI ---', err)
         backendPort = null
+      })
+      if (useDockerBackend) try {
+        await starting
+      } catch (err) {
         // Docker mode stops here instead of opening the window, and says why in
         // a dialog. Every refusal on that path (no workspace, nothing mounted,
         // algorithm drift, a wrong tree behind the mount) names a fix the user
@@ -1676,14 +1689,12 @@ if (!gotTheLock) {
         // the window: with the mount wrong, every editor action would be aimed
         // at the wrong project. Non-Docker startup keeps the old lenient
         // behaviour — the window opens and the renderer shows the hint.
-        if (useDockerBackend) {
-          dialog.showErrorBox(
-            'Docker backend refused to start',
-            (err as any)?.message || String(err)
-          )
-          app.quit()
-          return
-        }
+        dialog.showErrorBox(
+          'Docker backend refused to start',
+          (err as any)?.message || String(err)
+        )
+        app.quit()
+        return
       }
 
       // Pencere ikonu: prod'da paketlenmiş resources/icon.ico, dev'de proje resources'ı.
@@ -1711,7 +1722,7 @@ if (!gotTheLock) {
       }
       // The indicator alone must not keep the app alive once the main window is gone.
       mainWindow.on('closed', () => { killLoginPtys(); mainWindowRef = null; computerLive.shutdown(); browserHost.destroyView() })
-      void startBrowserHost()
+      void backendStarted.then(startBrowserHost)
 
       if (isProd) {
         await mainWindow.loadURL('app://./home')
