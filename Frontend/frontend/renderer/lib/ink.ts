@@ -13,57 +13,63 @@ const registry = (): Registry | null =>
   typeof CSS !== 'undefined' && typeof (globalThis as any).Highlight === 'function'
     ? ((CSS as any).highlights as Registry) ?? null : null;
 
+/** Characters `from` to `to` of `root` were written at `at`. */
+interface Stretch { root: Element; from: number; to: number; at: number }
+
+/** How far two texts are the same from their start. */
+function sameUntil(a: string, b: string): number {
+  if (b.startsWith(a)) return a.length;
+  let i = 0;
+  while (i < b.length && a[i] === b[i]) i++;
+  return i;
+}
+
 export class Ink {
-  /** How long the text was at each recent draw, oldest first. */
-  private marks: { at: number; length: number }[] = [];
-  private root: Element | null = null;
+  /** Still drying, oldest first. */
+  private wet: Stretch[] = [];
+  /** What each piece of text said when it was last drawn. */
+  private known = new WeakMap<Element, string>();
   private timer: ReturnType<typeof setTimeout> | null = null;
 
-  /** `root` now shows its newest text. `from`: how much of it was already there when it is seen first. */
-  wet(root: Element, from = 0) {
+  /**
+   * `root` shows its newest text, of which at most the last `fresh` characters were just written. Text that
+   * was there before never gets wet again, whatever else changed in it: a picture and its caption came,
+   * a card split it in two, or it was drawn anew.
+   */
+  write(root: Element, fresh: number) {
     if (!registry()) return;
     const now = performance.now();
-    if (this.root !== root) {
-      this.root = root;
-      this.marks = [{ at: now - 1, length: from }];
-    }
-    const length = root.textContent?.length ?? 0;
-    const last = this.marks[this.marks.length - 1];
-    if (length !== last.length) this.marks.push({ at: now, length });
+    const text = root.textContent ?? '';
+    const to = text.length;
+    const from = Math.max(to - fresh, sameUntil(this.known.get(root) ?? '', text));
+    this.known.set(root, text);
+    if (to > from) this.wet.push({ root, from, to, at: now });
     this.paint(now);
-    this.timer ??= setTimeout(this.dry, 50);
+    if (this.wet.length) this.timer ??= setTimeout(this.dry, 50);
   }
 
   clear() {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    this.root = null;
-    this.marks = [];
+    this.wet = [];
     const all = registry();
     for (let i = 1; i <= TONES; i++) all?.delete(`gm-ink-${i}`);
   }
 
   private dry = () => {
     this.timer = null;
-    const now = performance.now();
-    if (!this.root?.isConnected || now - this.marks[this.marks.length - 1].at > DRY_MS) { this.clear(); return; }
-    this.paint(now);
-    this.timer = setTimeout(this.dry, 50);
+    this.paint(performance.now());
+    if (this.wet.length) this.timer = setTimeout(this.dry, 50);
   };
 
   private paint(now: number) {
     const all = registry();
-    if (!all || !this.root) return;
-    while (this.marks.length > 1 && now - this.marks[1].at > DRY_MS) this.marks.shift();
-    // [start, end, tone] of every stretch still wet, newest first.
-    const wet: [number, number, number][] = [];
-    for (let i = this.marks.length - 1; i > 0; i--) {
-      const tone = Math.min(TONES, 1 + Math.floor((now - this.marks[i].at) / DRY_MS * TONES));
-      const [start, end] = [this.marks[i - 1].length, this.marks[i].length];
-      if (end > start) wet.push([start, end, tone]);
-    }
+    if (!all) return;
+    this.wet = this.wet.filter(s => s.root.isConnected && now - s.at <= DRY_MS);
     const tones: Range[][] = Array.from({ length: TONES }, () => []);
-    if (wet.length) this.collect(wet, tones);
+    for (const root of Array.from(new Set(this.wet.map(s => s.root)))) {
+      this.collect(root, this.wet.filter(s => s.root === root), now, tones);
+    }
     tones.forEach((ranges, i) => {
       const name = `gm-ink-${i + 1}`;
       if (ranges.length) all.set(name, new (globalThis as any).Highlight(...ranges)); else all.delete(name);
@@ -71,26 +77,27 @@ export class Ink {
   }
 
   /** Walks the text from its end and stops at the oldest wet word, so a long answer costs no more than a short one. */
-  private collect(wet: [number, number, number][], tones: Range[][]) {
-    const root = this.root!;
-    const oldest = wet[wet.length - 1][0];
+  private collect(root: Element, wet: Stretch[], now: number, tones: Range[][]) {
+    const oldest = wet[0].from;
     let last: Node = root;
     while (last.lastChild) last = last.lastChild;
     const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     walk.currentNode = last;
     let node: Node | null = last.nodeType === Node.TEXT_NODE ? last : walk.previousNode();
-    let end = this.marks[this.marks.length - 1].length;
+    let end = root.textContent?.length ?? 0;
     while (node && end > oldest) {
       const size = node.nodeValue?.length ?? 0;
       const start = end - size;
-      for (const [from, to, tone] of wet) {
+      // A caption belongs to its picture and comes with it.
+      const said = !node.parentElement?.closest('figcaption');
+      for (const { from, to, at } of wet) {
         const a = Math.max(from, start);
         const b = Math.min(to, end);
-        if (b <= a) continue;
+        if (b <= a || !said) continue;
         const range = document.createRange();
         range.setStart(node, a - start);
         range.setEnd(node, b - start);
-        tones[tone - 1].push(range);
+        tones[Math.min(TONES, 1 + Math.floor((now - at) / DRY_MS * TONES)) - 1].push(range);
       }
       end = start;
       node = walk.previousNode();

@@ -112,15 +112,15 @@ export const AnswerBody: React.FC<{
   const ink = useRef<Ink | null>(null);
   const seen = useRef<number | null>(null);
   useLayoutEffect(() => {
-    const first = seen.current === null;
-    if (seen.current === cut) return;
+    const before = seen.current;
+    if (before === cut) return;
     seen.current = cut;
-    if (first && !live) return;
+    if (before === null && !live) return;
     const bodies = root.current?.querySelectorAll<HTMLElement>(':scope > .msg-body');
     const body = bodies?.[bodies.length - 1];
     if (!body || flow[flow.length - 1]?.kind !== 'text' || calm()) return;
     ink.current ??= new Ink();
-    ink.current.wet(body, first ? body.textContent?.length ?? 0 : 0);
+    ink.current.write(body, before === null ? 0 : cut - before);
   });
   useEffect(() => () => ink.current?.clear(), []);
 

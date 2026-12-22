@@ -11,6 +11,7 @@ import { resetCardsForTests } from '../renderer/components/home/CardSlot'
 import { addDecision, decisionsOf, resetDecisionsForTests } from '../renderer/lib/decisions'
 import { keepLiveFacts } from '../renderer/lib/liveFacts'
 import { streamDraw } from '../renderer/lib/streamDraw'
+import { Ink } from '../renderer/lib/ink'
 import type { Message } from '../renderer/components/home/types'
 
 const animate = vi.fn(function (this: Element, frames: any, options: any) {
@@ -209,6 +210,27 @@ describe('the words come at an even pace', () => {
     pass(1500)
     const flow = Array.from(document.querySelectorAll('.msg-flow')).pop()!
     expect(Array.from(flow.children).map(c => c.className.split(' ')[0])).toEqual(['msg-body', 'tool-row'])
+  })
+
+  it('only new words are wet: not a finished sentence after a pause, nor a caption that came with a picture', () => {
+    const ink = new Map<string, Range[]>()
+    vi.stubGlobal('CSS', { highlights: { set: (n: string, h: any) => ink.set(n, h.ranges), delete: (n: string) => ink.delete(n) } })
+    vi.stubGlobal('Highlight', class { ranges: Range[]; constructor(...r: Range[]) { this.ranges = r } })
+    try {
+      const wet = () => Array.from(ink.values()).flat().map(r => r.toString()).join('')
+      const body = document.createElement('div')
+      document.body.append(body)
+      const pen = new Ink()
+      body.innerHTML = '<p>Bitmiş cümle.</p>'
+      pen.write(body, 13)
+      expect(wet()).toBe('Bitmiş cümle.')
+      pass(1000)
+      expect(wet()).toBe('')
+      body.innerHTML = '<p>Bitmiş cümle.</p><figure><figcaption>Resim</figcaption></figure><p>Yeni söz</p>'
+      pen.write(body, 60)
+      expect(wet()).toBe('Yeni söz')
+      body.remove()
+    } finally { vi.unstubAllGlobals() }
   })
 
   it('while a step runs it is said in the present, not listed as done', () => {
