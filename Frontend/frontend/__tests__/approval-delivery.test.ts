@@ -1018,7 +1018,12 @@ describe('kuyruk · iki bekleyen istek birbirini EZMEZ', () => {
     await act(async () => { await result.current.poll() })
 
     expect(result.current.activeGate).toBeNull()
-    expect(setPendingGenFiles).toHaveBeenLastCalledWith(null)
+    const withdrawn = setPendingGenFiles.mock.calls[0][0]
+    expect(withdrawn.id).toBe('g-1')
+    const other = { ...withdrawn, id: 'g-2' }
+    const update = setPendingGenFiles.mock.lastCall![0]
+    const remaining = [other, withdrawn].filter(card => update(card) !== null)
+    expect(remaining).toEqual([other])
   })
 
   it('gate kimliği kart kurulurken ZATEN hazırdır', async () => {

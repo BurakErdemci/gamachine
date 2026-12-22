@@ -1,10 +1,12 @@
-import React, { useRef, useState } from 'react';
+import React from 'react';
+import { useFileProgress, type FileProgress } from '../../lib/fileCards';
 import { useLang } from '../../lib/i18n';
 import { ApprovalCard, ApprovalWhy, CheckIcon } from './ApprovalCard';
 import { RiskReasonLine } from './RiskReasonLine';
 
 interface FileDeleteApprovalProps {
   path: string;
+  progress?: FileProgress;
   lockWhileConfirming?: boolean;
   onConfirm: () => Promise<void>;
   onCancel: () => void;
@@ -18,6 +20,7 @@ interface FileDeleteApprovalProps {
 /** "Delete <file>?" on the mockup's approval card; the path stays visible in full. */
 export const FileDeleteApproval: React.FC<FileDeleteApprovalProps> = ({
   path,
+  progress,
   lockWhileConfirming = false,
   onConfirm,
   onCancel,
@@ -27,15 +30,13 @@ export const FileDeleteApproval: React.FC<FileDeleteApprovalProps> = ({
 }) => {
   const { t } = useLang();
   const fileName = path.split('/').pop() || path;
-  const confirming = useRef(false);
-  const [busy, setBusy] = useState(false);
+  const [{ busy }, store] = useFileProgress(progress);
   const confirm = async () => {
     if (!lockWhileConfirming) return onConfirm();
-    if (confirming.current) return;
-    confirming.current = true;
-    setBusy(true);
+    if (store.read().busy) return;
+    store.update({ busy: true });
     try { await onConfirm(); }
-    finally { confirming.current = false; setBusy(false); }
+    finally { store.update({ busy: false }); }
   };
 
   return (
@@ -60,7 +61,7 @@ export const FileDeleteApproval: React.FC<FileDeleteApprovalProps> = ({
             <CheckIcon />
             <span>{t('deleteApproval.yes')}</span>
           </button>
-          <button type="button" onClick={() => { if (!confirming.current) onCancel(); }} aria-disabled={busy || undefined} className="btn btn-ghost">
+          <button type="button" onClick={() => { if (!store.read().busy) onCancel(); }} aria-disabled={busy || undefined} className="btn btn-ghost">
             {t('deleteApproval.cancel')}
           </button>
         </>

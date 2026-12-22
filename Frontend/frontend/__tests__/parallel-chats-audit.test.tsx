@@ -7,6 +7,7 @@
 //   stale-async-selection: a slow new-chat request stole a later selection.
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { useState } from 'react'
+import type { FileCard, CreateRequest } from '../renderer/lib/fileCards'
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 
 vi.mock('axios', () => {
@@ -69,7 +70,7 @@ describe('file card ownership across chats', () => {
     const streams = installStreams()
 
     const { result } = renderHook(() => {
-      const [pendingGenFiles, setPendingGenFiles] = useState<{ files: any[]; messageId: number } | null>(null)
+      const [pendingGenFiles, setPendingGenFiles] = useState<FileCard<CreateRequest> | null>(null)
       const chat = useChat(API, USER, TEXT_CONFIG, '/ws', vi.fn(), vi.fn(), (name: string) => name)
       return { chat, pendingGenFiles, setPendingGenFiles }
     })
@@ -97,7 +98,7 @@ describe('file card ownership across chats', () => {
     serveEmptyChats()
     const streams = installStreams()
     const { result } = renderHook(() => {
-      const [pendingGenFiles, setPendingGenFiles] = useState<{ files: any[]; messageId: number } | null>(null)
+      const [pendingGenFiles, setPendingGenFiles] = useState<FileCard<CreateRequest> | null>(null)
       const chat = useChat(API, USER, TEXT_CONFIG, '/ws', vi.fn(), vi.fn(), (name: string) => name)
       return { chat, pendingGenFiles, setPendingGenFiles }
     })
@@ -109,7 +110,7 @@ describe('file card ownership across chats', () => {
     await waitFor(() => expect(result.current.pendingGenFiles?.files[0].name).toBe('First.cs'))
     streams[1].close()
     await waitFor(() => expect(result.current.chat.loading).toBe(false))
-    act(() => { result.current.setPendingGenFiles(null) })   // the user answered it
+    act(() => { result.current.pendingGenFiles!.close!() })   // the user answered it
 
     await act(async () => { await result.current.chat.selectConversation({ id: 2 } as any) })
     expect(result.current.chat.convStatus[1]).toBeUndefined()
@@ -147,7 +148,7 @@ describe('file card ownership across chats', () => {
     await act(async () => { await result.current.chat.selectConversation({ id: 1 } as any) })
     expect(result.current.fs.pendingDelete?.path).toBe('Assets/A.cs')
     expect(result.current.chat.convStatus[2]).toBe('awaiting')
-    act(() => { result.current.fs.setPendingDelete(null) })
+    act(() => { result.current.fs.pendingDelete!.close!() })
     expect(result.current.fs.pendingDelete).toBeNull()
 
     await act(async () => { await result.current.chat.selectConversation({ id: 2 } as any) })

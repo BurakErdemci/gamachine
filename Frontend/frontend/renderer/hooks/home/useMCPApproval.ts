@@ -26,6 +26,7 @@
  */
 import { useEffect, useRef, useCallback, useState } from 'react';
 import axios from 'axios';
+import { fileCard, removeFileCard, type FileSetter, type CreateRequest, type DeleteRequest } from '../../lib/fileCards';
 import { PendingFile } from '../../components/home/FileCreationApproval';
 import { computerCardInfo, type ComputerCardInfo } from '../../components/home/ComputerUseApproval';
 import { browserCardInfo, type BrowserCardInfo } from '../../components/home/BrowserApproval';
@@ -167,8 +168,8 @@ interface MCPApprovalHookParams {
    * koruma, kullanıcının banner'ı OKUMASINA bağlı.
    */
   workspacePath: string | null;
-  setPendingGenFiles: (val: { files: PendingFile[]; messageId: number } | null) => void;
-  setPendingDelete: (val: { path: string; messageId: number } | null) => void;
+  setPendingGenFiles: FileSetter<CreateRequest>;
+  setPendingDelete: FileSetter<DeleteRequest>;
   setPendingCommand: (val: { command: string; gateId: string; messageId: number; kind?: 'shell' | 'unity' | 'mail' } | null) => void;
   setPendingFix: (val: any) => void;
   // Kararın backend'e ULAŞMADIĞINI kullanıcıya bildirmek için. Opsiyonel:
@@ -580,8 +581,8 @@ export const useMCPApproval = ({
             suggestedPath: path,
             originalCode: '',
           };
-          clearActiveCardRef.current = () => setPendingGenFiles(null);
-          setPendingGenFiles({ files: [file], messageId: MCP_MSG_ID });
+          clearActiveCardRef.current = () => removeFileCard(setPendingGenFiles, gateId);
+          setPendingGenFiles(fileCard({ files: [file], messageId: MCP_MSG_ID }, gateId));
         } else {
           // Değişiklik → DiffViewer
           clearActiveCardRef.current = () => setPendingFix(null);
@@ -598,8 +599,8 @@ export const useMCPApproval = ({
           });
         }
       } else if (tool === 'delete_file' && eskiKartCizilebilir) {
-        clearActiveCardRef.current = () => setPendingDelete(null);
-        setPendingDelete({ path: params.path, messageId: MCP_MSG_ID });
+        clearActiveCardRef.current = () => removeFileCard(setPendingDelete, gateId);
+        setPendingDelete(fileCard({ path: params.path, messageId: MCP_MSG_ID }, gateId));
       } else if (tool === 'bash' && eskiKartCizilebilir) {
         clearActiveCardRef.current = () => setPendingCommand(null);
         setPendingCommand({ command: params.command, gateId, messageId: MCP_MSG_ID });

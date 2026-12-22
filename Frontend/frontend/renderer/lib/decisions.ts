@@ -36,19 +36,36 @@ const listeners = new Set<() => void>();
 export const decisionsOf = (messageId: number): Decision[] => kept.get(messageId) ?? NONE;
 export function addDecision(messageId: number, decision: Decision) {
   const list = decisionsOf(messageId);
-  if (list.some(d => d.key === decision.key)) return false;
-  kept.set(messageId, [...list, decision]);
+  const previous = list.find(d => d.key === decision.key);
+  if (previous && previous.verdict !== 'undelivered' && previous.verdict !== 'unsure') return false;
+  kept.set(messageId, previous
+    ? list.map(d => d === previous ? { ...decision, at: d.at, steps: d.steps } : d)
+    : [...list, decision]);
   listeners.forEach(l => l());
   return true;
 }
 
+// A bridge reply can outlive both its panel and its chat.
+export interface DecisionTarget { id?: number }
+const posting = new Set<DecisionTarget>();
+export function holdDecision(target: DecisionTarget) {
+  posting.add(target);
+  return () => posting.delete(target);
+}
+export const hasPendingDecision = (messages: { id: number }[]) =>
+  posting.size > 0 && Array.from(posting).some(target => messages.some(m => m.id === target.id));
+
 export function forgetDecisions(messageIds: Iterable<number>) {
   let changed = false;
-  for (const id of messageIds) if (kept.delete(id)) changed = true;
+  for (const id of messageIds) {
+    for (const target of posting) if (target.id === id) target.id = undefined;
+    if (kept.delete(id)) changed = true;
+  }
   if (changed) listeners.forEach(l => l());
 }
 /** The same answer under another id (the stored row instead of the live one). */
 export function moveDecisions(from: number, to: number) {
+  for (const target of posting) if (target.id === from) target.id = to;
   const list = kept.get(from);
   if (!list || from === to) return;
   kept.delete(from);
@@ -59,4 +76,4 @@ export function onDecisions(listener: () => void) {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
-export const resetDecisionsForTests = () => { kept.clear(); };
+export const resetDecisionsForTests = () => { kept.clear(); posting.clear(); };

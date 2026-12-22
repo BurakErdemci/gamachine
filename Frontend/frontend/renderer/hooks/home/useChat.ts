@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect, useRef, useMemo, useSyncExternalStore } from 'react';
-import { flushSync } from 'react-dom';
+import { fileCard, removeFileCard, type FileCard, type FileRequest, type FileSetter } from '../../lib/fileCards';
 import axios from 'axios';
 import { Message, Conversation, UserData, AIConfig, GenerationMode, toGenerationMode, ChatActivity, ContextUsage } from '../../components/home/types';
 import { PendingFile } from '../../components/home/FileCreationApproval';
@@ -13,7 +13,7 @@ import { stripBidi } from '../../lib/modelText';
 import { streamDraw } from '../../lib/streamDraw';
 import { keepPlaces } from '../../lib/answerFlow';
 import { keepLiveFacts } from '../../lib/liveFacts';
-import { forgetDecisions } from '../../lib/decisions';
+import { decisionsOf, forgetDecisions, hasPendingDecision } from '../../lib/decisions';
 import { isBranchIn, leftTabOf } from '../../lib/convFamily';
 import {
   claimRemoteMessage, deliverEffortRequest, onCardClosed, parseEffortRequest, parseChatModelChanged, parseModeChanged, parseRemoteMessage, phoneDeviceName,
@@ -187,11 +187,8 @@ interface ConvRuntime {
   commandQueue: PendingCommand[];
   pendingQuestion: PendingQuestion | null;
   questionQueue: PendingQuestion[];
-  // File cards (generated files, delete) live in useFileSystem's single slot,
-  // which only the chat on screen may fill. A background chat's card, and an
-  // unanswered one taken back out of the slot when its chat is left, waits
-  // here and is handed over when that chat is opened.
-  parkedCards: Array<() => void>;
+  // The chat owns every unanswered request. Only its screen projection changes on a switch.
+  fileCards: { card: FileCard; set: FileSetter }[];
   // Unity MCP requests this chat owns that are still in `/mcp-pending`. The
   // cards themselves are rebuilt from the poll whenever the chat is on screen,
   // so only the ids are kept, for the sidebar's "awaiting approval". Not client
@@ -224,7 +221,7 @@ interface ConvRuntime {
 const EMPTY_RUNTIME: ConvRuntime = {
   messages: [], loaded: false, loading: false, startedAt: null, activity: null, contextUsage: null,
   pendingCommand: null, commandQueue: [], pendingQuestion: null, questionQueue: [],
-  parkedCards: [], bridgeGates: [], lastCard: 0, turnEnd: null,
+  fileCards: [], bridgeGates: [], lastCard: 0, turnEnd: null,
   unread: false, unsynced: false, clientOnly: false, queue: [], queuePaused: false,
 };
 
@@ -242,13 +239,11 @@ const nextClientMsgId = () => (lastClientMsgId = Math.max(Date.now(), lastClient
 const LIVE_ID_MIN = 1e12;
 
 const hasClientState = (r: ConvRuntime) =>
-  r.loading || !!r.pendingCommand || !!r.pendingQuestion || r.parkedCards.length > 0
-  || r.unsynced || r.clientOnly;
+  r.loading || !!r.pendingCommand || !!r.pendingQuestion || r.fileCards.length > 0
+  || r.unsynced || r.clientOnly || hasPendingDecision(r.messages);
 
 const isAwaiting = (r: ConvRuntime) =>
-  !!r.pendingCommand || !!r.pendingQuestion || r.parkedCards.length > 0 || r.bridgeGates.length > 0;
-
-type SlotSetter = (val: any) => void;
+  !!r.pendingCommand || !!r.pendingQuestion || r.fileCards.length > 0 || r.bridgeGates.length > 0;
 
 /** What a turn the client starts by itself (AUTO-WAKE) borrows from the page. */
 export type WakeArgs = {
@@ -351,43 +346,16 @@ export const useChat = (
     setRuntimes(rest);
   }, []);
 
-  // The useFileSystem setters each chat's file cards were handed to.
-  const cardSlotsRef = useRef<Map<number, { gen?: SlotSetter; del?: SlotSetter }>>(new Map());
-
-  // Takes a chat's unanswered file cards back out of the shared slots; with
-  // `keep` they are parked for the chat's return, otherwise dropped. Left in
-  // the slot, the next chat's card replaced them (generated files) or queued
-  // unseen behind them (delete).
-  const releaseCards = useCallback((convId: number, keep: boolean) => {
-    const slots = cardSlotsRef.current.get(convId);
-    if (!slots) return;
-    // ChatPanel draws a card under the message whose id it carries, so that
-    // message's chat owns it; bridge cards (MCP_MSG_ID) belong to no chat.
-    const ids = new Set(rt(convId).messages.map(m => m.id));
-    const mine = (c: any) => !!c && ids.has(c.messageId);
-    let gen: any = null;
-    let dels: any[] = [];
-    // Only the slot knows whether the user already answered a card, so it is
-    // read through updaters; flushSync runs them now instead of at the next
-    // render, because what they find decides whether anything is parked.
-    flushSync(() => {
-      slots.gen?.((prev: any) => { gen = mine(prev) ? prev : null; return gen ? null : prev; });
-      slots.del?.((list: any[]) => { dels = list.filter(mine); return list.filter(c => !mine(c)); });
-    });
-    if (!keep || (!gen && dels.length === 0)) return;
-    patchConv(convId, r => ({ parkedCards: [...r.parkedCards, () => {
-      if (gen) slots.gen?.(gen);
-      dels.forEach(d => slots.del?.(d));
-    }] }));
-  }, [patchConv, rt]);
-
   const setActiveConvId = useCallback((id: number | null) => {
     const leaving = activeConvIdRef.current;
     selectionRef.current += 1;
-    if (leaving && leaving !== id) releaseCards(leaving, true);
+    if (leaving !== id) {
+      if (leaving) rt(leaving).fileCards.forEach(({ card, set }) => removeFileCard(set, card.id));
+      if (id) rt(id).fileCards.forEach(({ card, set }) => set(card));
+    }
     activeConvIdRef.current = id;
     setActiveConvIdState(id);
-  }, [releaseCards]);
+  }, [rt]);
 
   const screen = runtimes[keyOf(activeConvId)] ?? EMPTY_RUNTIME;
   const messages = screen.messages;
@@ -794,7 +762,12 @@ export const useChat = (
       const res = await axios.get(`${API}/conversations/${convId}/messages`);
       // A turn that started while this request was out owns the list now: the
       // server copy has neither its placeholder nor its streamed text yet.
-      if (!rt(convId).loading) patchConv(convId, r => ({ messages: keepLiveFacts(r.messages, res.data), loaded: true, unsynced: false, clientOnly: false }));
+      const current = rt(convId);
+      // A stored copy can still be empty when a bridge decision has already arrived.
+      const waitingForStore = !res.data?.length && current.messages.some(m => decisionsOf(m.id).length);
+      if (!current.loading && !current.fileCards.length && !hasPendingDecision(current.messages) && !waitingForStore) {
+        patchConv(convId, r => ({ messages: keepLiveFacts(r.messages, res.data), loaded: true, unsynced: false, clientOnly: false }));
+      }
       await replayQueue(convId);
       await refreshContextUsage(convId);
     } catch (err) { console.error("Mesaj hatası:", err); }
@@ -853,8 +826,7 @@ export const useChat = (
     // refetching would replace the live list and orphan its cards.
     const r = rt(conv.id);
     if (hasClientState(r)) {
-      patchConv(conv.id, () => ({ unread: false, unsynced: false, parkedCards: [] }));
-      r.parkedCards.forEach(handOver => handOver());
+      patchConv(conv.id, () => ({ unread: false, unsynced: false }));
       return;
     }
     // Nothing has been measured for the new conversation yet — the previous
@@ -885,9 +857,7 @@ export const useChat = (
       const ids = Array.from(new Set([convId,
         ...(Array.isArray(listed) ? listed.map(Number).filter(Number.isSafeInteger) : [])]));
       for (const id of ids) {
-        // Its cards leave the slot while its messages still say which they are.
-        releaseCards(id, false);
-        cardSlotsRef.current.delete(id);
+        rt(id).fileCards.forEach(({ card, set }) => removeFileCard(set, card.id));
         // Clearing the turn first makes a still-running loop stop writing, so
         // the deleted chat's entry is not recreated by a late chunk.
         turnRef.current.delete(id);
@@ -914,7 +884,7 @@ export const useChat = (
       if (failKey) showToast(apiHataMesaji(err, cevir(failKey)), 'error');
       return false;
     }
-  }, [API, dropConv, fetchConversations, openConversation, releaseCards, rt, setActiveConvId, showToast, user]);
+  }, [API, dropConv, fetchConversations, openConversation, rt, setActiveConvId, showToast, user]);
 
   const deleteConversation = useCallback(async (e: React.MouseEvent, convId: number) => {
     e.stopPropagation();
@@ -1049,7 +1019,7 @@ export const useChat = (
   const syncFinished = useCallback(async (convId: number) => {
     const notSyncable = (r: ConvRuntime) =>
       !r.unsynced || r.clientOnly || r.loading || !!r.pendingCommand || !!r.pendingQuestion
-      || r.parkedCards.length > 0;
+      || r.fileCards.length > 0 || hasPendingDecision(r.messages);
     if (!API || notSyncable(rt(convId))) return;
     try {
       const res = await axios.get(`${API}/conversations/${convId}/messages`);
@@ -1190,17 +1160,22 @@ export const useChat = (
     const updateMessages = (fn: (prev: Message[]) => Message[], piece = false) =>
       patchConv(targetConvId, r => ({ messages: fn(r.messages) }), piece);
     const onScreen = () => activeConvIdRef.current === targetConvId;
-    // File cards go straight to useFileSystem's slot only while this chat is
-    // on screen; otherwise they wait in this chat's entry (see `parkedCards`).
-    const fileCard = (kind: 'gen' | 'del', card: { messageId: number; [field: string]: unknown }) => {
-      patchConv(targetConvId, () => ({ lastCard: ++eventSeqRef.current }));
-      const set: SlotSetter = kind === 'gen' ? setPendingGenFiles : setPendingDelete;
-      const handOver = () => {
-        cardSlotsRef.current.set(targetConvId, { ...cardSlotsRef.current.get(targetConvId), [kind]: set });
-        set(card);
+    const offerFile = (request: FileRequest) => {
+      if (!ownsTurn()) return;
+      const set: FileSetter = 'files' in request ? setPendingGenFiles : setPendingDelete;
+      const card = fileCard(request);
+      card.close = () => {
+        if (!rt(targetConvId).fileCards.some(entry => entry.card.id === card.id)) return false;
+        removeFileCard(set, card.id);
+        patchConv(targetConvId, r => ({
+          fileCards: r.fileCards.filter(entry => entry.card.id !== card.id),
+          // Keep the live answer for the first return after an off-screen decision.
+          unsynced: r.unsynced || !onScreen(),
+        }));
+        return true;
       };
-      if (onScreen()) handOver();
-      else patchConv(targetConvId, r => ({ parkedCards: [...r.parkedCards, handOver] }));
+      patchConv(targetConvId, r => ({ fileCards: [...r.fileCards, { card, set }], lastCard: ++eventSeqRef.current }));
+      if (onScreen()) set(card);
     };
     // Anything the server copy will not carry (notice, error text, slash card)
     // makes an off-screen refresh lossy; then the live copy is kept instead.
@@ -1599,7 +1574,7 @@ export const useChat = (
                   : { pendingQuestion: item });
               }
               if (data.type === 'pending_delete' && data.path) {
-                fileCard('del', { path: data.path, messageId: aiMsgId });
+                offerFile({ path: data.path, messageId: aiMsgId });
               }
               if (data.type === 'refresh_file_tree') refreshFileTree();
               if (data.type === 'done') refreshFileTree();
@@ -1631,7 +1606,7 @@ export const useChat = (
                     });
                   }
                   // Message ID'yi state'ten doğrula veya doğrudan kullan
-                  fileCard('gen', { files: withPaths, messageId: aiMsgId });
+                  offerFile({ files: withPaths, messageId: aiMsgId });
                 }
               }
             }

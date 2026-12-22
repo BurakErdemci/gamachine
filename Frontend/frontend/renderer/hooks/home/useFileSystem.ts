@@ -1,7 +1,7 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import axios from 'axios';
 import { FileEntry, ExportModalState, UserData } from '../../components/home/types';
-import { PendingFile } from '../../components/home/FileCreationApproval';
+import { useFileQueue, type CreateRequest, type DeleteRequest } from '../../lib/fileCards';
 import { splitCodeIntoFiles } from '../../components/home/export-utils';
 import { confirmDialog } from '../../components/ui/ConfirmDialog';
 import { cevir } from '../../lib/i18n';
@@ -336,23 +336,8 @@ export const useFileSystem = (API: string, user: UserData | null, showToast: (ms
   const [exportModal, setExportModal] = useState<ExportModalState | null>(null);
   const [exportFileName, setExportFileName] = useState('');
   
-  // Pending Actions
-  const [pendingGenFiles, setPendingGenFiles] = useState<{ files: PendingFile[]; messageId: number } | null>(null);
-  // One card on screen, but requests do not come one at a time: with parallel
-  // tool calls a second delete request used to erase the first card, which
-  // then went unanswered until its gate timed out (30 Aug 2026 audit). So the
-  // slot is the head of a queue.
-  type DeleteCard = { path: string; messageId: number };
-  const [pendingDeletes, setPendingDeletes] = useState<DeleteCard[]>([]);
-  const pendingDelete = pendingDeletes[0] ?? null;
-
-  // null = the shown card was decided, show the next; a card joins the queue.
-  // The function form edits the whole queue: a chat that is left takes its
-  // own cards out of it (useChat `releaseCards`).
-  const setPendingDelete = useCallback((val: DeleteCard | null | ((list: DeleteCard[]) => DeleteCard[])) => {
-    setPendingDeletes(list =>
-      typeof val === 'function' ? val(list) : val === null ? list.slice(1) : [...list, val]);
-  }, []);
+  const [pendingGenFiles, setPendingGenFiles] = useFileQueue<CreateRequest>();
+  const [pendingDelete, setPendingDelete] = useFileQueue<DeleteRequest>();
 
   const fetchLastWorkspace = useCallback(async (userId: number) => {
     if (!API || !user?.sessionToken) return;

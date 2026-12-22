@@ -2,7 +2,8 @@ import { useLang } from '../../lib/i18n';
 import { CheckCircle2, FileCode, SkipForward, XCircle, Eye } from 'lucide-react';
 import { ApprovalCard, CheckIcon } from './ApprovalCard';
 import { RiskReasonLine } from './RiskReasonLine';
-import { useState, useEffect, useRef } from 'react';
+import { useEffect, useRef } from 'react';
+import { useFileProgress, type FileProgress, type FileResult } from '../../lib/fileCards';
 import { publishPendingChange } from '../../lib/pendingChange';
 
 export interface PendingFile {
@@ -13,6 +14,7 @@ export interface PendingFile {
 }
 
 interface FileCreationApprovalProps {
+  progress?: FileProgress;
   files: PendingFile[];
   /**
    * `true` = dosya GERÇEKTEN yazıldı/onay iletildi. Yalnız `true` dönerse kart
@@ -26,9 +28,8 @@ interface FileCreationApprovalProps {
    */
   onAcceptOne: (file: PendingFile) => Promise<boolean>;
   onSkipOne: (file: PendingFile) => void;
-  /** `true` = dosyaların HEPSİ yazıldı. Kısmi başarı `false`'tur; hangi dosyanın
-   *  neden yazılamadığını çağıran kendi bildirir (dosya başına toast). */
-  onAcceptAll: (files: PendingFile[]) => Promise<boolean>;
+  /** Local writes report each result. A gate can only acknowledge the whole request. */
+  onAcceptAll: (files: PendingFile[]) => Promise<boolean | boolean[]>;
   /** Kararlar bittikten SONRA kartı kapatır ("Kapat"). Bir karar DEĞİLDİR. */
   onDone: () => void;
   /** All selected files were written. The caller can fold the card into a line listing the writes. */
@@ -58,6 +59,7 @@ interface FileCreationApprovalProps {
 
 export const FileCreationApproval = ({
   files,
+  progress,
   onAcceptOne,
   onSkipOne,
   onAcceptAll,
@@ -72,19 +74,9 @@ export const FileCreationApproval = ({
   phonePaired,
 }: FileCreationApprovalProps) => {
   const { t } = useLang();
-  const [currentIdx, setCurrentIdx] = useState(0);
-  const [done, setDone] = useState<Set<number>>(new Set());
-  const [skipped, setSkipped] = useState<Set<number>>(new Set());
-  // Yazılamayanlar ayrı tutulur: `done`'a katmak yalanın ta kendisiydi,
-  // `skipped`'a katmak da yanlış olurdu (kullanıcı atlamadı, sistem reddetti).
-  const [failed, setFailed] = useState<Set<number>>(new Set());
-  // "Tümünü Onayla" başarısızlığı ayrı bir bayrak: toplu yolda hangi dosyanın
-  // yazıldığı bilinmiyor, o yüzden dosya bazında işaretleme YAPILMIYOR.
-  const [bulkFailed, setBulkFailed] = useState(false);
-  const [processing, setProcessing] = useState(false);
-  const [allDone, setAllDone] = useState(false);
-
-  const remaining = files.length - done.size - skipped.size - failed.size;
+  const [{ current: currentIdx, results, busy: processing, bulkFailed }, store] = useFileProgress(progress);
+  const remaining = files.filter((_, i) => !results[i]).length;
+  const allDone = bulkFailed || remaining === 0;
 
   // Dosya değiştiğinde ana editörü güncelle
   useEffect(() => {
@@ -100,52 +92,33 @@ export const FileCreationApproval = ({
     }
   }, [autoAccept]);
 
-  /**
-   * Bir dosya çözüldükten (yazıldı / atlandı / başarısız) sonra sıradakine geç,
-   * hepsi çözüldüyse özet kartına düş. `done`/`skipped`/`failed` bu noktada hâlâ
-   * bayat (setState henüz uygulanmadı), o yüzden çözülen dosya `+1` ile sayılır —
-   * mevcut davranış, korundu.
-   */
-  const advance = (idx: number) => {
-    const next = files.findIndex(
-      (_, i) => !done.has(i) && !skipped.has(i) && !failed.has(i) && i !== idx,
-    );
-    if (next !== -1) setCurrentIdx(next);
-    else if (done.size + skipped.size + failed.size + 1 === files.length) {
-      setAllDone(true);
-      setDiffFile(null);
+  const finish = (next: FileResult[]) => {
+    const current = files.findIndex((_, i) => !next[i]);
+    const written = files.filter((_, i) => next[i] === 'written');
+    if (current < 0 && !next.includes('failed') && written.length && onAllWritten) {
+      onAllWritten(written.map(f => f.name));
+      return;
     }
+    store.update({ results: next, current, busy: false, bulkFailed: false });
   };
 
   const handleAccept = async (idx: number) => {
-    const file = files[idx];
-    if (!file || processing || done.has(idx) || skipped.has(idx) || failed.has(idx)) return;
-    setProcessing(true);
-    // Eskiden burada `.catch()` + KOŞULSUZ `setDone` vardı. Yazma yolu hiç throw
-    // etmediği için `.catch` ölü koddu ve reddedilen dosya "oluşturuldu"
-    // listesine giriyordu. `.catch` yine duruyor (beklenmedik istisna hâlâ
-    // olabilir) ama artık bir DEĞERE — `false`'a — çevriliyor.
-    const ok = await onAcceptOne(file).catch(err => { console.error(err); return false; });
-    setProcessing(false);
-    if (ok) {
-      const written = new Set([...done, idx]);
-      if (onAllWritten && written.size + skipped.size === files.length) {
-        onAllWritten(files.filter((_, i) => written.has(i)).map(f => f.name));
-        return;
-      }
-      setDone(written);
-    } else setFailed(prev => new Set([...prev, idx]));
-    advance(idx);
+    if (!files[idx] || store.read().busy || results[idx]) return;
+    store.update({ busy: true });
+    const ok = await onAcceptOne(files[idx]).catch(err => { console.error(err); return false; });
+    const next = [...results];
+    next[idx] = ok ? 'written' : 'failed';
+    finish(next);
   };
 
   const handleSkip = (idx: number) => {
-    const file = files[idx];
-    if (!file || done.has(idx) || skipped.has(idx) || failed.has(idx)) return;
+    if (!files[idx] || results[idx]) return;
     // Let the MCP gate report a suppressed skip while a write is in flight.
-    onSkipOne(file);
-    if (processing) return;
-    setSkipped(prev => new Set([...prev, idx]));
-    advance(idx);
+    onSkipOne(files[idx]);
+    if (store.read().busy) return;
+    const next = [...results];
+    next[idx] = 'skipped';
+    finish(next);
   };
 
   // The workspace's Kod tab shows the file on screen with its own Accept / Reject strip. It gets
@@ -174,37 +147,23 @@ export const FileCreationApproval = ({
   useEffect(() => () => withdraw.current?.(), [currentIdx, allDone, files]);
 
   const handleAcceptAll = async () => {
-    if (processing) return;
-    const written = new Set(done);
-    const selected = files.filter((_, i) => {
-      if (done.has(i) || skipped.has(i)) return false;
-      written.add(i);
-      return true;
-    });
+    if (store.read().busy) return;
+    const selected = files.map((_, i) => i).filter(i => !results[i] || results[i] === 'failed');
     if (!selected.length) return;
-    setProcessing(true);
-    const ok = await onAcceptAll(selected).catch(err => { console.error(err); return false; });
-    setProcessing(false);
-    // Kısmi başarı `false` sayılıyor. Ama başarısızlıkta dosyalar TEK TEK
-    // "yazılamadı" diye işaretlenmiyor: bu bileşen hangisinin yazıldığını
-    // bilmiyor ve yazılmış bir dosyaya "yazılamadı" demek, kapattığımız yalanın
-    // ayna görüntüsü olurdu. Bilinen tek şey "hepsi başarılı değil" — kart da
-    // yalnız onu söyler.
-    if (ok && onAllWritten) {
-      onAllWritten(files.filter((_, i) => written.has(i)).map(f => f.name));
+    store.update({ busy: true });
+    const ok = await onAcceptAll(selected.map(i => files[i])).catch(err => { console.error(err); return false; });
+    if (ok === false) {
+      store.update({ busy: false, bulkFailed: true });
       return;
     }
-    if (ok) {
-      setDone(written);
-      setFailed(new Set());
-    } else setBulkFailed(true);
-    setAllDone(true);
-    setDiffFile(null);
+    const next = [...results];
+    selected.forEach((i, j) => { next[i] = ok === true || ok[j] ? 'written' : 'failed'; });
+    finish(next);
   };
 
   if (allDone) {
-    const createdFiles = files.filter((_, i) => done.has(i));
-    const failedFiles = files.filter((_, i) => failed.has(i));
+    const createdFiles = files.filter((_, i) => results[i] === 'written');
+    const failedFiles = files.filter((_, i) => results[i] === 'failed');
     // Tek bir başarısızlık bile "İşlem Tamamlandı" başlığını hak etmiyor:
     // kullanıcının o başlıktan çıkardığı sonuç "dosyalar diskte" oluyor.
     const hasFailure = bulkFailed || failedFiles.length > 0;
@@ -236,7 +195,10 @@ export const FileCreationApproval = ({
             )}
           </ul>
         )}
-        dismiss={<button type="button" onClick={onDone} className="btn btn-ghost">{t('approval.close')}</button>}
+        dismiss={<>
+          {hasFailure && progress && !onCancel && <button type="button" disabled={processing} onClick={handleAcceptAll} className="btn btn-primary">{t('approval.approveAll')}</button>}
+          <button type="button" disabled={processing} onClick={onDone} className="btn btn-ghost">{t('approval.close')}</button>
+        </>}
       />
     );
   }
@@ -253,22 +215,19 @@ export const FileCreationApproval = ({
       body={(
         <ul className="approval-files custom-scrollbar">
           {files.map((file, i) => {
-            const isDone = done.has(i);
-            const isSkipped = skipped.has(i);
-            const isFailed = failed.has(i);
+            const fileState = results[i] ?? 'pending';
+            const isDone = fileState === 'written';
+            const isSkipped = fileState === 'skipped';
+            const isFailed = fileState === 'failed';
+            const isPending = fileState === 'pending';
             const isActive = i === currentIdx;
-            // Yazılamayan dosya "bekliyor" sayılmaz: sayaçla (remaining) ve
-            // ilerleme mantığıyla (advance) aynı tanımı kullanmazsa liste
-            // "0 bekliyor" derken hâlâ Uygula butonu gösterirdi.
-            const isPending = !isDone && !isSkipped && !isFailed;
-            const fileState = isDone ? 'written' : isFailed ? 'failed' : isSkipped ? 'skipped' : 'pending';
 
             return (
               <li
                 key={i}
                 data-file-state={fileState}
                 data-active={isActive || undefined}
-                onClick={() => isPending && setCurrentIdx(i)}
+                onClick={() => isPending && !processing && store.update({ current: i })}
                 className="approval-file"
               >
                 {isDone ? <CheckCircle2 size={14} aria-hidden="true" /> :
@@ -316,7 +275,7 @@ export const FileCreationApproval = ({
             <span>{t('approval.approveAll')}</span>
           </button>
           {/* "İptal" bir KARARDIR — `onDone` ("Kapat") ile aynı şey değil. */}
-          <button type="button" onClick={onCancel ?? onDone} className="btn btn-ghost">
+          <button type="button" disabled={processing && !onCancel} onClick={onCancel ?? onDone} className="btn btn-ghost">
             {t('approval.cancel')}
           </button>
         </>

@@ -34,7 +34,8 @@ import { CommandApproval } from './CommandApproval';
 import { QuestionApproval } from './QuestionApproval';
 import { DiffViewer, DiffData } from './DiffViewer';
 import type { GateFailure } from '../../hooks/home/gateResponse';
-import { McpActiveGate } from '../../hooks/home/useMCPApproval';
+import { fileCard, removeFileCard, type FileCard, type FileSetter } from '../../lib/fileCards';
+import { MCP_MSG_ID, McpActiveGate } from '../../hooks/home/useMCPApproval';
 import { McpApprovalCards } from './McpApprovalCards';
 import { MessageNotices } from './MessageNotices';
 import { modelFamily } from '../../lib/modelFamily';
@@ -265,7 +266,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   thinkingLevel,
   workspacePath,
   handleExportToUnity,
-  pendingGenFiles,
+  pendingGenFiles: createRequest,
   setPendingGenFiles,
   pendingFix,
   setPendingFix,
@@ -281,7 +282,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   showToast,
   diffFile,
   setDiffFile,
-  pendingDelete,
+  pendingDelete: deleteRequest,
   setPendingDelete,
   pendingCommand,
   setPendingCommand,
@@ -313,6 +314,13 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const rowsRef = useRef(new Map<number, { deps: readonly unknown[]; row: React.ReactNode }>());
   const bgTasks = useBgTasks(activeConvId);
   const columnRef = useRef<HTMLDivElement>(null);
+  const pendingGenFiles = createRequest && fileCard(createRequest, createRequest.messageId === MCP_MSG_ID ? mcpGate?.gateId : undefined);
+  const pendingDelete = deleteRequest && fileCard(deleteRequest, deleteRequest.messageId === MCP_MSG_ID ? mcpGate?.gateId : undefined);
+  const close = (card: FileCard, set: FileSetter) => {
+    if (card.close) return card.close();
+    removeFileCard(set, card.id);
+    return true;
+  };
   showChat(activeConvId);
   const shownConv = useRef(activeConvId);
   shownConv.current = activeConvId;
@@ -398,7 +406,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
    * is written there; the chat then says it, and a toast would be the same news in a second place.
    */
   const decided = (messageId: number, key: string, verdict: Verdict, what: string, more: { code?: boolean; who?: string } = {}): boolean => {
-    const answer = messages.find(m => m.id === messageId && m.role === 'assistant');
+    const answer = messages.find(m => m.id === messageId && m.role === 'assistant')
+      ?? (mcpTarget?.id === messageId ? targetAnswer : null);
     if (!answer) return false;
     const added = addDecision(messageId, { key, verdict, what, at: answer.content.length, steps: answer.tool_calls?.filter(s => s.success !== undefined).length ?? 0, ...more });
     if (added && shownConv.current === activeConvId) {
@@ -407,6 +416,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     return true;
   };
   const lastAnswer = messages[messages.length - 1]?.role === 'assistant' ? messages[messages.length - 1] : null;
+
+  // A retry after another answer still replaces its original line.
+  const prior = mcpGate && messages.find(m => decisionsOf(m.id).some(d => d.key === mcpGate.gateId));
+  const targetAnswer = prior ?? lastAnswer;
+  const mcpTarget = targetAnswer && { id: targetAnswer.id };
 
   // The empty new chat is drawn by home.tsx in the thread's place (mission board).
   if (isChatEmpty(activeConvId, messages.length, loading, hasMcpCard)) return null;
@@ -686,16 +700,16 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                   {pendingGenFiles && pendingGenFiles.messageId === msg.id && (
                     // No phone hint: this flow writes through IPC on this machine; the card is
                     // not in the backend's card registry, so no phone can decide it.
-                    <CardSlot id={`gen-${msg.id}`}><FileCreationApproval
+                    <CardSlot key={pendingGenFiles.id} id={pendingGenFiles.id}><FileCreationApproval
+                      progress={pendingGenFiles.progress}
                       files={pendingGenFiles.files}
                       autoAccept={false}
                       onAllWritten={(names) => {
-                        decided(msg.id, `gen-${msg.id}`, 'approved', names.length === 1 ? t('card.nameCreateOne', { ad: names[0] }) : names.join(', '));
-                        setPendingGenFiles(null);
-                        setDiffFile(null);
+                        if (!close(pendingGenFiles, setPendingGenFiles)) return;
+                        decided(msg.id, pendingGenFiles.id, 'approved', names.length === 1 ? t('card.nameCreateOne', { ad: names[0] }) : names.join(', '));
                       }}
                       onAcceptOne={async (file) => {
-                        markCardDecision(`gen-${msg.id}`);
+                        markCardDecision(pendingGenFiles.id);
                         if (!ipc || !workspacePath) return false;
                         const res = await invokeVia(ipc, 'write-file', file.suggestedPath, file.code, workspacePath);
                         if (!res?.success) { showToast(writeErrorText(file.name, res), 'error'); return false; }
@@ -705,29 +719,26 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                       }}
                       onSkipOne={() => { }}
                       onAcceptAll={async (files) => {
-                        markCardDecision(`gen-${msg.id}`);
+                        markCardDecision(pendingGenFiles.id);
                         if (!ipc || !workspacePath) return false;
-                        let allWritten = true;
+                        const results: boolean[] = [];
                         for (const file of files) {
                           const res = await invokeVia(ipc, 'write-file', file.suggestedPath, file.code, workspacePath);
+                          results.push(!!res?.success);
                           if (!res?.success) {
                             // Kalanları yazmaya devam et: bir dosyanın reddedilmesi
                             // (ör. `Assets/Scripts` dışındaki bir `.cs`) diğerlerini
                             // engellemesin. Hata dosya BAŞINA bildirilir, çünkü
                             // sebep dosyaya özgü.
                             showToast(writeErrorText(file.name, res), 'error');
-                            allWritten = false;
                             continue;
                           }
                           if (file.suggestedPath === openedFilePath) setCode(file.code);
                         }
                         refreshFileTree();
-                        return allWritten;
+                        return results;
                       }}
-                      onDone={() => {
-                        setPendingGenFiles(null);
-                        setDiffFile(null);
-                      }}
+                      onDone={() => { close(pendingGenFiles, setPendingGenFiles); }}
                       setDiffFile={setDiffFile}
                       onOpenFile={(path) => openFile(path)}
                     /></CardSlot>
@@ -736,18 +747,19 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                   {/* File Deletion Approval */}
                   {pendingDelete && pendingDelete.messageId === msg.id && (
                     // No phone hint: a local delete, not a registry card (see the create card above).
-                    <CardSlot id={`del-${msg.id}-${pendingDelete.path}`}><FileDeleteApproval
+                    <CardSlot key={pendingDelete.id} id={pendingDelete.id}><FileDeleteApproval
+                      progress={pendingDelete.progress}
                       path={pendingDelete.path}
                       lockWhileConfirming
                       onConfirm={async () => {
-                        markCardDecision(`del-${msg.id}-${pendingDelete.path}`);
+                        markCardDecision(pendingDelete.id);
                         if (await deleteFile(pendingDelete.path) !== true) return;
-                        decided(msg.id, `del-${msg.id}-${pendingDelete.path}`, 'approved', t('card.nameDelete', { ad: baseName(pendingDelete.path) }));
-                        setPendingDelete(null);
+                        if (!close(pendingDelete, setPendingDelete)) return;
+                        decided(msg.id, pendingDelete.id, 'approved', t('card.nameDelete', { ad: baseName(pendingDelete.path) }));
                       }}
                       onCancel={() => {
-                        decided(msg.id, `del-${msg.id}-${pendingDelete.path}`, 'rejected', t('card.nameDelete', { ad: baseName(pendingDelete.path) }));
-                        setPendingDelete(null);
+                        if (!close(pendingDelete, setPendingDelete)) return;
+                        decided(msg.id, pendingDelete.id, 'rejected', t('card.nameDelete', { ad: baseName(pendingDelete.path) }));
                       }}
                     /></CardSlot>
                   )}
@@ -881,7 +893,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           onOpenHelper={onOpenHelper}
           onApproveCommand={onApproveCommand}
           onAnswerQuestion={onAnswerQuestion}
-          onDecided={(gateId, verdict, what, more) => !!lastAnswer && decided(lastAnswer.id, gateId, verdict, what, more)}
+          target={mcpTarget}
+          onDecided={(gateId, verdict, what, more) => mcpTarget?.id != null && decided(mcpTarget.id, gateId, verdict, what, more)}
         />
 
         {/* One line for the whole turn, always at the end: a counter that moves proves the turn is alive ("is it stuck?"). */}

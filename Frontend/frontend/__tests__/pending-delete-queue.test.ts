@@ -22,9 +22,10 @@ vi.mock('axios', () => ({
 }))
 
 import { useFileSystem } from '../renderer/hooks/home/useFileSystem'
+import { fileCard, removeFileCard } from '../renderer/lib/fileCards'
 
-const A = { path: 'Assets/A.cs', messageId: 1 }
-const B = { path: 'Assets/B.cs', messageId: 1 }
+const A = fileCard({ path: 'Assets/A.cs', messageId: 1 })
+const B = fileCard({ path: 'Assets/B.cs', messageId: 1 })
 
 describe('pendingDelete kuyruğu', () => {
   beforeEach(() => {
@@ -44,27 +45,39 @@ describe('pendingDelete kuyruğu', () => {
     const { result } = mount()
     act(() => { result.current.setPendingDelete(A) })
     act(() => { result.current.setPendingDelete(B) })
-    act(() => { result.current.setPendingDelete(null) })   // kullanıcı A'ya cevap verdi
+    act(() => { removeFileCard(result.current.setPendingDelete, A.id) })
     expect(result.current.pendingDelete?.path).toBe(B.path)
+  })
+
+  it('closing queued B leaves A visible and removes only B', () => {
+    const { result } = mount()
+    act(() => { result.current.setPendingDelete(A) })
+    act(() => { result.current.setPendingDelete(B) })
+    expect(result.current.pendingDelete).toBe(A)
+    act(() => { removeFileCard(result.current.setPendingDelete, B.id) })
+    expect(result.current.pendingDelete).toBe(A)
+    act(() => { removeFileCard(result.current.setPendingDelete, A.id) })
+    expect(result.current.pendingDelete).toBeNull()
   })
 
   it('kuyruk boşalınca kart kapanıyor', () => {
     const { result } = mount()
     act(() => { result.current.setPendingDelete(A) })
-    act(() => { result.current.setPendingDelete(null) })
+    act(() => { removeFileCard(result.current.setPendingDelete, A.id) })
     expect(result.current.pendingDelete).toBeNull()
   })
 
   it('üç istek de sırayla gösteriliyor — kuyruk tek derinlikte değil', () => {
     const { result } = mount()
-    const C = { path: 'Assets/C.cs', messageId: 1 }
+    const C = fileCard({ path: 'Assets/C.cs', messageId: 1 })
     act(() => { result.current.setPendingDelete(A) })
     act(() => { result.current.setPendingDelete(B) })
     act(() => { result.current.setPendingDelete(C) })
     const seen: string[] = []
     for (let i = 0; i < 3; i++) {
-      seen.push(result.current.pendingDelete!.path)
-      act(() => { result.current.setPendingDelete(null) })
+      const card = result.current.pendingDelete!
+      seen.push(card.path)
+      act(() => { removeFileCard(result.current.setPendingDelete, card.id) })
     }
     expect(seen).toEqual([A.path, B.path, C.path])
     expect(result.current.pendingDelete).toBeNull()

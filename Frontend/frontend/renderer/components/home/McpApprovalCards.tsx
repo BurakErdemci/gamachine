@@ -17,7 +17,7 @@
  * birleştirme kopyala-yapıştır sapmasını engellemek içindi ve akışların
  * ayrılmasıyla gereksizleşti.
  */
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { AlertTriangle, FolderOpen, Loader2 } from 'lucide-react';
 import { DiffViewer } from './DiffViewer';
 import { FileCreationApproval, PendingFile } from './FileCreationApproval';
@@ -31,7 +31,8 @@ import { RiskReasonLine } from './RiskReasonLine';
 import { ApprovalSourceContext, type ApprovalSource } from './ApprovalCard';
 import { ModelLogo } from '../ui/ModelLogos';
 import { CardSlot, markCardDecision } from './CardSlot';
-import { deliveryVerdict, type Verdict } from '../../lib/decisions';
+import type { FileProgress } from '../../lib/fileCards';
+import { deliveryVerdict, holdDecision, type DecisionTarget, type Verdict } from '../../lib/decisions';
 import { GateFailure, gateFailure, postMcpDecision, postComputerDecision, postBrowserDecision, decisionToast } from '../../hooks/home/gateResponse';
 import { MCP_MSG_ID, McpActiveGate } from '../../hooks/home/useMCPApproval';
 import { useLang, type TKey } from '../../lib/i18n';
@@ -96,9 +97,9 @@ interface McpApprovalCardsProps {
   showToast: (msg: string, type: 'success' | 'error' | 'warning' | 'info') => void;
   refreshFileTree: () => void;
 
-  pendingGenFiles: { files: PendingFile[]; messageId: number } | null;
+  pendingGenFiles: { id?: string; progress?: FileProgress; files: PendingFile[]; messageId: number } | null;
   setPendingGenFiles: (val: any) => void;
-  pendingDelete: { path: string; messageId: number } | null;
+  pendingDelete: { id?: string; path: string; messageId: number } | null;
   setPendingDelete: (val: any) => void;
   pendingCommand: { command: string; gateId: string; messageId: number; kind?: 'shell' | 'unity' | 'mail' } | null;
   setPendingCommand: (val: any) => void;
@@ -113,6 +114,7 @@ interface McpApprovalCardsProps {
   /** A paired phone can decide these cards too ("Or approve on your phone"). */
   phonePaired?: boolean;
   /** A decision that reached the backend, called while the card is still drawn: the chat keeps it as one line. True when it did. */
+  target?: DecisionTarget;
   onDecided?: (gateId: string, verdict: Verdict, what: string, more?: { code?: boolean; who?: string }) => boolean;
   /** Opens a helper's read-only conversation (the card's "Open tester's conversation"). */
   onOpenHelper?: (ref: { agentId?: string; chatId?: number | null }) => void;
@@ -198,9 +200,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
   showToast,
   refreshFileTree,
   pendingGenFiles,
-  setPendingGenFiles,
   pendingDelete,
-  setPendingDelete,
   pendingCommand,
   setPendingCommand,
   pendingFix,
@@ -210,48 +210,15 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
   setCode,
   phonePaired,
   onOpenHelper,
+  target,
   onDecided,
 }) => {
   const { t } = useLang();
-  /**
-   * Bu SUNUM için karar sonuçlandı mı (gate id ile).
-   *
-   * Gerekçesi iki yönlü. (1) Kart kapatma yolları (`onDone`, `onSkipOne`) artık
-   * karar gönderiyor — eskiden yalnız state'i temizliyorlardı ve köprü 180 sn
-   * bekleyip reddediyordu; kullanıcı ise reddettiğini SANIYORDU (dış denetim:
-   * `approval-state-cleared-without-decision`). (2) Ama `onDone` onaydan SONRA
-   * da tetikleniyor; işaret olmasa onaylanmış bir gate'e ikinci kez "reddet"
-   * gider ve kullanıcı sebepsiz bir "gate bulunamadı" uyarısı görürdü.
-   *
-   * ⚠️ Bayrak POST SONUÇLANDIKTAN sonra konuyor, öncesinde değil. Önce konması
-   * `stale-decision-latch` bulgusunun yarısıydı: uçuştaki onayın süresi boyunca
-   * bayrak "karar verildi" diyordu ama ortada henüz bir karar yoktu, ve o
-   * penceredeki her buton basışı sessizce yutuluyordu. Uçuş penceresi ayrı bir
-   * kilitle (`inFlightRef`) kapatılıyor — iki farklı durum, iki farklı işaret.
-   */
-  const decidedRef = useRef<string | null>(null);
-  /** POST'u şu an uçuşta olan gate. Senkron yazılır: iki tıklama arasında await yok. */
+  // A late reply belongs to its presentation. It must not latch the next one after a switch.
+  const presentation = useMemo(() => ({ decided: false }), [gate?.gateId]);
   const inFlightRef = useRef(new Set<string>());
   /** Uçuş sırasında kartı kilitlemek için — ref değil state, çünkü çizimi etkiliyor. */
   const [inFlight, setInFlight] = useState<ReadonlySet<string>>(inFlightRef.current);
-
-  /**
-   * Kart ekrandan kalkınca bayrak düşer.
-   *
-   * Neden gerekli (`stale-decision-latch`'in ikinci yarısı): bileşen ChatPanel
-   * içinde MOUNT KALIYOR, yalnız `gate` null oluyor. Bayrak gate id'sine
-   * ömür boyu bağlı kalsaydı, teslimatı başarısız olmuş bir istek backend'de
-   * hâlâ bekliyorken yeniden sunulduğunda ikinci karar da bastırılırdı — yani
-   * kullanıcı o isteğe BİR DAHA karar veremezdi.
-   *
-   * Yeniden sunum fail-open değil: backend karar alınca kaydı `_mcp_pending`'den
-   * DÜŞÜRÜYOR, dolayısıyla orada yeniden görünen bir gate'in kaydedilmiş kararı
-   * yok demektir. Kararın gerçekten geç kaldığı durumda ikinci POST
-   * `gate_not_found` alır ve kullanıcı bunu uyarı olarak görür.
-   */
-  useEffect(() => {
-    if (!gate) decidedRef.current = null;
-  }, [gate]);
 
   if (!gate) return null;
 
@@ -261,15 +228,17 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
   /** Kararı gönderir; uçuşta ya da sonuçlanmış bir karar varsa GÖNDERMEZ ve bunu söyler. */
   const sendDecision = async (send: () => Promise<GateFailure | null>): Promise<DecisionResult> => {
     if (inFlightRef.current.has(gateId)) return { sent: false, reason: 'in-flight' };
-    if (decidedRef.current === gateId) return { sent: false, reason: 'already-decided' };
+    if (presentation.decided) return { sent: false, reason: 'already-decided' };
     markCardDecision(gateId);
+    const release = target && holdDecision(target);
     inFlightRef.current.add(gateId);
     setInFlight(new Set(inFlightRef.current));
     try {
       const failure = await send();
-      decidedRef.current = gateId;
+      presentation.decided = true;
       return { sent: true, failure };
     } finally {
+      release?.();
       inFlightRef.current.delete(gateId);
       setInFlight(new Set(inFlightRef.current));
     }
@@ -390,7 +359,6 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
   const keepWriteFailure = (result: DecisionResult, names: string[]) => {
     if (!onDecided || !result.sent || !result.failure) return;
     keep(result, 'approved', namesForWrite(names));
-    setPendingGenFiles(null);
     onResolved();
   };
 
@@ -510,11 +478,12 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
         </CardSlot>
       )}
 
-      {pendingGenFiles?.messageId === MCP_MSG_ID && (
+      {pendingGenFiles?.messageId === MCP_MSG_ID && (pendingGenFiles.id ?? gateId) === gateId && (
         <CardSlot key={gateId} id={gateId} className="approval-slot">
           {banner(false)}
           {lock(
           <FileCreationApproval
+            progress={pendingGenFiles.progress}
             files={pendingGenFiles.files}
             {...risk}
             autoAccept={false}
@@ -547,7 +516,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             }}
             // Atlamak da bir KARAR: eskiden hiçbir şey göndermiyordu ve istek
             // köprüde 180 sn asılı kalıyordu. Bastırılırsa da sessiz kalmaz.
-            onSkipOne={() => { void rejectByUser(); }}
+            onSkipOne={file => { void rejectByUser(namesForWrite([file.name])); }}
             onAcceptAll={async () => {
               const result = await decide(true);
               refreshFileTree();
@@ -561,16 +530,15 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             onAllWritten={onDecided && (names => {
               const said = onDecided(gateId, 'approved', namesForWrite(names), { who: helperName });
               if (!said) showToast(names.length === 1 ? t('mcp.sentWriteFile', { ad: names[0] }) : t('mcp.sentWriteFiles'), 'info');
-              setPendingGenFiles(null);
               onResolved();
             })}
-            onDone={() => { setPendingGenFiles(null); void closeWithoutDecision(); }}
-            onCancel={() => { const names = pendingGenFiles.files.map(f => f.name); setPendingGenFiles(null); void rejectByUser(names.length === 1 ? t('card.nameCreateOne', { ad: names[0] }) : names.join(', ')); }}
+            onDone={() => { void closeWithoutDecision(); }}
+            onCancel={() => { void rejectByUser(namesForWrite(pendingGenFiles.files.map(f => f.name))); }}
           />)}
         </CardSlot>
       )}
 
-      {pendingDelete?.messageId === MCP_MSG_ID && (
+      {pendingDelete?.messageId === MCP_MSG_ID && (pendingDelete.id ?? gateId) === gateId && (
         <CardSlot key={gateId} id={gateId} className="approval-slot">
           {banner(false)}
           {lock(
@@ -580,7 +548,6 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             onConfirm={async () => {
               const result = await decide(true);
               const said = keep(result, 'approved', t('card.nameDelete', { ad: pendingDelete.path.split(/[\\/]/).pop() || pendingDelete.path }));
-              setPendingDelete(null);
               onResolved();
               // MCP server approval'ı polling ile ~500ms gecikmeli görür → dosyayı siler.
               // Refresh'i geciktirmezsek dosya henüz silinmemiş olur.
@@ -590,7 +557,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
               // gösteriyor (üstteki refreshFileTree gecikmesi tam bu yüzden var).
               reportDecision(result, t('mcp.sentDelete'), said);
             }}
-            onCancel={() => { const path = pendingDelete.path; setPendingDelete(null); void rejectByUser(t('card.nameDelete', { ad: path.split(/[\\/]/).pop() || path })); }}
+            onCancel={() => { const path = pendingDelete.path; void rejectByUser(t('card.nameDelete', { ad: path.split(/[\\/]/).pop() || path })); }}
           />)}
         </CardSlot>
       )}
