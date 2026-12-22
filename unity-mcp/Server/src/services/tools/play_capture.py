@@ -1,4 +1,4 @@
-"""play_capture: render the current play_session frame as one inline image."""
+"""play_capture: render the game camera as one inline image."""
 from typing import Annotated, Any, Literal
 
 from fastmcp import Context
@@ -16,10 +16,11 @@ FORMATS = ("jpeg", "png")
 @mcp_for_unity_tool(
     group=GROUP,
     description=(
-        "Render the game camera at the current (paused) play_session frame. Returns one downscaled preview "
+        "Render the open scene through a game camera in edit mode or play mode. Returns one downscaled preview "
         "image (longest side <= max_size, default 640, up to 1280; small UI text may be unreadable) plus data {frame, path (full-resolution PNG under "
         "Library/GamachineCaptures/; open it to read small UI text), width, height, full_width, full_height, camera, paused, "
-        "render_ms, mime}. Needs play mode. Failures: {success: false, error}."
+        "play_mode, render_ms, mime}. Flat images include blank and blank_reason. "
+        "Failures: {success: false, error}."
     ),
     annotations=ToolAnnotations(title="Play Capture", destructiveHint=False),
 )

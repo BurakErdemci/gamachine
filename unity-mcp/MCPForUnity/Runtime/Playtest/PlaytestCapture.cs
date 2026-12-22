@@ -30,6 +30,7 @@ namespace MCPForUnity.Runtime.Playtest
             public string Camera;
             public double RenderMs;
             public int HudCanvases;
+            public int UiPanels;
             public string HudNote;
         }
 
@@ -62,7 +63,11 @@ namespace MCPForUnity.Runtime.Playtest
         /// <summary>
         /// Captures <paramref name="cam"/>. <paramref name="inlineMaxSize"/> &lt;= 0 skips the inline image (path only).
         /// </summary>
-        public static Result Capture(Camera cam, string directory, string label, int inlineMaxSize, bool jpeg)
+        public static Result Capture(Camera cam, string directory, string label, int inlineMaxSize, bool jpeg) =>
+            Capture(cam, directory, label, inlineMaxSize, jpeg, null);
+
+        public static Result Capture(Camera cam, string directory, string label, int inlineMaxSize, bool jpeg,
+            Action<Texture2D> inspectImage)
         {
             if (cam == null) throw new ArgumentNullException(nameof(cam));
             int w = Mathf.Max(1, cam.pixelWidth > 0 ? cam.pixelWidth : Screen.width);
@@ -106,21 +111,11 @@ namespace MCPForUnity.Runtime.Playtest
                 foreach (var state in canvasStates) RebuildGraphics(state.Canvas);
                 Canvas.ForceUpdateCanvases();
 
-                string hudNote = null;
-                var uiDocumentType = Type.GetType("UnityEngine.UIElements.UIDocument, UnityEngine.UIElementsModule");
-                if (uiDocumentType != null)
-                {
-                    var documents = UnityFindObjectsCompat.FindAll(uiDocumentType);
-                    foreach (var document in documents)
-                    {
-                        if (document is Behaviour behaviour && behaviour.enabled && behaviour.isActiveAndEnabled)
-                        {
-                            hudNote = "UI Toolkit panels are not included in captures.";
-                            break;
-                        }
-                    }
-                }
                 Render(cam, rt);
+                int uiPanels = 0;
+                string hudNote;
+                try { uiPanels = PanelCapture.Draw(rt, cam.targetDisplay, out hudNote); }
+                catch (Exception ex) { hudNote = $"UI Toolkit capture failed: {ex.GetBaseException().Message}"; }
                 RenderTexture.active = rt;
                 tex = new Texture2D(w, h, TextureFormat.RGBA32, false);
                 tex.ReadPixels(new Rect(0, 0, w, h), 0, 0);
@@ -134,7 +129,8 @@ namespace MCPForUnity.Runtime.Playtest
                 File.WriteAllBytes(path, tex.EncodeToPNG());
 
                 var result = new Result { Frame = frame, Path = path, Width = w, Height = h, Camera = cam.name, RenderMs = renderMs,
-                    HudCanvases = canvasStates.Count, HudNote = hudNote };
+                    HudCanvases = canvasStates.Count, UiPanels = uiPanels, HudNote = hudNote };
+                inspectImage?.Invoke(tex);
                 if (inlineMaxSize > 0)
                 {
                     var source = tex;

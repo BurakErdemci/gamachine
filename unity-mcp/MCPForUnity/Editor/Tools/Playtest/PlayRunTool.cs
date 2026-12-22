@@ -482,8 +482,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 var camera = PlaytestCapture.FindCamera(job.Spec.Camera, out string error);
                 if (camera == null) throw new InvalidOperationException(error);
                 string seed = result["seed"].Type == JTokenType.Null ? "current" : result["seed"].ToString();
-                var capture = PlaytestCapture.Capture(camera, PlaytestStepper.CaptureDir,
-                    $"run{job.RunIndex}_s{seed}_{job.Id}_{why}", 0, false);
+                var capture = CaptureDiagnosis.Capture(camera, PlaytestStepper.CaptureDir,
+                    $"run{job.RunIndex}_s{seed}_{job.Id}_{why}", 0, false, entry);
                 entry["path"] = capture.Path;
             }
             catch (Exception ex) { entry["error"] = ex.Message; }
