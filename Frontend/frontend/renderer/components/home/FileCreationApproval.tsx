@@ -31,6 +31,8 @@ interface FileCreationApprovalProps {
   onAcceptAll: (files: PendingFile[]) => Promise<boolean>;
   /** Kararlar bittikten SONRA kartı kapatır ("Kapat"). Bir karar DEĞİLDİR. */
   onDone: () => void;
+  /** Every file was written: the caller folds the card into one line. Without it the card shows its own summary and waits for "Close". */
+  onAllWritten?: (names: string[]) => void;
   /**
    * Kullanıcı karar vermeden kartı kapattı ("İptal") — bu bir KARARDIR.
    *
@@ -60,6 +62,7 @@ export const FileCreationApproval = ({
   onSkipOne,
   onAcceptAll,
   onDone,
+  onAllWritten,
   onCancel,
   onOpenFile,
   autoAccept,
@@ -124,6 +127,7 @@ export const FileCreationApproval = ({
     // olabilir) ama artık bir DEĞERE — `false`'a — çevriliyor.
     const ok = await onAcceptOne(file).catch(err => { console.error(err); return false; });
     setProcessing(false);
+    if (ok && onAllWritten && done.size + 1 === files.length) { onAllWritten(files.map(f => f.name)); return; }
     if (ok) setDone(prev => new Set([...prev, idx]));
     else setFailed(prev => new Set([...prev, idx]));
     advance(idx);
@@ -172,6 +176,7 @@ export const FileCreationApproval = ({
     // bilmiyor ve yazılmış bir dosyaya "yazılamadı" demek, kapattığımız yalanın
     // ayna görüntüsü olurdu. Bilinen tek şey "hepsi başarılı değil" — kart da
     // yalnız onu söyler.
+    if (ok && onAllWritten) { onAllWritten(files.map(f => f.name)); return; }
     if (ok) setDone(new Set(files.map((_, i) => i)));
     else setBulkFailed(true);
     setAllDone(true);

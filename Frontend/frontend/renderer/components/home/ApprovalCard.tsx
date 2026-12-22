@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { useLang } from '../../lib/i18n';
 import { isRemotePage } from '../../lib/remote/transport';
+import { CardIsNews } from './CardSlot';
 
 export type ApprovalState = 'pending' | 'approved' | 'rejected' | 'failed';
 
@@ -42,6 +43,7 @@ interface ApprovalCardProps {
 export interface ApprovalSource { who: React.ReactNode; link?: React.ReactNode }
 export const ApprovalSourceContext = createContext<ApprovalSource | null>(null);
 
+const NUDGE_EVERY_S = 8;
 const fmt = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 
 /**
@@ -63,7 +65,8 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
   const [waited, setWaited] = useState(0);
   // #6 onay-gelis: the card arrives once (its edge drawn left to right), then the class goes, so
   // the arrival line is not left standing on the waiting card.
-  const [arriving, setArriving] = useState(pending);
+  const news = useContext(CardIsNews);
+  const [arriving, setArriving] = useState(pending && news);
   useEffect(() => {
     if (!arriving) return;
     const id = setTimeout(() => setArriving(false), 600);
@@ -76,9 +79,21 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
     return () => clearInterval(id);
   }, [pending]);
 
+  // #7 durtu: a card nobody answers moves its mark a little every 8 s; not while it is being used.
+  const card = useRef<HTMLElement>(null);
+  const [nudging, setNudging] = useState(false);
+  const due = pending && waited > 0 && waited % NUDGE_EVERY_S === 0;
+  useEffect(() => {
+    if (!due || card.current?.contains(document.activeElement) || card.current?.matches(':hover')) return;
+    setNudging(true);
+    const id = setTimeout(() => setNudging(false), 360);
+    return () => { clearTimeout(id); setNudging(false); };
+  }, [due]);
+
   return (
     <section
-      className={`approval${pending ? ' is-waiting' : ''}${pending && arriving ? ' is-arriving' : ''}`}
+      ref={card}
+      className={`approval${pending ? ' is-waiting' : ''}${pending && arriving ? ' is-arriving' : ''}${pending && nudging ? ' is-nudging' : ''}`}
       data-state={state}
       data-kind={kind}
       data-testid={testId}
