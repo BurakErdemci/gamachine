@@ -23,12 +23,13 @@ const NOTIFICATION_NOTES: Record<Exclude<NotificationResult, 'on'>, TKey> = {
   homeScreenRequired: 'phone.notifications.homeScreenRequired',
   unsupported: 'phone.notifications.unsupported',
   denied: 'phone.notifications.denied',
+  dismissed: 'phone.notifications.dismissed',
   noKey: 'phone.notifications.noKey',
   notConnected: 'phone.notifications.notConnected',
   failed: 'phone.notifications.failed',
 };
 
-type View = 'menu' | 'model' | 'effort' | 'mode' | 'confirm-auto';
+type View = 'menu' | 'model' | 'effort' | 'mode' | 'confirm-auto' | 'confirm-remove';
 type ModelPick = { provider_type: string; model_name: string; label: string };
 
 /** The picker's three sources as the desktop picker saves them (ModelSelector): CLI, local, cloud. */
@@ -95,12 +96,14 @@ export function PhoneMenuSheet(props: PhoneMenuSheetProps) {
 
   const notificationsOn = session?.notificationsOn;
   const turnOnNotifications = async () => {
-    if (!session || enabling || notificationsOn) return;
+    if (!session || enabling) return;
     setNotificationNote(null);
     setEnabling(true);
     try {
       const result = await session.enableNotifications();
-      if (result !== 'on') setNotificationNote(NOTIFICATION_NOTES[result]);
+      setNotificationNote(result === 'on'
+        ? (notificationsOn ? 'phone.notifications.renewed' : null)
+        : NOTIFICATION_NOTES[result]);
     } finally {
       setEnabling(false);
     }
@@ -205,6 +208,18 @@ export function PhoneMenuSheet(props: PhoneMenuSheetProps) {
         </div>
       </div>
     );
+  } else if (view === 'confirm-remove') {
+    body = (
+      <div className="phone-sheet-confirm" role="alertdialog" aria-labelledby="phone-remove-warning">
+        <p id="phone-remove-warning">{t('remoteWeb.forgetWarning')}</p>
+        <div className="phone-sheet-confirm-acts">
+          <button type="button" className="btn btn-ghost" onClick={() => setView('menu')}>{t('confirm.cancel')}</button>
+          <button type="button" className="btn btn-primary" onClick={() => { onClose(); void session?.forget(); }}>
+            {t('remoteWeb.forget')}
+          </button>
+        </div>
+      </div>
+    );
   } else {
     const nav = (key: View, label: string, value: string | null, enabled = true) => (
       <button type="button" className="phone-sheet-row" data-row={key} disabled={!enabled}
@@ -223,7 +238,7 @@ export function PhoneMenuSheet(props: PhoneMenuSheetProps) {
           {nav('mode', t('phone.sheet.mode'), t(currentMode.label))}
           {session && (
             <button type="button" className="phone-sheet-row" data-row="notifications"
-              disabled={notificationsOn || enabling} onClick={turnOnNotifications}
+              disabled={enabling} onClick={turnOnNotifications}
               aria-label={notificationsOn ? t('phone.notifications.enabled') : t('phone.notifications.title')}>
               <span className="phone-sheet-row-t">
                 {t('phone.notifications.title')}
@@ -231,7 +246,7 @@ export function PhoneMenuSheet(props: PhoneMenuSheetProps) {
               </span>
               {(notificationsOn || enabling) && (
                 <span className="phone-sheet-row-v">
-                  {t(notificationsOn ? 'phone.notifications.on' : 'phone.notifications.settingUp')}
+                  {t(enabling ? 'phone.notifications.settingUp' : 'phone.notifications.on')}
                 </span>
               )}
             </button>
@@ -245,6 +260,11 @@ export function PhoneMenuSheet(props: PhoneMenuSheetProps) {
             onClick={() => { onClose(); props.onStop(); }}>
             <span className="phone-sheet-row-t">{t('phone.sheet.stop')}</span>
           </button>
+          {session && (
+            <button type="button" className="phone-sheet-row" data-row="remove-pairing" onClick={() => setView('confirm-remove')}>
+              <span className="phone-sheet-row-t">{t('remoteWeb.forget')}</span>
+            </button>
+          )}
         </div>
       </>
     );

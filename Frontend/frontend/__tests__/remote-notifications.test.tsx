@@ -4,9 +4,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import Document from '../renderer/pages/_document'
+import type { LinkStatus } from '../renderer/lib/remote/transport'
 import { RemoteSession, remoteSession, type NotificationResult } from '../renderer/lib/remote/bootstrap'
 import { usePhoneRoute } from '../renderer/lib/mobile'
-import { PhoneShell } from '../renderer/components/phone/PhoneShell'
+import { PhoneShell, useRemoteConversationRefresh } from '../renderer/components/phone/PhoneShell'
 import { PhoneMenuSheet } from '../renderer/components/phone/PhoneMenuSheet'
 import { aktifDilAyarla } from '../renderer/lib/i18n'
 
@@ -34,7 +35,7 @@ const originalWorkers = Object.getOwnPropertyDescriptor(window.navigator, 'servi
 const originalAgent = Object.getOwnPropertyDescriptor(window.navigator, 'userAgent')
 
 function installBrowser() {
-  const subscription = { toJSON: () => ({ endpoint: 'https://push.test/phone' }), unsubscribe: vi.fn(async () => true) }
+  const subscription = { options: { applicationServerKey: new Uint8Array([1, 2]).buffer }, toJSON: () => ({ endpoint: 'https://push.test/phone' }), unsubscribe: vi.fn(async () => true) }
   const pushManager = {
     getSubscription: vi.fn<() => Promise<typeof subscription | null>>(async () => null),
     subscribe: vi.fn(async () => subscription),
@@ -56,9 +57,14 @@ function restoreNavigator(key: string, descriptor?: PropertyDescriptor) {
 async function boot(device = paired) {
   const store = { get: vi.fn(async () => device), put: vi.fn(async () => {}), del: vi.fn(async () => {}) }
   const parsePairFragment = vi.fn(() => null)
+  let changeStatus!: (status: LinkStatus) => void
+  let push!: (event: unknown) => void
   class Link {
-    constructor(private opts: { onStatus: (status: 'ready') => void }) {}
-    async start() { this.opts.onStatus('ready') }
+    constructor(opts: { onStatus: (status: LinkStatus) => void; onPush: (event: unknown) => void }) {
+      changeStatus = opts.onStatus
+      push = opts.onPush
+    }
+    async start() { changeStatus('ready') }
     stop() {}
   }
   const relay: Record<string, unknown> = {
@@ -69,7 +75,7 @@ async function boot(device = paired) {
   const session = new RemoteSession(async (path) => relay[path])
   const request = vi.spyOn(session.transport, 'request').mockResolvedValue({})
   await session.start()
-  return { session, store, request, parsePairFragment }
+  return { session, store, request, parsePairFragment, changeStatus, push }
 }
 
 function navigate(url: string) {
@@ -78,18 +84,28 @@ function navigate(url: string) {
   })
 }
 
-function Shell({ session, select = noOp, loaded = true }: {
+function Shell({ session, select = noOp, loaded = true, lateChat, onRefresh, overlay }: {
   session: RemoteSession; select?: (conv: typeof chat) => void; loaded?: boolean
+  lateChat?: typeof chat; onRefresh?: () => void; overlay?: string
 }) {
   const route = usePhoneRoute()
   const [active, setActive] = useState<number | null>(null)
-  return <PhoneShell
-    route={route} conversations={loaded ? [chat] : []} conversationsReady={loaded} activeConvId={active}
+  const [covered, setCovered] = useState(Boolean(overlay))
+  const [loadedChat, setLoadedChat] = useState<typeof chat | null>(null)
+  const refreshConversations = onRefresh && (async () => {
+    onRefresh()
+    if (lateChat) setLoadedChat(lateChat)
+  })
+  const conversations = loaded ? (loadedChat ? [chat, loadedChat] : [chat]) : []
+  useRemoteConversationRefresh(session.transport, conversations, refreshConversations)
+  return <>{covered && <div>{overlay}</div>}<PhoneShell
+    route={route} conversations={conversations} conversationsReady={loaded}
+    activeConvId={active} covered={covered} onRevealChat={() => setCovered(false)} refreshConversations={refreshConversations}
     convStatus={{}} unknownGates={0} projectName="Project" onSwitchProject={noOp} onOpenSettings={noOp}
     selectConversation={(conv) => { select(conv as typeof chat); setActive(conv.id) }}
     createNewConversation={noOp} session={session}
     chat={{ thread: <div data-testid="thread" />, composer: null, contextUsage: null, menu }}
-  />
+  /></>
 }
 
 beforeEach(() => {
@@ -144,8 +160,9 @@ describe('notification enrollment', () => {
   })
 
   it('recognizes a previously enrolled device while permission remains granted', async () => {
+    browser.pushManager.getSubscription.mockResolvedValue(browser.subscription)
     const { session } = await boot({ ...paired, pushDone: true })
-    expect(session.notificationsOn).toBe(true)
+    await waitFor(() => expect(session.notificationsOn).toBe(true))
     permission = 'denied'
     expect(session.notificationsOn).toBe(false)
   })
@@ -157,6 +174,7 @@ describe('notification enrollment', () => {
     }],
     ['unsupported', () => vi.stubGlobal('PushManager', undefined)],
     ['denied', () => { permission = 'denied' }],
+    ['dismissed', () => { permission = 'default' }],
     ['noKey', noOp],
     ['notConnected', noOp],
     ['failed', () => browser.pushManager.getSubscription.mockRejectedValueOnce(new Error('unavailable'))],
@@ -168,6 +186,18 @@ describe('notification enrollment', () => {
     prepare()
     expect(await session.enableNotifications()).toBe(result)
     expect(store.put).not.toHaveBeenCalled()
+  })
+
+  it('shows a mismatched browser subscription as off and replaces it with the current PC key', async () => {
+    const obsolete = { ...browser.subscription, options: { applicationServerKey: new Uint8Array([3, 4]).buffer } }
+    browser.pushManager.getSubscription.mockResolvedValue(obsolete)
+    const { session, request } = await boot({ ...paired, pushDone: true })
+    expect(session.notificationsOn).toBe(false)
+    expect(await session.enableNotifications()).toBe('on')
+    expect(obsolete.unsubscribe).toHaveBeenCalledTimes(1)
+    expect(browser.pushManager.subscribe).toHaveBeenCalledTimes(1)
+    expect(request).toHaveBeenCalledWith('push_subscribe', { subscription: browser.subscription.toJSON() })
+    expect(session.notificationsOn).toBe(true)
   })
 
   it('unsubscribes on forget and drops the stored device', async () => {
@@ -203,6 +233,62 @@ describe('notification navigation', () => {
     expect(window.location.hash).toBe('')
   })
 
+  it('reloads once and opens a chat created after the list loaded', async () => {
+    const { session } = await boot()
+    const lateChat = { ...chat, id: 13, title: 'New on the PC' }
+    const onRefresh = vi.fn()
+    const select = vi.fn()
+    render(<Shell session={session} lateChat={lateChat} onRefresh={onRefresh} select={select} />)
+    navigate('/app/#chat=13')
+    await waitFor(() => expect(select).toHaveBeenCalledExactlyOnceWith(lateChat))
+    expect(onRefresh).toHaveBeenCalledTimes(1)
+  })
+
+  it('reloads once then consumes an id that is still missing', async () => {
+    const { session } = await boot()
+    const onRefresh = vi.fn()
+    render(<Shell session={session} onRefresh={onRefresh} />)
+    navigate('/app/#chat=13')
+    await waitFor(() => expect(session.view.notificationChatId).toBeNull())
+    expect(onRefresh).toHaveBeenCalledTimes(1)
+    expect(screen.queryByTestId('thread')).toBeNull()
+  })
+
+  it.each(['Settings', 'Profile', 'Guide'])('closes %s when opening a notification chat', async (overlay) => {
+    const { session } = await boot()
+    render(<Shell session={session} overlay={overlay} />)
+    expect(screen.getByText(overlay)).toBeTruthy()
+    navigate('/app/#chat=12')
+    expect(screen.queryByText(overlay)).toBeNull()
+    expect(screen.getByTestId('thread')).toBeTruthy()
+  })
+
+  it('refreshes the existing list for unknown chat pushes no faster than once per second', async () => {
+    const { session, push } = await boot()
+    const onRefresh = vi.fn()
+    const now = vi.spyOn(Date, 'now').mockReturnValue(10_000)
+    render(<Shell session={session} onRefresh={onRefresh} />)
+    const changed = (id: number) => act(() => push({ type: 'chat_changed', chat: { chat_id: String(id) } }))
+    changed(12)
+    expect(onRefresh).not.toHaveBeenCalled()
+    changed(13)
+    changed(14)
+    expect(onRefresh).toHaveBeenCalledTimes(1)
+    now.mockReturnValue(11_000)
+    changed(15)
+    expect(onRefresh).toHaveBeenCalledTimes(2)
+  })
+
+  it('refreshes exactly once on reconnect and leaves the initial load alone', async () => {
+    const { session, changeStatus } = await boot()
+    const onRefresh = vi.fn()
+    render(<Shell session={session} onRefresh={onRefresh} />)
+    act(() => changeStatus('ready'))
+    expect(onRefresh).not.toHaveBeenCalled()
+    act(() => { changeStatus('pc_offline'); changeStatus('connecting'); changeStatus('ready'); changeStatus('ready') })
+    expect(onRefresh).toHaveBeenCalledTimes(1)
+  })
+
   it('consumes an unknown id without changing the route or replaying it later', async () => {
     const select = vi.fn()
     window.history.replaceState(null, '', '/app/#chat=13')
@@ -220,14 +306,41 @@ describe('notification navigation', () => {
 })
 
 describe('phone menu notifications', () => {
-  it('turns on from the row and shows the enabled state', async () => {
-    const { session } = await boot()
+  it('turns on from the row and renews from the enabled state', async () => {
+    const { session, request } = await boot()
     vi.mocked(remoteSession).mockReturnValue(session)
     render(<PhoneMenuSheet {...menu} convId={12} open onClose={noOp} />)
     fireEvent.click(screen.getByRole('button', { name: 'Notifications' }))
     const row = await screen.findByRole('button', { name: 'Notifications enabled.' })
     expect(row.textContent).toContain('On')
-    expect((row as HTMLButtonElement).disabled).toBe(true)
+    expect((row as HTMLButtonElement).disabled).toBe(false)
+    fireEvent.click(row)
+    expect(await screen.findByText('Notifications renewed.')).toBeTruthy()
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(browser.pushManager.subscribe).toHaveBeenCalledTimes(2)
+  })
+
+  it('removes the local pairing only after a second tap', async () => {
+    const { session, store } = await boot()
+    vi.mocked(remoteSession).mockReturnValue(session)
+    render(<PhoneMenuSheet {...menu} convId={12} open onClose={noOp} />)
+    const row = screen.getByRole('button', { name: 'Remove pairing' })
+    expect(row.parentElement?.lastElementChild).toBe(row)
+    fireEvent.click(row)
+    const confirm = screen.getByRole('alertdialog')
+    expect(confirm.textContent).toContain('You’ll need a new link from the PC to pair again.')
+    expect(store.del).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Remove pairing' }))
+    await waitFor(() => expect(store.del).toHaveBeenCalledExactlyOnceWith('device'))
+  })
+
+  it('explains how to ask again after the permission prompt is dismissed', async () => {
+    const { session } = await boot()
+    permission = 'default'
+    vi.mocked(remoteSession).mockReturnValue(session)
+    render(<PhoneMenuSheet {...menu} convId={12} open onClose={noOp} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Notifications' }))
+    expect(await screen.findByText('Notifications were not allowed. Tap again to be asked again.')).toBeTruthy()
   })
 
   it('shows a retry instruction when setup fails', async () => {

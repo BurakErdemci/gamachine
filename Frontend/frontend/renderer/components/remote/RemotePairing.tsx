@@ -17,13 +17,60 @@ function useRemoteView(session: RemoteSession): RemoteView {
 export function RemotePairing({ session, view }: { session: RemoteSession; view: RemoteView }) {
   const { t } = useLang()
   const [link, setLink] = useState('')
+  const [copied, setCopied] = useState<boolean | null>(null)
   const message = view.message ? t(view.message.key as TKey, view.message.values) : null
   const working = view.pairStep === 'working'
+  const prompt = view.pairingPrompt
+  const keep = (
+    <button type="button" className="gm-remote-btn gm-remote-btn-ghost" onClick={() => session.keepPairing()}>
+      {t('remoteWeb.keepPc')}
+    </button>
+  )
+  const copyLink = async () => {
+    try {
+      await navigator.clipboard.writeText(session.pendingPairingUrl)
+      setCopied(true)
+    } catch {
+      setCopied(false)
+    }
+  }
 
   return (
     <main className="gm-remote">
       <section className="gm-remote-card" aria-live="polite">
-        <h1 className="gm-remote-title">{working ? t('remoteWeb.pairing') : t('remoteWeb.title')}</h1>
+        <h1 className="gm-remote-title">
+          {t(working ? 'remoteWeb.pairing' : prompt === 'install' ? 'remoteWeb.installTitle' : 'remoteWeb.title')}
+        </h1>
+        {prompt === 'install' && (
+          <div className="gm-remote-form">
+            <ol className="list-decimal space-y-2 pl-5">
+              <li>{t('remoteWeb.installAdd')}</li>
+              <li>{t('remoteWeb.installOpen')}</li>
+              <li>{t('remoteWeb.installPaste')}</li>
+            </ol>
+            <button type="button" className="gm-remote-btn" onClick={() => void copyLink()}>
+              {t('remoteWeb.copyLink')}
+            </button>
+            {copied === true && <p role="status">{t('remoteWeb.linkCopied')}</p>}
+            {copied === false && (
+              <input className="gm-remote-input" aria-label={t('remoteWeb.pasteLabel')}
+                value={session.pendingPairingUrl} onFocus={(e) => e.currentTarget.select()} readOnly />
+            )}
+            <button type="button" className="gm-remote-btn gm-remote-btn-ghost" onClick={() => void session.continuePairing()}>
+              {t('remoteWeb.pairHere')}
+            </button>
+            {view.paired && keep}
+          </div>
+        )}
+        {prompt === 'replace' && (
+          <div className="gm-remote-form">
+            <p>{t('remoteWeb.replacePrompt')}</p>
+            <button type="button" className="gm-remote-btn" onClick={() => void session.continuePairing()}>
+              {t('remoteWeb.pairNewPc')}
+            </button>
+            {keep}
+          </div>
+        )}
         {view.screen === 'loading' && <p className="gm-remote-dim">{t('remoteWeb.connectingPc')}</p>}
 
         {view.screen === 'pairing' && working && (
@@ -39,7 +86,7 @@ export function RemotePairing({ session, view }: { session: RemoteSession; view:
           </>
         )}
 
-        {view.screen === 'pairing' && !working && view.paired && (
+        {view.screen === 'pairing' && !working && !prompt && view.paired && (
           <>
             <p className="gm-remote-dim">
               {view.connection === 'offline'
@@ -57,7 +104,7 @@ export function RemotePairing({ session, view }: { session: RemoteSession; view:
           </>
         )}
 
-        {view.screen === 'pairing' && !working && !view.paired && (
+        {view.screen === 'pairing' && !working && !prompt && !view.paired && (
           <form
             className="gm-remote-form"
             onSubmit={(e) => {
@@ -97,6 +144,7 @@ export function RemoteGate({ session, children }: { session: RemoteSession; chil
   const { t } = useLang()
   const { toasts, showToast, dismissToast } = useToast()
   const told = useRef(new Set<string>())
+  const lastNotice = useRef<RemoteView['message']>(null)
   // At phone width the shell's own connection line (components/phone/PhoneShell.tsx) says this, with
   // the last-seen time; a fixed bar would cover its top bar.
   const phoneShell = usePhoneShellShown()
@@ -115,6 +163,12 @@ export function RemoteGate({ session, children }: { session: RemoteSession; chil
       }),
     [session, showToast, t],
   )
+
+  useEffect(() => {
+    if (view.screen !== 'app' || !view.message || lastNotice.current === view.message) return
+    lastNotice.current = view.message
+    showToast(t(view.message.key as TKey, view.message.values), 'info')
+  }, [view.screen, view.message, showToast, t])
 
   if (view.screen !== 'app') return <RemotePairing session={session} view={view} />
   return (
