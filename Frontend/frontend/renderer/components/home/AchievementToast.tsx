@@ -37,7 +37,7 @@ export const AchievementToast: React.FC<AchievementToastProps> = ({ event, achie
     >
       <span className="achv-icon" aria-hidden="true"><MascotHead className="mascot" /></span>
       <span className="achv-text">
-        <span className="achv-kicker lex">
+        <span className="achv-kicker lex has-s">
           <span className="lex-d">{kicker}</span>
           <span className="lex-q">{kicker}</span>
           <span className="lex-s">{kicker}</span>

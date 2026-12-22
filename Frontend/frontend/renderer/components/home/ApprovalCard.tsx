@@ -89,7 +89,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
       <span className="approval-line" aria-hidden="true" />
       <header className="approval-head">
         <span className="approval-mark" aria-hidden="true" />
-        <span className="approval-kicker lex">
+        <span className="approval-kicker lex has-p has-w">
           <span className="lex-d">{t('card.kicker')}</span>
           <span className="lex-q">{t('card.kickerQuest')}</span>
           <span className="lex-p">{t('card.kickerSheet')}</span>

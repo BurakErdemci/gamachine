@@ -224,7 +224,7 @@ export const GuideTour: React.FC<GuideTourProps> = ({ tour, approvalMode, onNext
           <span className="tour-pin" aria-hidden="true" />
           <header className="tour-head-row">
             <MascotHead className="mascot tour-avatar" />
-            <span className="tour-kicker lex">
+            <span className="tour-kicker lex has-p has-w">
               <span className="lex-d">{t(mode === 'core' ? 'tour.kickCore' : 'tour.kickTopic')}</span>
               <span className="lex-q" lang="en">{t('tour.kickQuest')}</span>
               <span className="lex-p">{t('tour.kickNote')}</span>

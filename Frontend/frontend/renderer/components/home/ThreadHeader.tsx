@@ -52,7 +52,7 @@ export const ThreadHeader: React.FC<ThreadHeaderProps> = ({
   return (
     <header className="title-block" aria-label={t('tb.subject')} data-testid="thread-header">
       <div className="tb-cell tb-no">
-        <span className="tb-k lex">
+        <span className="tb-k lex has-p has-w">
           <span className="lex-d">{t('tb.no')}</span>
           <span className="lex-q">{t('tb.noQuest')}</span>
           <span className="lex-p">{t('tb.noSheet')}</span>

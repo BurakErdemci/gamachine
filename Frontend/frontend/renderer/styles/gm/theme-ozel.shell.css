@@ -340,7 +340,7 @@
 
 /* plain words (Sade's lexicon: "Bitti", "aşağıdan") */
 [data-theme="ozel"] .lex-s { display: inline; }
-[data-theme="ozel"] .lex:has(> .lex-s) > :not(.lex-s) { display: none; }
+[data-theme="ozel"] .lex.has-s > :not(.lex-s) { display: none; }
 
 /* mono is wider: long placeholders and values end in an ellipsis instead of a hard cut */
 [data-theme="ozel"] input::placeholder { text-overflow: ellipsis; }

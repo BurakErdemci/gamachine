@@ -2,7 +2,7 @@
 
 /* word swap only (lexicon) */
 [data-theme="atolye"] .lex-w { display: inline; }
-[data-theme="atolye"] .lex:has(> .lex-w) > :not(.lex-w) { display: none; }
+[data-theme="atolye"] .lex.has-w > :not(.lex-w) { display: none; }
 
 /* the lever is brass in every state; "live" is the lit slot and the gauge lamps */
 [data-theme="atolye"] .unity[data-unity="on"] .us-knob { background: var(--us-knob); color: var(--us-knob-ink); }

@@ -39,9 +39,10 @@
 
 /* ---------- the floating tag (its own transparent window) ---------- */
 
-:root.cul-window, :root.cul-window body,
-html:has(.cul-tag), html:has(.cul-tag) body { background: transparent !important; overflow: hidden; }
-:root.cul-window body, html:has(.cul-tag) body { margin: 0; user-select: none; }
+/* By class only: pages/computer-live.tsx sets it before the tag is drawn. `html:has(.cul-tag)` here
+   made every element added in the main window restyle more of the page (22 Dec 2026). */
+:root.cul-window, :root.cul-window body { background: transparent !important; overflow: hidden; }
+:root.cul-window body { margin: 0; user-select: none; }
 
 /* The plate follows the window so app text-size zoom cannot push it past the window edge. */
 .cul-ind {

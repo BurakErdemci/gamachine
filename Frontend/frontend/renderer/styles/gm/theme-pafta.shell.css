@@ -2,7 +2,7 @@
 
 /* sheet words in the shared lexicon slots */
 [data-theme="pafta"] .lex-p { display: inline; }
-[data-theme="pafta"] .lex:has(> .lex-p) > :not(.lex-p) { display: none; }
+[data-theme="pafta"] .lex.has-p > :not(.lex-p) { display: none; }
 /* m14: the sidebar lockup sits in the smallest title block - one hairline box, nothing inside changes */
 [data-theme="pafta"] .brand-logo { box-sizing: content-box; padding: 5px 9px; border: 1px solid var(--shell-line); }
 

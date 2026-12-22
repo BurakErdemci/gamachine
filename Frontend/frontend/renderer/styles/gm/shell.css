@@ -31,10 +31,13 @@
 .brand-head [stroke="#F1EEE6"] { fill: var(--mascot-outline); stroke: var(--mascot-outline); }
 
 /* lexicon hook: a theme may swap a word by showing .lex-q / .lex-p / .lex-w, see HOOKS.md.
-   .lex-s is Sade's plain word (KARAKTER 12: game words off), so base switches it on there. */
+   .lex-s is Sade's plain word (KARAKTER 12: game words off), so base switches it on there.
+   A slot that holds a .lex-p / .lex-w / .lex-s names it with has-p / has-w / has-s. It is not a
+   :has() rule on the child: beside Monaco's own :has() rule that made every element added anywhere
+   recalculate the whole page's style (600 ms a keystroke in a long chat, 22 Dec 2026). */
 .lex-q, .lex-p, .lex-w, .lex-s { display: none; }
 [data-theme="sade"] .lex-s { display: inline; }
-[data-theme="sade"] .lex:has(> .lex-s) > :not(.lex-s) { display: none; }
+[data-theme="sade"] .lex.has-s > :not(.lex-s) { display: none; }
 
 /* Status lamps */
 .status { width: 9px; height: 9px; border-radius: 50%; flex: none; display: inline-block; }

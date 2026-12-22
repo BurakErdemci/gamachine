@@ -325,7 +325,7 @@ export const WorkspaceScreen = ({
   const recentList = (
     <div className="wl-col">
       <header className="wl-main-head">
-        <h2 className="wl-h"><span className="lex">
+        <h2 className="wl-h"><span className="lex has-p has-w">
           <span className="lex-d">{t('welcome.recent')}</span>
           <span className="lex-q">{t('welcome.recentQuest')}</span>
           <span className="lex-p">{t('welcome.recentNote')}</span>
@@ -390,7 +390,7 @@ export const WorkspaceScreen = ({
             <GamachineFigure pose="wave" />
             <MascotHead className="mascot wl-head" />
           </div>
-          <p className="wl-kicker"><span className="lex">
+          <p className="wl-kicker"><span className="lex has-p has-w">
             <span className="lex-d">{t('welcome.kicker')}</span>
             <span className="lex-q">{t('welcome.kickerQuest')}</span>
             <span className="lex-p">{t('welcome.kickerNote')}</span>
