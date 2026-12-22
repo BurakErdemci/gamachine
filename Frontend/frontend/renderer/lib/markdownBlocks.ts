@@ -9,32 +9,37 @@
  * correctness.
  */
 
-// Definitions work across the whole document, and a line-start `<` can open an HTML block that
-// runs over blank lines: such an answer is never cut.
-const WHOLE_ONLY = /^ {0,3}(?:\[[^\]\n]+\]:|<)/m;
 const CONTINUES = /^(?:\s|[-*+](?:\s|$)|\d{1,9}[.)](?:\s|$))/;
-const FENCE = /^(\s*)(`{3,}|~{3,})(.*)$/;
+const LIST_MARKER_PREFIX = /^\d{1,9}$/;
+const FENCE = /^([ \t]*(?:(?:>[ \t]*|(?:[-*+]|\d{1,9}[.)])[ \t]+))*)(`{3,}|~{3,})(.*)$/;
 
 export function splitMarkdownBlocks(text: string): string[] {
-  if (!text.includes('\n\n') || WHOLE_ONLY.test(text)) return [text];
+  // Definitions can affect earlier blocks; a carriage return can change where lines end.
+  if (!text.includes('\n\n') || text.includes(']:') || text.includes('\r')) return [text];
   const lines = text.split('\n');
   const blocks: string[] = [];
   let start = 0;
-  let fence: { indent: number; mark: string } | null = null;
+  let fence: string | null = null;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (!fence && i > start && line && lines[i - 1] === '' && !CONTINUES.test(line)) {
+    // A final line of digits can still grow into a list marker and continue a loose list.
+    const pendingMarker = i === lines.length - 1 && LIST_MARKER_PREFIX.test(line);
+    if (!fence && i > start && line && lines[i - 1] === '' && !CONTINUES.test(line) && !pendingMarker) {
       blocks.push(lines.slice(start, i).join('\n'));
       start = i;
     }
-    const m = FENCE.exec(line);
-    if (!m) continue;
-    const [, pad, mark, rest] = m;
-    if (!fence) {
-      if (mark[0] === '~' || !rest.includes('`')) fence = { indent: pad.length, mark };
-    } else if (mark[0] === fence.mark[0] && mark.length >= fence.mark.length
-        && pad.length <= fence.indent + 3 && !rest.trim()) {
+    if (!fence && /^ {0,3}</.test(line)) break; // HTML can run over later blank lines.
+    const match = FENCE.exec(line);
+    if (!match) continue;
+    const [, prefix, mark, rest] = match;
+    if (fence && mark[0] === fence[0] && mark.length >= fence.length
+        && /^ {0,3}$/.test(prefix) && /^[ \t]*$/.test(rest)) {
       fence = null;
+    } else if (prefix) {
+      // In a container we cannot reliably follow the fence state past this block.
+      break;
+    } else if (!fence && (mark[0] === '~' || !rest.includes('`'))) {
+      fence = mark;
     }
   }
   blocks.push(lines.slice(start).join('\n'));
