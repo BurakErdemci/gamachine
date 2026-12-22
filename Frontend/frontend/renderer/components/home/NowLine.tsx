@@ -25,10 +25,12 @@ const NOW: Partial<Record<ReturnType<typeof toolKind>, [one: TKey, many: TKey]>>
   web: ['now.web', 'now.web'],
 };
 
+const plain = (s: string) => s.replace(/^\p{Extended_Pictographic}\uFE0F?\s*/u, '').replace(/(…|\.\.\.)$/, '');
+
 /** What the agent is doing right now, in plain words. The provider's own line is kept when it says more than a tool name. */
 export function nowText(
   t: (key: TKey, values?: Record<string, string | number>) => string,
-  { waiting, activity, steps, text }: { waiting?: boolean; activity?: ChatActivity | null; steps?: ToolCallEntry[]; text?: string },
+  { waiting, decided, activity, steps, text }: { waiting?: boolean; decided?: boolean; activity?: ChatActivity | null; steps?: ToolCallEntry[]; text?: string },
 ): string {
   if (waiting) return t('now.yours');
   const detail = activity?.detail ?? '';
@@ -38,12 +40,14 @@ export function nowText(
     const words = NOW[toolKind(running.tool)];
     const target = toolTarget(running);
     if (words) return target ? t(words[0], { ad: stripBidi(baseName(target)) }) : t(words[1]);
-    return t('activity.working');
+    return plain(t('activity.working'));
   }
-  if (!detail) return t(text ? 'activity.working' : 'now.think');
+  if (!detail) return plain(t(text ? 'activity.writing' : 'now.think'));
   if (detail.startsWith('🔧')) return t('now.think');
+  // The last thing that happened was the user's decision: the agent has not said a word since.
+  if (decided && detail === t('activity.writing')) return plain(t('activity.working'));
   // The page's own two lines carry a picture sign; the moving bars already say "at work".
-  return stripBidi(detail).replace(/^\p{Extended_Pictographic}\uFE0F?\s*/u, '');
+  return plain(stripBidi(detail));
 }
 
 /** Old words leave upwards, new ones come from below (approved motion #4), never faster than they can be read. */
@@ -76,14 +80,13 @@ const StepText: React.FC<{ text: string }> = ({ text }) => {
  * Keeps the line where the eye left it. A new line of text pushes it down 24 px at once and the thread
  * then glides up by the same 24 px; drawn as it is, it would hop on every line. It is drawn where it
  * will come to rest and moves there at the reading pace. Room a folded card left behind (useAutoScroll) is
- * below the line, not above it: it stays right under the last thing that happened.
+ * below the line, so it stays right under the last thing that happened.
  */
 function useSteady(ref: React.RefObject<HTMLElement>) {
   useEffect(() => {
     const el = ref.current;
     const thread = el?.closest<HTMLElement>('.thread');
     if (!el || !thread || calm()) return;
-    const end = el.parentElement!.querySelector<HTMLElement>(':scope > .thread-end');
     let shown: number | null = null;
     let last = performance.now();
     let shift = 0;
@@ -92,8 +95,7 @@ function useSteady(ref: React.RefObject<HTMLElement>) {
       const now = performance.now();
       const at = el.getBoundingClientRect().top - shift;
       const following = thread.dataset.follow === 'on';
-      const room = parseFloat(end?.style.marginBottom || '0');
-      const goal = at - room - (following ? Math.max(0, thread.scrollHeight - thread.clientHeight - thread.scrollTop) : 0);
+      const goal = at - (following ? Math.max(0, thread.scrollHeight - thread.clientHeight - thread.scrollTop) : 0);
       const reach = GLIDE_PX_PER_MS * Math.min(17, now - last);
       last = now;
       // Opened, scrolled by hand or jumped: it belongs to the page there, there is nothing to ease.
