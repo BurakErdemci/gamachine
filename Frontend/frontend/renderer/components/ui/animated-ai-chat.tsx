@@ -1251,7 +1251,7 @@ export function AnimatedChatInput({
                         data-queue={isLoading || undefined}
                     >
                         <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 15.5V4.5M5.5 9L10 4.5 14.5 9" /></svg>
-                        <span className="sr-only">{isLoading ? t('queue.add') : 'Send'}</span>
+                        <span className="sr-only">{isLoading ? t('queue.add') : t('composer.send')}</span>
                     </button>
                 )}
             </div>

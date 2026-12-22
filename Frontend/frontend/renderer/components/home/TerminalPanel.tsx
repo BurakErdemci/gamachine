@@ -195,7 +195,7 @@ const ConnectionsPane: React.FC<{ apiUrl?: string }> = ({ apiUrl }) => {
     {ports.map(port => <div className="connection-row" key={port.name} data-online={port.ok === null ? 'unknown' : String(port.ok)}>
       <span className="connection-dot" aria-hidden="true" />
       <span className="prob-text"><b>{port.name} <span className="tm">:{port.port}</span></b><span className="prob-at">{port.desc}</span></span>
-      <span className="connection-status">{port.ok === null ? '…' : port.ok ? 'Online' : 'Offline'}</span>
+      <span className="connection-status">{port.ok === null ? '…' : t(port.ok ? 'terminal.online' : 'terminal.offline')}</span>
     </div>)}
   </>;
 };
