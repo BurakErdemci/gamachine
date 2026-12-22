@@ -281,24 +281,32 @@ namespace MCPForUnity.Editor.Tools.Playtest
         private static JObject CaptureEntry(Run r, int inlineSize, out JObject inlineImage)
         {
             inlineImage = null;
-            var cam = PlaytestCapture.FindCamera(r.Spec.Camera, out var err);
-            if (cam == null) return new JObject { ["frame"] = Time.frameCount, ["error"] = err };
-            var o = new JObject();
-            var c = CaptureDiagnosis.Capture(cam, CaptureDir, r.Spec.CaptureLabel, inlineSize, r.Spec.Jpeg, o);
-            o["frame"] = c.Frame;
-            o["path"] = c.Path;
-            o["hud_canvases"] = c.HudCanvases;
-            if (c.ImageBase64 != null)
+            try
             {
-                inlineImage = (JObject)o.DeepClone();
-                inlineImage["width"] = c.ImageWidth;
-                inlineImage["height"] = c.ImageHeight;
-                inlineImage["full_width"] = c.Width;
-                inlineImage["full_height"] = c.Height;
-                inlineImage["image_base64"] = c.ImageBase64;
-                inlineImage["mime"] = c.Mime;
+                var cam = PlaytestCapture.FindCamera(r.Spec.Camera, out var err);
+                if (cam == null) return new JObject { ["frame"] = Time.frameCount, ["error"] = err };
+                var o = new JObject();
+                var c = CaptureDiagnosis.Capture(cam, CaptureDir, r.Spec.CaptureLabel, inlineSize, r.Spec.Jpeg, o);
+                o["frame"] = c.Frame;
+                o["path"] = c.Path;
+                o["hud_canvases"] = c.HudCanvases;
+                if (c.ImageBase64 != null)
+                {
+                    inlineImage = (JObject)o.DeepClone();
+                    inlineImage["width"] = c.ImageWidth;
+                    inlineImage["height"] = c.ImageHeight;
+                    inlineImage["full_width"] = c.Width;
+                    inlineImage["full_height"] = c.Height;
+                    inlineImage["image_base64"] = c.ImageBase64;
+                    inlineImage["mime"] = c.Mime;
+                }
+                return o;
             }
-            return o;
+            catch (Exception e)
+            {
+                inlineImage = null;
+                return new JObject { ["frame"] = Time.frameCount, ["error"] = e.GetBaseException().Message };
+            }
         }
 
         private static void OnLog(string condition, string stackTrace, LogType type)

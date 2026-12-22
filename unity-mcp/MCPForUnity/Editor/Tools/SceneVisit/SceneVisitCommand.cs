@@ -222,8 +222,15 @@ namespace MCPForUnity.Editor.Tools.SceneVisits
                         }
                         else if (capture)
                         {
-                            foreach (var field in ManageScene.CaptureVisitImage(scene, maxResolution))
-                                data[field.Key] = field.Value == null ? JValue.CreateNull() : JToken.FromObject(field.Value);
+                            try
+                            {
+                                foreach (var field in ManageScene.CaptureVisitImage(scene, maxResolution))
+                                    data[field.Key] = field.Value == null ? JValue.CreateNull() : JToken.FromObject(field.Value);
+                            }
+                            catch (Exception ex)
+                            {
+                                data["capture_error"] = ex.GetBaseException().Message;
+                            }
                         }
                     }
                 }

@@ -52,6 +52,16 @@ def test_edit_payload_and_inline_picture(unity):
     assert (picture.mimeType, picture.data) == ("image/png", IMAGE)
 
 
+def test_failed_picture_keeps_the_saved_edit_reply(unity):
+    calls, replies = unity
+    data = {"saved": True, "capture_error": "No picture: the graphics card did not draw the frame."}
+    replies.append({"success": True, "data": data.copy()})
+    assert asyncio.run(scene_visit(SimpleNamespace(), "edit", SCENE, request_id="visit_123")) == {
+        "success": True, "data": {**data, "requestId": "visit_123"},
+    }
+    assert len(calls) == 1
+
+
 def test_lost_reply_queries_status_without_resending(unity):
     calls, replies = unity
     stored = {"success": True, "data": {"saved": True, "requestId": "visit_123"}}

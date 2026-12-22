@@ -730,17 +730,16 @@ namespace MCPForUnity.Editor.Tools
                 }
 
                 string verb = defaultResult.IsAsync ? "Screenshot requested" : "Screenshot captured";
-                return new SuccessResponse(
-                    $"{verb} to '{defaultResult.ProjectRelativePath}'.",
-                    new
-                    {
-                        path = defaultResult.ProjectRelativePath,
-                        fullPath = defaultResult.FullPath,
-                        superSize = defaultResult.SuperSize,
-                        isAsync = defaultResult.IsAsync,
-                        captureSource = "game_view",
-                    }
-                );
+                var defaultData = new Dictionary<string, object>
+                {
+                    ["path"] = defaultResult.ProjectRelativePath,
+                    ["fullPath"] = defaultResult.FullPath,
+                    ["superSize"] = defaultResult.SuperSize,
+                    ["isAsync"] = defaultResult.IsAsync,
+                    ["captureSource"] = "game_view",
+                };
+                AddBlankDiagnosis(defaultData, defaultResult.BlankReason);
+                return new SuccessResponse($"{verb} to '{defaultResult.ProjectRelativePath}'.", defaultData);
             }
             catch (Exception e)
             {
@@ -784,8 +783,8 @@ namespace MCPForUnity.Editor.Tools
                     camera.farClipPlane = Mathf.Max(camera.farClipPlane, 6f * radius);
                 }
 
-                var (image, width, height) = ScreenshotUtility.RenderCameraToBase64(camera, maxResolution);
-                var result = new ScreenshotCaptureResult(null, null, 1, false, image, width, height);
+                var (image, width, height) = ScreenshotUtility.RenderCameraToBase64(camera, out var blankReason, maxResolution);
+                var result = new ScreenshotCaptureResult(null, null, 1, false, image, width, height, blankReason);
                 return BuildScreenshotResponseData(result, camera.name, includeImage: true);
             }
             finally
@@ -817,7 +816,15 @@ namespace MCPForUnity.Editor.Tools
                 data["imageHeight"] = result.ImageHeight;
             }
 
+            AddBlankDiagnosis(data, result.BlankReason);
             return data;
+        }
+
+        private static void AddBlankDiagnosis(Dictionary<string, object> data, string reason)
+        {
+            if (reason == null) return;
+            data["blank"] = true;
+            data["blank_reason"] = new[] { reason };
         }
 
         private static object CaptureSceneViewScreenshot(
@@ -1005,6 +1012,7 @@ namespace MCPForUnity.Editor.Tools
                 var tiles = new List<Texture2D>();
                 var tileLabels = new List<string>();
                 var shotMeta = new List<object>();
+                bool composerOwnsTiles = false;
                 try
                 {
                     foreach (var (label, pos) in angles)
@@ -1012,21 +1020,23 @@ namespace MCPForUnity.Editor.Tools
                         tempCam.transform.position = pos;
                         tempCam.transform.LookAt(center);
 
-                        Texture2D tile = ScreenshotUtility.RenderCameraToTexture(tempCam, maxRes);
-                        tiles.Add(tile);
-                        tileLabels.Add(label);
-                        shotMeta.Add(new Dictionary<string, object>
+                        var shot = new Dictionary<string, object>
                         {
                             { "angle", label },
                             { "position", new[] { pos.x, pos.y, pos.z } },
-                        });
+                        };
+                        CaptureSheetTile(tempCam, maxRes, label, shot, tiles, tileLabels);
+                        shotMeta.Add(shot);
                     }
 
+                    int captured = tiles.Count(tile => tile != null);
+                    composerOwnsTiles = true;
                     var (compositeB64, compW, compH) = ScreenshotUtility.ComposeContactSheet(tiles, tileLabels);
+                    string captureCount = captured == shotMeta.Count ? $"{captured}" : $"{captured} of {shotMeta.Count}";
 
                     string outputFolder = ResolveAbsoluteOutputFolder(cmd.outputFolder);
                     return new SuccessResponse(
-                        $"Captured {shotMeta.Count} multi-angle screenshots as contact sheet ({compW}x{compH}). Scene bounds center: ({center.x:F1}, {center.y:F1}, {center.z:F1}), radius: {radius:F1}.",
+                        $"Captured {captureCount} multi-angle screenshots as contact sheet ({compW}x{compH}). Scene bounds center: ({center.x:F1}, {center.y:F1}, {center.z:F1}), radius: {radius:F1}.",
                         new
                         {
                             sceneCenter = new[] { center.x, center.y, center.z },
@@ -1041,6 +1051,9 @@ namespace MCPForUnity.Editor.Tools
                 }
                 finally
                 {
+                    if (!composerOwnsTiles)
+                        foreach (var tile in tiles)
+                            if (tile != null) UnityEngine.Object.DestroyImmediate(tile);
                     UnityEngine.Object.DestroyImmediate(tempGo);
                 }
             }
@@ -1127,6 +1140,7 @@ namespace MCPForUnity.Editor.Tools
                 var tiles = new List<Texture2D>();
                 var tileLabels = new List<string>();
                 var shotMeta = new List<object>();
+                bool composerOwnsTiles = false;
                 try
                 {
                     foreach (float elevDeg in elevations)
@@ -1155,25 +1169,27 @@ namespace MCPForUnity.Editor.Tools
                                              : "level";
                             string angleLabel = $"{dirLabel}_{elevLabel}";
 
-                            Texture2D tile = ScreenshotUtility.RenderCameraToTexture(tempCam, maxRes);
-                            tiles.Add(tile);
-                            tileLabels.Add(angleLabel);
-                            shotMeta.Add(new Dictionary<string, object>
+                            var shot = new Dictionary<string, object>
                             {
                                 { "angle", angleLabel },
                                 { "azimuth", azimuthDeg },
                                 { "elevation", elevDeg },
                                 { "position", new[] { pos.x, pos.y, pos.z } },
-                            });
+                            };
+                            CaptureSheetTile(tempCam, maxRes, angleLabel, shot, tiles, tileLabels);
+                            shotMeta.Add(shot);
                         }
                     }
 
                     // Compose all tiles into a single contact-sheet grid image
+                    int captured = tiles.Count(tile => tile != null);
+                    composerOwnsTiles = true;
                     var (compositeB64, compW, compH) = ScreenshotUtility.ComposeContactSheet(tiles, tileLabels);
+                    string captureCount = captured == shotMeta.Count ? $"{captured}" : $"{captured} of {shotMeta.Count}";
 
                     string outputFolder = ResolveAbsoluteOutputFolder(cmd.outputFolder);
                     return new SuccessResponse(
-                        $"Captured {shotMeta.Count} orbit screenshots as contact sheet ({compW}x{compH}, {azimuthCount} azimuths x {elevations.Length} elevations). Center: ({center.x:F1}, {center.y:F1}, {center.z:F1}), radius: {radius:F1}.",
+                        $"Captured {captureCount} orbit screenshots as contact sheet ({compW}x{compH}, {azimuthCount} azimuths x {elevations.Length} elevations). Center: ({center.x:F1}, {center.y:F1}, {center.z:F1}), radius: {radius:F1}.",
                         new
                         {
                             sceneCenter = new[] { center.x, center.y, center.z },
@@ -1191,6 +1207,9 @@ namespace MCPForUnity.Editor.Tools
                 }
                 finally
                 {
+                    if (!composerOwnsTiles)
+                        foreach (var tile in tiles)
+                            if (tile != null) UnityEngine.Object.DestroyImmediate(tile);
                     UnityEngine.Object.DestroyImmediate(tempGo);
                 }
             }
@@ -1198,6 +1217,23 @@ namespace MCPForUnity.Editor.Tools
             {
                 return new ErrorResponse($"Error capturing orbit screenshots: {e.Message}");
             }
+        }
+
+        private static void CaptureSheetTile(Camera camera, int maxResolution, string label,
+            Dictionary<string, object> shot, List<Texture2D> tiles, List<string> labels)
+        {
+            Texture2D tile = null;
+            try
+            {
+                tile = ScreenshotUtility.RenderCameraToTexture(camera, out var blankReason, maxResolution);
+                AddBlankDiagnosis(shot, blankReason);
+            }
+            catch (Exception ex)
+            {
+                shot["error"] = ex.GetBaseException().Message;
+            }
+            tiles.Add(tile);
+            labels.Add(tile == null ? $"ERROR {label}" : label);
         }
 
         /// <summary>
