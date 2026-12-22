@@ -706,11 +706,8 @@ export default function Home() {
     setSeen(null);
   }, [fs.workspacePath]);
 
-  // Sahne's "Changed files": the git status the file tree already polls every 20 s. Its keys are
-  // lowercased absolute paths (main/background.ts git-status), so the case is taken back from the
-  // tree entries read from disk where they are known; elsewhere the path keeps the workspace
-  // root's case and a lowercased tail, which still opens on a case-insensitive disk. Capped so a
-  // repo with thousands of untracked files cannot flood the pane.
+  // Sahne's "Changed files" uses the file tree's git status. Lowercase keys
+  // match the workspace and seen record. Original paths supply the row and its open action.
   const changedFiles = useMemo(() => {
     const root = fs.workspacePath;
     if (!root || !fs.gitStatus?.isRepo) return { shown: [] as ChangedFile[], total: 0, seenHidden: 0 };
@@ -720,6 +717,7 @@ export default function Home() {
     for (const list of Object.values(fs.dirContents || {})) for (const e of list) known.set(slash(e.path).toLowerCase(), e.path);
     const rootN = slash(root).replace(/\/+$/, '');
     const rootL = `${rootN.toLowerCase()}/`;
+    const rootSegments = rootN.split('/').length;
     const out: ChangedFile[] = [];
     let seenHidden = 0;
     for (const [key, status] of Object.entries(fs.gitStatus.files)) {
@@ -729,8 +727,9 @@ export default function Home() {
         seenHidden++;
         continue;
       }
-      const tail = k.slice(rootL.length);
-      out.push({ path: known.get(k) ?? `${root.replace(/[\\/]+$/, '')}/${tail}`, rel: tail, status });
+      const original = fs.gitStatus.originalPaths?.[key] ?? known.get(k);
+      const rel = original ? slash(original).split('/').slice(rootSegments).join('/') : k.slice(rootL.length);
+      out.push({ path: original ?? `${root.replace(/[\\/]+$/, '')}/${rel}`, rel, status });
     }
     out.sort((a, b) => a.rel.localeCompare(b.rel));
     return { shown: out.slice(0, 200), total: out.length, seenHidden };
