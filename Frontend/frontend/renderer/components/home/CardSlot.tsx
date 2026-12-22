@@ -26,6 +26,24 @@ export const CardIsNews = createContext(true);
 const fadeOut = (picture: HTMLElement) =>
   picture.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 150, easing: 'ease-out', fill: 'forwards' });
 
+/** The sentence that explains the card is still being written: the card waits for it, but never longer than this. */
+const WORDS_MS = 500;
+function openAfterWords(el: HTMLElement) {
+  if (calm()) return;
+  const thread = el.closest('.thread');
+  const behind = () => !!thread?.querySelector('.msg-flow[data-behind]');
+  if (!behind()) { glideHeight(el, 0, el.offsetHeight); return; }
+  el.classList.add('is-held');
+  const since = Date.now();
+  // A timer, not a frame: a card must open in a window that is not being painted too.
+  const look = () => {
+    if (behind() && Date.now() - since < WORDS_MS) { setTimeout(look, 30); return; }
+    el.classList.remove('is-held');
+    if (el.isConnected) glideHeight(el, 0, el.offsetHeight);
+  };
+  setTimeout(look, 30);
+}
+
 export const CardSlot: React.FC<{ id: string; className?: string; children: React.ReactNode }> = ({ id, className = '', children }) => {
   const ref = useRef<HTMLDivElement>(null);
   const news = useRef(!seen.has(id)).current;
@@ -34,7 +52,7 @@ export const CardSlot: React.FC<{ id: string; className?: string; children: Reac
     const el = ref.current!;
     if (!seen.has(id)) {
       seen.add(id);
-      glideHeight(el, 0, el.offsetHeight);
+      openAfterWords(el);
     }
     // The cleanup runs while the card is still in the page: the last moment to take its measure.
     return () => {

@@ -8,7 +8,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 
 import { ChatPanel } from '../renderer/components/home/ChatPanel'
 import { resetCardsForTests } from '../renderer/components/home/CardSlot'
-import { decisionsOf, resetDecisionsForTests } from '../renderer/lib/decisions'
+import { addDecision, decisionsOf, resetDecisionsForTests } from '../renderer/lib/decisions'
+import { keepLiveFacts } from '../renderer/lib/liveFacts'
 import { streamDraw } from '../renderer/lib/streamDraw'
 import type { Message } from '../renderer/components/home/types'
 
@@ -84,10 +85,12 @@ describe('a new message moves once, an old one never', () => {
     expect(opening()).toBe(0)
   })
 
-  it('stays still when the list is read again from the server under new ids', () => {
-    const view = render(panel({ messages: NEW }))
-    view.rerender(panel({ messages: NEW.map(m => ({ ...m, id: m.id + 100 })) }))
+  it.each([[NEW], [OLD]])('stays still when the list is read again from the server under new ids', list => {
+    const view = render(panel({ messages: list }))
+    // Only the live rows change their ids; the stored ones keep theirs.
+    view.rerender(panel({ messages: list.map((m, i) => (i < list.length - 2 ? m : { ...m, id: m.id + 100 })) }))
     expect(sent()).toEqual([])
+    expect(opening()).toBe(0)
   })
 
   it('moves nothing when the system asks for less motion', () => {
@@ -153,6 +156,22 @@ describe('a decided card becomes one line', () => {
     expect(screen.getByTestId('command-approval')).toBeTruthy()
     expect(arrived()).toBe(0)
     expect(animate).not.toHaveBeenCalled()
+  })
+})
+
+describe('an answer read again from the server keeps what this window saw', () => {
+  const step = { tool: 'Read', id: 'a', args: {}, success: true, at: 5 }
+  const live = row(1_700, 'assistant', 'Tamam.\n\n', { tool_calls: [step], took_ms: 9000 })
+  it('takes over steps, time and decisions by the text, the later answer first', () => {
+    addDecision(live.id, { key: 'g', verdict: 'approved', what: 'x', at: 5, steps: 0 })
+    const out = keepLiveFacts([row(3, 'user', 'a'), live], [row(20, 'assistant', 'Tamam.'), row(21, 'user', 'a'), row(22, 'assistant', 'Tamam.')])
+    expect(out[0].tool_calls).toBeUndefined()
+    expect(out[2]).toMatchObject({ id: 22, content: 'Tamam.', tool_calls: [step], took_ms: 9000 })
+    expect(decisionsOf(22).map(d => d.key)).toEqual(['g'])
+  })
+  it('never dresses another text with them', () => {
+    const stored = [row(20, 'assistant', 'Tamam, ama şunu da yaptım.')]
+    expect(keepLiveFacts([live], stored)[0]).toEqual(stored[0])
   })
 })
 

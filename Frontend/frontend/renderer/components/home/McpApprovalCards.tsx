@@ -542,12 +542,12 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             // "Kapat" (kararlar bitti) ile "İptal" (kullanıcının kararı) AYRI:
             // ikisi tek prop'tayken İptal'in reddi sessizce yutuluyordu.
             onAllWritten={onDecided && (names => {
-              onDecided(gateId, 'approved', names.join(', '), { who: helperName });
+              onDecided(gateId, 'approved', names.length === 1 ? t('card.nameCreateOne', { ad: names[0] }) : names.join(', '), { who: helperName });
               setPendingGenFiles(null);
               onResolved();
             })}
             onDone={() => { setPendingGenFiles(null); void closeWithoutDecision(); }}
-            onCancel={() => { const names = pendingGenFiles.files.map(f => f.name).join(', '); setPendingGenFiles(null); void rejectByUser(names); }}
+            onCancel={() => { const names = pendingGenFiles.files.map(f => f.name); setPendingGenFiles(null); void rejectByUser(names.length === 1 ? t('card.nameCreateOne', { ad: names[0] }) : names.join(', ')); }}
           />)}
         </CardSlot>
       )}

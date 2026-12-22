@@ -664,7 +664,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                       files={pendingGenFiles.files}
                       autoAccept={false}
                       onAllWritten={(names) => {
-                        decided(msg.id, `gen-${msg.id}`, 'approved', names.join(', '));
+                        decided(msg.id, `gen-${msg.id}`, 'approved', names.length === 1 ? t('card.nameCreateOne', { ad: names[0] }) : names.join(', '));
                         setPendingGenFiles(null);
                         setDiffFile(null);
                       }}
@@ -866,7 +866,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         {/* One line for the whole turn, always at the end: a counter that moves proves the turn is alive ("is it stuck?"). */}
         {loading && messages.length > 0 && (
           <NowLine
-            text={nowText(t, { waiting: cardWaits, activity, steps: lastAnswer?.tool_calls, text: lastAnswer?.content })}
+            text={nowText(t, { waiting: cardWaits, decided: !!lastAnswer && decisionsOf(lastAnswer.id).some(d => d.at === lastAnswer.content.length), activity, steps: lastAnswer?.tool_calls, text: lastAnswer?.content })}
             waiting={cardWaits}
             tokens={fmtTok(activity?.tokens) ? `${fmtTok(activity?.tokens)} token` : null}
             elapsed={fmtElapsed(elapsedSec)}

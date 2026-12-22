@@ -198,14 +198,14 @@ describe('KÖK B · ChatPanel yerel dosya yazımı — reddedilen yazım "oluşt
     expect(String(msg)).toContain('workspace')
   })
 
-  it('KARŞI YÖN: write-file {success:true} → kart tek satıra katlanır: "Onaylandı · Player.cs"', async () => {
+  it('KARŞI YÖN: write-file {success:true} → kart tek satıra katlanır: "Onaylandı · Player.cs dosyasını yaz"', async () => {
     // Testi gevşetmediğimizin kanıtı: başarı yolu bozulmadı.
     const { ipc } = renderPanel({ pendingGenFiles: { files: [FILE], messageId: 1 } })
     ipc.invoke.mockResolvedValue({ success: true, path: '/ws/Player.cs' })
 
     fireEvent.click(screen.getByText('Uygula'))
 
-    expect((await screen.findByTestId('decision-line')).textContent).toBe('OnaylandıPlayer.cs')
+    expect((await screen.findByTestId('decision-line')).textContent).toBe('OnaylandıPlayer.cs dosyasını yaz')
   })
 
   it('"Tümünü Onayla" yolunda da reddedilen yazım başarı sayılmaz', async () => {

@@ -70,6 +70,7 @@
 
 /* ---------- a decided card: one line where the card stood ---------- */
 .card-slot { min-width: 0; }
+.card-slot.is-held { height: 0; margin-bottom: -12px; overflow: clip; }
 .card-fold { position: relative; }
 .card-picture { position: absolute; left: 0; right: 0; top: 0; pointer-events: none; }
 .decided-slot { position: relative; min-width: 0; }

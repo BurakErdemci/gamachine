@@ -96,10 +96,11 @@ export function useSendMotion(column: RefObject<HTMLElement>, chat: number | nul
       fresh.push(rows[i]);
     }
     const from = start && performance.now() - start.at < STALE_MS ? start : null;
-    const sameChat = last.current.chat === chat && last.current.count > 0;
+    // Longer than it was: a list read again from the server has new rows but no more of them.
+    const grew = last.current.chat === chat && last.current.count > 0 && rows.length > last.current.count;
     last.current = { chat, count: rows.length };
-    // More than an exchange at once is a list that was read again. A first message opens its own chat.
-    if (!fresh.length || fresh.length > 3 || calm() || !(sameChat || from)) return;
+    // A first message opens its own chat, so it has nothing to compare with.
+    if (!fresh.length || calm() || !(from || (grew && fresh.length <= 3))) return;
     const bubble = fresh.find(el => el.classList.contains('msg-user'));
     if (bubble) {
       start = null;

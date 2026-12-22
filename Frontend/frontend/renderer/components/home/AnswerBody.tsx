@@ -126,7 +126,7 @@ export const AnswerBody: React.FC<{
 
   return (
     <NewsContext.Provider value={news}>
-      <div ref={root} className="msg-flow">
+      <div ref={root} className="msg-flow" data-behind={whole ? undefined : ''}>
         {msg.thinking && <ThinkingBlock thinking={msg.thinking} durationMs={msg.thinking_duration_ms} going={live && !text && !steps.length} />}
         {msg.tools && <ToolGroup tools={msg.tools} onOpenFile={onOpenFile} live={live} workspacePath={workspacePath} />}
         {flow.map(piece => piece.kind === 'steps' ? (
