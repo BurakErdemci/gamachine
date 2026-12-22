@@ -2,6 +2,7 @@ import React from 'react'
 
 import { RemoteGate } from '../../components/remote/RemotePairing'
 import { cevir, type TKey } from '../i18n'
+import { needsHomeScreen } from '../mobile'
 import { installFetchShim, installAxiosShim } from './httpShim'
 import { createIpcShim } from './ipcShim'
 import { RemoteError, RemoteTransport, isRemotePage, type LinkStatus } from './transport'
@@ -18,7 +19,7 @@ export function isRemoteMode(win: any = typeof window === 'undefined' ? undefine
 
 export type PairStep = 'idle' | 'working' | 'failed'
 export type Connection = 'connecting' | 'ready' | 'offline' | 'rejected'
-export type NotificationResult = 'on' | 'homeScreenRequired' | 'unsupported' | 'denied'
+export type NotificationResult = 'on' | 'homeScreenRequired' | 'unsupported' | 'denied' | 'dismissed'
   | 'noKey' | 'notConnected' | 'failed'
 
 interface RemoteDevice {
@@ -35,6 +36,7 @@ export interface RemoteView {
   /** 'pairing' until the first session is up; after that the app stays mounted. */
   screen: 'loading' | 'pairing' | 'app'
   paired: boolean
+  pairingPrompt?: 'install' | 'replace' | null
   pairStep: PairStep
   sas: string | null
   /** An i18n key plus values: a pairing error or a notice such as removal. */
@@ -82,6 +84,9 @@ export class RemoteSession {
   private workerRegistration: Promise<ServiceWorkerRegistration | null> | null = null
   private notificationSetup: Promise<NotificationResult> | null = null
   private started = false
+  private pendingPairing: { parsed: any; url: string; previous: RemoteDevice | null } | null = null
+  private matchingSubscription = false
+  private forgetting = false
 
   constructor(private readonly loadModule = loadRelayModule) {}
 
@@ -107,6 +112,8 @@ export class RemoteSession {
   async start(): Promise<void> {
     if (this.started) return
     this.started = true
+    const { hash, href } = window.location
+    if (hash) this.stripHash()
     const workers = navigator.serviceWorker
     if (workers) {
       workers.addEventListener('message', this.onWorkerMessage)
@@ -129,13 +136,19 @@ export class RemoteSession {
     })
     window.addEventListener('online', () => this.link?.wake())
 
-    const hash = window.location.hash
-    const parsed = hash.length > 1 ? this.mods.C.parsePairFragment(hash) : null
-    if (hash.length > 1) this.stripHash()
-    if (parsed) {
-      this.set({ notificationChatId: null })
-      await this.pair(parsed)
-      return
+    if (hash && !hash.startsWith('#chat=')) {
+      const parsed = this.mods.C.parsePairFragment(hash)
+      if (parsed) {
+        const pairingPrompt = needsHomeScreen() ? 'install' : device ? 'replace' : null
+        if (pairingPrompt) {
+          this.pendingPairing = { parsed, url: href, previous: device }
+          this.set({ screen: 'pairing', paired: !!device, pairingPrompt })
+        } else {
+          await this.pair(parsed)
+        }
+        return
+      }
+      this.set({ message: { key: 'remoteWeb.err.damagedLink' } })
     }
     this.rememberNotificationChat(hash)
     if (device) this.connect(device)
@@ -145,7 +158,35 @@ export class RemoteSession {
   /** The secret in the fragment must not stay in the address bar or history. */
   private stripHash(): void {
     const { pathname, search } = window.location
-    window.history.replaceState(window.history.state, '', pathname + search)
+    const current = window.history.state
+    const state = current && typeof current === 'object' ? { ...current } : current
+    for (const field of ['as', 'url']) {
+      if (typeof state?.[field] === 'string') state[field] = state[field].split('#', 1)[0]
+    }
+    window.history.replaceState(state, '', pathname + search)
+  }
+
+  get pendingPairingUrl(): string {
+    return this.pendingPairing?.url ?? ''
+  }
+
+  async continuePairing(): Promise<void> {
+    const pending = this.pendingPairing
+    if (!pending) return
+    if (this.view.pairingPrompt === 'install' && pending.previous) {
+      this.set({ pairingPrompt: 'replace' })
+      return
+    }
+    this.pendingPairing = null
+    await this.pair(pending.parsed, pending.previous)
+  }
+
+  keepPairing(): void {
+    const previous = this.pendingPairing?.previous
+    if (!previous) return
+    this.pendingPairing = null
+    this.set({ pairingPrompt: null, message: { key: 'remoteWeb.pairKept' } })
+    this.connect(previous)
   }
 
   private onWorkerMessage = (event: MessageEvent): void => {
@@ -176,7 +217,7 @@ export class RemoteSession {
   }
 
   get notificationsOn(): boolean {
-    return Boolean(this.device?.pushDone && typeof Notification !== 'undefined' && Notification.permission === 'granted')
+    return Boolean(this.device?.pushDone && this.matchingSubscription && typeof Notification !== 'undefined' && Notification.permission === 'granted')
   }
 
   enableNotifications(): Promise<NotificationResult> {
@@ -187,17 +228,15 @@ export class RemoteSession {
   private async subscribeToNotifications(): Promise<NotificationResult> {
     const workers = navigator.serviceWorker
     if (!workers || typeof Notification === 'undefined' || typeof PushManager === 'undefined') {
-      const agent = navigator.userAgent
-      const ios = /iPhone|iPad|iPod/.test(agent) || (agent.includes('Macintosh') && navigator.maxTouchPoints > 1)
-      const standalone = window.matchMedia?.('(display-mode: standalone)').matches
-        || (navigator as Navigator & { standalone?: boolean }).standalone
-      return ios && !standalone ? 'homeScreenRequired' : 'unsupported'
+      return needsHomeScreen() ? 'homeScreenRequired' : 'unsupported'
     }
 
     const device = this.device
     try {
       // Safari requires the permission request to run directly in the tap handler.
-      if (await Notification.requestPermission() !== 'granted') return 'denied'
+      const permission = await Notification.requestPermission()
+      if (permission === 'default') return 'dismissed'
+      if (permission !== 'granted') return 'denied'
       if (!device?.vapidPub) return 'noKey'
       if (this.device !== device || !this.transport.ready) return 'notConnected'
 
@@ -206,12 +245,21 @@ export class RemoteSession {
       const { pushManager } = await workers.ready
       const existing = await pushManager.getSubscription()
       if (this.device !== device || !this.transport.ready) return 'notConnected'
-      const subscription = existing ?? await pushManager.subscribe({
+      const applicationServerKey: Uint8Array<ArrayBuffer> = this.mods.C.fromB64u(device.vapidPub)
+      const matching = this.subscriptionUsesKey(existing, applicationServerKey)
+      if (!matching && this.matchingSubscription) {
+        this.matchingSubscription = false
+        this.set({})
+      }
+      if (existing && !matching) await existing.unsubscribe()
+      if (this.device !== device || !this.transport.ready) return 'notConnected'
+
+      const subscription = existing && matching ? existing : await pushManager.subscribe({
         userVisibleOnly: true,
-        applicationServerKey: this.mods.C.fromB64u(device.vapidPub),
+        applicationServerKey,
       })
       if (this.device !== device) {
-        if (!existing) await subscription.unsubscribe()
+        if (!matching) await subscription.unsubscribe()
         return 'notConnected'
       }
 
@@ -221,6 +269,8 @@ export class RemoteSession {
       await this.mods.store.put(DEVICE_KEY, enrolled)
       if (this.device !== device) return 'notConnected'
       this.device = enrolled
+      this.matchingSubscription = true
+      this.set({})
       return 'on'
     } catch (error) {
       return error instanceof RemoteError && ['not_ready', 'disconnected'].includes(error.code)
@@ -228,8 +278,35 @@ export class RemoteSession {
     }
   }
 
+  private subscriptionUsesKey(subscription: PushSubscription | null, key: Uint8Array): boolean {
+    const stored = subscription?.options?.applicationServerKey
+    if (!stored) return false
+    const bytes = new Uint8Array(stored)
+    return bytes.length === key.length && bytes.every((byte, index) => byte === key[index])
+  }
+
+  private async checkSubscription(device: RemoteDevice): Promise<void> {
+    if (!device.pushDone || !device.vapidPub) return
+    try {
+      const registration = await this.workerRegistration
+      const existing = await registration?.pushManager?.getSubscription()
+      if (this.device !== device) return
+      this.matchingSubscription = this.subscriptionUsesKey(existing ?? null, this.mods!.C.fromB64u(device.vapidPub))
+      this.set({})
+    } catch {}
+  }
+
+  private async dropSubscription(): Promise<void> {
+    try {
+      const registration = await navigator.serviceWorker?.getRegistration()
+      const subscription = await registration?.pushManager?.getSubscription()
+      await subscription?.unsubscribe()
+    } catch {}
+  }
+
   /** Pairs from a pasted link or bare fragment. */
   async pairFromText(text: string): Promise<void> {
+    if (this.forgetting || this.view.paired || this.view.pairStep === 'working') return
     const v = text.trim()
     const fail = (key: string, values?: Record<string, string>) =>
       this.set({ pairStep: 'failed', message: { key, values } })
@@ -250,9 +327,9 @@ export class RemoteSession {
     await this.pair(parsed)
   }
 
-  private async pair(parsed: any): Promise<void> {
+  private async pair(parsed: any, previous: RemoteDevice | null = null): Promise<void> {
     const { net, C, store } = this.mods!
-    this.set({ screen: 'pairing', pairStep: 'working', sas: null, message: null, notificationChatId: null })
+    this.set({ screen: 'pairing', pairingPrompt: null, pairStep: 'working', sas: null, message: null, notificationChatId: null })
     try {
       const res = await net.pair({
         origin: net.wsOrigin(window.location),
@@ -261,7 +338,6 @@ export class RemoteSession {
         client: 'web',
         onSas: (sas: string) => this.set({ sas }),
       })
-      this.link?.stop()
       const device = {
         pairId: parsed.pairId,
         pcPub: C.b64u(parsed.pcPub),
@@ -274,20 +350,22 @@ export class RemoteSession {
         pushDone: false,
       }
       await store.put(DEVICE_KEY, device)
+      await this.dropSubscription()
       this.set({ sas: null, pairStep: 'idle' })
       this.connect(device)
     } catch (err) {
       const code = err instanceof Error ? err.message : String(err)
       this.set({
         sas: null,
-        pairStep: 'failed',
+        pairStep: previous ? 'idle' : 'failed',
         message: {
-          key: 'remoteWeb.err.retry',
+          key: previous ? 'remoteWeb.pairRestored' : 'remoteWeb.err.retry',
           values: {
             error: PAIR_ERRORS[code] ? cevir(PAIR_ERRORS[code] as TKey) : cevir('remoteWeb.err.unknown', { error: code }),
           },
         },
       })
+      if (previous) this.connect(previous)
     }
   }
 
@@ -306,6 +384,8 @@ export class RemoteSession {
     })
     this.link = link
     this.device = d
+    this.matchingSubscription = false
+    void this.checkSubscription(d)
     this.transport.attach(link)
     this.set({ paired: true, connection: 'connecting', rejectReason: null })
     if (this.view.screen === 'loading') this.set({ screen: 'pairing' })
@@ -329,20 +409,22 @@ export class RemoteSession {
 
   /** Drops the pairing on this browser and returns to the pairing screen. */
   async forget(message: RemoteView['message'] = null): Promise<void> {
+    if (this.forgetting) return
+    this.forgetting = true
     const link = this.link
     this.link = null
     this.device = null
+    this.matchingSubscription = false
+    this.pendingPairing = null
     link?.stop()
     this.transport.handleStatus('removed')
+    await this.notificationSetup
     try {
       await this.mods?.store.del(DEVICE_KEY)
     } catch {}
-    try {
-      const registration = await navigator.serviceWorker?.getRegistration()
-      const subscription = await registration?.pushManager?.getSubscription()
-      await subscription?.unsubscribe()
-    } catch {}
-    this.set({ screen: 'pairing', paired: false, pairStep: 'idle', sas: null, message, connection: 'connecting', notificationChatId: null })
+    await this.dropSubscription()
+    this.forgetting = false
+    this.set({ screen: 'pairing', paired: false, pairingPrompt: null, pairStep: 'idle', sas: null, message, connection: 'connecting', notificationChatId: null })
   }
 }
 

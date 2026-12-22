@@ -27,6 +27,13 @@ export function usePhoneLayout(): boolean {
   return phone;
 }
 
+export function needsHomeScreen(): boolean {
+  const { userAgent, maxTouchPoints } = navigator;
+  const ios = /iPhone|iPad|iPod/.test(userAgent) || (userAgent.includes('Macintosh') && maxTouchPoints > 1);
+  return ios && !window.matchMedia?.('(display-mode: standalone)').matches
+    && !(navigator as Navigator & { standalone?: boolean }).standalone;
+}
+
 export type PhoneScreen = 'list' | 'chat';
 export type PhoneChatTab = 'chat' | 'screen';
 

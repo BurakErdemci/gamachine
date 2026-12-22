@@ -118,6 +118,7 @@ export class RemoteTransport {
   private early = new Map<string, Array<{ type: string; data_b64?: string; error?: string }>>()
   private ipcListeners = new Map<string, Set<(...args: unknown[]) => void>>()
   private statusListeners = new Set<(status: LinkStatus, info?: unknown) => void>()
+  private chatListeners = new Set<(id: number) => void>()
   private inFlight = 0
   private slotWaiters: Array<() => void> = []
 
@@ -172,9 +173,19 @@ export class RemoteTransport {
     return () => this.statusListeners.delete(listener)
   }
 
+  onChatChanged(listener: (id: number) => void): () => void {
+    this.chatListeners.add(listener)
+    return () => { this.chatListeners.delete(listener) }
+  }
+
   /** Wire to Link's onPush. */
   handlePush(obj: any): void {
     if (!obj || typeof obj !== 'object') return
+    if (obj.type === 'chat_changed') {
+      const id = Number(obj.chat?.chat_id) // the PC sends ids as strings (Backend/app/remote/chats.py)
+      if (Number.isSafeInteger(id) && id > 0) this.chatListeners.forEach((listener) => listener(id))
+      return
+    }
     if (obj.type === 'ui_stream_chunk' || obj.type === 'ui_stream_end') {
       const id = String(obj.stream_id)
       const s = this.streams.get(id)

@@ -106,7 +106,7 @@ import { LivePane } from '../components/home/LivePane';
 import { useBrowserFull } from '../lib/browserFull';
 import { stripBidi } from '../lib/modelText';
 import { usePhoneLayout, usePhoneRoute } from '../lib/mobile';
-import { PhoneShell, useNotificationChat } from '../components/phone/PhoneShell';
+import { PhoneShell, useNotificationChat, useRemoteConversationRefresh } from '../components/phone/PhoneShell';
 
 // The guide's prepare-action arguments (REHBER-KAYITLARI.md section 4) in this app's own ids.
 const GUIDE_SETTINGS: Record<Parameters<PrepareHandlers['settings']>[0], SettingsPage> = {
@@ -461,7 +461,9 @@ export default function Home() {
   const initialConversations = useRef(chat.conversations);
   // The first successful list read replaces the initial array, including when the list is empty.
   const conversationsReady = chat.conversations !== initialConversations.current;
-  useNotificationChat(phone ? null : remoteSession(), chat.conversations, conversationsReady, chat.selectConversation);
+  const browserSession = remoteSession();
+  const refreshRemoteConversations = userId == null ? undefined : () => chat.fetchConversations(userId);
+  useRemoteConversationRefresh(browserSession?.transport, chat.conversations, refreshRemoteConversations);
   // Phone drafts live above the phone branch: rotating to a wide layout unmounts the phone shell, not the page.
   const phoneDrafts = useRef(new Map<string, ComposerDraft>()).current;
   // The right column is the workspace (Sahne / Dosyalar / Kod / Önizleme + the terminal drawer)
@@ -952,6 +954,15 @@ export default function Home() {
     frameReady: !!fs.workspacePath && backendReady && !auth.isLoading,
   });
   const { closeGuide, dismiss: dismissGuide } = guide;
+  const revealNotificationChat = () => {
+    closeSettings();
+    closeProfile();
+    closeGuide();
+  };
+  useNotificationChat(phone ? null : browserSession, chat.conversations, conversationsReady, (conv) => {
+    revealNotificationChat();
+    return chat.selectConversation(conv);
+  }, refreshRemoteConversations);
   // Opening or closing a project swaps the screen under the guide and its topic list.
   useEffect(() => { dismissGuide(); }, [guideScreenId, dismissGuide]);
   // A request waits in this chat (the title block's approval cell).
@@ -1292,6 +1303,8 @@ export default function Home() {
         <PhoneShell
           route={phoneRoute}
           conversationsReady={conversationsReady}
+          refreshConversations={refreshRemoteConversations}
+          onRevealChat={revealNotificationChat}
           drafts={phoneDrafts}
           covered={ai.showSettings || profileOpen || guide.guideOpen}
           conversations={chat.conversations} activeConvId={chat.activeConvId} convStatus={chat.convStatus}

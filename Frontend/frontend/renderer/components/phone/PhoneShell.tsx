@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useLang } from '../../lib/i18n';
 import { remoteSession, type RemoteSession, type RemoteView } from '../../lib/remote/bootstrap';
+import type { RemoteTransport } from '../../lib/remote/transport';
 import { useMarkPhoneShell, type usePhoneRoute } from '../../lib/mobile';
 import type { Conversation } from '../home/types';
 import { ComposerDraftContext, type ComposerDraft } from '../ui/animated-ai-chat';
@@ -22,24 +23,83 @@ function useConnection(session: SessionLike | null): Connection {
   );
 }
 
-/** Wait for the initial chat list before discarding a notification for an unknown chat. */
+type RefreshConversations = () => Promise<unknown>;
+
+/** Refresh the existing list for new PC chats and after a gap in the connection. */
+export function useRemoteConversationRefresh(
+  transport: RemoteTransport | undefined,
+  conversations: Conversation[],
+  refresh: RefreshConversations | undefined,
+) {
+  const current = useRef({ conversations, refresh });
+  current.current = { conversations, refresh };
+  useEffect(() => {
+    if (!transport) return;
+    let ready = transport.ready;
+    let hasConnected = ready;
+    let lastPushRefresh = -Infinity;
+    let pending: ReturnType<typeof setTimeout> | undefined;
+    const clearPending = () => {
+      clearTimeout(pending);
+      pending = undefined;
+    };
+    const refreshFromPush = () => {
+      clearPending();
+      if (!transport.ready || !current.current.refresh) return;
+      lastPushRefresh = Date.now();
+      void current.current.refresh();
+    };
+    const stopChat = transport.onChatChanged((id) => {
+      if (!current.current.refresh || current.current.conversations.some((conv) => conv.id === id)) return;
+      const wait = 1000 - (Date.now() - lastPushRefresh);
+      if (wait <= 0) refreshFromPush();
+      else pending ??= setTimeout(refreshFromPush, wait);
+    });
+    const stopStatus = transport.onStatus((status) => {
+      const nextReady = status === 'ready';
+      if (!nextReady) clearPending();
+      if (nextReady && !ready && hasConnected) void current.current.refresh?.();
+      hasConnected ||= nextReady;
+      ready = nextReady;
+    });
+    return () => { clearPending(); stopChat(); stopStatus(); };
+  }, [transport]);
+}
+
+/** Wait for the initial list, then give a missing notification chat one fresh list read. */
 export function useNotificationChat(
   session: SessionLike | null,
   conversations: Conversation[],
   conversationsReady: boolean,
   open: (conv: Conversation) => unknown,
+  refresh?: RefreshConversations,
 ) {
   const id = useSyncExternalStore(
     session ? (cb: () => void) => session.subscribe(cb) : noSubscribe,
     () => session?.view.notificationChatId ?? null,
     () => null,
   );
+  const attempt = useRef<{ session: SessionLike; id: number } | null>(null);
+  const [finished, setFinished] = useState<typeof attempt.current>(null);
   useEffect(() => {
-    if (id == null) return;
+    if (id == null || !session) {
+      attempt.current = null;
+      return;
+    }
     const chat = conversations.find(conv => conv.id === id);
     if (!chat && !conversationsReady) return;
-    if (session?.consumeNotificationChat?.(id) && chat) void open(chat);
-  }, [id, session, conversations, conversationsReady, open]);
+    const previous = attempt.current;
+    const retried = previous?.id === id && previous.session === session;
+    if (chat || !refresh || (retried && previous === finished)) {
+      attempt.current = null;
+      if (session.consumeNotificationChat?.(id) && chat) void open(chat);
+    } else if (!retried) {
+      const next = { session, id };
+      attempt.current = next;
+      const finish = () => { if (attempt.current === next) setFinished(next); };
+      void refresh().then(finish, finish);
+    }
+  }, [id, session, conversations, conversationsReady, open, refresh, finished]);
 }
 
 /** "● Bağlı", or offline with the last time the PC was seen; what is on screen stays, marked as possibly stale. */
@@ -62,6 +122,8 @@ export interface PhoneShellProps {
   route: ReturnType<typeof usePhoneRoute>;
   conversations: Conversation[];
   conversationsReady?: boolean;
+  refreshConversations?: RefreshConversations;
+  onRevealChat?: () => void;
   activeConvId: number | null;
   convStatus: PhoneChatListProps['convStatus'];
   unknownGates: number;
@@ -96,8 +158,12 @@ export function PhoneShell(props: PhoneShellProps) {
   const session = props.session === undefined ? remoteSession() : props.session;
   const conn = useConnection(session);
   const line = <ConnectionLine {...conn} />;
-  const open = (conv: Conversation) => { void props.selectConversation(conv); route.openChat(); };
-  useNotificationChat(session, conversations, props.conversationsReady ?? true, open);
+  const open = (conv: Conversation) => {
+    props.onRevealChat?.();
+    void props.selectConversation(conv);
+    route.openChat();
+  };
+  useNotificationChat(session, conversations, props.conversationsReady ?? true, open, props.refreshConversations);
   // The new chat opens once it exists; until then the list stays, not the chat the user came from.
   const startNew = async () => {
     if (creating) return;
