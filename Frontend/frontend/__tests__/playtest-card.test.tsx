@@ -102,6 +102,18 @@ describe('reading the replies', () => {
     ['gameAssets.complete', 'time'], ['runAnimation.complete', 'time'], ['stageTransition.complete', 'time'],
     ['enemy.isDead', 'time'], ['enemyDead', 'time'], ['playerBullet.isDead', 'time'], ['bossDefeated', 'time'],
     ['livesLost', 'time'], ['connectionLost', 'time'], ['round.over', 'time'], ['match.over', 'time'],
+    ['GameManager.won', 'won'], ['GameManager.hasWon', 'won'], ['GameManager.Instance.won', 'won'],
+    ['GameState.won', 'won'], ['game.state.won', 'won'], ['GameController.isWon', 'won'],
+    ['MatchManager.won', 'won'], ['PlayerController.hasWon', 'won'], ['playerState.won', 'won'],
+    ['GameFlow.victory', 'won'], ['LevelState.completed', 'won'], ['raceWon', 'won'], ['battleWon', 'won'],
+    ['youWin', 'won'], ['levelWasCompleted', 'won'], ['LevelManager.isComplete', 'won'],
+    ['gameState.levelComplete', 'won'], ['state.won', 'won'],
+    ['GameManager.lost', 'lost'], ['GameManager.isOver', 'lost'], ['GameManager.isGameOver', 'lost'],
+    ['PlayerController.isDead', 'lost'], ['EnemyManager.won', 'time'], ['EnemyState.isDead', 'time'],
+    ['BossController.isDead', 'time'], ['LevelLoader.isComplete', 'time'], ['tutorialState.completed', 'time'],
+    ['missionCleared', 'won'], ['playerGameWon', 'won'], ['game.gameover', 'lost'], ['enemy.gameover', 'time'],
+    ['game.current.status.isOver', 'lost'], ['enemy.state.won', 'time'], ['enemy.health.isDead', 'time'],
+    ['playerStats.isDead', 'lost'], ['GameStats.won', 'won'], ['EnemyStats.isDead', 'time'], ['player.health.isDead', 'lost'], ['player.health.won', 'time'],
   ])('classifies the outcome hook %s as %s', (key, outcome) => {
     const f = facts(call('play_run', { action: 'start' }, done([
       run(1, { stopped_by: 'seconds', final_state: { [key]: true } }),

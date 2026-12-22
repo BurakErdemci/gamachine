@@ -142,8 +142,9 @@ export interface PlayFacts {
   failed?: string;
 }
 
-const GAME = /^(?:game|match|round|run|level|stage|session)$/i;
-const PLAYER = /^(?:player|hero)$/i;
+const GAME = /^(?:game|match|round|run|level|stage|session|race|battle|mission)$/;
+const PLAYER = /^(?:player|hero)$/;
+const FILLER = /^(?:manager|state|stats|controller|flow|instance|data|status|info|current|system|is|has|was|you|the)$/;
 
 function outcomeKey(key: string): 'won' | 'lost' | null {
   const segments = key
@@ -151,21 +152,21 @@ function outcomeKey(key: string): 'won' | 'lost' | null {
     .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
     .toLowerCase().split('.');
   const words = (part: string) => part.split(/[_\s\d]+/).map(w => w.replace(/^(?:is|has)/, '')).filter(Boolean);
-  const last = words(segments.pop()!);
-  const word = last.pop();
-  // For a bare predicate the nearest dotted owner can be a compound name (PlayerHealth).
-  const owner = last.length ? last : words(segments.at(-1) ?? '');
-  if (word === 'over') return owner.length === 1 && owner[0] === 'game' ? 'lost' : null;
-  if (word === 'gameover') return last.length ? null : 'lost';
-  if (word === 'dead' || word === 'died') {
-    // PlayerHealth describes the player. A player-owned object (PlayerBullet) has its own life.
-    const player = owner.some(part => PLAYER.test(part)) && owner.every(part => PLAYER.test(part) || /^(health|state|controller|stats)$/.test(part));
-    return !owner.length || player ? 'lost' : null;
+  const parts = words(segments.pop()!);
+  const word = parts.pop();
+  const death = word === 'dead' || word === 'died';
+  // A segment made entirely of filler leaves ownership to the next one up.
+  const isOwner = (part: string) => !FILLER.test(part) && !(death && part === 'health');
+  let owner = parts.filter(isOwner);
+  while (!owner.length && segments.length) owner = words(segments.pop()!).filter(isOwner);
+
+  if (word === 'over' || word === 'gameover') {
+    const game = owner.length === 1 && owner[0] === 'game';
+    return game || (word === 'gameover' && !owner.length) ? 'lost' : null;
   }
-  // LevelManager owns the level's flag. A loader, asset or animation has its own completion.
-  const game = owner.every(part => GAME.test(part)) || owner.join('_') === 'level_manager';
-  if (['complete', 'completed', 'cleared'].includes(word)) return game ? 'won' : null;
-  if (!game && !owner.every(part => PLAYER.test(part))) return null;
+  if (death) return owner.every(part => PLAYER.test(part)) ? 'lost' : null;
+  if (['complete', 'completed', 'cleared'].includes(word)) return owner.every(part => GAME.test(part)) ? 'won' : null;
+  if (!owner.every(part => PLAYER.test(part) || GAME.test(part))) return null;
   if (['won', 'win', 'victory'].includes(word)) return 'won';
   if (['lost', 'lose', 'defeat'].includes(word)) return 'lost';
   return null;
