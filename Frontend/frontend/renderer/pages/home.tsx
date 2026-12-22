@@ -38,6 +38,7 @@ import { UnityMcpToggle } from '../components/home/UnityMcpToggle';
 import { launchWithToast, installFromLaunchToast } from '../lib/hub';
 import { confirmDialog } from '../components/ui/ConfirmDialog';
 import { isRemotePage } from '../lib/remote/transport';
+import { remoteSession } from '../lib/remote/bootstrap';
 import type { PhoneChatSizeError } from '../lib/chatRequest';
 import { AnimatedChatInput, type ComposerPickers, type ComposerDraft } from '../components/ui/animated-ai-chat';
 import { ToastContainer } from '../components/ui/Toast';
@@ -105,7 +106,7 @@ import { LivePane } from '../components/home/LivePane';
 import { useBrowserFull } from '../lib/browserFull';
 import { stripBidi } from '../lib/modelText';
 import { usePhoneLayout, usePhoneRoute } from '../lib/mobile';
-import { PhoneShell } from '../components/phone/PhoneShell';
+import { PhoneShell, useNotificationChat } from '../components/phone/PhoneShell';
 
 // The guide's prepare-action arguments (REHBER-KAYITLARI.md section 4) in this app's own ids.
 const GUIDE_SETTINGS: Record<Parameters<PrepareHandlers['settings']>[0], SettingsPage> = {
@@ -457,6 +458,10 @@ export default function Home() {
   // (lib/mobile.ts); the desktop app is never a remote page, so for it `phone` stays false.
   const phone = usePhoneLayout();
   const phoneRoute = usePhoneRoute();
+  const initialConversations = useRef(chat.conversations);
+  // The first successful list read replaces the initial array, including when the list is empty.
+  const conversationsReady = chat.conversations !== initialConversations.current;
+  useNotificationChat(phone ? null : remoteSession(), chat.conversations, conversationsReady, chat.selectConversation);
   // Phone drafts live above the phone branch: rotating to a wide layout unmounts the phone shell, not the page.
   const phoneDrafts = useRef(new Map<string, ComposerDraft>()).current;
   // The right column is the workspace (Sahne / Dosyalar / Kod / Önizleme + the terminal drawer)
@@ -1286,6 +1291,7 @@ export default function Home() {
         />
         <PhoneShell
           route={phoneRoute}
+          conversationsReady={conversationsReady}
           drafts={phoneDrafts}
           covered={ai.showSettings || profileOpen || guide.guideOpen}
           conversations={chat.conversations} activeConvId={chat.activeConvId} convStatus={chat.convStatus}
