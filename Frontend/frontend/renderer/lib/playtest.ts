@@ -146,15 +146,21 @@ const GAME = /^(?:game|match|run|level|stage|session)$/i;
 const PLAYER = /^(?:player|hero)$/i;
 
 function outcomeKey(key: string): 'won' | 'lost' | null {
-  const match = /(?:^|[._])(?:is|has)?_?(won|win|victory|lost|lose|defeat|game_?over|dead|died|completed|cleared)$/i.exec(key);
-  if (!match) return null;
-  const word = match[1].toLowerCase();
+  const words: string[] = key
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1_$2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase().match(/[^._\s]+|\./g) ?? [];
+  if (words.at(-1) === '.') return null;
+  const word = words.pop()?.replace(/^(?:is|has)/, '');
   if (['won', 'win', 'victory'].includes(word)) return 'won';
-  if (['lost', 'lose', 'defeat', 'gameover', 'game_over'].includes(word)) return 'lost';
-  const owner = key.slice(0, match.index).split('.').pop() ?? '';
-  const words = owner.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[ _]+/);
-  if (word === 'dead' || word === 'died') return !owner || words.some(part => PLAYER.test(part)) ? 'lost' : null;
-  return !owner || words.some(part => GAME.test(part)) ? 'won' : null;
+  if (['lost', 'lose', 'defeat', 'gameover'].includes(word)) return 'lost';
+  // Dotted paths use the nearest owner. Predicate prefixes do not own a hook.
+  while (['.', 'is', 'has'].includes(words.at(-1))) words.pop();
+  if (word === 'over' && /^(?:is|has)?game$/.test(words.at(-1) ?? '')) return 'lost';
+  const owner = words.slice(words.lastIndexOf('.') + 1);
+  if (word === 'dead' || word === 'died') return !owner.length || owner.some(part => PLAYER.test(part)) ? 'lost' : null;
+  if (word === 'completed' || word === 'cleared') return !owner.length || owner.some(part => GAME.test(part)) ? 'won' : null;
+  return null;
 }
 const yes = (v: unknown) => v === true || v === 1;
 

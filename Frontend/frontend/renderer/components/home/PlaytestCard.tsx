@@ -35,7 +35,22 @@ export function playHeadline(f: PlayFacts, t: T): string {
   const n = f.runs.length;
   const won = count(f, 'won');
   const lost = count(f, 'lost');
-  if (headlineReportsMissingRuns(f)) {
+  const errors = count(f, 'error');
+  const stopped = count(f, 'stopped');
+  const missing = headlineReportsMissingRuns(f);
+  if (stopped) {
+    let title: string;
+    if (errors) title = t('play.brokeIn', { n, k: errors });
+    else if (n > 1) title = t('play.stoppedSome', { n, k: stopped });
+    else title = t(f.bench ? 'play.benchStopped' : 'play.stoppedOne');
+    return [
+      title,
+      won ? t('play.wonSome', { n, k: won }) : null,
+      lost ? t('play.lostCount', { k: lost }) : null,
+      missing ? t('play.partial', { n: f.asked, k: n }) : null,
+    ].filter(Boolean).join(' · ');
+  }
+  if (missing) {
     if (!n) return t('play.noRunResult');
     return won || lost
       ? t('play.partialWins', { n: f.asked, k: n, w: won })
@@ -43,7 +58,7 @@ export function playHeadline(f: PlayFacts, t: T): string {
   }
   if (n) {
     const goal = count(f, 'goal');
-    if (count(f, 'error')) return t('play.brokeIn', { n, k: count(f, 'error') });
+    if (errors) return t('play.brokeIn', { n, k: errors });
     if (n === 1) return t(won ? 'play.wonOne' : lost ? 'play.lostOne' : goal ? 'play.goalOne' : f.bench ? 'play.benchOne' : 'play.timeOne');
     if (won || lost) return won === n ? t('play.wonAll', { n }) : t('play.wonSome', { n, k: won });
     if (goal) return goal === n ? t('play.goalAll', { n }) : t('play.goalSome', { n, k: goal });

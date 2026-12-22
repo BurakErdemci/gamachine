@@ -4,7 +4,7 @@ import React from 'react'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { ToolGroup } from '../renderer/components/home/ToolGroup'
 import { ResultLine } from '../renderer/components/home/ResultLine'
-import { cevir } from '../renderer/lib/i18n'
+import { LangContext, cevir, ceviriUygula } from '../renderer/lib/i18n'
 import { playCall, playFacts, playGoing, readJson, type PlayCall } from '../renderer/lib/playtest'
 import { NewsContext } from '../renderer/lib/arrival'
 import { answerFlow, keepPlaces } from '../renderer/lib/answerFlow'
@@ -83,6 +83,22 @@ describe('reading the replies', () => {
     expect(playerUntil.runs[0].outcome).toBe('lost')
   })
 
+  it.each([
+    ['gameWon', 'won'], ['isGameWon', 'won'], ['matchWon', 'won'],
+    ['levelCompleted', 'won'], ['playerDied', 'lost'], ['hasWon', 'won'],
+    ['GameOver', 'lost'], ['game_over', 'lost'], ['gameover', 'lost'], ['isgame_over', 'lost'],
+    ['player.isDead', 'lost'], ['game.level.cleared', 'won'], ['GameManager.IsGameOver', 'lost'],
+    ['isCompleted', 'won'], ['hasDied', 'lost'], ['hasdied', 'lost'], ['Player Health.Dead', 'lost'],
+    ['bossDied', 'time'], ['tutorialCompleted', 'time'], ['wonderful', 'time'], ['window', 'time'],
+    ['player.Boss.Died', 'time'], ['game.tutorial.Completed', 'time'],
+  ])('classifies the outcome hook %s as %s', (key, outcome) => {
+    const f = facts(call('play_run', { action: 'start' }, done([
+      run(1, { stopped_by: 'seconds', final_state: { [key]: true } }),
+    ])))
+    expect(f.runs[0].outcome).toBe(outcome)
+    expect(f.state).toEqual(outcome === 'time' ? [[key, 'true']] : [])
+  })
+
   it('readJson drops the number it was cut in', () => {
     expect(readJson('{"a":1,"b":[1,2,3').value).toEqual({ a: 1, b: [1, 2] })
     expect(readJson('not json').value).toBeUndefined()
@@ -103,6 +119,50 @@ describe('the card', () => {
     expect(card.querySelectorAll('.play-pips li[data-o=stopped]')).toHaveLength(1)
     expect(card.querySelectorAll('.play-pips li[data-o=won]')).toHaveLength(1)
     expect(card.textContent).toContain(cevir('play.wonSome', { n: 2, k: 1 }))
+  })
+
+  it.each([
+    ['tr', 'start', 'Oyun yarıda durduruldu'],
+    ['en', 'start', 'The run was stopped early'],
+    ['tr', 'play_bench', 'Hız testi yarıda durduruldu'],
+    ['en', 'play_bench', 'The speed test was stopped early'],
+  ] as const)('names an early stop in %s for %s without marking it as a failure', (lang, action, headline) => {
+    const tools = [call('play_run', { action, seconds: 60 }, done([
+      run(1, { stopped_by: 'stopped', game_seconds: 4, captures: [] }),
+    ]))]
+    render(
+      <LangContext.Provider value={{ lang, setLang: () => {}, t: (key, values) => ceviriUygula(lang, key, values) }}>
+        <ToolGroup tools={tools} />
+        <ResultLine msg={{ id: 1, role: 'assistant', content: '', timestamp: '', smells: [], took_ms: 8000, tool_calls: tools }} />
+      </LangContext.Provider>
+    )
+    const card = screen.getByTestId('playtest-card')
+    expect(card.querySelector('.play-title')?.textContent).toBe(headline)
+    expect(card.hasAttribute('data-bad')).toBe(false)
+    expect(screen.getByTestId('result-line').textContent).toContain(headline)
+  })
+
+  it('names the stops, wins and losses in several runs', () => {
+    const tools = [call('play_run', START, done([
+      run(1, { stopped_by: 'stopped', captures: [] }),
+      run(2, { stopped_by: 'seconds', final_state: { won: false }, captures: [] }),
+      run(3, { captures: [] }),
+    ]))]
+    render(<ToolGroup tools={tools} />)
+    const card = screen.getByTestId('playtest-card')
+    expect(card.querySelector('.play-title')?.textContent).toBe('3 turun 1 tanesi yarıda durduruldu · 3 turda 1 galibiyet · 1 mağlubiyet')
+    expect(card.hasAttribute('data-bad')).toBe(false)
+  })
+
+  it('gives a run that stopped on an error priority over an early stop in a partial result', () => {
+    const tools = [call('play_run', START, done([
+      run(1, { stopped_by: 'stopped', captures: [] }),
+      run(2, { stopped_by: 'error', errors: 1, captures: [] }),
+    ], { runs: 3 }))]
+    render(<ToolGroup tools={tools} />)
+    const card = screen.getByTestId('playtest-card')
+    expect(card.querySelector('.play-title')?.textContent).toBe('2 turun 1 tanesi hatayla durdu · 3 turdan 2 tanesinin sonucu geldi')
+    expect(card.hasAttribute('data-bad')).toBe(true)
   })
 
   it('shows partial results in the card and done line when the turn ended before the runs', () => {
