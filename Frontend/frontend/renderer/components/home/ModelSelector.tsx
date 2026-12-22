@@ -249,7 +249,11 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
 
   const check = <Check size={14} className="model-opt-check" aria-hidden="true" />;
 
-  const cliModelRow = (g: CliGroupDef, m: ModelItem) => {
+  const cliModelRow = (g: CliGroupDef, m: ModelItem, grouped = false) => {
+    const rowModel = grouped && g.key === 'claude'
+      ? { ...m, name: (m.name || '').replace(/\s*\(CLI\)\s*$/i, '') }
+      : m;
+    const label = goster(modelLabel(rowModel, t));
     const active = isActive(m.id);
     if (m.disabled) {
       // Plan bu modeli desteklemiyor → soluk + kilitli (tıklanınca açıklayıcı toast)
@@ -264,7 +268,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
           className="model-opt is-locked"
         >
           <span className="model-opt-text">
-            <span className="model-opt-name" lang="en">{goster(modelLabel(m, t))}</span>
+            <span className="model-opt-name" lang="en">{label}</span>
             <span className="model-opt-sub">{t('models.notInPlan')}</span>
           </span>
         </button>
@@ -272,7 +276,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
     }
     return (
       <button key={m.id} type="button" role="option" aria-selected={active} onClick={() => selectCliModel(g, m)} className="model-opt">
-        <span className="model-opt-text"><span className="model-opt-name" lang="en">{goster(modelLabel(m, t))}</span></span>
+        <span className="model-opt-text"><span className="model-opt-name" lang="en">{label}</span></span>
         {check}
       </button>
     );
@@ -434,7 +438,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
           {!loading && models.length === 0 && installed && !needsLogin && <p className="mm-note">{t('models.emptyGroup')}</p>}
           {!loading && models.length > 0 && (
             <div className="mm-list" role="listbox" aria-label={t('mm.models', { ad: g.label })}>
-              {models.map(m => cliModelRow(g, m))}
+              {models.map(m => cliModelRow(g, m, true))}
             </div>
           )}
         </>
