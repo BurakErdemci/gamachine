@@ -239,6 +239,10 @@ class DatabaseManager:
                 smells_json TEXT DEFAULT '[]',
                 timestamp TEXT NOT NULL,
                 FOREIGN KEY (conversation_id) REFERENCES conversations (id) ON DELETE CASCADE)''')
+            # Every read of a chat filters on this column. Without the index each one scanned the
+            # whole table on the event loop: 25 ms at 12,500 messages, 0.6 ms with it (22 Dec 2026).
+            cursor.execute(
+                'CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages (conversation_id)')
             # API Key Kasası — provider başına kalıcı key saklama
             cursor.execute('''CREATE TABLE IF NOT EXISTS api_keys (
                 user_id INTEGER NOT NULL,
