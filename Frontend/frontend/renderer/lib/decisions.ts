@@ -29,6 +29,13 @@ export function addDecision(messageId: number, decision: Decision) {
   kept.set(messageId, [...list, decision]);
   listeners.forEach(l => l());
 }
+/** The same answer under another id (the stored row instead of the live one). */
+export function moveDecisions(from: number, to: number) {
+  const list = kept.get(from);
+  if (!list || from === to) return;
+  kept.delete(from);
+  kept.set(to, list);
+}
 export function onDecisions(listener: () => void) {
   listeners.add(listener);
   return () => { listeners.delete(listener); };

@@ -12,6 +12,7 @@ import { apiHataMesaji } from '../../lib/apiError';
 import { stripBidi } from '../../lib/modelText';
 import { streamDraw } from '../../lib/streamDraw';
 import { keepPlaces } from '../../lib/answerFlow';
+import { keepLiveFacts } from '../../lib/liveFacts';
 import { isBranchIn, leftTabOf } from '../../lib/convFamily';
 import {
   claimRemoteMessage, deliverEffortRequest, onCardClosed, parseEffortRequest, parseChatModelChanged, parseModeChanged, parseRemoteMessage, phoneDeviceName,
@@ -788,7 +789,7 @@ export const useChat = (
       const res = await axios.get(`${API}/conversations/${convId}/messages`);
       // A turn that started while this request was out owns the list now: the
       // server copy has neither its placeholder nor its streamed text yet.
-      if (!rt(convId).loading) patchConv(convId, () => ({ messages: res.data, loaded: true, unsynced: false, clientOnly: false }));
+      if (!rt(convId).loading) patchConv(convId, r => ({ messages: keepLiveFacts(r.messages, res.data), loaded: true, unsynced: false, clientOnly: false }));
       await replayQueue(convId);
       await refreshContextUsage(convId);
     } catch (err) { console.error("Mesaj hatası:", err); }
@@ -1049,7 +1050,7 @@ export const useChat = (
       // Opened in the meantime (the user is reading the live copy) or a new
       // turn started: the server copy would replace what is being looked at.
       if (notSyncable(rt(convId))) return;
-      patchConv(convId, () => ({ messages: res.data, loaded: true, unsynced: false }));
+      patchConv(convId, r => ({ messages: keepLiveFacts(r.messages, res.data), loaded: true, unsynced: false }));
       await refreshContextUsage(convId);
     } catch {
       // The live copy stays; opening the chat shows it.
