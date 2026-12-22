@@ -6,21 +6,9 @@ export { Room, IpLimiter };
 
 // Only these paths are served; anything else in the assets folder stays private.
 const STATIC = {
-  '/app.js': '/app.js',
-  '/i18n.js': '/i18n.js',
   '/crypto.js': '/crypto.js',
   '/net.js': '/net.js',
   '/store.js': '/store.js',
-  '/style.css': '/style.css',
-  '/fonts.css': '/fonts.css',
-  '/fonts/ChakraPetch-600-latin.woff2': '/fonts/ChakraPetch-600-latin.woff2',
-  '/fonts/ChakraPetch-600-latin-ext.woff2': '/fonts/ChakraPetch-600-latin-ext.woff2',
-  '/fonts/ChakraPetch-700-latin.woff2': '/fonts/ChakraPetch-700-latin.woff2',
-  '/fonts/ChakraPetch-700-latin-ext.woff2': '/fonts/ChakraPetch-700-latin-ext.woff2',
-  '/fonts/Figtree-300-900-latin.woff2': '/fonts/Figtree-300-900-latin.woff2',
-  '/fonts/Figtree-300-900-latin-ext.woff2': '/fonts/Figtree-300-900-latin-ext.woff2',
-  '/fonts/JetBrainsMono-400-700-latin.woff2': '/fonts/JetBrainsMono-400-700-latin.woff2',
-  '/fonts/JetBrainsMono-400-700-latin-ext.woff2': '/fonts/JetBrainsMono-400-700-latin-ext.woff2',
   '/sw.js': '/sw.js',
   '/manifest.webmanifest': '/manifest.webmanifest',
   '/icon-192.png': '/icon-192.png',
@@ -42,37 +30,29 @@ const TYPES = {
   txt: 'text/plain; charset=utf-8',
 };
 
-// Code and markup stay no-cache so relay fixes reach phones at once. A font file never changes
-// under its name (a new cut gets a new file), so phones keep it for a year.
-const CACHE = {
-  png: 'public, max-age=86400',
-  woff2: 'public, max-age=31536000, immutable',
-};
-
-// inlineStyles is for the /app/ export only: React and Next emit style= attributes and a <style>.
-// The same export gets the data:/blob: sources the desktop CSP allows its renderer
-// (Frontend/frontend/main/helpers/csp.ts): image previews, chat media, live panel frames, fonts, workers.
-function csp(url, scriptHashes = [], inlineStyles = false) {
+// The /app/ export uses inline styles and the renderer's data:/blob: sources
+// (Frontend/frontend/main/helpers/csp.ts) for previews, media, live frames, fonts and workers.
+function csp(url, scriptHashes) {
   // Safari has not always matched ws(s): against 'self', so the socket origin is explicit.
   const ws = (url.protocol === 'https:' ? 'wss://' : 'ws://') + url.host;
   return [
     "default-src 'none'",
     ["script-src 'self'", ...scriptHashes.map((h) => `'${h}'`)].join(' '),
-    inlineStyles ? "style-src 'self' 'unsafe-inline'" : "style-src 'self'",
-    inlineStyles ? "font-src 'self' data:" : "font-src 'self'",
-    inlineStyles ? "img-src 'self' data: blob:" : "img-src 'self'",
-    ...(inlineStyles ? ["media-src 'self' blob:"] : []),
+    "style-src 'self' 'unsafe-inline'",
+    "font-src 'self' data:",
+    "img-src 'self' data: blob:",
+    "media-src 'self' blob:",
     // Chromium fetches embedded glTF textures through blob URLs in ImageBitmapLoader.
-    `connect-src 'self' ${ws}${inlineStyles ? ' blob:' : ''}`,
+    `connect-src 'self' ${ws} blob:`,
     "manifest-src 'self'",
-    inlineStyles ? "worker-src 'self' blob:" : "worker-src 'self'",
+    "worker-src 'self' blob:",
     "base-uri 'none'",
     "form-action 'none'",
     "frame-ancestors 'none'",
   ].join('; ');
 }
 
-function staticResponse(request, url, upstream, ext, cache, scriptHashes = [], inlineStyles = false) {
+function staticResponse(request, url, upstream, ext, cache, scriptHashes = []) {
   const headers = new Headers({
     'Content-Type': TYPES[ext] || 'application/octet-stream',
     'X-Content-Type-Options': 'nosniff',
@@ -81,7 +61,7 @@ function staticResponse(request, url, upstream, ext, cache, scriptHashes = [], i
     'Cache-Control': cache,
   });
   if (ext === 'html') {
-    headers.set('Content-Security-Policy', csp(url, scriptHashes, inlineStyles));
+    headers.set('Content-Security-Policy', csp(url, scriptHashes));
     headers.set('X-Frame-Options', 'DENY');
   }
   return new Response(request.method === 'HEAD' ? null : upstream.body, { status: 200, headers });
@@ -93,7 +73,8 @@ async function serveStatic(request, env, url) {
   const upstream = await env.ASSETS.fetch(new Request(new URL(assetPath, url.origin), { method: 'GET' }));
   if (!upstream.ok) return plain(404, 'not found');
   const ext = assetPath.slice(assetPath.lastIndexOf('.') + 1);
-  return staticResponse(request, url, upstream, ext, CACHE[ext] || 'no-cache');
+  const cache = ext === 'png' ? 'public, max-age=86400' : 'no-cache';
+  return staticResponse(request, url, upstream, ext, cache);
 }
 
 const APP_INDEX = '/app/index.html';
@@ -132,7 +113,7 @@ async function serveApp(request, env, url) {
   const ext = assetPath.slice(assetPath.lastIndexOf('.') + 1);
   const cache = assetPath.startsWith('/app/_next/static/') ? 'public, max-age=31536000, immutable' : 'no-cache';
   const hashes = ext === 'html' ? await appScriptHashes(env, url, assetPath) : [];
-  return staticResponse(request, url, upstream, ext, cache, hashes, true);
+  return staticResponse(request, url, upstream, ext, cache, hashes);
 }
 
 // Browsers always send Origin on a WebSocket upgrade and a page cannot change it.

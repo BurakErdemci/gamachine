@@ -23,7 +23,7 @@ function makeEnv(binding) {
   return env;
 }
 
-const staticReq = () => new Request(`${PAGE}/app.js`, { headers: { 'CF-Connecting-IP': IP } });
+const staticReq = () => new Request(`${PAGE}/net.js`, { headers: { 'CF-Connecting-IP': IP } });
 const pairReq = async () => new Request(`${PAGE}/ws/pair/${await pairIdFor('K'.repeat(43))}`,
   { headers: { Upgrade: 'websocket', Origin: PAGE, 'CF-Connecting-IP': IP, 'Sec-WebSocket-Protocol': 'gamachine.v1' } });
 
@@ -54,7 +54,7 @@ test('a denying binding stops a pair socket before any Durable Object is touched
 
 test('a request without CF-Connecting-IP is keyed as unknown', async () => {
   const b = deny();
-  await worker.fetch(new Request(`${PAGE}/app.js`), makeEnv(b));
+  await worker.fetch(new Request(`${PAGE}/net.js`), makeEnv(b));
   assert.deepEqual(b.keys, ['unknown']);
 });
 

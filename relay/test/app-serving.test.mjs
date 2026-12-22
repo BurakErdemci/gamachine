@@ -64,6 +64,8 @@ test('hashed files under /app/_next/static/ are immutable, other files are not',
   assert.equal(js.headers.get('Cache-Control'), 'public, max-age=31536000, immutable');
   assert.match(js.headers.get('Content-Type'), /javascript/);
   const font = await get('/app/_next/static/media/f.woff2', env);
+  assert.equal(font.status, 200);
+  assert.equal(font.headers.get('Content-Type'), 'font/woff2');
   assert.equal(font.headers.get('Cache-Control'), 'public, max-age=31536000, immutable');
   const ico = await get('/app/favicon.ico', env);
   assert.equal(ico.headers.get('Cache-Control'), 'no-cache');
@@ -105,7 +107,7 @@ test('/app/ uses its own budget binding and leaves the main one alone', async ()
   await get('/app/', env, { headers: { 'CF-Connecting-IP': '198.51.100.7' } });
   assert.deepEqual(app.keys, ['198.51.100.7']);
   assert.deepEqual(main.keys, []);
-  await get('/app.js', env, { headers: { 'CF-Connecting-IP': '198.51.100.7' } });
+  await get('/net.js', env, { headers: { 'CF-Connecting-IP': '198.51.100.7' } });
   assert.deepEqual(app.keys, ['198.51.100.7']);
   assert.deepEqual(main.keys, ['198.51.100.7']);
 });

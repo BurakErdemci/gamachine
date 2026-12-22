@@ -397,9 +397,7 @@ test('ping is answered without reaching the PC', async () => {
   assert.deepEqual(pc.take(), []);
 });
 
-// The page's stylesheet names the fonts; each must be on the worker's allowlist, typed as a
-// font and cached for a year, or phones silently fall back to system faces.
-test('bundled fonts: every face in fonts.css is served as woff2 with a long cache', async () => {
+test('root browser modules stay available and retired page assets stay private', async () => {
   const pub = new URL('../public/', import.meta.url);
   const env = { ASSETS: { fetch: async (req) => {
     try {
@@ -408,18 +406,16 @@ test('bundled fonts: every face in fonts.css is served as woff2 with a long cach
       return new Response('nope', { status: 404 });
     }
   } } };
-  const css = await worker.fetch(new Request('https://relay.test/fonts.css'), env);
-  assert.equal(css.headers.get('Content-Type'), 'text/css; charset=utf-8');
-  const urls = [...(await css.text()).matchAll(/url\((\/fonts\/[^)]+\.woff2)\)/g)].map((m) => m[1]);
-  assert.ok(urls.length >= 6, 'fonts.css names the faces');
-  for (const u of urls) {
-    const res = await worker.fetch(new Request('https://relay.test' + u), env);
-    assert.equal(res.status, 200, u);
-    assert.equal(res.headers.get('Content-Type'), 'font/woff2', u);
-    assert.equal(res.headers.get('Cache-Control'), 'public, max-age=31536000, immutable', u);
+  for (const path of ['/net.js', '/crypto.js', '/store.js']) {
+    const res = await worker.fetch(new Request('https://relay.test' + path), env);
+    assert.equal(res.status, 200, path);
+    assert.equal(res.headers.get('Content-Type'), 'text/javascript; charset=utf-8', path);
+    assert.equal(res.headers.get('Cache-Control'), 'no-cache', path);
   }
-  assert.equal((await worker.fetch(new Request('https://relay.test/fonts/licenses/figtree-OFL.txt'), env)).status, 404);
-  assert.equal((await worker.fetch(new Request('https://relay.test/app.js'), env)).headers.get('Cache-Control'), 'no-cache');
+  for (const path of ['/index.html', '/app.js', '/i18n.js', '/style.css', '/fonts.css', '/fonts/ChakraPetch-600-latin.woff2',
+    '/fonts/licenses/figtree-OFL.txt']) {
+    assert.equal((await worker.fetch(new Request('https://relay.test' + path), env)).status, 404, path);
+  }
 });
 
 test('HTTP routes: page with CSP, whitelist only, sockets need an upgrade and a valid id', async () => {

@@ -162,10 +162,13 @@ test('static routes on the real runtime', { skip: !enabled }, async () => {
   const page = await fetch(HTTP + '/p', { redirect: 'manual' });
   assert.equal(page.status, 302);
   assert.equal(page.headers.get('location'), HTTP + '/app/');
-  for (const p of ['/sw.js', '/manifest.webmanifest', '/app.js', '/i18n.js', '/crypto.js', '/net.js', '/store.js', '/style.css', '/fonts.css', '/fonts/ChakraPetch-600-latin.woff2', '/fonts/ChakraPetch-600-latin-ext.woff2', '/fonts/ChakraPetch-700-latin.woff2', '/fonts/ChakraPetch-700-latin-ext.woff2', '/fonts/Figtree-300-900-latin.woff2', '/fonts/Figtree-300-900-latin-ext.woff2', '/fonts/JetBrainsMono-400-700-latin.woff2', '/fonts/JetBrainsMono-400-700-latin-ext.woff2', '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png']) {
+  for (const p of ['/sw.js', '/manifest.webmanifest', '/crypto.js', '/net.js', '/store.js',
+    '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png']) {
     assert.equal((await fetch(HTTP + p)).status, 200, p);
   }
-  assert.equal((await fetch(HTTP + '/index.html')).status, 404);
+  for (const p of ['/index.html', '/app.js', '/i18n.js', '/style.css', '/fonts.css', '/fonts/ChakraPetch-600-latin.woff2']) {
+    assert.equal((await fetch(HTTP + p)).status, 404, p);
+  }
   assert.equal((await fetch(HTTP + '/../wrangler.toml')).status, 404);
 });
 
