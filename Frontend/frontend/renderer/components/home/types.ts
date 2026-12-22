@@ -59,6 +59,8 @@ export interface ToolCallEntry {
   success?: boolean;
   output?: string;
   id?: string;
+  /** Length of the answer's text when the step began (live turns only): its place in the answer. */
+  at?: number;
 }
 
 /**
@@ -113,6 +115,8 @@ export interface Message {
   // Tur sonu istatistiği (backend turn_usage event'i) — mesaj altında küçük özet satırı
   usage?: { output_tokens?: number; duration_ms?: number | null };
   notices?: MessageNotice[];
+  /** How long the turn took, measured here. Only on an answer that finished by itself in this window. */
+  took_ms?: number;
   authProvider?: string;
   /** Written on a paired phone (remote control). Renderer-only: the backend
    *  stores no message source, so a reload drops the marker. */
