@@ -212,6 +212,18 @@ describe('the words come at an even pace', () => {
     expect(Array.from(flow.children).map(c => c.className.split(' ')[0])).toEqual(['msg-body', 'tool-row'])
   })
 
+  it('the line of what happens now stays until the last word stands, also when the turn has ended', () => {
+    const view = render(live(''))
+    view.rerender(live(WORDS))
+    pass(100)
+    view.rerender(live(WORDS, {}, false))
+    expect(shown()).not.toBe(WORDS)
+    expect(screen.getByTestId('now-line')).toBeTruthy()
+    pass(1500)
+    expect(shown()).toBe(WORDS)
+    expect(screen.queryByTestId('now-line')).toBeNull()
+  })
+
   it('only new words are wet: not a finished sentence after a pause, nor a caption that came with a picture', () => {
     const ink = new Map<string, Range[]>()
     vi.stubGlobal('CSS', { highlights: { set: (n: string, h: any) => ink.set(n, h.ranges), delete: (n: string) => ink.delete(n) } })

@@ -100,7 +100,9 @@ export const AnswerBody: React.FC<{
   workspacePath: string | null;
   onExportToUnity: (code: string) => void;
   onOpenFile: (path: string) => void;
-}> = ({ msg, text, live, card, now, decisions, workspacePath, onExportToUnity, onOpenFile }) => {
+  /** The page is still behind what has arrived (true) or shows all of it. */
+  onWriting?: (messageId: number, on: boolean) => void;
+}> = ({ msg, text, live, card, now, decisions, workspacePath, onExportToUnity, onOpenFile, onWriting }) => {
   const root = useRef<HTMLDivElement>(null);
   const news = useNews();
   const steps = msg.tool_calls ?? [];
@@ -108,6 +110,12 @@ export const AnswerBody: React.FC<{
   const whole = cut >= text.length;
   const flow = answerFlow(whole ? text : text.slice(0, cut),
     whole ? steps : steps.filter(s => (s.at ?? 0) <= cut), whole ? decisions : decisions.filter(d => d.at <= cut));
+
+  useLayoutEffect(() => {
+    if (whole || !onWriting) return;
+    onWriting(msg.id, true);
+    return () => onWriting(msg.id, false);
+  }, [whole, msg.id, onWriting]);
 
   const ink = useRef<Ink | null>(null);
   const seen = useRef<number | null>(null);

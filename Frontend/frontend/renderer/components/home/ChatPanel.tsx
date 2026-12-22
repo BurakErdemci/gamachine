@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useCallback, useState, useEffect, useRef, useMemo } from 'react';
 import { useLang } from '../../lib/i18n';
 import { ZoomableImage } from './ZoomableImage';
 import {
@@ -355,7 +355,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const [elapsedSec, setElapsedSec] = useState(0);
 
   useEffect(() => {
-    if (!loading) { turnStartRef.current = null; setElapsedSec(0); return; }
+    if (!loading) { turnStartRef.current = null; return; }
     turnStartRef.current = Date.now();
     setElapsedSec(0);
     const iv = setInterval(() => {
@@ -363,6 +363,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     }, 1000);
     return () => clearInterval(iv);
   }, [loading]);
+  // The turn can end while its last words are still being written; until they stand the work is not over for the reader.
+  const [writing, setWriting] = useState<number | null>(null);
+  const onWriting = useCallback((id: number, on: boolean) => setWriting(was => (on ? id : was === id ? null : was)), []);
+  const working = loading || (writing !== null && writing === messages[messages.length - 1]?.id);
+  useEffect(() => { if (!working) setElapsedSec(0); }, [working]);
   const fmtElapsed = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 
   /**
@@ -390,12 +395,12 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const decided = (messageId: number, key: string, verdict: Verdict, what: string, more: { code?: boolean; who?: string } = {}): boolean => {
     const answer = messages.find(m => m.id === messageId && m.role === 'assistant');
     if (answer) addDecision(messageId, { key, verdict, what, at: answer.content.length, steps: answer.tool_calls?.filter(s => s.success !== undefined).length ?? 0, ...more });
+    return !!answer;
   };
   const lastAnswer = messages[messages.length - 1]?.role === 'assistant' ? messages[messages.length - 1] : null;
 
   // The empty new chat is drawn by home.tsx in the thread's place (mission board).
   if (isChatEmpty(activeConvId, messages.length, loading, hasMcpCard)) return null;
-    return !!answer;
 
   /**
    * Mesaja bağlı (API akışı) düzeltme kartı — `messageId === msg.id`.
@@ -413,6 +418,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
    * `useChat.ts:29`.)
    */
   const cardWaits = hasMcpCard || [pendingGenFiles, pendingDelete, pendingCommand, pendingQuestion].some(card => !!card && card.messageId === lastAnswer?.id);
+  const game = loading ? playGoing(lastAnswer?.tool_calls, lastAnswer?.content ?? '') : null;
   const target = fixTarget.current;
   const prevRows = rowsRef.current;
   const rows: typeof prevRows = new Map();
@@ -422,7 +428,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       diffData={pendingFix.data}
       filename={target.path?.split(/[\\/]/).pop() || pendingFix.data?.editor_hint?.split('/').pop()}
       filePath={target.path}
-  const game = loading ? playGoing(lastAnswer?.tool_calls, lastAnswer?.content ?? '') : null;
       applied={pendingFix.applied}
       onAccept={async (fixedCode) => {
         const isOpenTarget = () => currentEditor.current.path === target.path
@@ -642,6 +647,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                       workspacePath={workspacePath}
                       onExportToUnity={handleExportToUnity}
                       onOpenFile={openFile}
+                      onWriting={settled ? undefined : onWriting}
                     />
                   )}
 
@@ -870,10 +876,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         />
 
         {/* One line for the whole turn, always at the end: a counter that moves proves the turn is alive ("is it stuck?"). */}
-        {loading && messages.length > 0 && (
+        {working && messages.length > 0 && (
           <NowLine
             text={nowText(t, { waiting: cardWaits, playing: !!game, decided: !!lastAnswer && decisionsOf(lastAnswer.id).some(d => d.at === lastAnswer.content.length), activity, steps: lastAnswer?.tool_calls, text: lastAnswer?.content })}
             waiting={cardWaits}
+            still={!!game && game.asked > 1}
             tokens={fmtTok(activity?.tokens) ? `${fmtTok(activity?.tokens)} token` : null}
             elapsed={fmtElapsed(elapsedSec)}
           />
@@ -882,6 +889,5 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         <div ref={messagesEndRef} className="thread-end" aria-hidden="true" />
 
     </div>
-            still={!!game && game.asked > 1}
   );
 };
