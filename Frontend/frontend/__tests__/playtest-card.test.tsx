@@ -1,9 +1,10 @@
 /** The play test card says only what the tools said, from whichever provider and however short the reply was cut. */
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import React from 'react'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { ToolGroup } from '../renderer/components/home/ToolGroup'
 import { playCall, playFacts, readJson, type PlayCall } from '../renderer/lib/playtest'
+import { NewsContext } from '../renderer/lib/arrival'
 import { answerFlow, keepPlaces } from '../renderer/lib/answerFlow'
 import type { ToolCallEntry } from '../renderer/components/home/types'
 
@@ -73,6 +74,27 @@ describe('the card', () => {
     await waitFor(() => expect(card.querySelector('img')?.getAttribute('src')).toBe('blob:frame'))
     expect(invoke).toHaveBeenCalledWith('read-image-file', 'C:\\G\\Library\\GamachineCaptures\\end_3.png', 'C:\\G')
     expect(screen.queryByTestId('tool-row')).toBeNull()
+  })
+
+  it('stays a line until its picture is in hand, then is a card with it; a slow picture is not waited for', async () => {
+    URL.createObjectURL = vi.fn(() => 'blob:frame'); URL.revokeObjectURL = vi.fn()
+    const live = (path: string) => (
+      <NewsContext.Provider value={{ current: true }}>
+        <ToolGroup key={path} live tools={[steps[0], steps[1], call('play_run', { action: 'wait' }, done([run(1)], { status: 'running', runs: 3 }))]} workspacePath={path} />
+      </NewsContext.Provider>
+    )
+    const card = () => screen.getByTestId('playtest-card')
+    let arrive = (_: unknown) => {}
+    ;(window as any).ipc = { invoke: () => new Promise(r => { arrive = r }) }
+    const view = render(live('C:\\G'))
+    expect(card().hasAttribute('data-full')).toBe(false)
+    await act(async () => { arrive({ data: new Uint8Array([1]) }) })
+    await waitFor(() => expect(card().hasAttribute('data-full')).toBe(true))
+    expect(card().querySelector('.play-shot img')).toBeTruthy()
+    view.rerender(live('C:\\Slow'))
+    expect(card().hasAttribute('data-full')).toBe(false)
+    await waitFor(() => expect(card().hasAttribute('data-full')).toBe(true), { timeout: 1500 })
+    expect(card().querySelector('.play-shot')).toBeNull()
   })
 
   it('closing the session alone is an ordinary step, and other steps keep their own line', () => {

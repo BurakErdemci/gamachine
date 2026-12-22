@@ -103,9 +103,12 @@ code.decided-what { font-size: 13px; color: var(--ink); }
 .play:not([data-full]) { display: flex; align-items: flex-start; }
 .play-main { display: flex; gap: 20px; padding: 16px 16px 12px; min-width: 0; flex: 1; }
 .play:not([data-full]) .play-main { padding: 9px 16px 9px 14px; }
-.play-shot { flex: 0 0 min(296px, 44%); align-self: flex-start; }
-.play-shot .chat-zoom-image { display: block; width: 100%; padding: 0; border: 0; background: var(--paper-sunk); cursor: zoom-in; clip-path: var(--clip-md); }
-.play-shot img { display: block; width: 100%; height: auto; max-height: 260px; object-fit: cover; }
+/* The picture stands beside the words in a column kept free from the start: whenever it comes, no word moves. */
+.play-shot { flex: none; width: var(--play-shot); align-self: flex-start; }
+.play-shot .chat-zoom-image { display: block; width: 100%; height: 100%; padding: 0; border: 0; background: var(--paper-sunk); cursor: zoom-in; clip-path: var(--clip-md); }
+.play-shot img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.play { --play-shot: min(296px, 44%); }
+.play[data-full] .play-text { flex: 0 0 calc(100% - var(--play-shot) - 20px); }
 .play-text { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; flex: 1; }
 .play:not([data-full]) .play-text { flex-direction: row; align-items: center; gap: 12px; }
 .play .tag-cut { margin-left: 3px; }
@@ -163,7 +166,8 @@ code.decided-what { font-size: 13px; color: var(--ink); }
   .thread-col { padding-bottom: 48px; }
   .now-line { left: 18px; right: 18px; bottom: 10px; }
   .play-main { flex-direction: column; gap: 12px; }
-  .play-shot { flex-basis: auto; width: 100%; }
+  .play[data-full] .play-text { flex: none; }
+  .play { --play-shot: 100%; }
 }
 
 /* ---------- calm ---------- */

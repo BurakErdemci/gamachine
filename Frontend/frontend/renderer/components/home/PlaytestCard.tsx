@@ -1,9 +1,10 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLang, type TKey } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { calm, glideHeight } from '../../lib/motion';
 import { playFacts, playShows, type Outcome, type PlayCall, type PlayFacts } from '../../lib/playtest';
-import { useArrival } from '../../lib/arrival';
+import { NewsContext, useArrival } from '../../lib/arrival';
+import { knownSize, readSize } from '../../lib/imageSize';
 import { ToolBlock } from './ToolBlock';
 import { ZoomableImage } from './ZoomableImage';
 
@@ -52,9 +53,7 @@ function useShot(path: string | undefined, workspacePath?: string | null) {
       if (gone) return;
       if (read?.data) {
         url = URL.createObjectURL(new Blob([read.data], { type: /\.png$/i.test(path) ? 'image/png' : 'image/jpeg' }));
-        const image = new Image();
-        image.src = url;
-        await image.decode?.().catch(() => { URL.revokeObjectURL(url!); url = null; });
+        await readSize(path, url);
       }
       if (!gone) setShot({ path, url });
     })();
@@ -82,6 +81,38 @@ const Pips: React.FC<{ facts: PlayFacts; busy: boolean }> = ({ facts, busy }) =>
   );
 };
 
+/** A card opens with its picture in it; a picture slower than this comes into the room kept for it. */
+const PICTURE_MS = 700;
+/** Width by height of the picture's room: never taller than 260 px at its full width of 296. */
+const LOWEST = 296 / 260;
+
+/** The words that stay when the line becomes a card go to their new place instead of appearing there. */
+function useCarry(slot: React.RefObject<HTMLElement>, full: boolean) {
+  const at = useRef(new Map<string, { x: number; y: number; size: number }>());
+  const was = useRef(full);
+  useLayoutEffect(() => {
+    const el = slot.current;
+    if (!el) return;
+    const base = el.getBoundingClientRect();
+    const turned = full && !was.current && !calm();
+    was.current = full;
+    for (const part of ['.tag-cut', '.play-title']) {
+      const word = el.querySelector<HTMLElement>(part);
+      if (!word) continue;
+      const r = word.getBoundingClientRect();
+      const now = { x: r.left - base.left, y: r.top - base.top, size: parseFloat(getComputedStyle(word).fontSize) || 1 };
+      const from = at.current.get(part);
+      at.current.set(part, now);
+      if (turned && from) word.animate([
+        { transformOrigin: '0 0', transform: `translate(${from.x - now.x}px, ${from.y - now.y}px) scale(${from.size / now.size})` },
+        { transformOrigin: '0 0', transform: 'none' },
+      ], { duration: 280, easing: 'cubic-bezier(.3, 0, .2, 1)' });
+    }
+    if (turned) el.querySelectorAll('.play-text > :not(.tag-cut, .play-title), .play-steps').forEach(part =>
+      part.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 200, delay: 140, easing: 'ease-out', fill: 'backwards' }));
+  });
+}
+
 /**
  * The agent playing the game, as one card instead of a row of tool names: a line while it opens the
  * game, then the runs as they end, the last frame and what the game reported. Every raw reply stays one
@@ -93,11 +124,31 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
   const held = calls.map(c => `${c.entry.id}:${c.entry.success}:${(c.entry.output ?? c.entry.summary ?? '').length}`).join();
   const facts = useMemo(() => playFacts(calls, earlier), [held]); // eslint-disable-line react-hooks/exhaustive-deps
   const { url, waiting } = useShot(facts.shot, workspacePath);
+  const news = useContext(NewsContext);
   const busy = !!live && facts.busy;
   const rows = calls[calls.length - 1]?.tool === 'play_run' || facts.runs.length > 0;
-  const full = playShows(facts);
+  const shows = playShows(facts);
+  // From the line to the card in one step, with the picture already in hand.
+  const [late, setLate] = useState(!news.current);
+  const card = useRef(false);
+  if (shows && (!waiting || late)) card.current = true;
+  const full = shows && card.current;
+  useEffect(() => {
+    if (!shows || card.current) return;
+    const id = setTimeout(() => setLate(true), PICTURE_MS);
+    return () => clearTimeout(id);
+  }, [shows]);
+  // The room keeps the shape of the first picture; a later one of another shape fits itself into it whole.
+  const shape = useRef<number | null>(null);
+  const size = url && facts.shot ? knownSize(facts.shot) : null;
+  if (size) shape.current ??= Math.max(LOWEST, size.w / size.h);
   const slot = useArrival<HTMLDivElement>();
   const inner = useRef<HTMLDivElement>(null);
+  useCarry(slot, full);
+  const drawn = full && !!url;
+  useLayoutEffect(() => {
+    if (drawn && news.current && !calm()) slot.current?.querySelector('.play-shot')?.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 260, easing: 'ease-out' });
+  }, [drawn]); // eslint-disable-line react-hooks/exhaustive-deps
   // It grows with what it learns; each growth opens at the reading pace instead of snapping.
   const tall = useRef<number | null>(null);
   useLayoutEffect(() => {
@@ -126,10 +177,9 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
   const bad = !busy && (!!facts.failed || !!facts.errors || facts.runs.some(r => r.outcome === 'error') || !!facts.scenarios?.failed);
 
   return (
-    <div ref={slot} className="play-slot" data-settling={waiting && full ? '' : undefined}>
+    <div ref={slot} className="play-slot" data-settling={waiting && shows ? '' : undefined}>
       <div ref={inner} className="play" data-full={full || undefined} data-busy={busy || undefined} data-bad={bad || undefined} data-testid="playtest-card">
         <div className="play-main">
-          {url && <div className="play-shot"><ZoomableImage src={url} name={t('play.shot')} alt={t('play.shot')} /></div>}
           <div className="play-text">
             <span className="tag-cut">{t(busy ? 'play.tagNow' : 'play.tag')}</span>
             <p className="play-title" role="status">{title}</p>
@@ -142,6 +192,11 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
               </dl>
             )}
           </div>
+          {drawn && url && (
+            <div className="play-shot" style={{ aspectRatio: shape.current ?? undefined }}>
+              <ZoomableImage src={url} name={t('play.shot')} alt={t('play.shot')} />
+            </div>
+          )}
         </div>
         <details className="play-steps fold-host">
           <summary>{t('play.steps', { n: calls.length })}<svg className="ic ic-sm tool-chev" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 8l4 4 4-4" /></svg></summary>
