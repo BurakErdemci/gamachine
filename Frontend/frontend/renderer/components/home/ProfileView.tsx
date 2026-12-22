@@ -9,6 +9,7 @@ import {
 } from '../../lib/profileStats';
 import { ModelLogo } from '../ui/ModelLogos';
 import { MascotHead } from './BrandLogo';
+import type { MessageModelCatalog } from './messageAgent';
 
 export interface ProfileViewProps {
   open: boolean;
@@ -21,6 +22,7 @@ export interface ProfileViewProps {
   failed?: boolean;
   onRetry?: () => void;
   userName?: string | null;
+  modelCatalog?: MessageModelCatalog;
 }
 
 // Badge icons, from the mockup's sprite (index.html <symbol id="i-…">), 20x20 stroke icons.
@@ -51,7 +53,7 @@ interface Tile { id: string; label: string; value: React.ReactNode; sub: string;
  * not computed from the user's own numbers. A fresh install renders every section empty.
  */
 export const ProfileView = ({
-  open, onClose, data, range, onRangeChange, loading = false, failed = false, onRetry, userName,
+  open, onClose, data, range, onRangeChange, loading = false, failed = false, onRetry, userName, modelCatalog,
 }: ProfileViewProps) => {
   const { t, lang } = useLang();
   const rootRef = useRef<HTMLElement>(null);
@@ -127,7 +129,7 @@ export const ProfileView = ({
   const next = nextRank(s.rank);
   const heat = heatModel(s.heatmap, lang);
   const mix = mixRows(s.models.mix);
-  const fav = s.models.favourite ? favouriteView(s.models.favourite) : null;
+  const fav = s.models.favourite ? favouriteView(s.models.favourite, modelCatalog) : null;
   const unlocked = s.achievements.filter(a => a.unlocked).length;
   const unknown = s.achievements.filter(a => a.unlocked === null).length;
   const avg = perActiveDay(c);

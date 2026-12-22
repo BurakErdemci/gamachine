@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { Message, UserData, FileEntry, GenerationMode, ChatActivity, Conversation } from './types';
 import { ModelAvatar } from './ModelAvatar';
-import { messageAgent } from './messageAgent';
+import { messageAgent, type MessageModelCatalog } from './messageAgent';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { DeferredBody } from './DeferredBody';
 import { stripBidi } from '../../lib/modelText';
@@ -187,6 +187,7 @@ export const isChatEmpty = (
 
 interface ChatPanelProps {
   messages: Message[];
+  modelCatalog?: MessageModelCatalog;
   activeConvId: number | null;
   user: UserData | null;
   loading: boolean;
@@ -255,6 +256,7 @@ interface ChatPanelProps {
 
 export const ChatPanel: React.FC<ChatPanelProps> = ({
   messages,
+  modelCatalog,
   activeConvId,
   user,
   loading,
@@ -471,7 +473,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           }
           // The message's own agent, never the current selection (Burak,
           // 27 Sep 2026): an answer from before a switch keeps its writer.
-          const agent = msg.role === 'assistant' ? messageAgent(msg.provider, msg.model) : null;
+          const agent = msg.role === 'assistant' ? messageAgent(msg.provider, msg.model, modelCatalog) : null;
           const teamNote = teamNoteParts(msg);
           const bodyText = msg.role === 'assistant' ? (msg.content ?? '').replace('<!-- SCOPE_WARNING_ACTIVE -->', '') : '';
           const row = (

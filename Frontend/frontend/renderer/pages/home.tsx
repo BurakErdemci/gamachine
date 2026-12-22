@@ -1146,7 +1146,9 @@ export default function Home() {
     showToast: showToast as any,
     phonePaired,
   };
+  const modelCatalog = { ...ai.availableModels, dynamic: cli.dynamicModels };
   const chatPanelProps: Omit<React.ComponentProps<typeof ChatPanel>, 'mcpWorkspaceCheckPending'> = {
+    modelCatalog,
     messages: chat.messages, activeConvId: chat.activeConvId, conversations: chat.conversations, user: auth.user, loading: chat.loading, lang,
     thinkingLevel, workspacePath: fs.workspacePath, handleExportToUnity: fs.handleExportToUnity,
     pendingGenFiles: fs.pendingGenFiles, setPendingGenFiles: fs.setPendingGenFiles, pendingFix: chat.pendingFix, setPendingFix: chat.setPendingFix, openedFilePath: fs.openedFilePath,
@@ -1274,7 +1276,7 @@ export default function Home() {
         {settingsScreen}
         <ProfileView
           open={profileOpen} onClose={closeProfile}
-          data={profileStats.data} range={profileStats.range} onRangeChange={profileStats.setRange}
+          data={profileStats.data} range={profileStats.range} onRangeChange={profileStats.setRange} modelCatalog={modelCatalog}
           loading={profileStats.loading} failed={profileStats.failed} onRetry={() => { void profileStats.refresh(); }}
           userName={me.name}
         />
@@ -1373,7 +1375,7 @@ export default function Home() {
       {/* Kept mounted with the rest of the frame: the chat column is only hidden (profile.css). */}
       <ProfileView
         open={profileOpen} onClose={closeProfile}
-        data={profileStats.data} range={profileStats.range} onRangeChange={profileStats.setRange}
+        data={profileStats.data} range={profileStats.range} onRangeChange={profileStats.setRange} modelCatalog={modelCatalog}
         loading={profileStats.loading} failed={profileStats.failed} onRetry={() => { void profileStats.refresh(); }}
         userName={me.name}
       />
