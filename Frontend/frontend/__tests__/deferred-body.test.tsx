@@ -1,6 +1,7 @@
 import { act, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DeferredBody, estimateBodyHeight } from '../renderer/components/home/DeferredBody';
+import { stepChatMessage } from '../renderer/lib/chatNav';
 
 let fire: (el: Element, near: boolean) => void = () => {};
 const seen = new Set<Element>();
@@ -56,6 +57,29 @@ describe('DeferredBody', () => {
     expect(drawn()).toBe('bcd');
     await frame();
     expect(drawn()).toBe('abcd');
+  });
+
+  it('draws the bodies around the message a step goes to before scrolling to it', async () => {
+    const at: Record<string, number> = { far: -9000, near: -2000, prev: -700 };
+    const { container } = render(<div className="thread">{Object.keys(at).map(k => (
+      <article key={k} className="msg" data-role="assistant"><DeferredBody now={false} text={k}><b>{k}</b></DeferredBody></article>))}</div>);
+    const box = (top: number, height: number) => () => ({ top, bottom: top + height }) as DOMRect;
+    const thread = container.querySelector<HTMLElement>('.thread')!;
+    thread.getBoundingClientRect = box(0, 600);
+    thread.scrollTop = 9000;
+    const scrollTo = vi.fn();
+    thread.scrollTo = scrollTo as any;
+    container.querySelectorAll<HTMLElement>('article').forEach(a => {
+      const rect = box(at[a.textContent!], 600);
+      a.getBoundingClientRect = rect;
+      a.querySelector<HTMLElement>('.msg-deferred')!.getBoundingClientRect = rect;
+    });
+    await act(async () => { expect(stepChatMessage(thread, 'prev', () => {})).toBe(true); });
+    expect([...container.querySelectorAll('b')].map(b => b.textContent)).toEqual(['near', 'prev']);
+    expect(scrollTo).not.toHaveBeenCalled();
+    await frame();
+    await frame();
+    expect(scrollTo).toHaveBeenCalledWith({ top: 9000 - 700 - 18, behavior: 'smooth' });
   });
 
   it('draws at once when told to, and keeps the body when the message is no longer among the newest', () => {

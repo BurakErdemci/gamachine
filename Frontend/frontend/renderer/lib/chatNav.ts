@@ -6,6 +6,8 @@
  * System events (data-role="system") are skipped: they are not messages a reader steps through.
  */
 
+import { drawBodiesAround } from './nearBodies';
+
 export type ChatNavDirection = 'prev' | 'next';
 
 /** Where a message's top lands: just under the 16px fade mask at the top of `.thread`. */
@@ -52,7 +54,13 @@ export function stepChatMessage(
   const target = chatNavTarget(thread, direction);
   if (!target) return false;
   if (target.kind === 'bottom') onBottom();
-  else thread.scrollTo({ top: target.scrollTop, behavior: 'smooth' });
+  else if (drawBodiesAround(thread, target.scrollTop)) {
+    // Aimed again two frames on, once the browser has kept the view in place over the new heights.
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const again = chatNavTarget(thread, direction);
+      if (again?.kind === 'message') thread.scrollTo({ top: again.scrollTop, behavior: 'smooth' });
+    }));
+  } else thread.scrollTo({ top: target.scrollTop, behavior: 'smooth' });
   return true;
 }
 
