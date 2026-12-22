@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { calm, FOLLOWED, GLIDE_PX_PER_MS, HOLD_ROOM, HOLD_VIEW } from '../../lib/motion';
+import { calm, FOLLOWED, GLIDE_PX_PER_MS, gliding, HOLD_ROOM, HOLD_VIEW } from '../../lib/motion';
 
 /**
  * "Stick to bottom" scrolling for an append-only list (chat, console log).
@@ -65,29 +65,38 @@ const FOLD_STARTS_MS = 700;
 const FAR_VIEWS = 1.5;
 /** After a chat is opened its messages and pictures still arrive; none of that is news to glide after. */
 const OPENING_MS = 1200;
-/** Room kept free for a folded card never takes more of the view than this. */
-const ROOM_SHARE = 0.5;
+/** Room kept free for a folded card leaves at least this much of the chat in view (its own line and the text before it). */
+const STAYS_IN_VIEW_PX = 160;
 
 /**
  * Follows the end of `el` at a reading pace: it speeds up softly, never passes GLIDE_PX_PER_MS and stops
- * on the last pixel. One frame loop, alive only while there is a distance left.
+ * on the last pixel. A card or picture that is opening already moves at that pace, so the view goes with
+ * it step for step: its lower edge stays where it is and nothing below it is cut or shifted. One frame
+ * loop, alive only while there is a distance left or something is opening.
  */
 class Follower {
   private frame = 0;
   private last = 0;
   private x = 0;
   private speed = 0;
+  /** Where the end was at the last step. */
+  private was = 0;
   private trip: { from: number; start: number; ms: number } | null = null;
-  constructor(readonly el: HTMLElement, private readonly pinned: () => boolean) {}
+  /** `settle` brings the kept room up to date: a step taken before the observers ran would aim at an end that is not there. */
+  constructor(readonly el: HTMLElement, private readonly pinned: () => boolean, private readonly settle: () => void) {}
 
   private end = () => this.el.scrollHeight - this.el.clientHeight;
   jump() { this.stop(); this.el.scrollTop = this.end(); }
   stop() { cancelAnimationFrame(this.frame); this.frame = 0; this.speed = 0; this.trip = null; }
   follow() {
     if (this.frame) return;
-    if (this.end() - this.el.scrollTop < 1) return;
+    const away = this.end() - this.el.scrollTop;
+    const opening = gliding(this.el);
+    if (away < 1 && !opening) return;
     this.x = this.el.scrollTop;
     this.last = performance.now();
+    // The first step of an opening is part of it, not a distance to catch up with.
+    this.was = this.end() - (opening && away < GLIDE_PX_PER_MS * 20 ? Math.max(0, away) : 0);
     this.frame = requestAnimationFrame(this.step);
   }
   /** The user asked for the end from further up: a short trip whatever the distance. */
@@ -101,6 +110,7 @@ class Follower {
   private step = (now: number) => {
     this.frame = 0;
     if (!this.pinned() || !this.el.isConnected) { this.stop(); return; }
+    this.settle();
     const end = this.end();
     if (this.trip) {
       const p = Math.min(1, Math.max(0, now - this.trip.start) / this.trip.ms);
@@ -108,17 +118,21 @@ class Follower {
       if (p === 1) this.trip = null;
     } else {
       // Counted in 60 Hz frames at most: after a slow frame it goes on at its pace instead of catching up in one leap.
-      const dt = Math.min(17, Math.max(1, now - this.last));
+      const real = Math.max(1, now - this.last);
+      const dt = Math.min(17, real);
       // The browser moved it (the list got shorter): go on from there.
       if (Math.abs(this.el.scrollTop - this.x) > 1.5) this.x = this.el.scrollTop;
-      const want = Math.min(GLIDE_PX_PER_MS, (end - this.x) / 90);
+      const along = gliding(this.el) ? Math.max(0, Math.min(end - this.was, GLIDE_PX_PER_MS * real + 1)) : 0;
+      const want = Math.min(Math.max(0, GLIDE_PX_PER_MS - along / dt), Math.max(0, end - this.x - along) / 90);
       this.speed += (want - this.speed) * (1 - Math.exp(-dt / 45));
-      this.x = Math.min(end, this.x + this.speed * dt);
+      this.x = Math.min(end, this.x + along + this.speed * dt);
     }
     this.last = now;
+    this.was = end;
     const there = end - this.x < 0.6 && !this.trip;
     this.el.scrollTop = there ? end : this.x;
-    if (there) this.speed = 0; else this.frame = requestAnimationFrame(this.step);
+    if (there) this.speed = 0;
+    if (!there || gliding(this.el)) this.frame = requestAnimationFrame(this.step);
     this.el.dispatchEvent(new Event(FOLLOWED));
   };
 }
@@ -181,7 +195,7 @@ export const useAutoScroll = ({ glide = false }: { glide?: boolean } = {}): Auto
     const room = roomRef.current;
     if (!room.until || !room.box) return;
     const content = list.offsetHeight;
-    const give = Math.round(Math.min(Math.max(0, room.until - content), thread.clientHeight * ROOM_SHARE));
+    const give = Math.round(Math.min(Math.max(0, room.until - content), Math.max(0, thread.clientHeight - STAYS_IN_VIEW_PX)));
     // The list is as tall as before: filled again, or the fold has not begun yet.
     if (content >= room.until && (room.given || performance.now() - room.asked > FOLD_STARTS_MS)) room.until = 0;
     if (give === room.given) return;
@@ -216,7 +230,7 @@ export const useAutoScroll = ({ glide = false }: { glide?: boolean } = {}): Auto
     followerRef.current = null;
     const thread = glide ? target.closest<HTMLElement>('.thread') : null;
     if (thread) {
-      followerRef.current = new Follower(thread, () => pinnedRef.current);
+      followerRef.current = new Follower(thread, () => pinnedRef.current, () => keepRoom(thread, target as HTMLElement));
       thread.dataset.follow = pinnedRef.current ? 'on' : 'off';
     }
     roomRef.current.box?.remove();

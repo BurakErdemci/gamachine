@@ -3,7 +3,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import React, { useEffect } from 'react'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { useAutoScroll } from '../renderer/hooks/home/useAutoScroll'
-import { holdRoom } from '../renderer/lib/motion'
+import { glideHeight, holdRoom } from '../renderer/lib/motion'
 
 const VIEW = 600
 let list = 1000 // height of the list without the kept room
@@ -73,6 +73,27 @@ describe('the chat glides', () => {
     expect(Math.max(...steps)).toBeLessThanOrEqual(12)
     expect(Math.min(...steps)).toBeGreaterThanOrEqual(0)
     expect(steps.length * 16.7).toBeLessThan(900)
+  })
+
+  it('goes with a card that is opening, step for step: its lower edge does not move on screen', () => {
+    opened()
+    let ended = () => {}
+    ;(Element.prototype as any).getAnimations = () => []
+    ;(Element.prototype as any).animate = () => { const a: any = {}; ended = () => a.onfinish(); return a }
+    glideHeight(screen.getByTestId('card'), 0, 300)
+    const below: number[] = []
+    for (let h = 2; h <= 300; h += 8) {
+      // In a frame: the animation takes its next height, then the frame's callbacks run, then the observers.
+      list = 1000 + h
+      frame()
+      resize(1000 + h)
+      below.push(total() - VIEW - top)
+    }
+    ended()
+    travel()
+    expect(Math.max(...below)).toBeLessThanOrEqual(2)
+    expect(top).toBe(total() - VIEW)
+    delete (Element.prototype as any).getAnimations
   })
 
   it('one turn of the wheel upwards is enough to stay, even close to the end; coming back resumes', () => {

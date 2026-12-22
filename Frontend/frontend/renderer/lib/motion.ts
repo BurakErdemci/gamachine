@@ -32,6 +32,17 @@ export function glideTiming(px: number, speed = GLIDE_PX_PER_MS): { duration: nu
   return { duration: Math.round(duration), easing: `linear(${stops.join(',')})` };
 }
 
+/** Elements whose height is on its way. */
+const moving = new Set<HTMLElement>();
+/** Something inside `root` is opening or folding: what stands under it goes with it, step for step. */
+export function gliding(root: Element): boolean {
+  for (const el of Array.from(moving)) {
+    if (!el.isConnected) moving.delete(el); // taken away before it came to rest
+    else if (root.contains(el)) return true;
+  }
+  return false;
+}
+
 /**
  * Takes `el` from one height to another. It is an animation over the finished layout, so stopping it at
  * any moment leaves the element at its real size. Opening from nothing or folding to nothing takes the
@@ -41,10 +52,15 @@ export function glideHeight(el: HTMLElement, from: number, to: number, speed?: n
   if (calm() || Math.abs(to - from) < 1) return null;
   const { duration, easing } = glideTiming(Math.abs(to - from), speed);
   el.classList.add('is-gliding');
+  moving.add(el);
   const gap = el.parentElement && (!from || !to) ? parseFloat(getComputedStyle(el.parentElement).rowGap) || 0 : 0;
   const frame = (h: number) => ({ height: `${h}px`, ...(gap ? { marginTop: `${h ? 0 : -gap}px` } : {}) });
   const move = el.animate([frame(from), frame(to)], { duration, easing });
-  const done = () => { if (!el.getAnimations().some(a => a !== move && a.id === 'glide')) el.classList.remove('is-gliding'); };
+  const done = () => {
+    if (el.getAnimations().some(a => a !== move && a.id === 'glide')) return;
+    el.classList.remove('is-gliding');
+    moving.delete(el);
+  };
   move.id = 'glide';
   move.onfinish = done;
   move.oncancel = done;
