@@ -7,6 +7,7 @@ import { linkTuru, yerelYolaCevir } from "../../lib/chatLink";
 import { useLang } from "../../lib/i18n";
 import { NewsContext } from "../../lib/arrival";
 import { calm, glideHeight } from "../../lib/motion";
+import { drawnSize, knownSize, readSize, type Size } from "../../lib/imageSize";
 import {
   backendBase, isReplyBusy, REMOTE_BASE, REMOTE_MAX_BYTES, resetChatMediaForTests, retryMedia, useChatMedia,
   type MediaRequest,
@@ -59,38 +60,47 @@ export const ImageLightbox = ({ url, label, onClose }: { url: string; label: str
   );
 };
 
+/** Words wait this long for a picture (AnswerBody); after that one quiet line says that it is on its way. */
+const LATE_MS = 1800;
+
 /**
- * A picture the agent has just shown: its place stands first, the picture opens in it once it can be
- * painted whole, and the words after it wait for that (`data-settling`, see AnswerBody). A picture in an
- * older message is simply there when it is loaded.
+ * A picture the agent has just shown takes no room until it can be painted whole. Then its size is known,
+ * and its place opens once, to that size, with the picture in it; the words after it wait for that
+ * (`data-settling`, see AnswerBody). A picture in an older message is simply there when it is loaded.
  */
-function useSettling(url: string | null) {
+function useSettling(id: string, url: string | null) {
   const news = useContext(NewsContext);
-  const fresh = useRef(news.current && !calm()).current;
+  const fresh = useRef(news.current).current;
   const figure = useRef<HTMLElement>(null);
+  const [size, setSize] = useState<Size | null>(() => knownSize(id));
   const [ready, setReady] = useState(!fresh);
-  const before = useRef(0);
-  useLayoutEffect(() => {
-    if (fresh && figure.current) glideHeight(figure.current, 0, figure.current.offsetHeight);
-  }, [fresh]);
+  const [late, setLate] = useState(false);
+  /** Height of what stands there before the picture: nothing, or the line. */
+  const stood = useRef(0);
   useEffect(() => {
-    if (ready || !url) return;
+    if (!url || (ready && size)) return;
     let gone = false;
-    const image = new Image();
-    image.src = url;
-    const show = () => { if (!gone) { before.current = figure.current?.offsetHeight ?? 0; setReady(true); } };
-    if (image.decode) image.decode().then(show, show); else show();
+    void readSize(id, url).then(read => {
+      if (gone) return;
+      stood.current = figure.current?.offsetHeight ?? 0;
+      setSize(read);
+      setReady(true);
+    });
     return () => { gone = true; };
-  }, [url, ready]);
+  }, [id, url, ready, size]);
+  useEffect(() => {
+    if (ready) return;
+    const timer = setTimeout(() => setLate(true), LATE_MS);
+    return () => clearTimeout(timer);
+  }, [ready]);
+  const stage = ready ? 2 : late ? 1 : 0;
   useLayoutEffect(() => {
     const el = figure.current;
-    if (!ready || !fresh || !el || !before.current) return;
-    el.classList.add("is-settling");
-    glideHeight(el, before.current, el.offsetHeight);
-    const id = setTimeout(() => el.classList.remove("is-settling"), 400);
-    return () => clearTimeout(id);
-  }, [ready, fresh]);
-  return { figure, ready };
+    if (!fresh || !el || !stage) return;
+    glideHeight(el, stood.current, el.offsetHeight);
+    if (stage === 2 && !calm()) el.querySelector("button")?.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 260, easing: "ease-out" });
+  }, [stage, fresh]);
+  return { figure, ready, size, fresh, late };
 }
 
 const StoredImage = ({ id, alt }: { id: string; alt: string }) => {
@@ -106,7 +116,7 @@ const StoredImage = ({ id, alt }: { id: string; alt: string }) => {
     opener.current?.focus();
   };
   const url = state && "url" in state ? state.url : null;
-  const { figure, ready } = useSettling(url);
+  const { figure, ready, size, fresh, late } = useSettling(id, url);
 
   if (state && "reason" in state) {
     return <>
@@ -120,10 +130,12 @@ const StoredImage = ({ id, alt }: { id: string; alt: string }) => {
     <figure ref={figure} className="chat-img">
       {url && ready ? (
         <button ref={opener} type="button" aria-label={t("chat.image.chip", { name })} onClick={() => setOpen(true)}>
-          <img src={url} alt={alt} />
+          <img src={url} alt={alt} decoding="sync" style={drawnSize(size)} />
         </button>
+      ) : fresh ? (
+        <span className={late ? "chat-img-late" : "sr-only"} data-settling="" role="status" aria-label={t("chat.image.loading")}>{late && t("chat.image.loading")}</span>
       ) : (
-        <span className="chat-img-ph" data-settling="" role="status" aria-label={t("chat.image.loading")} />
+        <span className="chat-img-ph" data-sized={size ? "" : undefined} style={drawnSize(size)} role="status" aria-label={t("chat.image.loading")} />
       )}
       {alt && ready && <figcaption>{alt}</figcaption>}
       {open && url && <ImageLightbox url={url} label={name} onClose={close} />}

@@ -148,10 +148,14 @@ code.decided-what { font-size: 13px; color: var(--ink); }
 .done-file:hover { text-decoration-color: var(--ink); }
 .done-time { color: var(--ink-faint); }
 
-/* ---------- pictures: the place is there first, the picture opens in it, its words come after ---------- */
-.msg-flow .chat-img { margin: 14px 0; }
-.chat-img.is-settling img { animation: picture-in 320ms var(--g-ease-enter) backwards; }
-@keyframes picture-in { from { opacity: 0; clip-path: inset(0 0 100% 0); } to { opacity: 1; clip-path: inset(0); } }
+/* ---------- pictures: the size is read first, the place opens once with the picture in it, its words come after ---------- */
+/* its space above and below belongs to the picture's own height, so it opens with it */
+.chat-img { --chat-img-h: 320px; }
+.msg-flow .chat-img { display: flow-root; margin: 0; }
+.msg-flow .chat-img > :is(button, .chat-img-ph, .chat-img-late) { margin: 14px 0 0; }
+.msg-flow .chat-img > :last-child { margin-bottom: 14px; }
+.chat-img-ph[data-sized] { max-width: none; }
+.chat-img-late { display: block; font-size: var(--fs-small); line-height: 20px; color: var(--ink-faint); }
 
 /* narrow chat */
 @container stage (max-width: 760px) { .now-line { left: 40px; right: 40px; } }
@@ -163,9 +167,9 @@ code.decided-what { font-size: 13px; color: var(--ink); }
 }
 
 /* ---------- calm ---------- */
-:root[data-motion="reduced"] :is(.now-line, .now-line *, .is-opening, .msg.is-sent, .chat-img img, .play-pips li, .approval.is-arriving, .approval.is-arriving > .approval-line, .approval.is-nudging *, .lamp) { animation: none; transition: none; }
+:root[data-motion="reduced"] :is(.now-line, .now-line *, .is-opening, .msg.is-sent, .play-pips li, .approval.is-arriving, .approval.is-arriving > .approval-line, .approval.is-nudging *, .lamp) { animation: none; transition: none; }
 :root[data-motion="reduced"] .now-seat i { opacity: 1; }
 @media (prefers-reduced-motion: reduce) {
-  :is(.now-line, .now-line *, .is-opening, .msg.is-sent, .chat-img img, .play-pips li, .approval.is-arriving, .approval.is-arriving > .approval-line, .approval.is-nudging *, .lamp) { animation: none; transition: none; }
+  :is(.now-line, .now-line *, .is-opening, .msg.is-sent, .play-pips li, .approval.is-arriving, .approval.is-arriving > .approval-line, .approval.is-nudging *, .lamp) { animation: none; transition: none; }
   .now-seat i { opacity: 1; }
 }

@@ -23,7 +23,7 @@ const CARD_S = 0.06;
 /** The stream has been silent this long: its last, maybe unfinished word is shown too. */
 const QUIET_MS = 220;
 /** Something is still taking its place: a picture on its way, a card or a step line opening. */
-const STILL_COMING = '[data-settling], .is-settling, .is-gliding';
+const STILL_COMING = '[data-settling], .is-gliding';
 /** A picture gets this long to be ready; the words after it wait no longer. */
 const SETTLE_MS = 1800;
 const PICTURE = /!\[[^\]\n]*(?:\](?:\([^)\n]*(\))?)?)?/g;
