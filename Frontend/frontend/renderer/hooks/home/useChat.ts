@@ -1813,14 +1813,19 @@ export const useChat = (
   const getMessages = async (convId: number): Promise<Message[] | null> => {
     try { return (await axios.get(`${API}/conversations/${convId}/messages`)).data; } catch { return null; }
   };
-  const beginFollow = async (convId: number, startSeq: number, text: string, agent?: { provider?: unknown; model?: unknown }) => {
+  const beginFollow = async (convId: number, startSeq: number, text: string, start: { provider?: unknown; model?: unknown; ts?: unknown }) => {
     const f = followOf(convId);
     f.start = startSeq;
     f.own = false;
     f.endSeen = false;
     f.aiId = nextClientMsgId();
+    // Ring timestamps are in seconds. A clock mismatch falls back to receipt time.
+    const receivedAt = Date.now();
+    const eventTime = typeof start.ts === 'number' ? start.ts * 1000 : NaN;
+    const age = receivedAt - eventTime;
+    const startedAt = age >= 0 && age <= 24 * 60 * 60 * 1000 ? eventTime : receivedAt;
     // Loading first: a message typed here meanwhile waits in the queue.
-    patchConv(convId, () => ({ loading: true }));
+    patchConv(convId, () => ({ loading: true, startedAt }));
     // The backend stores the user's message before the turn starts.
     const list = await getMessages(convId);
     if (f.start !== startSeq) return;
@@ -1828,8 +1833,8 @@ export const useChat = (
       id: f.aiId, role: 'assistant', content: text, smells: [], timestamp: new Date().toISOString(),
       thinking: null, tool_calls: [],
       // The turn's agent, as `turn_meta` labels a normal turn's answer.
-      provider: typeof agent?.provider === 'string' ? agent.provider : null,
-      model: typeof agent?.model === 'string' ? agent.model : null,
+      provider: typeof start.provider === 'string' ? start.provider : null,
+      model: typeof start.model === 'string' ? start.model : null,
     };
     patchConv(convId, r => ({
       messages: [...(list ? keepLiveFacts(r.messages, list) : r.messages), placeholder],

@@ -7,6 +7,7 @@ import { useChat } from '../renderer/hooks/home/useChat'
 import { useFileSystem } from '../renderer/hooks/home/useFileSystem'
 import { addDecision, decisionsOf, resetDecisionsForTests } from '../renderer/lib/decisions'
 import { cevir } from '../renderer/lib/i18n'
+import { keepLiveFacts } from '../renderer/lib/liveFacts'
 import type { AIConfig, Message, ToolCallEntry, UserData } from '../renderer/components/home/types'
 
 const ipc = vi.hoisted(() => {
@@ -121,6 +122,28 @@ it('carries a decision-only answer across a stored reread and preserves stored f
   expect(screen.getByRole('status').textContent).toBe('')
 })
 
+it('reserves exact answer ids before transferring facts between identical answers', () => {
+  const earlier = answer(11)
+  const later = answer(12)
+  addDecision(earlier.id, decision)
+  const rows = keepLiveFacts([answer(11, { thinking: 'First turn', took_ms: 420 }), later], [earlier, later])
+  expect(rows[0]).toMatchObject({ id: 11, thinking: 'First turn', took_ms: 420 })
+  expect(rows[1]).toBe(later)
+  expect(decisionsOf(earlier.id)).toEqual([decision])
+  expect(decisionsOf(later.id)).toEqual([])
+})
+
+it('keeps an unchanged answer without facts out of the text fallback', () => {
+  const stored = answer(21)
+  const unchanged = answer(12)
+  addDecision(11, decision)
+  const rows = keepLiveFacts([answer(11, { thinking: 'First turn' }), unchanged], [stored, unchanged])
+  expect(rows[0]).toMatchObject({ id: 21, thinking: 'First turn' })
+  expect(rows[1]).toBe(unchanged)
+  expect(decisionsOf(stored.id)).toEqual([decision])
+  expect(decisionsOf(unchanged.id)).toEqual([])
+})
+
 it('tracks each running chat from its own start and clears the start when it ends', () => {
   vi.useFakeTimers()
   vi.setSystemTime(new Date('2026-12-22T10:00:00Z'))
@@ -179,6 +202,42 @@ it('carries the first turn start from the new-chat slot to the assigned conversa
     await sending
   })
   expect(result.current.startedAt).toBeNull()
+})
+
+it.each([
+  ['a recent start', -12_000, 12_000],
+  ['a future start', 1000, 0],
+  ['a start over a day old', -86_400_001, 0],
+  ['a missing timestamp', undefined, 0],
+] as const)('uses a plausible clock origin for a followed turn with %s', async (_case, offset, elapsed) => {
+  const receivedAt = 1797933600000
+  vi.spyOn(Date, 'now').mockReturnValue(receivedAt)
+  let wake: ReadableStreamDefaultController<Uint8Array>
+  vi.stubGlobal('fetch', vi.fn(async (url: string, options?: RequestInit) => {
+    if (!url.endsWith('/wake-stream-all')) return response({ status: 'ok' })
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        wake = controller
+        options?.signal?.addEventListener('abort', () => controller.close(), { once: true })
+      },
+    }))
+  }))
+  const start = { kind: 'turn_start', seq: 1, ts: offset === undefined ? undefined : (receivedAt + offset) / 1000 }
+  axios.defaults.adapter = async config => ({
+    config, status: 200, statusText: 'OK', headers: {},
+    data: config.url?.includes('/turn-events')
+      ? { conversation_id: 10, epoch: 'fixture', gap: false, events: [start], last_seq: 1 }
+      : [],
+  })
+  const { result } = renderHook(() => useFixtureChat(USER, '/fixture'))
+  await act(async () => {
+    await result.current.selectConversation({ id: 10, title: 'Fixture', created_at: '', updated_at: '' })
+  })
+  await act(async () => {
+    wake.enqueue(new TextEncoder().encode('data: {"type":"turn_live","conversation_id":10,"kind":"turn_start","seq":1}\n\n'))
+  })
+  expect(result.current.loading).toBe(true)
+  expect(result.current.startedAt).toBe(receivedAt - elapsed)
 })
 
 it('restarts the fallback clock when opening another chat without a start prop', () => {
@@ -316,4 +375,10 @@ it.each(['bulk', 'one'])('writes only the selected files and names only complete
     .toEqual(['written.cs', 'pending.cs'])
   expect(line().textContent).toContain('written.cs, pending.cs')
   expect(line().textContent).not.toContain('skipped.cs')
+})
+
+it('reads a chat again although an earlier answer has no text at all', () => {
+  const live = [answer(900, { content: null as any }), answer(901, { took_ms: 5 })]
+  const stored = [answer(1, { content: 'Another answer' }), answer(2)]
+  expect(keepLiveFacts(live, stored).map(m => m.took_ms)).toEqual([undefined, 5])
 })
