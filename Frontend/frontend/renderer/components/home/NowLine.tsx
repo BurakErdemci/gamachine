@@ -36,7 +36,8 @@ export function nowText(
   const detail = activity?.detail ?? '';
   const running = steps?.length ? steps[steps.length - 1] : null;
   if (running && running.success === undefined && (!detail || detail.startsWith('🔧'))) {
-    if (playCall(running)) return t('now.play');
+    const play = playCall(running);
+    if (play) return t(play.args.action === 'stop' ? 'now.playEnd' : 'now.play');
     const words = NOW[toolKind(running.tool)];
     const target = toolTarget(running);
     if (words) return target ? t(words[0], { ad: stripBidi(baseName(target)) }) : t(words[1]);

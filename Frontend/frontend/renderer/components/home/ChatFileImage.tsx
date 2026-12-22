@@ -70,6 +70,9 @@ function useSettling(url: string | null) {
   const figure = useRef<HTMLElement>(null);
   const [ready, setReady] = useState(!fresh);
   const before = useRef(0);
+  useLayoutEffect(() => {
+    if (fresh && figure.current) glideHeight(figure.current, 0, figure.current.offsetHeight);
+  }, [fresh]);
   useEffect(() => {
     if (ready || !url) return;
     let gone = false;
