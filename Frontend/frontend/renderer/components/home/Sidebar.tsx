@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import { useLang } from '../../lib/i18n';
 import { Edit3, Trash2 } from 'lucide-react';
@@ -6,7 +6,7 @@ import { Conversation, UserData } from './types';
 import { platformKeys } from '../../lib/platformKeys';
 import type { ConvStatus } from '../../hooks/home/useChat';
 import type { UnityMCPStatus } from '../../hooks/home/useAIConfig';
-import { STATUS_DOT, familyRootId, familyStatusOf, rootsOf } from '../../lib/convFamily';
+import { STATUS_DOT, familyRootId, familyStatusesOf, rootsOf } from '../../lib/convFamily';
 import { AwaitingChip, ChatStatusLamp } from '../phone/ChatRow';
 import { BrandLogo } from './BrandLogo';
 import { useShownUnityStatus, useUnityLinkPulse } from './UnityMcpToggle';
@@ -68,17 +68,108 @@ export const SIDEBAR_WIDTH = 240;
 
 const baseName = (p: string | null | undefined) => (p ? p.split(/[\\/]/).filter(Boolean).pop() : undefined);
 
+type RowActions = Pick<SidebarProps,
+  'selectConversation' | 'deleteConversation' | 'setEditingId' | 'setTempTitle' | 'saveRename'>;
+
+/**
+ * One chat in the list. Memoised, with the page's callbacks read through a ref: the page redraws many
+ * times a second while an answer streams, and hundreds of unchanged rows were redrawn with it.
+ */
+const ConversationRow = React.memo(({
+  conv, quest, isActive, status, paused, helperCount, editing, draft, actions,
+}: {
+  conv: Conversation; quest: boolean; isActive: boolean; status: ConvStatus | undefined;
+  paused: boolean; helperCount: number; editing: boolean;
+  /** The rename input's text; empty while this row is not being renamed. */
+  draft: string;
+  actions: React.MutableRefObject<RowActions>;
+}) => {
+  const { t } = useLang();
+  const cls = ['chat', quest ? 'chat-quest' : '', isActive ? 'is-active' : ''].filter(Boolean).join(' ');
+  const title = editing ? (
+    <input
+      autoFocus
+      className="chat-rename"
+      value={draft}
+      onChange={e => actions.current.setTempTitle(e.target.value)}
+      onBlur={() => actions.current.saveRename(conv.id)}
+      onKeyDown={e => e.key === 'Enter' && actions.current.saveRename(conv.id)}
+      onClick={e => e.stopPropagation()}
+    />
+  ) : (
+    <span className="chat-title">{conv.title}</span>
+  );
+  return (
+    <li>
+      <div
+        data-testid={`conv-row-${conv.id}`}
+        data-active={isActive || undefined}
+        aria-current={isActive ? 'page' : undefined}
+        onClick={() => actions.current.selectConversation(conv)}
+        className={cls}
+        data-guide={status === 'running' ? 'chat-running' : undefined}
+      >
+        <ChatStatusLamp convId={conv.id} status={status} />
+        {quest && !editing ? (
+          <span className="chat-text">
+            {title}
+            {status && (
+              <span className="chat-sub" data-testid={`conv-sub-${conv.id}`}>
+                {paused ? t('sidebar.paused') : t(STATUS_DOT[status].label)}
+                {helperCount > 0 && <>
+                  {' · '}
+                  {helperCount === 1 ? t('sidebar.helpersOne') : t('sidebar.helpers', { n: helperCount })}
+                </>}
+              </span>
+            )}
+          </span>
+        ) : title}
+        {!editing && (
+          <span
+            data-testid={`conv-number-${conv.id}`}
+            title={t('mention.chatNumber', { no: conv.id })}
+            className="chat-meta chat-no"
+          >#{conv.id}</span>
+        )}
+        {status === 'awaiting' && <AwaitingChip />}
+        {!editing && (
+          <span className="chat-actions">
+            <button
+              type="button"
+              className="chat-act"
+              title={t('sidebar.rename')}
+              aria-label={t('sidebar.rename')}
+              onClick={(e) => { e.stopPropagation(); actions.current.setEditingId(conv.id); actions.current.setTempTitle(conv.title); }}
+            ><Edit3 size={13} /></button>
+            <button
+              type="button"
+              className="chat-act"
+              title={t('sidebar.delete')}
+              aria-label={t('sidebar.delete')}
+              onClick={(e) => actions.current.deleteConversation(e, conv.id)}
+            ><Trash2 size={13} /></button>
+          </span>
+        )}
+      </div>
+    </li>
+  );
+});
+ConversationRow.displayName = 'ConversationRow';
+
 export const Sidebar: React.FC<SidebarProps> = (props) => {
   const {
     isSidebarOpen, conversations, activeConvId,
-    selectConversation, createNewConversation, deleteConversation, editingId,
-    setEditingId, tempTitle, setTempTitle, saveRename, workspacePath,
+    createNewConversation, editingId, tempTitle, workspacePath,
     closeWorkspace, user, userName, setShowSettings,
     convStatus, unityStatus, isDirty, remoteStatus, onOpenRemote,
     profileLevel, profileOpen, onOpenProfile, guideOpen, onOpenGuide, helperInfo,
   } = props;
 
   const { t, lang } = useLang();
+  const actions = useRef<RowActions>(props);
+  actions.current = props;
+  const roots = useMemo(() => rootsOf(conversations), [conversations]);
+  const familyStatuses = useMemo(() => familyStatusesOf(conversations, convStatus), [conversations, convStatus]);
   const linked = useUnityLinkPulse(useShownUnityStatus(unityStatus));
   const [sceneEditorSetting] = useSceneEditorSetting();
   const editorOn = sceneEditorSetting && unityStatus !== 'off';
@@ -101,12 +192,11 @@ export const Sidebar: React.FC<SidebarProps> = (props) => {
   };
 
   // Branches live in the chat column's tabs; a row stands for its whole family.
-  const roots = rootsOf(conversations);
   const activeRootId = familyRootId(conversations, activeConvId);
   // A chat the fuse held waits on the user exactly like an approval does (4.1.0 C3).
   const pausedOf = (id: number) => !!helperInfo?.[id]?.paused;
   const statusOf = (id: number): ConvStatus | undefined =>
-    pausedOf(id) ? 'awaiting' : familyStatusOf(conversations, convStatus, id);
+    pausedOf(id) ? 'awaiting' : familyStatuses.get(id);
   // Mockup: work that is running or waiting on the user is an "active task" with a second line;
   // everything else (unread included) stays in the plain chat list, in the same order as before.
   const isTask = (s: ConvStatus | undefined) => s === 'running' || s === 'awaiting';
@@ -122,79 +212,20 @@ export const Sidebar: React.FC<SidebarProps> = (props) => {
   const tasks = roots.filter(inTasks);
   const chats = roots.filter(c => !inTasks(c));
 
-  const row = (conv: Conversation, quest: boolean) => {
-    const isActive = activeRootId === conv.id;
-    const status = statusOf(conv.id);
-    const editing = editingId === conv.id;
-    const cls = ['chat', quest ? 'chat-quest' : '', isActive ? 'is-active' : ''].filter(Boolean).join(' ');
-    const title = editing ? (
-      <input
-        autoFocus
-        className="chat-rename"
-        value={tempTitle}
-        onChange={e => setTempTitle(e.target.value)}
-        onBlur={() => saveRename(conv.id)}
-        onKeyDown={e => e.key === 'Enter' && saveRename(conv.id)}
-        onClick={e => e.stopPropagation()}
-      />
-    ) : (
-      <span className="chat-title">{conv.title}</span>
-    );
-    return (
-      <li key={conv.id}>
-        <div
-          data-testid={`conv-row-${conv.id}`}
-          data-active={isActive || undefined}
-          aria-current={isActive ? 'page' : undefined}
-          onClick={() => selectConversation(conv)}
-          className={cls}
-          data-guide={status === 'running' ? 'chat-running' : undefined}
-        >
-          <ChatStatusLamp convId={conv.id} status={status} />
-          {quest && !editing ? (
-            <span className="chat-text">
-              {title}
-              {status && (
-                <span className="chat-sub" data-testid={`conv-sub-${conv.id}`}>
-                  {pausedOf(conv.id) ? t('sidebar.paused') : t(STATUS_DOT[status].label)}
-                  {(helperInfo?.[conv.id]?.count ?? 0) > 0 && <>
-                    {' · '}
-                    {helperInfo![conv.id].count === 1 ? t('sidebar.helpersOne') : t('sidebar.helpers', { n: helperInfo![conv.id].count })}
-                  </>}
-                </span>
-              )}
-            </span>
-          ) : title}
-          {!editing && (
-            <span
-              data-testid={`conv-number-${conv.id}`}
-              title={t('mention.chatNumber', { no: conv.id })}
-              className="chat-meta chat-no"
-            >#{conv.id}</span>
-          )}
-          {status === 'awaiting' && <AwaitingChip />}
-          {!editing && (
-            <span className="chat-actions">
-              <button
-                type="button"
-                className="chat-act"
-                title={t('sidebar.rename')}
-                aria-label={t('sidebar.rename')}
-                onClick={(e) => { e.stopPropagation(); setEditingId(conv.id); setTempTitle(conv.title); }}
-              ><Edit3 size={13} /></button>
-              <button
-                type="button"
-                className="chat-act"
-                title={t('sidebar.delete')}
-                aria-label={t('sidebar.delete')}
-                onClick={(e) => deleteConversation(e, conv.id)}
-              ><Trash2 size={13} /></button>
-            </span>
-          )}
-        </div>
-      </li>
-    );
-  };
+  const row = (conv: Conversation, quest: boolean) => (
+    <ConversationRow
+      key={conv.id}
+      conv={conv}
+      quest={quest}
+      isActive={activeRootId === conv.id}
+      status={statusOf(conv.id)}
+      paused={pausedOf(conv.id)}
+      helperCount={helperInfo?.[conv.id]?.count ?? 0}
+      editing={editingId === conv.id}
+      draft={editingId === conv.id ? tempTitle : ''}
+      actions={actions}
+    />
+  );
 
   return (
     <motion.aside

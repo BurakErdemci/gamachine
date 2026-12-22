@@ -24,8 +24,10 @@ export const rootIdOf = (conversations: Conversation[], conv: Pick<Conversation,
 export const isBranchIn = (conversations: Conversation[], conv: Pick<Conversation, 'parent_id'>): boolean =>
   branchParentIn(conversations, conv) != null;
 
-export const rootsOf = (conversations: Conversation[]): Conversation[] =>
-  conversations.filter(c => !isBranchIn(conversations, c));
+export const rootsOf = (conversations: Conversation[]): Conversation[] => {
+  const listed = new Set(conversations.map(c => c.id));
+  return conversations.filter(c => c.parent_id == null || !listed.has(c.parent_id));
+};
 
 /** Root id of the family `convId` belongs to; `convId` itself when it is not listed. */
 export const familyRootId = (conversations: Conversation[], convId: number | null): number | null => {
@@ -95,3 +97,19 @@ export const familyStatusOf = (
   conversations: Conversation[], convStatus: Record<number, ConvStatus> | undefined, rootId: number,
 ): ConvStatus | undefined =>
   mostUrgent(convStatus, [rootId, ...conversations.filter(c => c.parent_id === rootId).map(c => c.id)]);
+
+/** `familyStatusOf` for every id that has one, in one pass over the list. */
+export const familyStatusesOf = (
+  conversations: Conversation[], convStatus: Record<number, ConvStatus> | undefined,
+): Map<number, ConvStatus> => {
+  const members = new Map<number, number[]>();
+  const join = (root: number, id: number) => { if (convStatus?.[id]) members.set(root, [...(members.get(root) ?? []), id]); };
+  for (const c of conversations) {
+    join(c.id, c.id);
+    if (c.parent_id != null) join(c.parent_id, c.id);
+  }
+  return new Map([...members].flatMap(([root, ids]) => {
+    const status = mostUrgent(convStatus, ids);
+    return status ? [[root, status] as [number, ConvStatus]] : [];
+  }));
+};

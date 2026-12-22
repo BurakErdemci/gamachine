@@ -356,11 +356,11 @@ export default function Home() {
     }
   }, []);
   useEffect(() => { document.documentElement.lang = lang; }, [lang]);
-  const setLang = (l: Lang) => {
+  const setLang = useCallback((l: Lang) => {
     setLangState(l);
     // A denied storage must not break the language switch itself.
     try { localStorage.setItem('app-lang', l); } catch { /* keep the in-memory choice */ }
-  };
+  }, []);
   const t = useCallback((key: string, degerler?: TValues) => ceviriUygula(lang, key, degerler), [lang]);
   const userId = auth.user?.id;
   const onCliDoctorSettled = useCallback(() => {
@@ -984,7 +984,9 @@ export default function Home() {
     closeGuide();
   }, [chat.activeConvId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const langCtxValue = { lang, setLang, t };
+  // One object per language: a new one on every render redrew every component that reads a text,
+  // memoised ones included, on each piece of a streamed answer (22 Dec 2026).
+  const langCtxValue = useMemo(() => ({ lang, setLang, t }), [lang, setLang, t]);
 
 
   if (backendError) {

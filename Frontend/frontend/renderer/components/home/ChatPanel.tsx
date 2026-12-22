@@ -304,6 +304,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   fuse,
 }) => {
   const { t } = useLang();
+  // The drawn older messages. A stream redraws this panel many times a second; React skips an
+  // element it gets back unchanged, so only the newest messages cost anything (22 Dec 2026).
+  const rowsRef = useRef(new Map<number, { deps: readonly unknown[]; row: React.ReactNode }>());
   const bgTasks = useBgTasks(activeConvId);
   // A card keeps the file/workspace it was created for across editor navigation.
   const fixTarget = useRef<{ data: DiffData; path: string | null; workspace: string | null } | null>(null);
@@ -390,6 +393,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
    * `useChat.ts:29`.)
    */
   const target = fixTarget.current;
+  const prevRows = rowsRef.current;
+  const rows: typeof prevRows = new Map();
+  rowsRef.current = rows;
   const pendingFixCard = pendingFix && target ? (
     <DiffViewer
       diffData={pendingFix.data}
@@ -425,6 +431,18 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   return (
     <div className="thread-col" data-testid="thread-col">
         {messages.map((msg, msgIdx) => {
+          const now = msgIdx >= messages.length - DRAWN_AT_ONCE;
+          // Everything a settled message is drawn from. The newest one, and one that carries a card
+          // or a sign-in button, also reads live state and is always drawn fresh.
+          const settled = msgIdx < messages.length - 1 && !msg.authProvider
+            && [pendingGenFiles, pendingDelete, pendingCommand, pendingQuestion, pendingFix].every(card => card?.messageId !== msg.id);
+          const deps = [msg, messages[msgIdx - 1], messages[msgIdx + 1]?.role, now, t, workspacePath, handleExportToUnity,
+            openFile, mentionTitles, helpers, onOpenHelper];
+          const kept = settled ? prevRows.get(msg.id) : undefined;
+          if (kept && kept.deps.every((d, i) => d === deps[i])) {
+            rows.set(msg.id, kept);
+            return kept.row;
+          }
           // /usage, /context → özel kart. Canlı turda mesaj etiketli gelir (slashCommand);
           // geçmişten yüklenende etiket yok → bir önceki kullanıcı mesajından tespit et.
           let slashCmd: string | undefined = msg.slashCommand;
@@ -455,7 +473,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           // 27 Sep 2026): an answer from before a switch keeps its writer.
           const agent = msg.role === 'assistant' ? messageAgent(msg.provider, msg.model) : null;
           const teamNote = teamNoteParts(msg);
-          return (
+          const row = (
           <React.Fragment key={msg.id}>
             {isHelperResult(msg) ? (
               // A helper's result (backend subagents.format_result): its own card, then the
@@ -600,7 +618,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                     <SlashCommandCard command={slashCmd} text={msg.content} workspacePath={workspacePath} onOpenFile={openFile} />
                   ) : (
                     <div className="msg-body">
-                      <DeferredBody now={msgIdx >= messages.length - DRAWN_AT_ONCE} text={msg.content}>
+                      <DeferredBody now={now} text={msg.content}>
                         <MarkdownRenderer
                           content={msg.content.replace('<!-- SCOPE_WARNING_ACTIVE -->', '')}
                           workspacePath={workspacePath}
@@ -779,6 +797,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             )}
           </React.Fragment>
           );
+          if (settled) rows.set(msg.id, { deps, row });
+          return row;
         })}
 
         {/* Canlı aktivite şeridi: metin akmaya başladıktan sonra da Claude'un çalıştığı
