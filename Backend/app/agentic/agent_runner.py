@@ -21,6 +21,7 @@ import secrets
 import subprocess
 import tempfile
 from collections import deque
+from copy import deepcopy
 from typing import Any, AsyncGenerator, Callable, Dict, List, NamedTuple, Optional
 
 from agentic.command_gates import APPROVAL_GATES as _APPROVAL_GATES, APPROVAL_RESULTS as _APPROVAL_RESULTS
@@ -1375,6 +1376,7 @@ class _AnthropicAdapter(_APIHistory):
     label = "Sağlayıcı"
     error_prefix = "Claude hatası:"
     iptal_edilebilir = True
+    tools = None
 
     def preflight(self, runner):
         return None
@@ -1407,21 +1409,22 @@ class _AnthropicAdapter(_APIHistory):
         role = "ASSISTANT" if self.is_assistant(item) else "USER"
         return f"{role}: " + "\n".join(out)
 
-    def fold(self, cut, summary_text):
-        through = super().fold(cut, summary_text)
-        # Thinking blocks are bound to the prefix that produced it; the summary
-        # changes that prefix, so the kept tail goes back without them (the
-        # claude-api skill's no-beta recovery shape: strip every thinking block,
-        # keep text and tool_use).
+    def _strip_thinking(self):
         for message in self.messages:
             if message.get("role") == "assistant" and not isinstance(message.get("content"), str):
                 message["content"] = [b for b in message["content"]
                                       if _field(b, "type") not in ("thinking", "redacted_thinking")]
+
+    def fold(self, cut, summary_text):
+        through = super().fold(cut, summary_text)
+        # The summary changes the conversation prefix that signed the thinking blocks.
+        self._strip_thinking()
         return through
 
     def prepare(self, runner, system, user_message, images):
         from providers.effort_caps import map_effort
         self.client = anthropic.AsyncAnthropic(api_key=runner.api_key)
+        self.tools = None
         self.system = [{"type": "text", "text": system,
                         "cache_control": {"type": "ephemeral"}}]
         self.messages = []
@@ -1437,10 +1440,15 @@ class _AnthropicAdapter(_APIHistory):
 
     def refresh_tools(self, runner):
         # A read-only runner gets no network tool, web_fetch included.
-        self.tools = [] if runner.read_only else [_anthropic_web_search_tool(runner.model_name)]
-        self.tools += [{"name": t["name"], "description": t["description"],
-                        "input_schema": t["parameters"]} for t in runner._tool_definitions()]
-        self.tools[-1]["cache_control"] = {"type": "ephemeral"}
+        tools = [] if runner.read_only else [_anthropic_web_search_tool(runner.model_name)]
+        tools.extend({"name": t["name"], "description": t["description"],
+                      "input_schema": deepcopy(t["parameters"])} for t in runner._tool_definitions())
+        if tools:
+            tools[-1]["cache_control"] = {"type": "ephemeral"}
+        # Anthropic binds thinking blocks to the tool list in the request that produced them.
+        if self.tools is not None and tools != self.tools:
+            self._strip_thinking()
+        self.tools = tools
 
     def _marked(self):
         """Messages with the rolling cache breakpoint on the last one.
