@@ -14,14 +14,14 @@ namespace MCPForUnity.Editor.Tools.Playtest
         private const int MaxShaderErrors = 5;
 
         internal static PlaytestCapture.Result Capture(Camera camera, string directory, string label,
-            int inlineMaxSize, bool jpeg, JObject fields)
+            int inlineMaxSize, bool jpeg, JObject fields, bool includeOverlay = true)
         {
             bool blank = false;
             var capture = PlaytestCapture.Capture(camera, directory, label, inlineMaxSize, jpeg, image =>
             {
                 try { blank = IsFlat(image); }
                 catch (Exception ex) { AddError(fields, ex); }
-            });
+            }, includeOverlay);
 
             if (capture.UiPanels > 0) fields["ui_panels"] = capture.UiPanels;
             if (capture.HudNote != null) fields["hud_note"] = capture.HudNote;

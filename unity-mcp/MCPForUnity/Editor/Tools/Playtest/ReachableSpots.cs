@@ -1,0 +1,511 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Reflection;
+using MCPForUnity.Editor.Tools.Physics;
+using MCPForUnity.Runtime.Helpers;
+using MCPForUnity.Runtime.Playtest;
+using Newtonsoft.Json.Linq;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.AI;
+using Physics3D = UnityEngine.Physics;
+using Random = System.Random;
+
+namespace MCPForUnity.Editor.Tools.Playtest
+{
+    internal static class ReachableSpots
+    {
+        private const string Hook = "level.spots";
+        private const int WalkLimit = 65536;
+        private const int NavLimit = 512;
+        private const double BudgetMs = 950;
+        private const double FineWalkBudgetMs = 175;
+        private const float CoarseGrid = 2.5f;
+        private const float Skin = 0.04f;
+        private const float NearView = 1.2f;
+        private const int MaxObstructedEyes = 32;
+        private delegate bool MeshRaycast(Ray ray, Mesh mesh, Matrix4x4 matrix, out RaycastHit hit);
+        private static readonly MeshRaycast RaycastMesh = BindMeshRaycast();
+        private static readonly Vector2Int[] Directions = {
+            Vector2Int.right, Vector2Int.up, Vector2Int.left, Vector2Int.down,
+        };
+
+        internal sealed class Result
+        {
+            internal readonly List<Vector3> Eyes = new();
+            internal readonly List<float> Yaws = new();
+            internal readonly JArray Blocked = new();
+            internal string Source;
+            internal string From;
+            internal float Area;
+            internal bool CutShort;
+            internal string Error;
+
+            internal JObject Reach => new JObject
+            {
+                ["source"] = Source,
+                ["from"] = From,
+                ["area_m2"] = Math.Round(Area, 2),
+                ["cut_short"] = CutShort,
+            };
+        }
+
+        private sealed class Walker
+        {
+            internal Vector3 Origin;
+            internal Collider Body;
+            internal string Name;
+            internal float Radius = 0.35f;
+            internal float Height = 1.8f;
+            internal float Step = 0.35f;
+            internal float Slope = 45;
+            internal float EyeHeight => Height - Radius * 0.5f;
+            internal int Mask = Physics3D.DefaultRaycastLayers;
+
+            internal bool Solid(Collider other) => other != null && other != Body
+                && (Body == null || !(other.transform == Body.transform || other.transform.IsChildOf(Body.transform)
+                    || (Body.attachedRigidbody != null && Body.attachedRigidbody == other.attachedRigidbody)
+                    || Physics3D.GetIgnoreCollision(Body, other)));
+        }
+
+        internal static Result Find(Camera camera, int count, int seed)
+        {
+            var random = new Random(seed);
+            var result = new Result();
+            if (GameHooks.Exists(Hook))
+            {
+                result.Source = "hook";
+                result.From = Hook;
+                if (GameHooks.TryGet(Hook, out var value, out var issue) && value is JArray points)
+                {
+                    var eyes = new List<Vector3>();
+                    foreach (var point in points)
+                        if (TryPoint(point, out var eye)) eyes.Add(eye);
+                    Pick(eyes, count, random, 0, new Walker(), result);
+                }
+                if (result.Eyes.Count == 0)
+                    result.Error = (issue == null ? "The level.spots hook returned no usable points." : issue)
+                        + " Return a list of reachable eye positions ([x,y,z]).";
+                return result;
+            }
+
+            if (!Application.isPlaying) Physics3D.SyncTransforms();
+            var walker = FindWalker(camera);
+            var triangulation = NavMesh.CalculateTriangulation();
+            if (triangulation.indices != null && triangulation.indices.Length >= 3)
+            {
+                result.Source = "navmesh";
+                result.From = walker?.Name;
+                if (walker != null) FindNavMesh(walker, triangulation, count, random, result);
+                if (result.Eyes.Count == 0)
+                    result.Error = "No NavMesh position is reachable from the player or game camera. Move the start onto the baked NavMesh or provide level.spots.";
+                return result;
+            }
+
+            result.Source = "walk";
+            result.From = walker?.Name;
+            if (camera != null && camera.orthographic && !UnityFindObjectsCompat.FindAll<Collider>().Any(c => c.enabled && !c.isTrigger))
+            {
+                result.Error = "Random views need a 3D scene with colliders or a level.spots hook.";
+                return result;
+            }
+            if (walker == null)
+            {
+                result.Error = "No player or enabled game camera was found. Add a CharacterController, tag a player with a collider, or provide level.spots.";
+                return result;
+            }
+
+            Walk(camera, walker, count, random, result);
+            if (result.Eyes.Count == 0)
+                result.Error = result.Area > 0
+                    ? "Reachable floor was found, but nearby geometry closes off the eye-level views. Supply a level.spots hook or an explicit eye."
+                    : "No walkable floor with room for the player was found below the start. Check the floor collider and player position or provide level.spots.";
+            return result;
+        }
+
+        private static Walker FindWalker(Camera camera)
+        {
+            var controllers = UnityFindObjectsCompat.FindAll<CharacterController>().Where(c => c.enabled);
+            var controller = controllers.OrderBy(c => camera == null ? 0 : (c.bounds.center - camera.transform.position).sqrMagnitude)
+                .ThenBy(c => c.GetInstanceIDCompat()).FirstOrDefault();
+            var walker = new Walker();
+            if (controller != null)
+            {
+                walker.Body = controller;
+                walker.Origin = controller.bounds.center - Vector3.up * controller.bounds.extents.y;
+                walker.Radius = Mathf.Max(Skin, Mathf.Max(controller.bounds.extents.x, controller.bounds.extents.z));
+                walker.Height = Mathf.Max(2 * walker.Radius, controller.bounds.size.y);
+                walker.Step = controller.stepOffset * Mathf.Abs(controller.transform.lossyScale.y);
+                walker.Slope = Mathf.Min(80, controller.slopeLimit);
+            }
+            else
+            {
+                walker.Body = GameObject.FindGameObjectsWithTag("Player")
+                    .SelectMany(go => go.GetComponentsInChildren<Collider>())
+                    .Where(c => c.enabled && !c.isTrigger)
+                    .OrderBy(c => camera == null ? 0 : (c.bounds.center - camera.transform.position).sqrMagnitude)
+                    .ThenBy(c => c.GetInstanceIDCompat()).FirstOrDefault();
+                if (walker.Body != null)
+                    walker.Origin = walker.Body.bounds.center - Vector3.up * walker.Body.bounds.extents.y;
+                else if (camera != null) walker.Origin = camera.transform.position;
+                else return null;
+            }
+
+            walker.Name = walker.Body != null ? walker.Body.name : camera.name;
+            if (walker.Body != null)
+            {
+                int layer = walker.Body.gameObject.layer;
+                walker.Mask = 0;
+                for (int other = 0; other < 32; other++)
+                    if (!Physics3D.GetIgnoreLayerCollision(layer, other)) walker.Mask |= 1 << other;
+            }
+            return walker;
+        }
+
+        private static void FindNavMesh(Walker walker, NavMeshTriangulation mesh, int count, Random random, Result result)
+        {
+            var clock = Stopwatch.StartNew();
+            var path = new NavMeshPath();
+            NavMeshAgent agent = walker.Body != null ? walker.Body.GetComponentInParent<NavMeshAgent>() : null;
+            int areaMask = agent != null ? agent.areaMask : NavMesh.AllAreas;
+            var filter = new NavMeshQueryFilter
+            {
+                areaMask = areaMask,
+                agentTypeID = agent != null ? agent.agentTypeID : NavMesh.GetSettingsByIndex(0).agentTypeID,
+            };
+            if (!NavMesh.SamplePosition(walker.Origin, out var start, walker.Body != null ? 0.75f : 2.5f, filter)) return;
+
+            int triangles = mesh.indices.Length / 3;
+            int scanned = Math.Min(triangles, NavLimit);
+            var reachable = new List<Vector3> { start.position };
+            result.CutShort = triangles > scanned;
+            for (int i = 0; i < scanned; i++)
+            {
+                if (clock.Elapsed.TotalMilliseconds >= BudgetMs)
+                {
+                    result.CutShort = true;
+                    break;
+                }
+                int triangle = (int)((long)i * triangles / scanned);
+                int j = triangle * 3;
+                Vector3 a = mesh.vertices[mesh.indices[j]];
+                Vector3 b = mesh.vertices[mesh.indices[j + 1]];
+                Vector3 c = mesh.vertices[mesh.indices[j + 2]];
+                Vector3 centroid = (a + b + c) / 3;
+                if (!NavMesh.SamplePosition(centroid, out var sample, 0.25f, filter)
+                    || !NavMesh.CalculatePath(start.position, sample.position, filter, path)
+                    || path.status != NavMeshPathStatus.PathComplete) continue;
+
+                float area = Vector3.Cross(b - a, c - a).magnitude * 0.5f;
+                result.Area += area;
+                reachable.Add(sample.position);
+                // Add interior samples to give large triangles more than one possible viewpoint.
+                int samples = Mathf.Clamp(Mathf.FloorToInt(area / 16), 0, 6);
+                for (int k = 0; k < samples; k++)
+                {
+                    float u = (float)random.NextDouble(), v = (float)random.NextDouble();
+                    if (u + v > 1) { u = 1 - u; v = 1 - v; }
+                    var inside = a + (b - a) * u + (c - a) * v;
+                    if (NavMesh.SamplePosition(inside, out var extra, 0.25f, filter)
+                        && NavMesh.CalculatePath(start.position, extra.position, filter, path)
+                        && path.status == NavMeshPathStatus.PathComplete) reachable.Add(extra.position);
+                }
+            }
+            Pick(reachable, count, random, walker.EyeHeight, walker, result);
+        }
+
+        private sealed class WalkCoverage
+        {
+            internal readonly List<Vector3> Points = new();
+            internal readonly List<Vector3> OpenPoints = new();
+            internal float FarthestSquared;
+            internal float Area;
+            internal bool CutShort;
+        }
+
+        private static void Walk(Camera camera, Walker walker, int count, Random random, Result result)
+        {
+            var clock = Stopwatch.StartNew();
+            var rayHits = new RaycastHit[32];
+            var overlaps = new Collider[32];
+            var blockers = new Dictionary<Collider, Vector3>();
+            float rise = Mathf.Max(walker.Step, 0.08f);
+            float minNormal = Mathf.Cos(walker.Slope * Mathf.Deg2Rad);
+            if (!Floor(walker.Origin, rise + Skin, walker.Body == null ? 6 : 0.5f, walker, rayHits, out var start)
+                || start.normal.y < minNormal
+                || !Fits(start, walker, overlaps, blockers)) return;
+
+            float grid = Mathf.Clamp(walker.Radius * 2, 0.4f, 0.9f);
+            var coverage = WalkGrid(grid, FineWalkBudgetMs);
+            if (coverage.CutShort)
+            {
+                // Coarser endpoints reach farther in open areas. Keep the finer
+                // result when narrow or winding passages prevent the coarse walk from spreading.
+                var coarse = WalkGrid(CoarseGrid, BudgetMs);
+                if (coarse.FarthestSquared > coverage.FarthestSquared) coverage = coarse;
+            }
+
+            result.Area = coverage.Area;
+            result.CutShort = coverage.CutShort;
+            var meshes = ViewMeshes(camera);
+            Pick(coverage.OpenPoints.Count >= count ? coverage.OpenPoints : coverage.Points,
+                count, random, walker.EyeHeight, walker, result, meshes);
+            foreach (var blocker in blockers)
+            {
+                if (UnseenColliders.HasUnseenPart(blocker.Key, blocker.Value))
+                    result.Blocked.Add(UnseenColliders.Describe(blocker.Key));
+                if (result.Blocked.Count == 5) break;
+            }
+
+            WalkCoverage WalkGrid(float spacing, double deadlineMs)
+            {
+                var walked = new WalkCoverage();
+                var seen = new HashSet<Vector2Int> { Vector2Int.zero };
+                var pending = new Queue<(Vector2Int Cell, RaycastHit Floor)>();
+                int steps = Mathf.Max(2, Mathf.CeilToInt(spacing / walker.Radius));
+                float stepLength = spacing / steps;
+                pending.Enqueue((Vector2Int.zero, start));
+                while (pending.Count > 0)
+                {
+                    if (seen.Count >= WalkLimit || clock.Elapsed.TotalMilliseconds >= deadlineMs)
+                    {
+                        walked.CutShort = true;
+                        break;
+                    }
+
+                    var current = pending.Dequeue();
+                    walked.Points.Add(current.Floor.point);
+                    walked.FarthestSquared = Mathf.Max(walked.FarthestSquared, current.Cell.sqrMagnitude * spacing * spacing);
+                    // Low overhangs can hide the whole view. Keep covered spots as a fallback.
+                    var eye = current.Floor.point + Vector3.up * walker.EyeHeight;
+                    if (!Floor(eye, 2f, 0, walker, rayHits, out _)) walked.OpenPoints.Add(current.Floor.point);
+                    foreach (var direction in Directions)
+                    {
+                        var next = current.Cell + direction;
+                        if (seen.Contains(next)) continue;
+
+                        var offset = new Vector3(direction.x, 0, direction.y) * stepLength;
+                        var destination = current.Floor;
+                        int step = 0;
+                        while (step < steps && Advance(destination, offset, walker, rise, minNormal, rayHits, overlaps, blockers, out destination))
+                            step++;
+                        if (step != steps) continue;
+
+                        seen.Add(next);
+                        pending.Enqueue((next, destination));
+                    }
+                }
+
+                walked.Area = walked.Points.Count * spacing * spacing;
+                return walked;
+            }
+        }
+
+        private static bool Advance(RaycastHit from, Vector3 offset, Walker walker, float rise, float minNormal,
+            RaycastHit[] rayHits, Collider[] overlaps, Dictionary<Collider, Vector3> blockers, out RaycastHit to)
+        {
+            var destination = from.point + offset;
+            float slopeRise = offset.magnitude * Mathf.Tan(walker.Slope * Mathf.Deg2Rad);
+            float search = Mathf.Max(rise, slopeRise) + Skin;
+            if (!Floor(destination, search, search, walker, rayHits, out to)
+                || to.normal.y < minNormal
+                || (Mathf.Abs(to.point.y - from.point.y) > rise + Skin && to.normal.y > 0.999f && from.normal.y > 0.999f))
+            {
+                // A tall wall or the edge of a floor can both make the downward probe miss.
+                Sweep(from, offset, from.point.y, walker, minNormal, rayHits, blockers);
+                return false;
+            }
+            return Fits(to, walker, overlaps, blockers)
+                && Sweep(from, offset, Mathf.Max(from.point.y, to.point.y), walker, minNormal, rayHits, blockers);
+        }
+
+        private static bool Floor(Vector3 at, float above, float below, Walker walker, RaycastHit[] hits, out RaycastHit floor)
+        {
+            floor = default;
+            int count = Physics3D.RaycastNonAlloc(at + Vector3.up * above, Vector3.down, hits,
+                above + below, walker.Mask, QueryTriggerInteraction.Ignore);
+            if (count == hits.Length) return false;
+            float nearest = float.PositiveInfinity;
+            for (int i = 0; i < count; i++)
+            {
+                if (!walker.Solid(hits[i].collider) || hits[i].distance >= nearest) continue;
+                floor = hits[i];
+                nearest = floor.distance;
+            }
+            return floor.collider != null;
+        }
+
+        private static void Capsule(Vector3 at, float normalY, Walker walker, out Vector3 bottom, out Vector3 top)
+        {
+            float incline = walker.Radius * (1 / Mathf.Max(0.2f, normalY) - 1);
+            bottom = at + Vector3.up * (walker.Radius + Skin + incline);
+            top = bottom + Vector3.up * (walker.Height - 2 * walker.Radius);
+        }
+
+        private static bool Fits(RaycastHit floor, Walker walker, Collider[] overlaps, Dictionary<Collider, Vector3> blockers)
+        {
+            Capsule(floor.point, floor.normal.y, walker, out var bottom, out var top);
+            int count = Physics3D.OverlapCapsuleNonAlloc(bottom, top, walker.Radius, overlaps, walker.Mask, QueryTriggerInteraction.Ignore);
+            bool fits = count != overlaps.Length;
+            for (int i = 0; i < count; i++)
+            {
+                var collider = overlaps[i];
+                if (!walker.Solid(collider)) continue;
+                Remember(blockers, collider, collider.bounds.ClosestPoint((bottom + top) * 0.5f));
+                fits = false;
+            }
+            return fits;
+        }
+
+        private static bool Sweep(RaycastHit from, Vector3 offset, float height, Walker walker, float minNormal,
+            RaycastHit[] hits, Dictionary<Collider, Vector3> blockers)
+        {
+            var start = new Vector3(from.point.x, height, from.point.z);
+            Capsule(start, from.normal.y, walker, out var bottom, out var top);
+            int count = Physics3D.CapsuleCastNonAlloc(bottom, top, walker.Radius, offset.normalized, hits, offset.magnitude,
+                walker.Mask, QueryTriggerInteraction.Ignore);
+            bool clear = count != hits.Length;
+            for (int i = 0; i < count; i++)
+            {
+                var hit = hits[i];
+                if (!walker.Solid(hit.collider) || hit.normal.y >= minNormal) continue;
+                Remember(blockers, hit.collider, hit.point);
+                clear = false;
+            }
+            return clear;
+        }
+
+        private static void Remember(Dictionary<Collider, Vector3> blockers, Collider collider, Vector3 contact)
+        {
+            if (blockers.Count < 128 && !blockers.ContainsKey(collider)) blockers.Add(collider, contact);
+        }
+
+        private static void Pick(List<Vector3> points, int count, Random random, float eyeHeight, Walker walker,
+            Result result, (Mesh Mesh, Matrix4x4 Matrix, Bounds Bounds)[] viewMeshes = null)
+        {
+            if (points.Count == 0) return;
+            const float minimumSpacing = 1.4f;
+            var distances = new float[points.Count];
+            for (int i = 0; i < distances.Length; i++) distances[i] = float.PositiveInfinity;
+            int next = random.Next(points.Count);
+            int obstructed = 0;
+            while (result.Eyes.Count < count && next >= 0)
+            {
+                Vector3 pick = points[next];
+                Vector3 eye = pick + Vector3.up * eyeHeight;
+                float yaw = OpenYaw(eye, random, walker, viewMeshes, out bool boxedIn);
+                if (boxedIn)
+                {
+                    distances[next] = -1;
+                    if (++obstructed >= MaxObstructedEyes)
+                    {
+                        result.CutShort = true;
+                        break;
+                    }
+                }
+                else
+                {
+                    result.Eyes.Add(eye);
+                    result.Yaws.Add(yaw);
+                }
+                next = -1;
+                float farthest = minimumSpacing * minimumSpacing;
+                int start = random.Next(points.Count);
+                for (int i = 0; i < points.Count; i++)
+                {
+                    int index = (start + i) % points.Count;
+                    if (!boxedIn) distances[index] = Mathf.Min(distances[index], (pick - points[index]).sqrMagnitude);
+                    if (distances[index] <= farthest) continue;
+                    farthest = distances[index];
+                    next = index;
+                }
+            }
+        }
+
+        private static MeshRaycast BindMeshRaycast()
+        {
+            // There is no public editor raycast against a rendered mesh without a collider.
+            var method = typeof(HandleUtility).GetMethod("IntersectRayMesh",
+                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic, null,
+                new[] { typeof(Ray), typeof(Mesh), typeof(Matrix4x4), typeof(RaycastHit).MakeByRefType() }, null);
+            return method == null ? null : (MeshRaycast)Delegate.CreateDelegate(typeof(MeshRaycast), method, false);
+        }
+
+        private static (Mesh Mesh, Matrix4x4 Matrix, Bounds Bounds)[] ViewMeshes(Camera camera)
+        {
+            if (camera == null || RaycastMesh == null) return null;
+            return UnityFindObjectsCompat.FindAll<MeshFilter>().Where(filter =>
+                (camera.cullingMask & (1 << filter.gameObject.layer)) != 0
+                && filter.sharedMesh != null && filter.TryGetComponent<Renderer>(out var renderer)
+                && UnseenColliders.IsDrawn(renderer))
+                .Select(filter => (Mesh: filter.sharedMesh, Matrix: filter.transform.localToWorldMatrix,
+                    Bounds: filter.GetComponent<Renderer>().bounds))
+                .OrderBy(mesh => mesh.Bounds.size.sqrMagnitude).ToArray();
+        }
+
+        private static float OpenYaw(Vector3 eye, Random random, Walker walker, (Mesh Mesh, Matrix4x4 Matrix, Bounds Bounds)[] viewMeshes, out bool boxedIn)
+        {
+            var hits = new RaycastHit[16];
+            var nearMeshes = viewMeshes?.Where(mesh => mesh.Bounds.SqrDistance(eye) < NearView * NearView);
+            var nearby = nearMeshes?.Take(32).ToArray();
+            const int headings = 12;
+            var angles = new float[headings];
+            var distances = new float[headings];
+            var open = new bool[headings];
+            float start = (float)random.NextDouble() * 360;
+            for (int i = 0; i < headings; i++)
+            {
+                float angle = start + i * 30 + (float)random.NextDouble() * 10;
+                var direction = Quaternion.Euler(0, angle, 0) * Vector3.forward;
+                int count = Physics3D.RaycastNonAlloc(eye, direction, hits, 8, walker.Mask, QueryTriggerInteraction.Ignore);
+                float distance = 8;
+                for (int j = 0; j < count; j++)
+                    if (walker.Solid(hits[j].collider)) distance = Mathf.Min(distance, hits[j].distance);
+                bool clear = true;
+                if (nearby != null)
+                {
+                    var ray = new Ray(eye, direction);
+                    foreach (var mesh in nearby)
+                    {
+                        if (!RaycastMesh(ray, mesh.Mesh, mesh.Matrix, out var hit) || hit.distance >= NearView) continue;
+                        clear = false;
+                        break;
+                    }
+                }
+                open[i] = clear;
+                angles[i] = angle;
+                distances[i] = distance;
+            }
+
+            // A center ray can see through a crack while the rest of the camera faces a wall.
+            int best = -1;
+            for (int i = 0; i < headings; i++)
+            {
+                if (!open[i] || !open[(i + headings - 1) % headings] || !open[(i + 1) % headings]) continue;
+                if (best < 0 || distances[i] > distances[best]) best = i;
+            }
+            boxedIn = best < 0;
+            return boxedIn ? start : Mathf.Repeat(angles[best], 360);
+        }
+
+        internal static bool TryPoint(JToken value, out Vector3 point)
+        {
+            point = default;
+            if (value is not JArray array || array.Count != 3
+                || !TryNumber(array[0], out float x) || !TryNumber(array[1], out float y) || !TryNumber(array[2], out float z))
+                return false;
+            point = new Vector3(x, y, z);
+            return true;
+        }
+
+        internal static bool TryNumber(JToken value, out float number)
+        {
+            number = 0;
+            if (value?.Type != JTokenType.Integer && value?.Type != JTokenType.Float) return false;
+            number = value.Value<float>();
+            return !float.IsNaN(number) && !float.IsInfinity(number);
+        }
+    }
+}

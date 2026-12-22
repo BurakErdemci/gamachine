@@ -16,6 +16,7 @@ namespace MCPForUnity.Editor.Tools.Physics
         private const string Cat_MissingPhysicsMaterial = "missing_physics_material";
         private const string Cat_CollisionMatrix = "collision_matrix";
         private const string Cat_Mixed2D3D = "mixed_2d_3d";
+        private const string Cat_UnseenCollider = "unseen_collider";
 
         public static object Validate(JObject @params)
         {
@@ -36,6 +37,7 @@ namespace MCPForUnity.Editor.Tools.Physics
                 { Cat_MissingPhysicsMaterial, 0 },
                 { Cat_CollisionMatrix, 0 },
                 { Cat_Mixed2D3D, 0 },
+                { Cat_UnseenCollider, 0 },
             };
             int scanned = 0;
 
@@ -202,6 +204,12 @@ namespace MCPForUnity.Editor.Tools.Physics
             {
                 foreach (var col in go.GetComponents<Collider>())
                 {
+                    if (UnseenColliders.HasUnseenPart(col))
+                    {
+                        warnings.Add($"[Hint] Collider on '{GameObjectLookup.GetGameObjectPath(go)}' extends beyond a visible surface; check whether this is meant.");
+                        categoryCounts[Cat_UnseenCollider]++;
+                    }
+
                     if (col.sharedMaterial == null)
                     {
                         warnings.Add(

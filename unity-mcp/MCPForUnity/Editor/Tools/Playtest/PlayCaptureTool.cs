@@ -19,13 +19,21 @@ namespace MCPForUnity.Editor.Tools.Playtest
             if (FixtureRunner.Running) return new ErrorResponse("A fixture batch is running. Poll run_playtest status.");
             if (PlaytestStepper.Running) return new ErrorResponse("a play_step is running; capture after it returns.");
             var p = new ToolParams(@params);
-            int maxSize = p.GetRaw("max_size")?.Value<int?>() ?? 640;
+            var views = p.GetRaw("views");
+            if (views?.Type == JTokenType.Null) views = null;
+            int maxSize = p.GetInt("max_size") ?? (views == null ? 640 : 1280);
             if (maxSize < 16 || maxSize > 1280) return new ErrorResponse($"max_size must be in 16..1280 (got {maxSize}).");
-            string format = @params["format"]?.ToString()?.ToLowerInvariant() ?? "jpeg";
+            string format = p.Get("format", "jpeg").ToLowerInvariant();
             if (format == "jpg") format = "jpeg";
             if (format != "jpeg" && format != "png") return new ErrorResponse("format must be jpeg or png.");
 
-            var cam = PlaytestCapture.FindCamera(@params["camera"]?.ToString(), out var err);
+            if (views != null)
+            {
+                if (p.Get("camera") != null) return new ErrorResponse("Use either camera or views.");
+                return CaptureViews.Capture(views, PlaytestStepper.CaptureDir, maxSize, format == "jpeg");
+            }
+
+            var cam = PlaytestCapture.FindCamera(p.Get("camera"), out var err);
             if (cam == null) return new ErrorResponse(err);
             try
             {
