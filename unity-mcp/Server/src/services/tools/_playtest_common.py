@@ -252,26 +252,35 @@ def _sniff_mime(b64: str) -> str:
 
 def shape_image_result(response: dict[str, Any], image_key: str | None = None,
                        *, extra_image_keys: tuple[str, ...] = (), data_key: str = "data") -> Any:
-    """Turn image_base64 into one MCP ImageContent plus compact JSON text.
+    text, images = split_image_result(response, image_key, extra_image_keys=extra_image_keys, data_key=data_key)
+    return image_result(text, images)
+
+
+def split_image_result(response: dict[str, Any], image_key: str | None = None,
+                       *, extra_image_keys: tuple[str, ...] = (),
+                       data_key: str | None = "data") -> tuple[dict[str, Any], list]:
+    """Separate image_base64 from the reply without changing the original.
 
     The image fields sit in `data` (play_capture) or in `data[image_key]`
     (play_step's `image`), or in a separate object named by `data_key`. The text
     part omits the base64 so only the image part carries image tokens.
     """
-    data = response.get(data_key)
+    data = response.get(data_key) if data_key is not None else response
     if not isinstance(data, dict):
-        return response
-    from fastmcp.tools import ToolResult
-    from mcp.types import ImageContent, TextContent
+        return response, []
+    from mcp.types import ImageContent
 
     text_data = dict(data)
     images = []
     for key in (image_key, *extra_image_keys):
         fields = data.get(key) if key else data
-        if not isinstance(fields, dict) or not fields.get("image_base64"):
+        image_b64 = fields.get("image_base64") if isinstance(fields, dict) else None
+        if not isinstance(image_b64, str) or not image_b64:
             continue
-        image_b64 = fields["image_base64"]
         mime = fields.get("mime")
+        if image_b64.startswith("data:") and ";base64," in image_b64:
+            prefix, image_b64 = image_b64.split(";base64,", 1)
+            mime = prefix[5:] or mime
         if not isinstance(mime, str) or not mime:
             mime = _sniff_mime(image_b64)
         images.append(ImageContent(type="image", data=image_b64, mimeType=mime))
@@ -281,9 +290,20 @@ def shape_image_result(response: dict[str, Any], image_key: str | None = None,
         else:
             text_data.pop("image_base64", None)
     if not images:
-        return response
+        return response, []
+    if data_key is None:
+        return text_data, images
     text = {k: v for k, v in response.items() if k != data_key}
     text[data_key] = text_data
+    return text, images
+
+
+def image_result(text: dict[str, Any], images: list) -> Any:
+    if not images:
+        return text
+    from fastmcp.tools import ToolResult
+    from mcp.types import TextContent
+
     return ToolResult(
         content=[
             TextContent(type="text", text=json.dumps(text, separators=(",", ":"), ensure_ascii=False)),

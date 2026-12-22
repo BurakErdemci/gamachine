@@ -6,11 +6,12 @@ import functools
 from typing import Annotated, Any
 
 from fastmcp import Context
+from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 
 from services.registry import mcp_for_unity_tool
 from services.tools import get_unity_instance_from_context
-from services.tools._playtest_common import is_resendable
+from services.tools._playtest_common import image_result, is_resendable, split_image_result
 from transport.unity_transport import send_with_unity_instance
 from transport.legacy.unity_connection import async_send_command_with_retry
 
@@ -83,7 +84,7 @@ async def batch_execute(
                          "Stop processing after the first failure"] = None,
     max_parallelism: Annotated[int | None,
                                "Hint for the maximum number of parallel workers"] = None,
-) -> dict[str, Any]:
+) -> dict[str, Any] | ToolResult:
     """Proxy the batch_execute tool to the Unity Editor transporter."""
     unity_instance = await get_unity_instance_from_context(ctx)
 
@@ -145,9 +146,39 @@ async def batch_execute(
     send_fn = async_send_command_with_retry
     if not all(is_resendable(c["tool"], c["params"]) for c in normalized_commands):
         send_fn = functools.partial(async_send_command_with_retry, retry_on_reload=False)
-    return await send_with_unity_instance(
+    response = await send_with_unity_instance(
         send_fn,
         unity_instance,
         "batch_execute",
         payload,
     )
+    return _shape_batch_images(response)
+
+
+def _shape_batch_images(response: dict[str, Any]) -> dict[str, Any] | ToolResult:
+    data = response.get("data") if isinstance(response, dict) else None
+    rows = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return response
+
+    text_rows = list(rows)
+    images = []
+    for index, row in enumerate(rows):
+        result = row.get("result") if isinstance(row, dict) else None
+        if not isinstance(result, dict):
+            continue
+        text_result, direct_images = split_image_result(result, data_key=None)
+        if row.get("tool") == "execute_code":
+            text_result, nested_images = split_image_result(text_result, data_key="capture")
+        elif row.get("tool") == "play_step":
+            text_result, nested_images = split_image_result(text_result, image_key="image")
+        else:
+            text_result, nested_images = split_image_result(text_result, extra_image_keys=("last_frame",))
+        if direct_images or nested_images:
+            text_rows[index] = {**row, "result": text_result}
+            images.extend(direct_images)
+            images.extend(nested_images)
+
+    if not images:
+        return response
+    return image_result({**response, "data": {**data, "results": text_rows}}, images)
