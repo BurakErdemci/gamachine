@@ -1,0 +1,217 @@
+/**
+ * The living chat: motion plays once, for what is new, and a decided card becomes a line.
+ * jsdom has no animation engine, so `calm()` turns everything off; a stand-in `animate` turns it on.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import React from 'react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+
+import { ChatPanel } from '../renderer/components/home/ChatPanel'
+import { resetCardsForTests } from '../renderer/components/home/CardSlot'
+import { decisionsOf, resetDecisionsForTests } from '../renderer/lib/decisions'
+import { streamDraw } from '../renderer/lib/streamDraw'
+import type { Message } from '../renderer/components/home/types'
+
+const animate = vi.fn(function (this: Element, frames: any, options: any) {
+  const a: any = { id: '', onfinish: null, oncancel: null, el: this, frames, options, cancel: vi.fn() }
+  return a
+})
+const row = (id: number, role: Message['role'], content: string, more: Partial<Message> = {}): Message =>
+  ({ id, role, content, smells: [], timestamp: '2026-12-22 10:00:00', ...more })
+const OLD = [row(1, 'user', 'eski soru'), row(2, 'assistant', 'eski cevap')]
+const OTHER = [row(11, 'user', 'öbür sohbet'), row(12, 'assistant', 'öbür cevap')]
+
+const panel = (over: Record<string, unknown> = {}) => (
+  <ChatPanel {...({
+    messages: OLD, activeConvId: 5, user: { id: 1, name: 'b', sessionToken: 't' }, loading: false, lang: 'tr',
+    thinkingLevel: 'auto', workspacePath: '/ws', handleExportToUnity: vi.fn(),
+    pendingGenFiles: null, setPendingGenFiles: vi.fn(), pendingFix: null, setPendingFix: vi.fn(),
+    openedFilePath: null, setCode: vi.fn(), refreshFileTree: vi.fn(), openFile: vi.fn(), sendMessage: vi.fn(),
+    messagesEndRef: React.createRef<HTMLDivElement>(), ipc: { invoke: vi.fn() }, showToast: vi.fn(),
+    diffFile: null, setDiffFile: vi.fn(), pendingDelete: null, setPendingDelete: vi.fn(),
+    pendingCommand: null, setPendingCommand: vi.fn(), onApproveCommand: vi.fn().mockResolvedValue(null),
+    pendingQuestion: null, setPendingQuestion: vi.fn(), onAnswerQuestion: vi.fn().mockResolvedValue(null),
+    deleteFile: vi.fn(), setIsTerminalOpen: vi.fn(), apiBase: '', mcpGate: null, mcpWorkspaceMismatch: false,
+    mcpOpenWorkspacePath: null, onMcpResolved: vi.fn(), ...over,
+  } as any)} />
+)
+const sent = () => Array.from(document.querySelectorAll('.is-sent')).map(e => e.querySelector('.msg-user-text')?.textContent?.trim())
+const opening = () => document.querySelectorAll('.is-opening').length
+
+beforeEach(() => {
+  ;(Element.prototype as any).animate = animate
+  ;(Element.prototype as any).getAnimations = () => []
+  animate.mockClear()
+  resetCardsForTests()
+  resetDecisionsForTests()
+})
+afterEach(() => {
+  cleanup()
+  delete (Element.prototype as any).animate
+  delete (Element.prototype as any).getAnimations
+  streamDraw.everyMs = 0
+})
+
+describe('a new message moves once, an old one never', () => {
+  const NEW = [...OLD, row(3, 'user', 'yeni istek'), row(4, 'assistant', '')]
+
+  it('marks the sent bubble and the answer place under it, and nothing that was there', () => {
+    const view = render(panel())
+    expect(sent()).toEqual([])
+    view.rerender(panel({ messages: NEW, loading: true }))
+    expect(sent()).toEqual(['yeni istek'])
+    expect(opening()).toBe(1)
+  })
+
+  it('does not mark it again when the class has played and the thread is drawn again', () => {
+    const view = render(panel())
+    view.rerender(panel({ messages: NEW, loading: true }))
+    fireEvent.animationEnd(document.querySelector('.is-sent')!)
+    fireEvent.animationEnd(document.querySelector('.is-opening')!)
+    view.rerender(panel({ messages: [...NEW.slice(0, 3), { ...NEW[3], content: 'akıyor' }], loading: true }))
+    view.rerender(panel({ messages: [...NEW.slice(0, 3), { ...NEW[3], content: 'akıyor ve bitti' }] }))
+    expect(sent()).toEqual([])
+    expect(opening()).toBe(0)
+  })
+
+  it('stays still when another chat is opened and when coming back', () => {
+    const view = render(panel())
+    view.rerender(panel({ messages: NEW }))
+    view.rerender(panel({ messages: OTHER, activeConvId: 6 }))
+    expect(sent()).toEqual([])
+    view.rerender(panel({ messages: NEW }))
+    expect(sent()).toEqual([])
+    expect(opening()).toBe(0)
+  })
+
+  it('stays still when the list is read again from the server under new ids', () => {
+    const view = render(panel({ messages: NEW }))
+    view.rerender(panel({ messages: NEW.map(m => ({ ...m, id: m.id + 100 })) }))
+    expect(sent()).toEqual([])
+  })
+
+  it('moves nothing when the system asks for less motion', () => {
+    const before = window.matchMedia
+    window.matchMedia = ((q: string) => ({ matches: q.includes('reduce') })) as any
+    try {
+      const view = render(panel())
+      view.rerender(panel({ messages: NEW, loading: true }))
+      expect(sent()).toEqual([])
+      expect(animate).not.toHaveBeenCalled()
+    } finally { window.matchMedia = before }
+  })
+})
+
+describe('a decided card becomes one line', () => {
+  const asking = (over = {}) => ({
+    messages: [...OLD, row(4, 'assistant', 'Şimdi derliyorum.')], loading: true,
+    pendingCommand: { command: 'dotnet test', gateId: 'g1', messageId: 4 }, ...over,
+  })
+
+  it('keeps what was approved in the answer, where the card stood', async () => {
+    const view = render(panel(asking()))
+    fireEvent.click(screen.getByText('Komutu Çalıştır'))
+    await waitFor(() => expect(decisionsOf(4)).toHaveLength(1))
+    view.rerender(panel(asking({ pendingCommand: null })))
+    expect(screen.queryByTestId('command-approval')).toBeNull()
+    expect(screen.getByTestId('decision-line').textContent).toBe('Onaylandıdotnet test')
+    // What the agent says next comes under it, not above.
+    view.rerender(panel({ messages: [...OLD, row(4, 'assistant', 'Şimdi derliyorum.\n\nTestler geçti.')] }))
+    const flow = screen.getByTestId('decision-line').closest('.msg-flow')!
+    expect(Array.from(flow.children).map(c => c.textContent)).toEqual(['Şimdi derliyorum.', 'Onaylandıdotnet test', 'Testler geçti.'])
+  })
+
+  it('says "rejected" for a refusal, and keeps nothing when the decision was not delivered', async () => {
+    const view = render(panel(asking()))
+    fireEvent.click(screen.getByText('İptal'))
+    await waitFor(() => expect(decisionsOf(4)[0]?.verdict).toBe('rejected'))
+    view.unmount()
+    resetDecisionsForTests()
+    const onApproveCommand = vi.fn().mockResolvedValue({ message: 'iletilemedi', type: 'warning' })
+    render(panel(asking({ onApproveCommand })))
+    fireEvent.click(screen.getByText('Komutu Çalıştır'))
+    await act(async () => { await Promise.resolve() })
+    expect(onApproveCommand).toHaveBeenCalled()
+    expect(decisionsOf(4)).toEqual([])
+  })
+
+  it('keeps the answer to a question', async () => {
+    const questions = [{ question: 'Zırha da vursun mu?', options: [{ label: 'Vursun' }, { label: 'Vurmasın' }] }]
+    render(panel(asking({ pendingCommand: null, pendingQuestion: { questions, gateId: 'q1', messageId: 4 } })))
+    fireEvent.click(screen.getByText('Vursun'))
+    fireEvent.click(screen.getByTestId('question-send'))
+    await waitFor(() => expect(screen.getByTestId('decision-line').textContent).toBe('CevaplandıVursun'))
+  })
+
+  it('is still there after another chat, and a waiting card does not arrive twice', () => {
+    const view = render(panel(asking()))
+    const arrived = () => document.querySelectorAll('.approval.is-arriving').length
+    expect(arrived()).toBe(1)
+    view.rerender(panel({ messages: OTHER, activeConvId: 6 }))
+    animate.mockClear()
+    view.rerender(panel(asking()))
+    expect(screen.getByTestId('command-approval')).toBeTruthy()
+    expect(arrived()).toBe(0)
+    expect(animate).not.toHaveBeenCalled()
+  })
+})
+
+describe('the words come at an even pace', () => {
+  const live = (content: string, more: Partial<Message> = {}, loading = true) =>
+    panel({ messages: [...OLD, row(4, 'assistant', content, more)], loading })
+  const shown = () => Array.from(document.querySelectorAll('.msg-ai')).pop()!.querySelector('.msg-flow')?.textContent ?? ''
+  const WORDS = 'Işığı çanın kendi malzemesine bağladım ve sönmesini oyuncunun geri çekilmesine denk getirdim. '.repeat(4).trim()
+
+  beforeEach(() => { streamDraw.everyMs = 40; vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance', 'Date'] }) })
+  afterEach(() => vi.useRealTimers())
+  const pass = (ms: number) => act(() => { vi.advanceTimersByTime(ms) })
+
+  it('a lump arrives as whole words over several draws, never more often than the draw interval', () => {
+    const view = render(live(''))
+    view.rerender(live(WORDS))
+    expect(shown()).toBe('')
+    const seen: string[] = []
+    for (let i = 0; i < 60; i++) { pass(20); if (shown() !== seen[seen.length - 1]) seen.push(shown()) }
+    expect(seen.length).toBeGreaterThan(8)
+    expect(seen.length).toBeLessThanOrEqual(31)
+    for (const s of seen.filter(Boolean)) expect(WORDS.startsWith(s) && (s.length === WORDS.length || WORDS[s.length] === ' ')).toBe(true)
+  })
+
+  it('an answer opened in the middle of its turn is there at once', () => {
+    render(live(WORDS))
+    expect(shown()).toBe(WORDS)
+  })
+
+  it('a step that began after a sentence waits for the sentence and stands under it', () => {
+    const view = render(live(''))
+    const step = { tool: 'Read', id: 'a', args: { file_path: '/ws/Bell.cs' }, success: true, at: 18 }
+    view.rerender(live('Çana bakıyorum. \n\n', { tool_calls: [step] }))
+    expect(screen.queryByTestId('tool-row')).toBeNull()
+    pass(1500)
+    const flow = Array.from(document.querySelectorAll('.msg-flow')).pop()!
+    expect(Array.from(flow.children).map(c => c.className.split(' ')[0])).toEqual(['msg-body', 'tool-row'])
+  })
+
+  it('while a step runs it is said in the present, not listed as done', () => {
+    const running = { tool: 'Read', id: 'a', args: { file_path: '/ws/Bell.cs' }, at: 0 }
+    const view = render(live('', { tool_calls: [running] }))
+    expect(screen.queryByTestId('tool-row')).toBeNull()
+    expect(screen.getByTestId('now-line').textContent).toContain('Bell.cs okuyor')
+    view.rerender(live('', { tool_calls: [{ ...running, success: true }] }))
+    expect(screen.getByTestId('tool-summary').textContent).toBe('Bell.cs okudu')
+  })
+})
+
+describe('how a piece of work ends', () => {
+  const wrote = { tool: 'Write', id: 'w', args: { file_path: '/ws/BellGlow.cs' }, success: true, at: 0 }
+  it('one line with the changed file and the time, only when the turn finished', () => {
+    const view = render(panel({ messages: [...OLD, row(4, 'assistant', 'Hazır.', { tool_calls: [wrote], took_ms: 72_000 })] }))
+    expect(screen.getByTestId('result-line').textContent).toBe('BittiBellGlow.cs değişti1 dk 12 sn')
+    view.rerender(panel({ messages: [...OLD, row(4, 'assistant', 'Hazır.', { tool_calls: [wrote] })] }))
+    expect(screen.queryByTestId('result-line')).toBeNull()
+  })
+  it('no line for an answer that changed nothing, or for a write that failed', () => {
+    render(panel({ messages: [...OLD, row(4, 'assistant', 'Evet.', { took_ms: 5000 }), row(6, 'assistant', 'Olmadı.', { took_ms: 5000, tool_calls: [{ ...wrote, success: false }] })] }))
+    expect(screen.queryByTestId('result-line')).toBeNull()
+  })
+})

@@ -49,9 +49,11 @@ describe('holdBackPartialMarkdown', () => {
 })
 
 describe('the streamed message is the one marked as streaming', () => {
-  it('ChatPanel marks only the last message while the turn runs', () => {
+  it('ChatPanel marks only the last message while the turn runs, and only its last piece of text', () => {
     expect(readFileSync(resolve(HOME, 'ChatPanel.tsx'), 'utf8'))
-      .toContain('streaming={loading && msgIdx === messages.length - 1}')
+      .toContain('live={loading && msgIdx === messages.length - 1}')
+    expect(readFileSync(resolve(HOME, 'AnswerBody.tsx'), 'utf8'))
+      .toContain('streaming={piece.last && (live || !whole)}')
   })
   it('the side chat marks an answer until it finished or failed', () => {
     expect(readFileSync(resolve(HOME, 'SideChatPanel.tsx'), 'utf8'))

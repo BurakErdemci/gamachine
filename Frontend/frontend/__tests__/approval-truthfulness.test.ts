@@ -198,14 +198,14 @@ describe('KÖK B · ChatPanel yerel dosya yazımı — reddedilen yazım "oluşt
     expect(String(msg)).toContain('workspace')
   })
 
-  it('KARŞI YÖN: write-file {success:true} → kart hâlâ "İşlem Tamamlandı" der', async () => {
+  it('KARŞI YÖN: write-file {success:true} → kart tek satıra katlanır: "Onaylandı · Player.cs"', async () => {
     // Testi gevşetmediğimizin kanıtı: başarı yolu bozulmadı.
     const { ipc } = renderPanel({ pendingGenFiles: { files: [FILE], messageId: 1 } })
     ipc.invoke.mockResolvedValue({ success: true, path: '/ws/Player.cs' })
 
     fireEvent.click(screen.getByText('Uygula'))
 
-    expect(await screen.findByText('İşlem Tamamlandı')).toBeTruthy()
+    expect((await screen.findByTestId('decision-line')).textContent).toBe('OnaylandıPlayer.cs')
   })
 
   it('"Tümünü Onayla" yolunda da reddedilen yazım başarı sayılmaz', async () => {
@@ -514,9 +514,7 @@ describe('KÖK A · MCP gate kimliği — kartın kendi kaydında, global slot y
     fireEvent.click(screen.getByText('Uygula'))
 
     await waitFor(() => expect(showToast).toHaveBeenCalled())
-    // Kart "Kapat"a basılana kadar ekranda kalıyor; sıra o anda serbest
-    // bırakılıyor. Ölçülen şey serbest bırakmanın BİR yerde olduğu.
-    fireEvent.click(screen.getByText('Kapat'))
+    // The card folds into one line by itself, so the queue goes on without a "Close" click.
     await waitFor(() => expect(onMcpResolved).toHaveBeenCalled())
   })
 
@@ -531,7 +529,9 @@ describe('KÖK A · MCP gate kimliği — kartın kendi kaydında, global slot y
       pendingGenFiles: { files: [FILE], messageId: MCP_MSG_ID }, mcpGate: WRITE_GATE })
     fireEvent.click(screen.getByText('Uygula'))
     await waitFor(() => expect(showToast).toHaveBeenCalled())
-    fireEvent.click(screen.getByText('Kapat'))
+    // The setters are mocks here, so the card is still drawn: one more click must not send anything.
+    fireEvent.click(screen.getByText('Uygula'))
+    fireEvent.click(screen.getByText('İptal'))
 
     await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1))
     expect(JSON.parse(String(fetchSpy.mock.calls[0][1].body))).toEqual({ approved: true })

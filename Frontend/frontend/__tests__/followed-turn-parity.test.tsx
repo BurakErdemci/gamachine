@@ -28,6 +28,7 @@ vi.mock('axios', () => {
 import axios from 'axios'
 import { useChat } from '../renderer/hooks/home/useChat'
 import { ChatPanel } from '../renderer/components/home/ChatPanel'
+import { cevir } from '../renderer/lib/i18n'
 
 const mockedAxios = axios as unknown as {
   post: ReturnType<typeof vi.fn>; get: ReturnType<typeof vi.fn>
@@ -201,7 +202,8 @@ describe('turn_live · a turn the agent runs by itself', () => {
     const view = drawn(result)
     expect(view.container.textContent).toMatch(/Claude Code/i)
     expect(view.container.textContent).toMatch(/opus/i)
-    expect(view.container.textContent).toContain('Grep')
+    // Said in plain words, not by the tool's name.
+    expect(view.getByTestId('now-line').textContent).toContain(cevir('now.search'))
     expect(view.container.querySelector('.working-meta')).not.toBeNull()
     expect(view.container.textContent).toContain('1.2k')
     view.unmount()

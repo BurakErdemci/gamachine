@@ -130,7 +130,9 @@
 .app[data-phone] .phone-tab[aria-selected="true"] { color: var(--shell-text); border-bottom-color: var(--accent); }
 .app[data-phone] .phone-thread { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
 .app[data-phone] .phone-thread > .thread-wrap { flex: 1; min-height: 0; }
-.app[data-phone] .thread-col { padding: 12px 14px 16px; }
+.app[data-phone] .thread-col { padding: 12px 14px 46px; }
+/* the line that says what happens now stands in that lower margin (chat-motion.css) */
+.app[data-phone] .now-line { left: 14px; right: 14px; bottom: 9px; }
 /* The empty new chat: no mascot column on a phone. */
 .app[data-phone] .empty-figure, .app[data-phone] .empty-mascot { display: none; }
 

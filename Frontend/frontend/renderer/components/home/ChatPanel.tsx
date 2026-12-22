@@ -16,7 +16,12 @@ import { Message, UserData, FileEntry, GenerationMode, ChatActivity, Conversatio
 import { ModelAvatar } from './ModelAvatar';
 import { messageAgent } from './messageAgent';
 import { MarkdownRenderer } from './MarkdownRenderer';
-import { DeferredBody } from './DeferredBody';
+import { AnswerBody } from './AnswerBody';
+import { CardSlot, showChat } from './CardSlot';
+import { NowLine, nowText } from './NowLine';
+import { useSendMotion } from '../../lib/sendMotion';
+import { foldClick } from '../../lib/foldMotion';
+import { addDecision, decisionsOf, onDecisions, type Verdict } from '../../lib/decisions';
 import { stripBidi } from '../../lib/modelText';
 import { parseBrowserContext } from '../../lib/browserNotes';
 import { SlashCommandCard } from './SlashCommandCard';
@@ -72,15 +77,9 @@ export const clockOf = (stamp?: string | null): string => {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 };
 
-/** The mockup's "working" line: three hopping dots, then what the agent is doing right now. */
-const Working: React.FC<{ text: string; tokens?: string | null; elapsed: string }> = ({ text, tokens, elapsed }) => (
-  <div className="working is-on" aria-live="polite">
-    <span className="dots" aria-hidden="true"><i /><i /><i /></span>
-    <span className="step"><span className="step-text">{text}</span></span>
-    {tokens && <span className="working-meta">· {tokens}</span>}
-    <span className="working-meta num">· {elapsed}</span>
-  </div>
-);
+const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() || p;
+/** The answers a question card sent, as one readable line per answer; every question skipped leaves a dash. */
+export const answerText = (answers: Record<string, string>): string => Object.values(answers).join('\n') || '–';
 
 /** The newest messages are drawn with the chat itself: it opens at its end. */
 const DRAWN_AT_ONCE = 8;
@@ -219,7 +218,7 @@ interface ChatPanelProps {
   onApproveCommand: (gateId: string, approved: boolean) => Promise<GateFailure | null>;
   pendingQuestion: { questions: any[]; gateId: string; messageId: number } | null;
   setPendingQuestion: (val: any | null) => void;
-  onAnswerQuestion: (gateId: string, answers: Record<string, string>) => Promise<void>;
+  onAnswerQuestion: (gateId: string, answers: Record<string, string>) => Promise<GateFailure | null | void>;
   deleteFile: (path: string) => Promise<void>;
   setIsTerminalOpen: (val: boolean) => void;
   /** Backend kök adresi. Kart kararları buraya POST'lanır. Eskiden
@@ -308,6 +307,13 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   // element it gets back unchanged, so only the newest messages cost anything (22 Dec 2026).
   const rowsRef = useRef(new Map<number, { deps: readonly unknown[]; row: React.ReactNode }>());
   const bgTasks = useBgTasks(activeConvId);
+  const columnRef = useRef<HTMLDivElement>(null);
+  showChat(activeConvId);
+  // A plain state update, so the line is drawn in the same pass that takes its card away. A store
+  // subscription draws at once: the line came first and pushed the card down.
+  const [, redraw] = useState(0);
+  useEffect(() => onDecisions(() => redraw(n => n + 1)), []);
+  useSendMotion(columnRef, activeConvId, messages, queued);
   // A card keeps the file/workspace it was created for across editor navigation.
   const fixTarget = useRef<{ data: DiffData; path: string | null; workspace: string | null } | null>(null);
   if (!pendingFix) fixTarget.current = null;
@@ -374,6 +380,13 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
    */
   const hasMcpCard = mcpGate !== null;
 
+  /** The card is about to leave: keep what was decided as a line in the answer it interrupted. */
+  const decided = (messageId: number, key: string, verdict: Verdict, what: string, more: { code?: boolean; who?: string } = {}) => {
+    const answer = messages.find(m => m.id === messageId && m.role === 'assistant');
+    if (answer) addDecision(messageId, { key, verdict, what, at: answer.content.length, steps: answer.tool_calls?.filter(s => s.success !== undefined).length ?? 0, ...more });
+  };
+  const lastAnswer = messages[messages.length - 1]?.role === 'assistant' ? messages[messages.length - 1] : null;
+
   // The empty new chat is drawn by home.tsx in the thread's place (mission board).
   if (isChatEmpty(activeConvId, messages.length, loading, hasMcpCard)) return null;
 
@@ -392,6 +405,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
    * koddu. (API akışının kendi tipinde `gateId` alanı hiç yok:
    * `useChat.ts:29`.)
    */
+  const cardWaits = hasMcpCard || [pendingGenFiles, pendingDelete, pendingCommand, pendingQuestion].some(card => !!card && card.messageId === lastAnswer?.id);
   const target = fixTarget.current;
   const prevRows = rowsRef.current;
   const rows: typeof prevRows = new Map();
@@ -429,7 +443,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   ) : null;
 
   return (
-    <div className="thread-col" data-testid="thread-col">
+    <div ref={columnRef} className="thread-col" data-testid="thread-col" onClick={foldClick}>
         {messages.map((msg, msgIdx) => {
           const now = msgIdx >= messages.length - DRAWN_AT_ONCE;
           // Everything a settled message is drawn from. The newest one, and one that carries a card
@@ -437,7 +451,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           const settled = msgIdx < messages.length - 1 && !msg.authProvider
             && [pendingGenFiles, pendingDelete, pendingCommand, pendingQuestion, pendingFix].every(card => card?.messageId !== msg.id);
           const deps = [msg, messages[msgIdx - 1], messages[msgIdx + 1]?.role, now, t, workspacePath, handleExportToUnity,
-            openFile, mentionTitles, helpers, onOpenHelper];
+            openFile, mentionTitles, helpers, onOpenHelper, decisionsOf(msg.id)];
           const kept = settled ? prevRows.get(msg.id) : undefined;
           if (kept && kept.deps.every((d, i) => d === deps[i])) {
             rows.set(msg.id, kept);
@@ -597,38 +611,30 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                     </div>
                   )}
 
-                  {/* Thinking Block */}
-                  {msg.thinking && (
-                    <ThinkingBlock thinking={msg.thinking!} durationMs={msg.thinking_duration_ms} />
+                  {msg.thinking && slashCmd && (
+                    <ThinkingBlock thinking={msg.thinking} durationMs={msg.thinking_duration_ms} />
                   )}
 
-                  {/* Tool Blocks (3'ten fazlaysa collapse grubu) */}
-                  <ToolGroup tools={msg.tool_calls} onOpenFile={openFile} live={loading && msgIdx === messages.length - 1} />
-                  <ToolGroup tools={msg.tools} onOpenFile={openFile} live={loading && msgIdx === messages.length - 1} />
-
-                  {/* Content or Loading Typing */}
-                  {(msg.content === "" || !msg.content) && loading && msgIdx === messages.length - 1 ? (
-                    // "Thinking": the mockup's working line (dots + the current step) plus the
-                    // live counter. A counter that moves proves the turn is alive ("is it stuck?").
-                    <Working
-                      text={activity?.detail || t('chat.thinking')}
-                      tokens={activity ? fmtTok(activity.tokens) : null}
-                      elapsed={fmtElapsed(elapsedSec)}
-                    />
-                  ) : slashCmd ? (
-                    <SlashCommandCard command={slashCmd} text={msg.content} workspacePath={workspacePath} onOpenFile={openFile} />
+                  {/* Words, steps and decisions in the order they happened. "Thinking" is said by the line at the end of the thread. */}
+                  {slashCmd ? (
+                    <>
+                      <ToolGroup tools={msg.tool_calls} onOpenFile={openFile} live={loading && msgIdx === messages.length - 1} />
+                      {(msg.content || !loading || msgIdx !== messages.length - 1) && (
+                        <SlashCommandCard command={slashCmd} text={msg.content} workspacePath={workspacePath} onOpenFile={openFile} />
+                      )}
+                    </>
                   ) : (
-                    <div className="msg-body">
-                      <DeferredBody now={now} text={bodyText}>
-                        <MarkdownRenderer
-                          content={bodyText}
-                          workspacePath={workspacePath}
-                          onExportToUnity={handleExportToUnity}
-                          onOpenFile={openFile}
-                          streaming={loading && msgIdx === messages.length - 1}
-                        />
-                      </DeferredBody>
-                    </div>
+                    <AnswerBody
+                      msg={msg}
+                      text={bodyText}
+                      live={loading && msgIdx === messages.length - 1}
+                      card={cardWaits && msgIdx === messages.length - 1}
+                      now={now}
+                      decisions={decisionsOf(msg.id)}
+                      workspacePath={workspacePath}
+                      onExportToUnity={handleExportToUnity}
+                      onOpenFile={openFile}
+                    />
                   )}
 
                   <MessageNotices notices={msg.notices} />
@@ -654,9 +660,14 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                   {pendingGenFiles && pendingGenFiles.messageId === msg.id && (
                     // No phone hint: this flow writes through IPC on this machine; the card is
                     // not in the backend's card registry, so no phone can decide it.
-                    <FileCreationApproval
+                    <CardSlot id={`gen-${msg.id}`}><FileCreationApproval
                       files={pendingGenFiles.files}
                       autoAccept={false}
+                      onAllWritten={(names) => {
+                        decided(msg.id, `gen-${msg.id}`, 'approved', names.join(', '));
+                        setPendingGenFiles(null);
+                        setDiffFile(null);
+                      }}
                       onAcceptOne={async (file) => {
                         if (!ipc || !workspacePath) return false;
                         const res = await invokeVia(ipc, 'write-file', file.suggestedPath, file.code, workspacePath);
@@ -691,25 +702,29 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                       }}
                       setDiffFile={setDiffFile}
                       onOpenFile={(path) => openFile(path)}
-                    />
+                    /></CardSlot>
                   )}
 
                   {/* File Deletion Approval */}
                   {pendingDelete && pendingDelete.messageId === msg.id && (
                     // No phone hint: a local delete, not a registry card (see the create card above).
-                    <FileDeleteApproval
+                    <CardSlot id={`del-${msg.id}-${pendingDelete.path}`}><FileDeleteApproval
                       path={pendingDelete.path}
                       onConfirm={async () => {
                         await deleteFile(pendingDelete.path);
+                        decided(msg.id, `del-${msg.id}-${pendingDelete.path}`, 'approved', t('card.nameDelete', { ad: baseName(pendingDelete.path) }));
                         setPendingDelete(null);
                       }}
-                      onCancel={() => setPendingDelete(null)}
-                    />
+                      onCancel={() => {
+                        decided(msg.id, `del-${msg.id}-${pendingDelete.path}`, 'rejected', t('card.nameDelete', { ad: baseName(pendingDelete.path) }));
+                        setPendingDelete(null);
+                      }}
+                    /></CardSlot>
                   )}
 
                   {/* Komut ya da Unity işlemi onayı — metni `kind` seçiyor */}
                   {pendingCommand && pendingCommand.messageId === msg.id && (
-                    <CommandApproval
+                    <CardSlot id={pendingCommand.gateId} key={pendingCommand.gateId}><CommandApproval
                       command={pendingCommand.command}
                       kind={pendingCommand.kind}
                       riskReason={pendingCommand.riskReason}
@@ -729,29 +744,34 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                         // değil (bkz. decisionToast'ın gerekçesi). 2026-07-29'da bu
                         // iki satırdan biri düzeltilip diğeri unutulursa aynı sınıf
                         // yarım kapanmış olur.
-                        if (!failure) showToast(t('mcp.sentCommand'), 'info');
+                        if (failure) return;
+                        decided(msg.id, pendingCommand.gateId, 'approved', pendingCommand.command, { code: true });
+                        showToast(t('mcp.sentCommand'), 'info');
                       }}
                       onCancel={async () => {
                         const failure = await onApproveCommand(pendingCommand.gateId, false);
-                        if (!failure) showToast(t('mcp.commandCancelled'), 'info');
+                        if (failure) return;
+                        decided(msg.id, pendingCommand.gateId, 'rejected', pendingCommand.command, { code: true });
+                        showToast(t('mcp.commandCancelled'), 'info');
                       }}
-                    />
+                    /></CardSlot>
                   )}
 
                   {/* AskUserQuestion (A/B/C seçim kartı) */}
                   {pendingQuestion && pendingQuestion.messageId === msg.id && (
-                    <QuestionApproval
+                    <CardSlot id={pendingQuestion.gateId} key={pendingQuestion.gateId}><QuestionApproval
                       questions={pendingQuestion.questions}
                       phonePaired={phonePaired}
                       onSubmit={async (answers) => {
                         // onAnswerQuestion kuyruktaki sıradaki soruyu kendi gösterir
-                        await onAnswerQuestion(pendingQuestion.gateId, answers);
+                        const failure = await onAnswerQuestion(pendingQuestion.gateId, answers);
+                        if (!failure) decided(msg.id, pendingQuestion.gateId, 'answered', answerText(answers));
                       }}
-                    />
+                    /></CardSlot>
                   )}
 
                   {/* Diff Viewer */}
-                  {pendingFix?.messageId === msg.id && pendingFixCard}
+                  {pendingFix?.messageId === msg.id && <CardSlot id={`fix-${msg.id}`}>{pendingFixCard}</CardSlot>}
                 </div>
               </article>
             ) : (
@@ -802,16 +822,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           return row;
         })}
 
-        {/* Canlı aktivite şeridi: metin akmaya başladıktan sonra da Claude'un çalıştığı
-            görünür kalsın (typing bubble yalnızca içerik boşken görünüyor). */}
-        {loading && activity && messages.length > 0 && !!messages[messages.length - 1]?.content && (
-          <Working
-            text={activity.detail}
-            tokens={fmtTok(activity.tokens) ? `${fmtTok(activity.tokens)} token` : null}
-            elapsed={fmtElapsed(elapsedSec)}
-          />
-        )}
-
         {/* Background tasks with no turn running: data, not a turn. */}
         {!loading && bgTasks.length > 0 && <BgTasksRow tasks={bgTasks} />}
 
@@ -850,7 +860,18 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           onOpenHelper={onOpenHelper}
           onApproveCommand={onApproveCommand}
           onAnswerQuestion={onAnswerQuestion}
+          onDecided={(gateId, verdict, what, more) => { if (lastAnswer) decided(lastAnswer.id, gateId, verdict, what, more); }}
         />
+
+        {/* One line for the whole turn, always at the end: a counter that moves proves the turn is alive ("is it stuck?"). */}
+        {loading && messages.length > 0 && (
+          <NowLine
+            text={nowText(t, { waiting: cardWaits, activity, steps: lastAnswer?.tool_calls, text: lastAnswer?.content })}
+            waiting={cardWaits}
+            tokens={fmtTok(activity?.tokens) ? `${fmtTok(activity?.tokens)} token` : null}
+            elapsed={fmtElapsed(elapsedSec)}
+          />
+        )}
 
         <div ref={messagesEndRef} className="thread-end" aria-hidden="true" />
 

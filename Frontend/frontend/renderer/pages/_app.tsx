@@ -34,6 +34,8 @@ import '../styles/gm/browser-panel.css'
 import '../styles/gm/remote.css'
 // The polish layer: one type scale, one calm state, outlines only where they separate.
 import '../styles/gm/polish.css'
+// How the chat moves: arrivals, folding cards, fresh ink, the play test card and the closing line.
+import '../styles/gm/chat-motion.css'
 // The web remote's phone layout, after every base and per-theme file but Özel's (which stays last, see
 // below): all of it is under .app[data-phone], which outranks Özel's own selectors, and its Özel block
 // carries the extra [data-theme="ozel"].
