@@ -14,7 +14,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
         private const int MaxShaderErrors = 5;
 
         internal static PlaytestCapture.Result Capture(Camera camera, string directory, string label,
-            int inlineMaxSize, bool jpeg, JObject fields, bool includeOverlay = true)
+            int inlineMaxSize, bool jpeg, JObject fields, bool includeOverlay = true, bool includeNoEffect = true)
         {
             bool blank = false;
             var capture = PlaytestCapture.Capture(camera, directory, label, inlineMaxSize, jpeg, image =>
@@ -25,7 +25,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
 
             if (capture.UiPanels > 0) fields["ui_panels"] = capture.UiPanels;
             if (capture.HudNote != null) fields["hud_note"] = capture.HudNote;
-            AddSceneDiagnosis(camera, blank && capture.BlankReason == null, fields);
+            AddSceneDiagnosis(camera, blank && capture.BlankReason == null, fields, includeNoEffect);
             if (capture.BlankReason != null)
             {
                 fields["blank"] = true;
@@ -60,13 +60,14 @@ namespace MCPForUnity.Editor.Tools.Playtest
             Math.Abs(pixel.r - reference.r) > 2 || Math.Abs(pixel.g - reference.g) > 2
             || Math.Abs(pixel.b - reference.b) > 2 || Math.Abs(pixel.a - reference.a) > 2;
 
-        internal static void AddSceneDiagnosis(Camera camera, bool blank, JObject fields)
+        internal static void AddSceneDiagnosis(Camera camera, bool blank, JObject fields, bool includeNoEffect = true)
         {
+            Renderer[] renderers = null;
             var reasons = new JArray();
             if (blank) fields["blank"] = true;
             try
             {
-                var renderers = UnityFindObjectsCompat.FindAll<Renderer>(true);
+                renderers = UnityFindObjectsCompat.FindAll<Renderer>(true);
                 var planes = blank ? GeometryUtility.CalculateFrustumPlanes(camera) : null;
                 var materials = new List<Material>();
                 var shaderMessages = new Dictionary<Shader, string>();
@@ -140,6 +141,17 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 if (reasons.Count == 0) reasons.Add("None of the checks explains the flat image.");
                 fields["blank_reason"] = reasons;
             }
+            if (includeNoEffect && renderers != null) AddNoEffect(camera, fields, renderers);
+        }
+
+        internal static void AddNoEffect(Camera camera, JObject fields, Renderer[] renderers = null)
+        {
+            try
+            {
+                var notes = NoEffect.Inspect(camera, renderers ?? UnityFindObjectsCompat.FindAll<Renderer>());
+                if (notes.Count != 0) fields["no_effect"] = notes;
+            }
+            catch (Exception ex) { AddError(fields, ex); }
         }
 
         private static string ShaderError(Shader shader)

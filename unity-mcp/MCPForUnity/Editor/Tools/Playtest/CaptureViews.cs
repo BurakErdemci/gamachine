@@ -43,6 +43,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             bool composerOwnsTiles = false;
             var response = new JObject { ["views"] = rows };
             var gameCamera = PlaytestCapture.FindCamera(null, out _);
+            bool diagnosed = false;
             if (!Application.isPlaying) Physics3D.SyncTransforms();
             try
             {
@@ -50,7 +51,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 {
                     if (!view.Random)
                     {
-                        AddView(view, gameCamera, directory, null, rows, tiles, labels);
+                        AddView(view, gameCamera, directory, null, rows, tiles, labels, response, ref diagnosed);
                         continue;
                     }
 
@@ -71,7 +72,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                         {
                             error ??= spots?.Error ?? "Too few separated reachable places were found. Ask for fewer random views or provide level.spots.";
                         }
-                        AddView(view, gameCamera, directory, error, rows, tiles, labels);
+                        AddView(view, gameCamera, directory, error, rows, tiles, labels, response, ref diagnosed);
                     }
                 }
 
@@ -96,7 +97,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
         }
 
         private static void AddView(View view, Camera gameCamera, string directory, string issue,
-            JArray rows, List<Texture2D> tiles, List<string> labels)
+            JArray rows, List<Texture2D> tiles, List<string> labels, JObject response, ref bool diagnosed)
         {
             var row = new JObject { ["number"] = rows.Count + 1 };
             if (view.Random) row["random"] = true;
@@ -148,8 +149,14 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     row["yaw"] = RoundedYaw(pose.eulerAngles.y);
                     row["pitch"] = RoundedPitch(pose.eulerAngles.x);
                 }
-                var capture = CaptureDiagnosis.Capture(camera, directory, $"view_{rows.Count + 1}", 0, false, row, named);
+                var capture = CaptureDiagnosis.Capture(camera, directory, $"view_{rows.Count + 1}",
+                    0, false, row, named, includeNoEffect: false);
                 row["path"] = capture.Path;
+                if (!diagnosed)
+                {
+                    CaptureDiagnosis.AddNoEffect(gameCamera != null ? gameCamera : camera, response);
+                    diagnosed = true;
+                }
                 var center = FindCenter(camera);
                 if (center != null) row["center"] = center;
 

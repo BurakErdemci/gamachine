@@ -18,6 +18,7 @@ FORMATS = ("jpeg", "png")
         "image (longest side <= max_size, default 640, up to 1280; small UI text may be unreadable) plus data {frame, path (full-resolution PNG under "
         "Library/GamachineCaptures/; open it to read small UI text), width, height, full_width, full_height, camera, paused, "
         "play_mode, render_ms, mime}. Flat images include blank and blank_reason. "
+        "no_effect lists settings ignored in the picture. "
         "Failures: {success: false, error}. "
         "Use views instead of camera for a numbered sheet (default 1280 px). Ask for a camera name, {camera}, {eye, look, fov?}, "
         "{eye, yaw, pitch}, or {random, seed?} for reachable places. Up to 12 pictures, counting each random pick. "
