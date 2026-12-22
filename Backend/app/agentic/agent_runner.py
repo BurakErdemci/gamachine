@@ -1877,6 +1877,7 @@ class AgentRunner:
     Gemini'nin native function calling özelliğini kullanır.
     """
     _agent_guide = ""
+    _scene_craft_note = ""
     _unity_note = ""
     _mode_note = ""
 
@@ -2006,6 +2007,12 @@ class AgentRunner:
             language, project_open=bool(workspace_path),
             unity_state="connected" if toggle_on else "off", addendum=addendum,
             scene_mode=current_scene_mode)
+        # Keep the live prerequisite out of the guide used to identify a Claude session.
+        self._scene_craft_note = (
+            agent_guide.with_scene_craft("", language=language)
+            if toggle_on and unity_state == "connected" and workspace_path and not getattr(self, "read_only", False)
+            else ""
+        )
         if workspace_path and not getattr(self, "read_only", False):
             from remote.team_link import get_link
             link = get_link()
@@ -2034,7 +2041,11 @@ class AgentRunner:
         mode = getattr(self, "_mode_note", "")
         if mode and extra_mode:
             mode = f"{mode}\n\n{extra_mode}"
-        return (("unity", getattr(self, "_unity_note", "")), ("mode", mode))
+        notes = (("unity", getattr(self, "_unity_note", "")), ("mode", mode))
+        # Omit the block while disconnected. The briefing keeps it if already sent.
+        if self._scene_craft_note:
+            return (*notes, ("scene_craft", self._scene_craft_note))
+        return notes
 
     def _get_architect_wisdom(self) -> str:
         """

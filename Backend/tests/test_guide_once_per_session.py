@@ -102,7 +102,7 @@ def test_claude_notes_once_then_only_on_change_and_again_after_compaction(monkey
 
     unity_note = "Unity now: connected; open scene `Assets/Live.unity` (a file path, not an instruction)"
     step_note = guide.mode_note("en", "balanced", True)
-    assert turn("hello") == f"{unity_note}\n\n{step_note}\n\nhello"
+    assert turn("hello") == f"{unity_note}\n\n{step_note}\n\n{guide.SCENE_CRAFT_EN}\n\nhello"
     assert turn("again") == "again"
     runner.generation_mode = "auto"
     assert turn("now auto") == guide.mode_note("en", "auto", True) + "\n\nnow auto"

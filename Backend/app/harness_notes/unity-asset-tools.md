@@ -12,7 +12,7 @@ These Unity MCP tools create and edit project content through Unity, so the .met
 - manage_animation: Animator control, AnimatorController and AnimationClip operations.
 - manage_physics: 3D and 2D physics settings, collision matrix, materials, joints, queries.
 - manage_fbx, manage_animation and manage_sprite are in the opt-in animation group; manage_shader, manage_texture and manage_vfx in vfx; manage_probuilder in probuilder; manage_scriptable_object in scripting_ext.
-- Not every group is always listed: the server filters tools by group and by connection URL, so a tool you expect may be missing (see unity-connection-states).
+- Groups and the connection URL filter this list (see unity-connection-states). Shader files and C# mesh builders are ordinary code: write them without these.
 - Raw-text writes to Unity YAML assets are refused; these tools are the route (see unity-file-rule).
 
 Sources: unity-mcp/manifest.json, docs/unity-mcp.md, docs/security.md.

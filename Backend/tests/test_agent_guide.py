@@ -25,11 +25,11 @@ GUIDE = guide.compose("en", project_open=True, unity_state="connected", addendum
 EXECUTE_CODE_LINES = {
     "en": (
         "- Prefer manage_* tools and batch_execute: in this approval mode every execute_code call (arbitrary C# in the Editor) opens an approval card; it adds implicit usings: write `UnityEngine.Object` in full.",
-        "- execute_code runs a C# snippet in the Editor for anything the other tools cannot express; it adds implicit usings: write `UnityEngine.Object` in full.",
+        "- execute_code runs C# in the Editor, and your editor programs (refresh=true compiles). It adds implicit usings: write `UnityEngine.Object` in full.",
     ),
     "tr": (
         "- Önce manage_* araçlarını ve batch_execute'u dene: bu modda her execute_code çağrısı (Editor'de keyfi C#) onay kartı açar. Örtük using eklenir: `UnityEngine.Object` diye tam yaz.",
-        "- execute_code, diğer araçların yapamadığı işler için Editor'de C# çalıştırır. Örtük using eklenir: `UnityEngine.Object` diye tam yaz.",
+        "- execute_code Editor'de C# ve kendi programını çalıştırır (refresh=true derler). Örtük using ekler: `UnityEngine.Object`'i tam yaz.",
     ),
 }
 
@@ -103,14 +103,14 @@ def test_fixed_bodies_match_architect_input_verbatim():
     # Measured from the architect's ten section bodies, with only outer whitespace stripped.
     expected = {
         "ALWAYS_en": "15b308191b7d6b7476759d331c60d81a60bc69190585e443e1f7ff64903dac7e",
-        "PROJECT_en": "9818b40f3248b1cb8f966b44a83c085c448b5742d10e769701b83deeea213adb",
+        "PROJECT_en": "200f1f12f8346bb4f35108a84c9e2d17f4ce784dc70eb33a6a4ee6c4df291d7d",
         # UNITY_CONNECTED: shortened helper text (15 Dec 2026) keeping the lane no_errors_found note.
-        "UNITY_CONNECTED_en": "fa615330140ca04fa4a3355283e635258b330e61706dfa16759ef4da2f632348",
+        "UNITY_CONNECTED_en": "6163a30dfed1f7684d8de68eed410a2e905e9a766c01fd02872037a6487e2637",
         "UNITY_OFF_en": "e59e1b6b9c00dfca414bc6cbd68c59c9267728dbaa474e9decd09158bcaf4abe",
         "UNITY_NOT_RESPONDING_en": "b6c80d0b19eb651e5fc022d26b70ec8da8ddfccbc76f7a57110e5492aa79e13a",
         "ALWAYS_tr": "44fee7950c6a0726f27e2b36a10053021b77441cfb55ba44732d035bb0e8ab64",
-        "PROJECT_tr": "dd6f2fed353d17428b2cb54a1943cc63071f2c48a4304f0aeff40e8a0a5f0158",
-        "UNITY_CONNECTED_tr": "4b52014c13e08968532d33ef71ac33f87a90e0f4a6c68b3c1f8d509de1b02e9d",
+        "PROJECT_tr": "2689e9e4907efe9cc1f8a94b6b85e6f9eb3f49a30b4de2a07c6421c5c1ec8258",
+        "UNITY_CONNECTED_tr": "7f14351b6d11b43337fb2f9d0778427d211024c375c20f6e0a79cb9709568c4b",
         "UNITY_OFF_tr": "622f1ebed589922c0b216b199da3a3de3aab9f73628c93ad25867e5647526562",
         "UNITY_NOT_RESPONDING_tr": "dc045db7b77fc21115ad39e9566e8f554dbb013db583a87e78ef3df21f647df8",
     }
@@ -448,7 +448,7 @@ def test_changed_guide_gives_session_rebuild_reason_and_unchanged_does_not():
     assert sdk._identity_mismatch(sess, {"agent_guide": other})
 
 
-def _oneshot_argv_units(monkeypatch, cli_key, module_name, class_name, model, current_guide):
+def _oneshot_argv_units(monkeypatch, cli_key, module_name, class_name, model, current_guide, scene_craft=""):
     module = importlib.import_module("providers." + module_name)
     provider = getattr(module, class_name)(binary_name=model)
     for resolver in ("resolve_cursor_cmd", "resolve_copilot_cmd", "resolve_opencode_cmd"):
@@ -472,6 +472,7 @@ def _oneshot_argv_units(monkeypatch, cli_key, module_name, class_name, model, cu
     _SESSIONS.clear()
     current = runner(context="x" * 100000, model_name=model, conversation_id=991)
     current._agent_guide = current_guide
+    current._scene_craft_note = scene_craft
     async def scenario():
         with patch("ai_providers.AIProviderManager.get_provider", return_value=provider):
             return await collect(current._run_oneshot_cli_session("short question", cli_key))
@@ -488,7 +489,8 @@ def _oneshot_argv_units(monkeypatch, cli_key, module_name, class_name, model, cu
 def test_oneshot_argv_stays_within_windows_limit_with_largest_addendum(
         monkeypatch, cli_key, module_name, class_name, model, language):
     big = guide.compose(language, project_open=True, unity_state="not_responding", addendum="😀" * 4000)
-    sizes, events = _oneshot_argv_units(monkeypatch, cli_key, module_name, class_name, model, big)
+    scene_craft = guide.with_scene_craft("", language=language)
+    sizes, events = _oneshot_argv_units(monkeypatch, cli_key, module_name, class_name, model, big, scene_craft)
     assert len(sizes) == 1, events
     assert sizes[0] <= 32767
 
