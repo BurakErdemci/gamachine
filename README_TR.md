@@ -175,7 +175,7 @@ Türkçe ya da İngilizce arayüz, bir Rehber ekranı ve altı adımlık başlan
 <td width="50%" valign="top"><img src="docs/media/readme/i-mic.svg" width="44" align="left" alt=""/><b>Dikte</b><br/>Whisper bilgisayarında çalışır; Enter'a basana kadar hiçbir şey gönderilmez, ses makineden çıkmaz. Model içinde geldiği için Windows kurulumu yaklaşık 1,3 GB. Mac'te macOS 13.3 ve üstü gerekir.</td>
 </tr>
 <tr>
-<td width="50%" valign="top"><img src="docs/media/readme/i-models.svg" width="44" align="left" alt=""/><b>Modeller</b><br/>Claude Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5; Codex için GPT-6 Luna ve Sol, GPT-6.1 Sol ve gpt-6.1-terra; agy 1.4.0 üzerinden Gemini 4 Argon.</td>
+<td width="50%" valign="top"><img src="docs/media/readme/i-models.svg" width="44" align="left" alt=""/><b>Modeller</b><br/>Claude Fable 5.2, Opus 5.6, Sonnet 5.6, Haiku 5.5; Codex için GPT-6 Luna ve Sol, GPT-6.1 Sol ve gpt-6.1-terra; agy 1.4.0 üzerinden Gemini 4 Argon.</td>
 <td width="50%" valign="top"><img src="docs/media/readme/i-image.svg" width="44" align="left" alt=""/><b>Görsel ve @</b><br/>Ajan <code>show_image</code> ile sohbete görsel koyabilir; <code>@</code> yazınca diğer sohbetlerin listelenir, ajan birine not bırakabilir.</td>
 </tr>
 </table>

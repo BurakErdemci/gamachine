@@ -174,7 +174,7 @@ an English or Turkish interface, a Guide screen and a six-step starter tour.
 <td width="50%" valign="top"><img src="docs/media/readme/i-mic.svg" width="44" align="left" alt=""/><b>Dictation</b><br/>Whisper runs on your computer; nothing is sent until you press Enter, and no audio leaves the machine. The Windows installer is about 1.3 GB because the model ships inside it. On the Mac it needs macOS 13.3 or newer.</td>
 </tr>
 <tr>
-<td width="50%" valign="top"><img src="docs/media/readme/i-models.svg" width="44" align="left" alt=""/><b>Models</b><br/>Claude Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5; GPT-6 Luna and Sol, GPT-6.1 Sol and gpt-6.1-terra for Codex; Gemini 4 Argon through agy 1.4.0.</td>
+<td width="50%" valign="top"><img src="docs/media/readme/i-models.svg" width="44" align="left" alt=""/><b>Models</b><br/>Claude Fable 5.2, Opus 5.6, Sonnet 5.6, Haiku 5.5; GPT-6 Luna and Sol, GPT-6.1 Sol and gpt-6.1-terra for Codex; Gemini 4 Argon through agy 1.4.0.</td>
 <td width="50%" valign="top"><img src="docs/media/readme/i-image.svg" width="44" align="left" alt=""/><b>Images and @</b><br/>Agents can put an image in the chat with <code>show_image</code>; typing <code>@</code> lists your other chats so the agent can leave one a note.</td>
 </tr>
 </table>

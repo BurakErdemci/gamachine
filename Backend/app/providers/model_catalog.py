@@ -423,12 +423,16 @@ _ANTHROPIC_MODELS: Dict[str, dict] = {
     "claude-mythos-5-1": {"window": 1_000_000, "in": 10.00, "out": 50.00, "read": 0.25},
     "claude-fable-5":    {"window": 1_000_000, "in": 10.00, "out": 50.00, "read": 1.00},
     "claude-mythos-5":   {"window": 1_000_000, "in": 10.00, "out": 50.00, "read": 1.00},
+    # Opus 5.6, Sonnet 5.6 and Sonnet 5.5 cache reads: Anthropic platform models
+    # overview and pricing (read 22 Dec 2026).
+    "claude-opus-5-6":   {"window": 1_000_000, "in": 4.00, "out": 20.00, "read": 0.20},
     "claude-opus-5-5":   {"window": 1_000_000, "in": 4.00, "out": 20.00, "read": 0.20},
     "claude-opus-5":     {"window": 1_000_000, "in": 5.00, "out": 25.00, "read": None},
     "claude-opus-4-8":   {"window": 1_000_000, "in": 5.00, "out": 25.00, "read": None},
     "claude-opus-4-7":   {"window": 1_000_000, "in": 5.00, "out": 25.00, "read": None},
     "claude-opus-4-6":   {"window": 1_000_000, "in": 5.00, "out": 25.00, "read": None},
-    "claude-sonnet-5-5": {"window": 1_000_000, "in": 2.00, "out": 10.00, "read": 0.20},
+    "claude-sonnet-5-6": {"window": 1_000_000, "in": 2.00, "out": 10.00, "read": 0.10},
+    "claude-sonnet-5-5": {"window": 1_000_000, "in": 2.00, "out": 10.00, "read": 0.10},
     "claude-sonnet-5":   {"window": 1_000_000, "in": 2.00, "out": 10.00, "read": None},
     "claude-sonnet-4-6": {"window": 1_000_000, "in": 3.00, "out": 15.00, "read": None},
     # Haiku 5.5 bills prompts over 100K tokens at $0.50 / $2.50 (see `_LONG_TIER`).

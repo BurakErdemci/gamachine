@@ -11,6 +11,10 @@ Bu dosya kullanıcıya görünen değişiklikleri taşır. Tam geçmiş için `g
 
 Sign in to every CLI from inside Gamachine, install Codex and the other npm-based CLIs without installing Node.js yourself, see the videos, pictures, PDFs and 3D models your agents send right in the chat, let several agents build scenes in the one Unity editor you have open, and get steadier agent browsing, lane merges and message queues.
 
+### Claude Opus 5.6 and Sonnet 5.6
+- **Pick Opus 5.6 or Sonnet 5.6** with Claude Code or an Anthropic API key. Gamachine uses the new models' prices for API chats.
+- **Turn a connector on or off while Claude is working.** With an Anthropic API key, the new models can refuse a reply whose tools changed halfway; Gamachine now prepares the conversation so the reply can go on.
+
 ### Sign in from the app
 - **Gamachine shows whether each CLI is signed in.** Claude Code, Codex and Antigravity report signed in, signed out or unknown in the model menu and in Settings → Models. Every installed CLI that is not confirmed signed in offers **Sign in**.
 - **Sign in without opening a terminal.** Sign in opens a panel with a built-in terminal that runs the CLI's own sign-in command. Finish in the browser window it opens, or paste a code when asked. The panel checks the result, closes itself after a confirmed sign-in, and offers Retry or Open in external terminal otherwise.

@@ -209,3 +209,76 @@ def test_provider_never_emits_a_version_first_id(anthropic_client, choice):
     anthropic_client.return_value = MagicMock()
 
     assert not re.match(r"claude-\d", AnthropicProvider("test-key", choice).model_name)
+
+
+@pytest.mark.parametrize("family", ["opus", "sonnet"])
+@pytest.mark.parametrize("version", ["5-6", "5.6", "5-6:batch", "5.6:batch"])
+@patch("providers.api_providers.anthropic.Anthropic")
+def test_claude_5_6_sends_its_own_api_id(anthropic_client, family, version):
+    provider = AnthropicProvider("test-key", f"claude-{family}-{version}")
+    message_create = anthropic_client.return_value.messages.create
+    message_create.return_value.content = []
+
+    provider.analyze_code("Hello")
+
+    assert provider.model_name == f"claude-{family}-5-6"
+    assert message_create.call_args.kwargs["model"] == f"claude-{family}-5-6"
+
+
+@pytest.mark.parametrize("family", ["opus", "sonnet"])
+@patch("providers.api_providers.anthropic.Anthropic")
+def test_namespaced_claude_5_6_id_keeps_its_version(anthropic_client, family):
+    anthropic_client.return_value = MagicMock()
+
+    assert AnthropicProvider("test-key", f"anthropic/claude-{family}-5.6").model_name == f"claude-{family}-5-6"
+
+
+def test_claude_5_6_models_are_selectable_on_the_claude_code_side():
+    router = create_config_router(MagicMock())
+    route = next(route for route in router.routes if route.path == "/available-models")
+    subscription = asyncio.run(route.endpoint())["subscription"]
+    ids = [model["id"] for model in subscription]
+
+    for family in ("Sonnet", "Opus"):
+        prefix = f"claude-{family.lower()}"
+        index = ids.index(f"{prefix}-5-5")
+        assert subscription[index - 1] == {
+            "id": f"{prefix}-5-6",
+            "name": f"Claude {family} 5.6 (CLI)",
+            "provider": "subscription",
+        }
+
+
+@pytest.mark.parametrize("model_id, input_cost, output_cost, read_cost", [
+    ("claude-opus-5-6", 4.00, 20.00, 0.20),
+    ("claude-sonnet-5-6", 2.00, 10.00, 0.10),
+])
+def test_claude_5_6_turn_cost(model_id, input_cost, output_cost, read_cost):
+    from providers.model_catalog import context_window, turn_cost_usd
+
+    assert context_window("anthropic", model_id) == 1_000_000
+    assert turn_cost_usd("anthropic", model_id, 500_000, 250_000) == pytest.approx(
+        0.5 * input_cost + 0.25 * output_cost)
+    assert turn_cost_usd("anthropic", model_id, 0, 0, 1_000_000) == pytest.approx(read_cost)
+
+
+def test_sonnet_5_5_cache_read_cost():
+    from providers.model_catalog import turn_cost_usd
+
+    assert turn_cost_usd("anthropic", "claude-sonnet-5-5", 0, 0, 1_000_000) == pytest.approx(0.10)
+
+
+@pytest.mark.parametrize("model_id", ["claude-opus-5-6", "claude-sonnet-5-6"])
+def test_claude_5_6_capabilities(model_id):
+    from agentic.agent_runner import _anthropic_loop_max_tokens, _anthropic_web_search_tool
+    from providers.api_providers import anthropic_thinking_param
+    from providers.effort_caps import get_effort_caps
+
+    assert get_effort_caps("anthropic", model_id)["levels"] == [
+        "auto", "low", "medium", "high", "xhigh", "max",
+    ]
+    assert anthropic_thinking_param(model_id) == {"type": "adaptive", "display": "summarized"}
+    assert _anthropic_loop_max_tokens(model_id) == 16_000
+    assert _anthropic_web_search_tool(model_id) == {
+        "type": "web_search_20260209", "name": "web_search", "max_uses": 5,
+    }
