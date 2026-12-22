@@ -251,14 +251,14 @@ def _sniff_mime(b64: str) -> str:
 
 
 def shape_image_result(response: dict[str, Any], image_key: str | None = None,
-                       *, extra_image_keys: tuple[str, ...] = ()) -> Any:
+                       *, extra_image_keys: tuple[str, ...] = (), data_key: str = "data") -> Any:
     """Turn image_base64 into one MCP ImageContent plus compact JSON text.
 
     The image fields sit in `data` (play_capture) or in `data[image_key]`
-    (play_step's `image`). The base64 never reaches the text part, where it would
-    be paid as text tokens instead of as an image.
+    (play_step's `image`), or in a separate object named by `data_key`. The text
+    part omits the base64 so only the image part carries image tokens.
     """
-    data = response.get("data")
+    data = response.get(data_key)
     if not isinstance(data, dict):
         return response
     from fastmcp.tools import ToolResult
@@ -282,8 +282,8 @@ def shape_image_result(response: dict[str, Any], image_key: str | None = None,
             text_data.pop("image_base64", None)
     if not images:
         return response
-    text = {k: v for k, v in response.items() if k != "data"}
-    text["data"] = text_data
+    text = {k: v for k, v in response.items() if k != data_key}
+    text[data_key] = text_data
     return ToolResult(
         content=[
             TextContent(type="text", text=json.dumps(text, separators=(",", ":"), ensure_ascii=False)),

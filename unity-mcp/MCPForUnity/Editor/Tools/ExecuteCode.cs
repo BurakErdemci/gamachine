@@ -6,6 +6,8 @@ using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
 using MCPForUnity.Editor.Helpers;
+using MCPForUnity.Editor.Tools.Playtest;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
 using UnityEditor.Compilation;
@@ -103,7 +105,10 @@ namespace MCPForUnity.Editor.Tools
                 var elapsed = (DateTime.UtcNow - startTime).TotalMilliseconds;
 
                 AddToHistory(code, result, elapsed, safetyChecks);
-                return result;
+                return result is SuccessResponse success && @params["capture"]?.Type == JTokenType.Boolean
+                    && @params["capture"].Value<bool>()
+                    ? CaptureExecution(success, @params)
+                    : result;
             }
             catch (Exception e)
             {
@@ -175,7 +180,57 @@ namespace MCPForUnity.Editor.Tools
                 code = entry.code,
                 safety_checks = replaySafety,
             });
+            foreach (string key in new[] { "capture", "capture_camera", "capture_max_size" })
+            {
+                if (@params.TryGetValue(key, out var value)) replayParams[key] = value.DeepClone();
+            }
             return await HandleExecute(replayParams);
+        }
+
+        private static CaptureExecutionResponse CaptureExecution(SuccessResponse execution, JObject parameters)
+        {
+            try
+            {
+                var options = new JObject();
+                if (parameters.TryGetValue("capture_camera", out var camera)) options["camera"] = camera.DeepClone();
+                if (parameters.TryGetValue("capture_max_size", out var size)) options["max_size"] = size.DeepClone();
+
+                var response = PlayCaptureTool.HandleCommand(options);
+                if (response is SuccessResponse captured)
+                    return new CaptureExecutionResponse(execution, (JObject)captured.Data);
+                return new CaptureExecutionResponse(execution, error: ((ErrorResponse)response).Error);
+            }
+            catch (Exception ex)
+            {
+                return new CaptureExecutionResponse(execution, error: $"Capture failed: {ex.Message}");
+            }
+        }
+
+        private sealed class CaptureExecutionResponse : IMcpResponse
+        {
+            private readonly SuccessResponse _execution;
+
+            [JsonProperty("success")]
+            public bool Success => true;
+
+            [JsonProperty("message")]
+            public string Message => _execution.Message;
+
+            [JsonProperty("data", NullValueHandling = NullValueHandling.Ignore)]
+            public object Data => _execution.Data;
+
+            [JsonProperty("capture", NullValueHandling = NullValueHandling.Ignore)]
+            public JObject Capture { get; }
+
+            [JsonProperty("capture_error", NullValueHandling = NullValueHandling.Ignore)]
+            public string CaptureError { get; }
+
+            public CaptureExecutionResponse(SuccessResponse execution, JObject capture = null, string error = null)
+            {
+                _execution = execution;
+                Capture = capture;
+                CaptureError = error;
+            }
         }
 
         // ──────────────────── Compilation ────────────────────
