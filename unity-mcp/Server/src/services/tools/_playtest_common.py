@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import math
 import time
 from typing import Any, Callable
 
@@ -233,6 +234,55 @@ def is_int(value: Any) -> bool:
 
 def is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+MAX_VIEWS = 12
+VIEW_FORMS = "a camera name, {camera}, {eye, look, fov?}, {eye, yaw, pitch}, or {random, seed?}"
+
+
+def _finite(value: Any) -> bool:
+    return is_number(value) and -3.4028234e38 <= value <= 3.4028234e38 and math.isfinite(value)
+
+
+def _point(value: Any) -> bool:
+    return isinstance(value, list) and len(value) == 3 and all(_finite(item) for item in value)
+
+
+def validate_views(views: Any) -> str | None:
+    if not isinstance(views, list) or not 1 <= len(views) <= MAX_VIEWS:
+        return "views must be a list of 1 to 12 entries."
+    total = 0
+    for index, view in enumerate(views, 1):
+        keys = set(view) if isinstance(view, dict) else set()
+        prefix = f"views[{index}]"
+        count = 1
+        if isinstance(view, str):
+            if not view.strip():
+                return f"{prefix}: camera must be a non-empty name."
+        elif keys == {"camera"}:
+            if not isinstance(view["camera"], str) or not view["camera"].strip():
+                return f"{prefix}: camera must be a non-empty name."
+        elif keys in ({"eye", "look"}, {"eye", "look", "fov"}):
+            if not _point(view["eye"]) or not _point(view["look"]) or view["eye"] == view["look"]:
+                return f"{prefix}: eye and look must be distinct finite [x,y,z] points."
+            if "fov" in view and (not _finite(view["fov"]) or not 0 < view["fov"] < 180):
+                return f"{prefix}: fov must be greater than 0 and less than 180."
+        elif keys == {"eye", "yaw", "pitch"}:
+            if not _point(view["eye"]) or not _finite(view["yaw"]) or not _finite(view["pitch"]):
+                return f"{prefix}: eye must be a finite [x,y,z] point, and yaw and pitch must be finite numbers."
+        elif keys in ({"random"}, {"random", "seed"}):
+            count = view["random"]
+            if not is_int(count) or not 1 <= count <= MAX_VIEWS:
+                return f"{prefix}: random must be an integer in 1..12."
+            seed = view.get("seed", 1)
+            if not is_int(seed) or not -(2**31) <= seed < 2**31:
+                return f"{prefix}: seed must be a signed 32-bit integer."
+        else:
+            return f"{prefix}: expected one of {VIEW_FORMS}."
+        total += count
+    if total > MAX_VIEWS:
+        return "views must ask for at most 12 pictures after expanding random entries."
+    return None
 
 
 def string_list(value: Any, name: str) -> tuple[list[str] | None, str | None]:

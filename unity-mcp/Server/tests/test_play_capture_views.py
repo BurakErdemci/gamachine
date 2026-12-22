@@ -22,7 +22,7 @@ def send(monkeypatch):
 
 @pytest.mark.parametrize("views", [
     [],
-    ["Main"],
+    [" "],
     [{"camera": " "}],
     [{"camera": "Main", "extra": 0}],
     [{"eye": EYE, "look": EYE}],
@@ -92,3 +92,11 @@ def test_views_on_older_package_refuses_single_image(send):
 def test_views_preserve_unity_errors(send):
     send.return_value = {"success": False, "error": "Capture failed."}
     assert asyncio.run(tool.play_capture(CTX, views=[{"random": 1}])) is send.return_value
+
+
+
+
+def test_camera_name_string_is_forwarded(send):
+    result = asyncio.run(tool.play_capture(CTX, views=["Main"]))
+    assert result["success"] is True
+    send.assert_awaited_once_with(CTX, "play_capture", {"format": "jpeg", "max_size": 1280, "views": ["Main"]})

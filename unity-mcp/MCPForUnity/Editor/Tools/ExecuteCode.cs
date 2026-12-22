@@ -34,7 +34,8 @@ namespace MCPForUnity.Editor.Tools
         private const string ActionClearHistory = "clear_history";
         private const string ActionReplay = "replay";
 
-        private static readonly List<HistoryEntry> _history = new List<HistoryEntry>();
+        private const string HistorySessionKey = "MCPForUnity.ExecuteCode.History";
+        private static readonly List<HistoryEntry> _history;
         private static int _buildSeq;
 
         private static readonly HashSet<string> _blockedPatterns = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -53,10 +54,23 @@ namespace MCPForUnity.Editor.Tools
             "for (;;)",
         };
 
+        static ExecuteCode()
+        {
+            // A project refresh can reload the domain between the original call and replay.
+            _history = JsonConvert.DeserializeObject<List<HistoryEntry>>(
+                SessionState.GetString(HistorySessionKey, "[]")) ?? new List<HistoryEntry>();
+            SessionState.EraseString(HistorySessionKey);
+            AssemblyReloadEvents.beforeAssemblyReload += () =>
+                SessionState.SetString(HistorySessionKey, JsonConvert.SerializeObject(_history));
+        }
+
         public static async Task<object> HandleCommand(JObject @params)
         {
             if (@params == null)
                 return new ErrorResponse("Parameters cannot be null.");
+
+            if (@params.Property("refresh") != null)
+                return new ErrorResponse("Use refresh on a standalone execute_code call through the server.");
 
             var p = new ToolParams(@params);
             var actionResult = p.GetRequired("action");
@@ -90,23 +104,32 @@ namespace MCPForUnity.Editor.Tools
         {
             options = null;
             var capture = p.GetRaw("capture");
-            if (capture == null) return null;
-            if (capture.Type != JTokenType.Boolean) return "capture must be a boolean.";
-            if (!capture.Value<bool>() || !executesCode) return null;
+            if (capture != null && capture.Type != JTokenType.Boolean) return "capture must be a boolean.";
+            var views = p.GetRaw("views");
+            if (views?.Type == JTokenType.Null) views = null;
+            if (!executesCode || (capture?.Value<bool>() != true && views == null)) return null;
 
-            var size = p.GetRaw("capture_max_size") ?? new JValue(640);
+            var camera = p.GetRaw("capture_camera");
+            if (views != null)
+            {
+                if (camera != null && camera.Type != JTokenType.Null) return "Use either capture_camera or views.";
+                var issue = CaptureViews.Validate(views);
+                if (issue != null) return issue;
+            }
+
+            var size = p.GetRaw("capture_max_size") ?? new JValue(views == null ? 640 : 1280);
             if (size.Type != JTokenType.Integer
                 || !int.TryParse(size.ToString(Formatting.None), NumberStyles.Integer, CultureInfo.InvariantCulture, out int maxSize)
                 || maxSize < 16 || maxSize > 1280)
                 return $"capture_max_size must be an integer in 16..1280, got {FormatCaptureValue(size)}.";
 
-            var camera = p.GetRaw("capture_camera");
             if (camera != null && camera.Type != JTokenType.Null
                 && (camera.Type != JTokenType.String || string.IsNullOrWhiteSpace(camera.Value<string>())))
                 return "capture_camera must be a non-empty camera name.";
 
             options = new JObject { ["max_size"] = maxSize };
             if (camera?.Type == JTokenType.String) options["camera"] = camera.Value<string>().Trim();
+            if (views != null) options["views"] = views.DeepClone();
             return null;
         }
 
@@ -237,7 +260,13 @@ namespace MCPForUnity.Editor.Tools
             {
                 var response = PlayCaptureTool.HandleCommand(options);
                 if (response is SuccessResponse captured)
-                    return new CaptureExecutionResponse(execution, (JObject)captured.Data);
+                {
+                    var data = (JObject)captured.Data;
+                    var failed = (data["views"] as JArray)?.Where(view => view["error"] != null)
+                        .Select(view => $"View {view["number"]}: {view["error"]}").ToArray();
+                    var issue = failed?.Length > 0 ? string.Join("\n", failed) : null;
+                    return new CaptureExecutionResponse(execution, data, issue);
+                }
                 return new CaptureExecutionResponse(execution, error: ((ErrorResponse)response).Error);
             }
             catch (Exception ex)
@@ -454,6 +483,9 @@ namespace MCPForUnity.Editor.Tools
             sb.AppendLine($"    public static object {WrapperMethodName}()");
             sb.AppendLine("    {");
             sb.AppendLine(code);
+            sb.AppendLine("#pragma warning disable CS0162");
+            sb.AppendLine("        return null;");
+            sb.AppendLine("#pragma warning restore CS0162");
             sb.AppendLine("    }");
             sb.AppendLine("}");
             return sb.ToString();

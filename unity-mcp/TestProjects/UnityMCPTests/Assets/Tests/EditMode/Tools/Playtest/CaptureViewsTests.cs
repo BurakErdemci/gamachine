@@ -50,7 +50,7 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
             Box("Center", new Vector3(0, 1.6f, 1), Vector3.one);
             var reply = Handle(@"{
                 'maxSize': 320, 'format': 'png', 'views': [
-                    {'camera': 'Missing'}, {'camera': 'Views Camera'},
+                    {'camera': 'Missing'}, 'Views Camera',
                     {'eye': [0,1.6,-3], 'look': [0,1.6,0], 'fov': 55},
                     {'eye': [2,1.6,-3], 'yaw': 90, 'pitch': 10},
                     {'random': 2, 'seed': 1}

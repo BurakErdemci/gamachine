@@ -414,6 +414,48 @@ namespace MCPForUnityTests.Editor.Tools
 
         // ──────────────────── Helpers ────────────────────
 
+        [UnityTest]
+        public IEnumerator UnitySideRejectsRefresh()
+        {
+            var task = ExecuteCode.HandleCommand(new JObject
+            {
+                ["action"] = "execute",
+                ["code"] = "return 42;",
+                ["refresh"] = true
+            });
+            while (!task.IsCompleted) yield return null;
+            var result = ToJObject(task.Result);
+            Assert.That(result.Value<bool>("success"), Is.False);
+            Assert.That(result.Value<string>("error"), Does.Contain("standalone execute_code"));
+        }
+
+        [UnityTest]
+        public IEnumerator ExecuteStatementBodyWithViews()
+        {
+            var task = ExecuteCode.HandleCommand(new JObject
+            {
+                ["action"] = "execute",
+                ["code"] = "var camera = new GameObject(\"Workshop Test Camera\").AddComponent<Camera>(); " +
+                    "camera.clearFlags = CameraClearFlags.SolidColor; camera.backgroundColor = Color.cyan;",
+                ["views"] = new JArray("Workshop Test Camera", "Nonexistent Camera"),
+                ["capture_max_size"] = 160,
+            });
+            try
+            {
+                while (!task.IsCompleted) yield return null;
+                var result = ToJObject(task.Result);
+                Assert.That(result.Value<bool>("success"), Is.True, result.ToString());
+                Assert.That(result["capture"]?["views"]?.First?["requested"]?["camera"]?.Value<string>(), Is.EqualTo("Workshop Test Camera"));
+                Assert.That(result["capture"]?["image_base64"]?.Value<string>(), Is.Not.Null.And.Not.Empty);
+                Assert.That(result.Value<string>("capture_error"), Does.Contain("Nonexistent Camera"));
+            }
+            finally
+            {
+                var camera = UnityEngine.GameObject.Find("Workshop Test Camera");
+                if (camera) UnityEngine.Object.DestroyImmediate(camera);
+            }
+        }
+
         private static Task<object> Execute(string code)
         {
             return ExecuteCode.HandleCommand(new JObject

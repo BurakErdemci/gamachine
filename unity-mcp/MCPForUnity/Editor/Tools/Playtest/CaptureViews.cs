@@ -18,7 +18,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
     internal static class CaptureViews
     {
         private const int MaxViews = 12;
-        private const string Forms = "{camera}, {eye, look, fov?}, {eye, yaw, pitch}, or {random, seed?}";
+        private const string Forms = "a camera name, {camera}, {eye, look, fov?}, {eye, yaw, pitch}, or {random, seed?}";
 
         private sealed class View
         {
@@ -276,16 +276,21 @@ namespace MCPForUnity.Editor.Tools.Playtest
             }
         }
 
+        internal static string Validate(JToken token) => ReadViews(token, out _, out var issue) ? null : issue;
+
         private static bool ReadViews(JToken token, out List<View> views, out string error)
         {
             views = new List<View>();
-            error = $"views must contain 1 to 12 objects: {Forms}.";
+            error = $"views must contain 1 to 12 entries: {Forms}.";
             if (token is not JArray array || array.Count == 0 || array.Count > MaxViews) return false;
             int total = 0;
             foreach (var entry in array)
             {
                 error = $"views[{views.Count + 1}]: expected {Forms}, with finite numbers, a distinct look point, and 1 to 12 random views.";
-                if (entry is not JObject obj) return false;
+                var obj = entry.Type == JTokenType.String
+                    ? new JObject { ["camera"] = entry.Value<string>() }
+                    : entry as JObject;
+                if (obj == null) return false;
                 var view = new View { Request = obj };
                 if (HasKeys(obj, "camera"))
                 {
