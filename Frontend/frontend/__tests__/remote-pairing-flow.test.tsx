@@ -124,3 +124,12 @@ describe('pairing links in /app/', () => {
     expect(window.history.state).toEqual({ __N: true, as: path, url: '/', other: 42 })
   })
 })
+
+it('puts the one-time link back when the relay modules fail to load', async () => {
+  window.history.replaceState(null, '', `/app/${hash}`)
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  const session = new RemoteSession(async () => { throw new Error('offline') })
+  await session.start()
+  expect(session.view.pairStep).toBe('failed')
+  expect(window.location.hash).toBe(hash)
+})

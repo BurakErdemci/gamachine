@@ -124,6 +124,8 @@ export class RemoteSession {
       this.mods = { net, C, store }
     } catch (err) {
       console.error('[remote] relay modules', err)
+      // Nothing can pair now, so a reload needs the one-time link again.
+      if (hash) window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search + hash)
       this.set({ screen: 'pairing', pairStep: 'failed', message: { key: 'remoteWeb.err.loadFailed' } })
       return
     }
@@ -221,8 +223,12 @@ export class RemoteSession {
   }
 
   enableNotifications(): Promise<NotificationResult> {
-    this.notificationSetup ??= this.subscribeToNotifications().finally(() => { this.notificationSetup = null })
-    return this.notificationSetup
+    if (this.notificationSetup) return this.notificationSetup
+    const setup = this.subscribeToNotifications().finally(() => {
+      if (this.notificationSetup === setup) this.notificationSetup = null
+    })
+    this.notificationSetup = setup
+    return setup
   }
 
   private async subscribeToNotifications(): Promise<NotificationResult> {
@@ -418,7 +424,9 @@ export class RemoteSession {
     this.pendingPairing = null
     link?.stop()
     this.transport.handleStatus('removed')
-    await this.notificationSetup
+    // Not awaited: a permission prompt can stay open for ever. What it still creates is dropped
+    // there, because this.device has changed.
+    this.notificationSetup = null
     try {
       await this.mods?.store.del(DEVICE_KEY)
     } catch {}

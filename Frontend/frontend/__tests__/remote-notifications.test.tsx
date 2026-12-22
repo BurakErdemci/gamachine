@@ -7,7 +7,7 @@ import Document from '../renderer/pages/_document'
 import type { LinkStatus } from '../renderer/lib/remote/transport'
 import { RemoteSession, remoteSession, type NotificationResult } from '../renderer/lib/remote/bootstrap'
 import { usePhoneRoute } from '../renderer/lib/mobile'
-import { PhoneShell, useRemoteConversationRefresh } from '../renderer/components/phone/PhoneShell'
+import { PhoneShell, useNotificationChat, useRemoteConversationRefresh } from '../renderer/components/phone/PhoneShell'
 import { PhoneMenuSheet } from '../renderer/components/phone/PhoneMenuSheet'
 import { aktifDilAyarla } from '../renderer/lib/i18n'
 
@@ -200,6 +200,17 @@ describe('notification enrollment', () => {
     expect(session.notificationsOn).toBe(true)
   })
 
+  it('forgets at once while a subscription never settles', async () => {
+    const { session, store } = await boot({ ...paired, pushDone: false })
+    browser.pushManager.getSubscription.mockResolvedValue(null)
+    browser.pushManager.subscribe.mockReturnValue(new Promise(() => {}))
+    void session.enableNotifications()
+    await waitFor(() => expect(browser.pushManager.subscribe).toHaveBeenCalled())
+    await session.forget()
+    expect(store.del).toHaveBeenCalledWith('device')
+    expect(session.view).toMatchObject({ screen: 'pairing', paired: false })
+  })
+
   it('unsubscribes on forget and drops the stored device', async () => {
     const { session, store } = await boot({ ...paired, pushDone: true })
     browser.pushManager.getSubscription.mockResolvedValueOnce(browser.subscription)
@@ -242,6 +253,25 @@ describe('notification navigation', () => {
     navigate('/app/#chat=13')
     await waitFor(() => expect(select).toHaveBeenCalledExactlyOnceWith(lateChat))
     expect(onRefresh).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the chat while a read brings no list, and opens it from the next list', async () => {
+    const { session } = await boot()
+    const lateChat = { ...chat, id: 13 }
+    const open = vi.fn()
+    const refresh = vi.fn(async () => false) // overtaken by the reconnect's own read, or failed
+    const Probe = ({ list }: { list: Array<typeof chat> }) => {
+      useNotificationChat(session, list as never, true, open, refresh)
+      return null
+    }
+    const { rerender } = render(<Probe list={[chat]} />)
+    navigate('/app/#chat=13')
+    await act(async () => {})
+    expect(refresh).toHaveBeenCalled()
+    expect(session.view.notificationChatId).toBe(13)
+    rerender(<Probe list={[chat, lateChat]} />)
+    expect(open).toHaveBeenCalledExactlyOnceWith(lateChat)
+    expect(session.view.notificationChatId).toBeNull()
   })
 
   it('reloads once then consumes an id that is still missing', async () => {
