@@ -11,6 +11,7 @@ import { backendWorkspacePath } from '../../lib/backendWorkspacePath';
 import { apiHataMesaji } from '../../lib/apiError';
 import { stripBidi } from '../../lib/modelText';
 import { streamDraw } from '../../lib/streamDraw';
+import { keepPlaces } from '../../lib/answerFlow';
 import { isBranchIn, leftTabOf } from '../../lib/convFamily';
 import {
   claimRemoteMessage, deliverEffortRequest, onCardClosed, parseEffortRequest, parseChatModelChanged, parseModeChanged, parseRemoteMessage, phoneDeviceName,
@@ -1401,7 +1402,11 @@ export const useChat = (
                   }
                   else if (data.type === 'thinking') updated.thinking = (updated.thinking || '') + (data.text || '');
                   else if (data.type === 'text') updated.content += data.content;
-                  else if (data.type === 'response') updated.content = data.content || updated.content;
+                  else if (data.type === 'response') {
+                    const text = data.content || updated.content;
+                    updated.tool_calls = keepPlaces(updated.content, text, updated.tool_calls);
+                    updated.content = text;
+                  }
                   else if (data.type === 'error' && (data.message || data.code === 'cli_auth_failed')) {
                     // Hata artık chat'te GÖRÜNÜR (eskiden sessizce yutuluyordu → "boş baloncuk")
                     //
@@ -1490,6 +1495,8 @@ export const useChat = (
                         detail,
                       }];
                       lossy = true;
+                    } else if (reason === 'complete') {
+                      updated.took_ms = Math.max(0, Date.now() - Date.parse(updated.timestamp));
                     }
                   }
                   else if (data.type === 'turn_usage') {
@@ -1497,7 +1504,7 @@ export const useChat = (
                   }
                   else if (data.type === 'tool_call') {
                     const args = typeof data.arguments === 'string' ? JSON.parse(data.arguments) : data.arguments;
-                    (updated.tool_calls ||= []).push({ tool: data.tool, args: args, summary: data.summary || undefined, id: data.tool_id || undefined });
+                    (updated.tool_calls ||= []).push({ tool: data.tool, args: args, summary: data.summary || undefined, id: data.tool_id || undefined, at: updated.content.length });
                   }
                   else if (data.type === 'tool_result') {
                     updated.tool_calls ||= [];
@@ -1515,7 +1522,7 @@ export const useChat = (
                       tc.success = data.success;
                       if (data.output) tc.output = data.output;
                     } else {
-                      updated.tool_calls.push({ tool: data.tool, summary: data.summary, success: data.success, output: data.output || undefined });
+                      updated.tool_calls.push({ tool: data.tool, summary: data.summary, success: data.success, output: data.output || undefined, at: updated.content.length });
                     }
                   }
                   currentAiMsg = updated;
@@ -2533,6 +2540,8 @@ export const useChat = (
       patchConv(ownerOf(r => r.pendingQuestion?.gateId === gateId), r => r.pendingQuestion?.gateId === gateId ? {
         pendingQuestion: r.questionQueue[0] ?? null, questionQueue: r.questionQueue.slice(1),
       } : {});
+      // The card is kept as "Answered" only when the answer arrived.
+      return failure;
     },
   };
 };
