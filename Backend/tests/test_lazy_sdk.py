@@ -1,9 +1,13 @@
 """Provider SDKs load on first use: importing them was most of the backend's start (22 Dec 2026)."""
+import asyncio
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 import lazy_sdk
 
@@ -41,3 +45,17 @@ def test_a_patched_name_is_seen_everywhere_and_restored():
         assert openai.OpenAI is fake
         assert lazy_sdk.openai.OpenAI is fake
     assert openai.OpenAI is real
+
+
+@pytest.mark.parametrize("provider, module, loader", [
+    ("google", "google.genai", "_genai_types"), ("anthropic", "anthropic", "_anthropic"),
+    ("ollama", "ollama", "_ollama"), ("openai", "openai", "_openai"), ("groq", "openai", "_openai")])
+def test_the_first_api_turn_loads_its_sdk_off_the_event_loop(monkeypatch, provider, module, loader):
+    ran_on = []
+    monkeypatch.setattr(lazy_sdk, loader, lambda: ran_on.append(threading.current_thread()))
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    asyncio.run(lazy_sdk.load_for(provider))
+    assert len(ran_on) == 1 and ran_on[0] is not threading.main_thread()
+    monkeypatch.setitem(sys.modules, module, object())
+    asyncio.run(lazy_sdk.load_for(provider))
+    assert len(ran_on) == 1

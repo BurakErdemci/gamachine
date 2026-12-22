@@ -8,6 +8,8 @@ first attribute read, so callers keep writing `openai.AsyncOpenAI(...)`.
 The imports are plain statements inside functions, not importlib calls with a
 name, so PyInstaller still finds them.
 """
+import asyncio
+import sys
 from typing import Any, Callable
 
 
@@ -58,3 +60,15 @@ openai = _LazyModule(_openai)
 ollama = _LazyModule(_ollama)
 genai = _LazyModule(_genai)
 genai_types = _LazyModule(_genai_types)
+
+
+async def load_for(provider_type: str) -> None:
+    """Import an API provider's SDK off the event loop: the first import takes 1-2 s of CPU,
+    and the loop also carries the other chats' streams."""
+    name, load = {
+        "google": ("google.genai", _genai_types),
+        "anthropic": ("anthropic", _anthropic),
+        "ollama": ("ollama", _ollama),
+    }.get(provider_type, ("openai", _openai))
+    if name not in sys.modules:
+        await asyncio.to_thread(load)

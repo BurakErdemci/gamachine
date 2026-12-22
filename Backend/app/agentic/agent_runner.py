@@ -34,6 +34,7 @@ from agentic.chat_model import subscription_family
 from agentic.side_prompt import SideTurn, API_SYSTEM_CONTEXT as _SIDE_API_CONTEXT
 
 
+import lazy_sdk
 from lazy_sdk import anthropic, genai, genai_types as gtypes, openai
 
 from tools.tool_registry import (
@@ -2560,6 +2561,8 @@ class AgentRunner:
             # API loops keep no session: every side turn carries all its parts.
             user_message = _side.text(full=True)
             self.context = _SIDE_API_CONTEXT
+        if self.provider_type != "subscription":
+            await lazy_sdk.load_for(self.provider_type)
         if self.provider_type == "google":
             stream = self._run_gemini(user_message)
         elif self.provider_type == "anthropic":
