@@ -243,7 +243,7 @@ it('hands focus back to the composer when another device closed the card first',
   expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Compose' }))
 })
 
-it('hands focus to the next waiting card when no decision line replaces the resolved card', async () => {
+it('hands focus to the next waiting card itself, so a repeated Enter answers nothing', async () => {
   gateReply('already_answered')
   render(<Gates kind="command" next />)
   fireEvent.click(screen.getByText('Show card'))
@@ -251,7 +251,9 @@ it('hands focus to the next waiting card when no decision line replaces the reso
   approve.focus()
   await settleClick(approve)
   expect(screen.queryByTestId('decision-line')).toBeNull()
-  expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Preview' }))
+  const next = screen.getByRole('button', { name: 'Preview' }).closest('.approval')
+  expect(next).not.toBeNull()
+  expect(document.activeElement).toBe(next)
 })
 
 it('keeps a failed MCP rejection in the chat with the attempted choice and the warning', async () => {

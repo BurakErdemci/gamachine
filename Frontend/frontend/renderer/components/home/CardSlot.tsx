@@ -45,16 +45,12 @@ function handOffFocus(card: HTMLElement, thread: HTMLElement, id: string, chat: 
       return;
     }
 
-    const controls = 'button, input, select, textarea, summary, a[href], [tabindex]';
-    const waiting = Array.from(thread.querySelectorAll<HTMLElement>('.card-slot')).flatMap(slot =>
-      preceding.has(slot) || slot.querySelector('.approval:not(.is-waiting)')
-        ? [] : Array.from(slot.querySelectorAll<HTMLElement>(controls))
-    ).find(el => {
-      if (el.tabIndex < 0 || el.matches(':disabled, [aria-disabled="true"]')
-        || el.closest('[hidden], [inert], [aria-hidden="true"], fieldset:disabled')) return false;
-      const closed = el.closest('details:not([open])');
-      return !closed || !!closed.querySelector(':scope > summary')?.contains(el);
-    });
+    // The card itself, never its button: a repeated Enter must not approve a request nobody has read.
+    const waiting = Array.from(thread.querySelectorAll<HTMLElement>('.card-slot'))
+      .filter(slot => !preceding.has(slot))
+      .map(slot => slot.querySelector<HTMLElement>('.approval.is-waiting'))
+      .find(el => el && !el.closest('[hidden], [inert], [aria-hidden="true"]'));
+    if (waiting) waiting.tabIndex = -1;
     const composer = thread.closest('.stage')?.querySelector<HTMLElement>('.composer textarea')
       ?? document.querySelector<HTMLElement>('.composer textarea');
     (waiting ?? composer)?.focus({ preventScroll: true });
