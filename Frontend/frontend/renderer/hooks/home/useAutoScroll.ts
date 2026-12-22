@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { calm, FOLLOWED, GLIDE_PX_PER_MS, HOLD_ROOM, HOLD_VIEW } from '../../lib/motion';
 
 /**
  * "Stick to bottom" scrolling for an append-only list (chat, console log).
@@ -48,7 +49,84 @@ const scrollingAncestor = (el: HTMLElement | null): HTMLElement | null => {
   return null;
 };
 
-export const useAutoScroll = (): AutoScroll => {
+interface Room {
+  /** Height the list had before the fold; the room is what is missing to it. 0: nothing is kept. */
+  until: number;
+  given: number;
+  asked: number;
+}
+const NO_ROOM: Room = { until: 0, given: 0, asked: 0 };
+/** A fold that was announced starts within this time. */
+const FOLD_STARTS_MS = 700;
+
+/** A pinned list further than this from its end was opened, not grown: it goes there at once. */
+const FAR_VIEWS = 1.5;
+/** After a chat is opened its messages and pictures still arrive; none of that is news to glide after. */
+const OPENING_MS = 1200;
+/** Room kept free for a folded card never takes more of the view than this. */
+const ROOM_SHARE = 0.5;
+
+/**
+ * Follows the end of `el` at a reading pace: it speeds up softly, never passes GLIDE_PX_PER_MS and stops
+ * on the last pixel. One frame loop, alive only while there is a distance left.
+ */
+class Follower {
+  private frame = 0;
+  private last = 0;
+  private x = 0;
+  private speed = 0;
+  private trip: { from: number; start: number; ms: number } | null = null;
+  constructor(readonly el: HTMLElement, private readonly pinned: () => boolean) {}
+
+  private end = () => this.el.scrollHeight - this.el.clientHeight;
+  jump() { this.stop(); this.el.scrollTop = this.end(); }
+  stop() { cancelAnimationFrame(this.frame); this.frame = 0; this.speed = 0; this.trip = null; }
+  follow() {
+    if (this.frame) return;
+    if (this.end() - this.el.scrollTop < 1) return;
+    this.x = this.el.scrollTop;
+    this.last = performance.now();
+    this.frame = requestAnimationFrame(this.step);
+  }
+  /** The user asked for the end from further up: a short trip whatever the distance. */
+  travel() {
+    const away = this.end() - this.el.scrollTop;
+    this.stop();
+    if (away < 1) return;
+    this.trip = { from: this.el.scrollTop, start: performance.now(), ms: Math.min(480, 220 + away * 0.2) };
+    this.frame = requestAnimationFrame(this.step);
+  }
+  private step = (now: number) => {
+    this.frame = 0;
+    if (!this.pinned() || !this.el.isConnected) { this.stop(); return; }
+    const end = this.end();
+    if (this.trip) {
+      const p = Math.min(1, Math.max(0, now - this.trip.start) / this.trip.ms);
+      this.x = this.trip.from + (end - this.trip.from) * (1 - (1 - p) ** 3);
+      if (p === 1) this.trip = null;
+    } else {
+      // Counted in 60 Hz frames at most: after a slow frame it goes on at its pace instead of catching up in one leap.
+      const dt = Math.min(17, Math.max(1, now - this.last));
+      // The browser moved it (the list got shorter): go on from there.
+      if (Math.abs(this.el.scrollTop - this.x) > 1.5) this.x = this.el.scrollTop;
+      const want = Math.min(GLIDE_PX_PER_MS, (end - this.x) / 90);
+      this.speed += (want - this.speed) * (1 - Math.exp(-dt / 45));
+      this.x = Math.min(end, this.x + this.speed * dt);
+    }
+    this.last = now;
+    const there = end - this.x < 0.6 && !this.trip;
+    this.el.scrollTop = there ? end : this.x;
+    if (there) this.speed = 0; else this.frame = requestAnimationFrame(this.step);
+    this.el.dispatchEvent(new Event(FOLLOWED));
+  };
+}
+
+/**
+ * `glide`: the chat thread. Growth is followed at a reading pace instead of a jump, a card that folds
+ * away leaves its room behind until new text fills it, and one turn of the wheel upwards is enough to
+ * stay where you are.
+ */
+export const useAutoScroll = ({ glide = false }: { glide?: boolean } = {}): AutoScroll => {
   const endRef = useRef<HTMLDivElement>(null);
   // A ref as well as state: the follow decision is read inside effects that must
   // NOT re-run when it flips (re-running would scroll on the very render that
@@ -59,15 +137,31 @@ export const useAutoScroll = (): AutoScroll => {
   // "our own follow scroll has not caught up with the content yet".
   const lastTopRef = useRef<{ el: HTMLElement; top: number } | null>(null);
   const growthRef = useRef<{ observer: ResizeObserver; target: Element } | null>(null);
+  const followerRef = useRef<Follower | null>(null);
+  const openedAtRef = useRef(0);
+  // The user went up with the wheel or a key; coming back down to the end takes it away.
+  const heldRef = useRef(false);
+  const roomRef = useRef<Room>({ ...NO_ROOM });
 
   const setPinned = useCallback((value: boolean) => {
     pinnedRef.current = value;
+    if (followerRef.current) followerRef.current.el.dataset.follow = value ? 'on' : 'off';
     setIsPinned(prev => (prev === value ? prev : value));
   }, []);
 
   // Records where the container is before a programmatic scroll, so the first
   // scroll event that scroll produces is compared with a real starting point.
-  const scrollEnd = useCallback((behavior: ScrollBehavior) => {
+  const scrollEnd = useCallback((behavior: ScrollBehavior, asked = false) => {
+    const f = followerRef.current;
+    if (f?.el.isConnected && endRef.current && f.el.contains(endRef.current)) {
+      lastTopRef.current = { el: f.el, top: f.el.scrollTop };
+      const away = f.el.scrollHeight - f.el.clientHeight - f.el.scrollTop;
+      const opening = performance.now() - openedAtRef.current < OPENING_MS;
+      if (calm() || (asked ? behavior === 'auto' : opening || away > f.el.clientHeight * FAR_VIEWS)) f.jump();
+      else if (asked && !pinnedRef.current) f.travel();
+      else f.follow();
+      return;
+    }
     // The container `onScroll` already reported wins over the layout guess: an
     // inner box that overflows by a pixel must not take its place.
     const seen = lastTopRef.current?.el;
@@ -75,6 +169,30 @@ export const useAutoScroll = (): AutoScroll => {
       ? seen : scrollingAncestor(endRef.current);
     if (container) lastTopRef.current = { el: container, top: container.scrollTop };
     endRef.current?.scrollIntoView({ behavior });
+  }, []);
+
+  /**
+   * What a fold took away stays as empty room at the end until the next words fill it. Runs between
+   * layout and paint: the browser has already pulled the view up by then, so its place is put back.
+   */
+  const keepRoom = useCallback((thread: HTMLElement, list: HTMLElement) => {
+    const room = roomRef.current;
+    const end = endRef.current;
+    if (!room.until || !end) return;
+    const content = list.offsetHeight - room.given;
+    const give = Math.round(Math.min(Math.max(0, room.until - content), thread.clientHeight * ROOM_SHARE));
+    // The list is as tall as before: filled again, or the fold has not begun yet.
+    if (content >= room.until && (room.given || performance.now() - room.asked > FOLD_STARTS_MS)) room.until = 0;
+    if (give === room.given) return;
+    const top = lastTopRef.current?.el === thread ? Math.max(lastTopRef.current.top, thread.scrollTop) : thread.scrollTop;
+    room.given = give;
+    end.style.marginBottom = give ? `${give}px` : '';
+    if (pinnedRef.current && thread.scrollTop < top) thread.scrollTop = top;
+  }, []);
+  const stopRef = useRef<AbortController | null>(null);
+  const dropRoom = useCallback(() => {
+    roomRef.current = { ...NO_ROOM };
+    if (endRef.current) endRef.current.style.marginBottom = '';
   }, []);
 
   /**
@@ -91,17 +209,57 @@ export const useAutoScroll = (): AutoScroll => {
     if (!target || typeof ResizeObserver === 'undefined') return;
     if (growthRef.current?.target === target) return;
     growthRef.current?.observer.disconnect();
-    const observer = new ResizeObserver(() => { if (pinnedRef.current) scrollEnd('auto'); });
+    stopRef.current?.abort();
+    followerRef.current?.stop();
+    followerRef.current = null;
+    const thread = glide ? target.closest<HTMLElement>('.thread') : null;
+    if (thread) {
+      followerRef.current = new Follower(thread, () => pinnedRef.current);
+      thread.dataset.follow = pinnedRef.current ? 'on' : 'off';
+    }
+    roomRef.current = { ...NO_ROOM };
+    const observer = new ResizeObserver(() => {
+      if (thread) keepRoom(thread, target as HTMLElement);
+      if (pinnedRef.current) scrollEnd('auto');
+    });
     observer.observe(target);
+    if (thread) {
+      observer.observe(thread); // the message box growing takes from the view
+      const up = () => {
+        if (thread.scrollHeight <= thread.clientHeight) return;
+        heldRef.current = true;
+        setPinned(false);
+      };
+      const on = { passive: true, signal: (stopRef.current = new AbortController()).signal };
+      thread.addEventListener('wheel', e => { if (e.deltaY < 0) up(); }, on);
+      thread.addEventListener('keydown', e => { if (/^(PageUp|ArrowUp|Home)$/.test(e.key) && e.target === thread) up(); }, on);
+      thread.addEventListener(HOLD_ROOM, () => {
+        const room = roomRef.current;
+        if (!pinnedRef.current) return;
+        room.until = Math.max(room.until, (target as HTMLElement).offsetHeight - room.given);
+        room.asked = performance.now();
+      }, on);
+      thread.addEventListener(HOLD_VIEW, e => {
+        const below = thread.scrollHeight - thread.scrollTop - thread.clientHeight;
+        if ((e as CustomEvent).detail) setPinned(false);
+        else if (below <= BOTTOM_TOLERANCE_PX && !heldRef.current) setPinned(true);
+      }, on);
+    }
     growthRef.current = { observer, target };
-  }, [scrollEnd]);
+  }, [scrollEnd, glide, keepRoom, setPinned]);
 
   useEffect(() => { watchGrowth(); });
-  useEffect(() => () => { growthRef.current?.observer.disconnect(); growthRef.current = null; }, []);
+  useEffect(() => () => {
+    growthRef.current?.observer.disconnect();
+    growthRef.current = null;
+    stopRef.current?.abort();
+    followerRef.current?.stop();
+  }, []);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
     watchGrowth();
-    scrollEnd(behavior);
+    scrollEnd(behavior, true);
+    heldRef.current = false;
     setPinned(true);
   }, [setPinned, scrollEnd, watchGrowth]);
 
@@ -127,11 +285,24 @@ export const useAutoScroll = (): AutoScroll => {
     const top = el.scrollTop;
     const prev = lastTopRef.current?.el === el ? lastTopRef.current.top : null;
     lastTopRef.current = { el, top };
-    if (el.scrollHeight - top - el.clientHeight <= BOTTOM_TOLERANCE_PX) setPinned(true);
-    else if (prev === null || top < prev) setPinned(false);
-  }, [setPinned]);
+    const below = el.scrollHeight - top - el.clientHeight;
+    if (below <= BOTTOM_TOLERANCE_PX) {
+      if (heldRef.current && (below > 1 || (prev !== null && top < prev))) return;
+      heldRef.current = false;
+      setPinned(true);
+    } else {
+      if (prev === null || top < prev) setPinned(false);
+      // The kept room is out of sight here: giving it back moves nothing on screen.
+      if (!pinnedRef.current && roomRef.current.given && below > roomRef.current.given + BOTTOM_TOLERANCE_PX) dropRoom();
+    }
+  }, [setPinned, dropRoom]);
 
-  const repin = useCallback(() => setPinned(true), [setPinned]);
+  const repin = useCallback(() => {
+    openedAtRef.current = performance.now();
+    heldRef.current = false;
+    dropRoom();
+    setPinned(true);
+  }, [setPinned, dropRoom]);
 
   return { endRef, onScroll, isPinned, followIfPinned, scrollToBottom, repin };
 };
