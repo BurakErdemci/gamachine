@@ -18,17 +18,30 @@ export const spokenTime = (seconds: number, t: T): string => {
 
 const count = (f: PlayFacts, o: Outcome) => f.runs.filter(r => r.outcome === o).length;
 
+function headlineReportsMissingRuns(f: PlayFacts): boolean {
+  return f.asked > f.runs.length && !f.scenarios && (f.runs.length > 0 || (!f.frames && !f.shot && !f.failed));
+}
+
 /** One sentence for what the test showed. Wins are named only when the game itself said so. */
 export function playHeadline(f: PlayFacts, t: T): string {
   if (f.failed && !playShows(f)) return t('play.failed');
   if (f.scenarios) {
-    const all = f.scenarios.passed + f.scenarios.failed;
-    return f.scenarios.failed ? t('play.scenariosSome', { n: all, k: f.scenarios.passed }) : t('play.scenariosAll', { n: all });
+    const { passed, failed } = f.scenarios;
+    if (passed === null) return t('play.scenariosMissing');
+    if (failed === null) return t('play.scenariosPartial', { k: passed });
+    const all = passed + failed;
+    return failed ? t('play.scenariosSome', { n: all, k: passed }) : t('play.scenariosAll', { n: all });
   }
   const n = f.runs.length;
+  const won = count(f, 'won');
+  const lost = count(f, 'lost');
+  if (headlineReportsMissingRuns(f)) {
+    if (!n) return t('play.noRunResult');
+    return won || lost
+      ? t('play.partialWins', { n: f.asked, k: n, w: won })
+      : t('play.partial', { n: f.asked, k: n });
+  }
   if (n) {
-    const won = count(f, 'won');
-    const lost = count(f, 'lost');
     const goal = count(f, 'goal');
     if (count(f, 'error')) return t('play.brokeIn', { n, k: count(f, 'error') });
     if (n === 1) return t(won ? 'play.wonOne' : lost ? 'play.lostOne' : goal ? 'play.goalOne' : f.bench ? 'play.benchOne' : 'play.timeOne');
@@ -188,16 +201,18 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
 
   const seconds = facts.runs.reduce((n, r) => n + (r.seconds ?? 0), 0);
   const played = facts.runs.length;
+  const missingRuns = facts.asked > played;
+  const missingScenarios = facts.scenarios?.passed === null || facts.scenarios?.failed === null;
   const title = busy
     ? facts.asked > 1 ? t('play.nowRun', { k: Math.min(played + 1, facts.asked), n: facts.asked }) : t(facts.calls === 1 && !rows ? 'play.opening' : 'play.now')
     : playHeadline(facts, t);
   const small = [
     seconds ? t('play.gameTime', { sure: spokenTime(seconds, t) }) : null,
     facts.frames && !played ? t('play.frames', { n: facts.frames }) : null,
-    facts.errors === 0 && !facts.cut ? t('play.clean') : facts.errors ? t('play.errors', { n: facts.errors }) : null,
-    !busy && facts.cut ? t('play.cut', { k: played, n: facts.asked }) : null,
+    facts.errors === 0 && !missingRuns && !missingScenarios ? t('play.clean') : facts.errors ? t('play.errors', { n: facts.errors }) : null,
+    !busy && missingRuns && !headlineReportsMissingRuns(facts) ? t('play.cut', { k: played, n: facts.asked }) : null,
   ].filter(Boolean).join(' · ');
-  const bad = !busy && (!!facts.failed || !!facts.errors || facts.runs.some(r => r.outcome === 'error') || !!facts.scenarios?.failed);
+  const bad = !busy && (!!facts.failed || !!facts.errors || facts.runs.some(r => r.outcome === 'error' || !!r.errors) || !!facts.scenarios?.failed);
 
   return (
     <div ref={slot} className="play-slot" data-settling={waiting && shows ? '' : undefined}>

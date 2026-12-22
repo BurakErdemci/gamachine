@@ -115,7 +115,7 @@ function readReply(entry: ToolCallEntry): Reply | null {
 
 /** `goal`: the condition the agent waited for came true, but nothing says it was a win. */
 export type Outcome = 'won' | 'lost' | 'goal' | 'time' | 'error' | 'stopped';
-export interface PlayRun { outcome: Outcome; seed: number | null; seconds: number | null; errors: number }
+export interface PlayRun { outcome: Outcome; seed: number | null; seconds: number | null; errors: number | null }
 
 export interface PlayFacts {
   calls: number;
@@ -127,7 +127,7 @@ export interface PlayFacts {
   asked: number;
   cut: boolean;
   /** Frames stepped by hand (play_step). */
-  frames: number;
+  frames: number | null;
   /** Null: no reply said. */
   errors: number | null;
   firstError?: string;
@@ -135,30 +135,41 @@ export interface PlayFacts {
   state: [string, string][];
   /** Full-size picture on disk (Library/GamachineCaptures). */
   shot?: string;
-  scenarios?: { passed: number; failed: number };
+  scenarios?: { passed: number | null; failed: number | null };
   /** Speed test only (no pictures). */
   bench: boolean;
   /** The game could not be played: the tool's own words. */
   failed?: string;
 }
 
-const WIN = /(?:^|[._])(?:is|has)?_?(?:won|win|victory|cleared|completed?)$/i;
-const LOSS = /(?:^|[._])(?:is|has)?_?(?:lost|lose|defeat|dead|died|game_?over)$/i;
+const GAME = /^(?:game|match|run|level|stage|session)$/i;
+const PLAYER = /^(?:player|hero)$/i;
+
+function outcomeKey(key: string): 'won' | 'lost' | null {
+  const match = /(?:^|[._])(?:is|has)?_?(won|win|victory|lost|lose|defeat|game_?over|dead|died|completed|cleared)$/i.exec(key);
+  if (!match) return null;
+  const word = match[1].toLowerCase();
+  if (['won', 'win', 'victory'].includes(word)) return 'won';
+  if (['lost', 'lose', 'defeat', 'gameover', 'game_over'].includes(word)) return 'lost';
+  const owner = key.slice(0, match.index).split('.').pop() ?? '';
+  const words = owner.replace(/([a-z0-9])([A-Z])/g, '$1 $2').split(/[ _]+/);
+  if (word === 'dead' || word === 'died') return !owner || words.some(part => PLAYER.test(part)) ? 'lost' : null;
+  return !owner || words.some(part => GAME.test(part)) ? 'won' : null;
+}
 const yes = (v: unknown) => v === true || v === 1;
 
 function outcomeOf(row: Record<string, any>, until: Record<string, any>): Outcome {
   const by = row.stopped_by;
   if (by === 'error') return 'error';
   if (by === 'aborted' || by === 'stopped' || by === 'wall_clock') return 'stopped';
-  const state = Object.entries(asObject(row.final_state));
-  if (state.some(([k, v]) => LOSS.test(k) && yes(v)) || state.some(([, v]) => /^(lost|defeat|game_?over)$/i.test(String(v)))) return 'lost';
-  if (state.some(([k, v]) => WIN.test(k) && yes(v)) || state.some(([, v]) => /^(won|victory)$/i.test(String(v)))) return 'won';
+  const state = Object.entries(asObject(row.final_state)).map(([k, v]) => ({ outcome: outcomeKey(k), value: v }));
+  if (state.some(s => s.outcome === 'lost' && yes(s.value) || /^(lost|defeat|game_?over)$/i.test(String(s.value)))) return 'lost';
+  if (state.some(s => s.outcome === 'won' && yes(s.value) || /^(won|victory)$/i.test(String(s.value)))) return 'won';
   if (by === 'until') {
-    const hook = String(until.hook ?? '');
     const asked = until.op === '==' && yes(until.value);
-    return asked && WIN.test(hook) ? 'won' : asked && LOSS.test(hook) ? 'lost' : 'goal';
+    return (asked && outcomeKey(String(until.hook ?? ''))) || 'goal';
   }
-  if (state.some(([k, v]) => WIN.test(k) && (v === false || v === 0))) return 'lost';
+  if (state.some(s => s.outcome === 'won' && (s.value === false || s.value === 0))) return 'lost';
   return 'time';
 }
 
@@ -169,6 +180,25 @@ const plain = (v: unknown): string | null =>
 
 const startsRun = (call: PlayCall) => ['start', 'play_bench'].includes(String(call.args.action ?? 'start').toLowerCase());
 
+const replyCount = (value: unknown, missing: number | null) =>
+  typeof value === 'number' && Number.isFinite(value) ? value : missing;
+
+interface PlayJob {
+  id?: string;
+  runs: PlayRun[];
+  asked: number;
+  until: Record<string, unknown>;
+  cut: boolean;
+}
+
+function newJob(call?: PlayCall): PlayJob {
+  return {
+    runs: [], cut: false,
+    asked: Array.isArray(call?.args.seeds) ? call.args.seeds.length : 1,
+    until: asObject(call?.args.until),
+  };
+}
+
 /** `earlier`: the test's calls before a word was said in between; they started the runs these calls report. */
 export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFacts {
   const facts: PlayFacts = {
@@ -177,28 +207,27 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
     busy: calls.some(c => c.entry.success === undefined && !(c.tool === 'play_session' && c.args.action !== 'start')),
     runs: [], asked: 0, cut: false, frames: 0, errors: null, state: [], bench: false,
   };
-  const jobs = new Map<string, { runs: PlayRun[]; asked: number; errors: number }>();
-  let job = '';
-  let until: Record<string, any> = {};
-  let stepErrors: number | null = null;
+  const jobs = new Set<PlayJob>();
+  const earlierStart = [...earlier].reverse().find(call => call.tool === 'play_run' && startsRun(call));
+  let current = newJob(earlierStart);
+  const byId = new Map<string, PlayJob>();
+  const setBench = (call: PlayCall) => { facts.bench = call.args.action === 'play_bench' || call.args.headless === true; };
+  if (earlierStart) setBench(earlierStart);
+  const stepErrors: (number | null)[] = [];
   let playing = false;
-  const begin = (call: PlayCall) => {
-    until = asObject(call.args.until);
-    facts.bench = call.args.action === 'play_bench' || call.args.headless === true;
-    return Array.isArray(call.args.seeds) ? call.args.seeds.length : 1;
-  };
-  for (const call of earlier) if (call.tool === 'play_run' && startsRun(call)) begin(call);
   const seeState = (state: unknown) => {
     // Won or lost is said by the runs themselves.
-    const list = Object.entries(asObject(state)).filter(([k]) => !WIN.test(k) && !LOSS.test(k)).map(([k, v]) => [k, plain(v)] as const).filter((e): e is [string, string] => e[1] !== null);
+    const list = Object.entries(asObject(state)).filter(([k]) => !outcomeKey(k)).map(([k, v]) => [k, plain(v)] as const).filter((e): e is [string, string] => e[1] !== null);
     if (list.length) facts.state = list;
   };
   const seeShot = (path: unknown) => { if (typeof path === 'string' && /\.(png|jpe?g)$/i.test(path)) facts.shot = path; };
 
   for (const call of calls) {
-    if (call.tool === 'play_run' && startsRun(call)) {
-      job = `call${jobs.size}`;
-      jobs.set(job, { runs: [], asked: begin(call), errors: 0 });
+    const starting = call.tool === 'play_run' && startsRun(call);
+    if (starting) {
+      current = newJob(call);
+      jobs.add(current);
+      setBench(call);
     }
     const reply = readReply(call.entry);
     if (!reply) {
@@ -212,45 +241,60 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
     if (call.tool === 'play_run') playing = data.status === 'running';
     if (typeof data.scene === 'string' && data.scene) facts.scene = data.scene.split('/').pop()!.replace(/\.unity$/, '');
     if (call.tool === 'play_run') {
-      const now = jobs.get(job) ?? { runs: [], asked: 1, errors: 0 };
-      jobs.set(job, now);
+      const id = typeof data.job_id === 'string' ? data.job_id : undefined;
+      let now = current;
+      if (!starting && id && current.id !== id) {
+        now = byId.get(id) ?? (current.id ? newJob() : current);
+      }
+      if (id) {
+        now.id = id;
+        byId.set(id, now);
+      }
+      jobs.add(now);
       if (typeof data.runs === 'number') now.asked = data.runs;
       const rows = Array.isArray(data.results) ? data.results : Array.isArray(data.completed_results) ? data.completed_results : null;
       if (rows) {
-        const whole = rows.map(asObject).filter((_, i) => !reply.open.has(rows[i]));
-        now.runs = whole.map(row => ({
-          outcome: outcomeOf(row, until), seed: typeof row.seed === 'number' ? row.seed : null,
-          seconds: typeof row.game_seconds === 'number' ? row.game_seconds : null, errors: Number(row.errors) || 0,
+        const whole = rows.filter(row => !reply.open.has(row)).map(asObject);
+        const arrived = whole.map(row => ({
+          outcome: outcomeOf(row, now.until), seed: typeof row.seed === 'number' ? row.seed : null,
+          seconds: typeof row.game_seconds === 'number' ? row.game_seconds : null, errors: replyCount(row.errors, reply.cut ? null : 0),
         }));
-        now.errors = whole.reduce((n, row) => n + (Number(row.errors) || 0), 0);
-        facts.cut = reply.cut && whole.length < now.asked;
+        // Status replies contain the same completed runs from the start of the job.
+        // A shorter reply cannot take away a result that already arrived.
+        arrived.forEach((run, i) => {
+          now.runs[i] = run.errors === null && now.runs[i]?.errors != null ? { ...run, errors: now.runs[i].errors } : run;
+        });
+        now.cut = reply.cut && now.runs.length < now.asked;
         for (const row of whole) {
           seeState(row.final_state);
           const first = asObject(Array.isArray(row.first_errors) ? row.first_errors[0] : null).message;
           if (typeof first === 'string') facts.firstError ??= first.split('\n')[0].slice(0, 160);
           for (const c of Array.isArray(row.captures) ? row.captures : []) seeShot(asObject(c).path);
         }
-      }
+      } else if (reply.cut && now.runs.length < now.asked) now.cut = true;
       seeShot(asObject(data.last_frame).path);
     } else if (call.tool === 'play_step') {
-      facts.frames += Number(data.frames_stepped) || 0;
-      if (typeof data.errors === 'number') stepErrors = (stepErrors ?? 0) + data.errors;
+      const frames = replyCount(data.frames_stepped, reply.cut ? null : 0);
+      facts.frames = facts.frames === null || frames === null ? null : facts.frames + frames;
+      if (typeof data.errors === 'number' || reply.cut) stepErrors.push(replyCount(data.errors, null));
       if (Array.isArray(data.first_errors) && typeof data.first_errors[0] === 'string') facts.firstError ??= data.first_errors[0].split('\n')[0].slice(0, 160);
       seeState(data.state);
       for (const c of Array.isArray(data.captures) ? data.captures : []) seeShot(asObject(c).path);
       seeShot(asObject(data.image).path);
     } else if (call.tool === 'play_capture') seeShot(data.path);
-    else if (call.tool === 'run_playtest' && (typeof data.passed === 'number' || typeof data.failed === 'number')) {
-      facts.scenarios = { passed: Number(data.passed) || 0, failed: Number(data.failed) || 0 };
+    else if (call.tool === 'run_playtest' && (reply.cut || typeof data.passed === 'number' || typeof data.failed === 'number')) {
+      const missing = reply.cut ? null : 0;
+      facts.scenarios = { passed: replyCount(data.passed, missing), failed: replyCount(data.failed, missing) };
     }
   }
   facts.busy ||= playing;
-  for (const j of jobs.values()) {
-    facts.runs.push(...j.runs);
-    facts.asked += j.asked;
+  for (const job of jobs) {
+    facts.runs.push(...job.runs);
+    facts.asked += job.asked;
+    facts.cut ||= job.cut;
   }
-  const said = [...jobs.values()].filter(j => j.runs.length);
-  if (said.length || stepErrors !== null) facts.errors = said.reduce((n, j) => n + j.errors, 0) + (stepErrors ?? 0);
+  const errors = [...stepErrors, ...facts.runs.map(run => run.errors)];
+  if (errors.length && errors.every(n => n !== null)) facts.errors = errors.reduce((sum, n) => sum + (n ?? 0), 0);
   return facts;
 }
 
@@ -270,4 +314,4 @@ export function playGoing(steps: ToolCallEntry[] | undefined, text: string): Pla
 }
 
 /** Something was really played or seen, so it is worth more than a line in the step list. */
-export const playShows = (f: PlayFacts): boolean => f.runs.length > 0 || !!f.shot || f.frames > 0 || !!f.scenarios;
+export const playShows = (f: PlayFacts): boolean => f.runs.length > 0 || !!f.shot || (f.frames ?? 0) > 0 || !!f.scenarios || f.asked > 0 && !f.failed;

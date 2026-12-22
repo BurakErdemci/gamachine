@@ -3,6 +3,8 @@ import { describe, it, expect, afterEach, vi } from 'vitest'
 import React from 'react'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { ToolGroup } from '../renderer/components/home/ToolGroup'
+import { ResultLine } from '../renderer/components/home/ResultLine'
+import { cevir } from '../renderer/lib/i18n'
 import { playCall, playFacts, playGoing, readJson, type PlayCall } from '../renderer/lib/playtest'
 import { NewsContext } from '../renderer/lib/arrival'
 import { answerFlow, keepPlaces } from '../renderer/lib/answerFlow'
@@ -52,6 +54,35 @@ describe('reading the replies', () => {
     expect(facts(call('play_session', { action: 'stop' })).busy).toBe(false)
   })
 
+  it('remembers a cut on each job until that job sends its full results', () => {
+    const rows = [run(1), run(2)]
+    const complete = done(rows, { job_id: 'first' })
+    const cut = complete.slice(0, complete.indexOf('{"index":0,"seed":2') + 8)
+    const first = call('play_run', { action: 'start', seeds: [1, 2] }, cut)
+    const second = call('play_run', { action: 'start', seeds: [3] }, done([run(3)], { job_id: 'second' }))
+    const recovered = call('play_run', { action: 'status' }, complete)
+    expect(facts(first, second)).toMatchObject({ cut: true, asked: 3 })
+    const combined = facts(first, second, recovered)
+    expect(combined.cut).toBe(false)
+    expect(combined.runs.map(r => r.seed)).toEqual([1, 2, 3])
+  })
+
+  it('keeps deaths and completions of other objects as state, including an until hook', () => {
+    const observed = { 'Boss.IsDead': true, 'Tutorial.IsCompleted': true }
+    const rows = [
+      run(1, { final_state: observed }),
+      run(2, { final_state: { 'PlayerHealth.IsDead': true } }),
+      run(3, { final_state: { 'LevelManager.IsCleared': true } }),
+      run(4, { final_state: { 'Rules.GameOver': true } }),
+    ]
+    const reply = facts(call('play_run', { action: 'start', until: { hook: 'Tutorial.IsCompleted', op: '==', value: true } }, done(rows)))
+    expect(reply.state).toEqual([['Boss.IsDead', 'true'], ['Tutorial.IsCompleted', 'true']])
+    expect(reply.runs.map(r => r.outcome)).toEqual(['goal', 'lost', 'won', 'lost'])
+    const playerUntil = facts(call('play_run', { action: 'start', until: { hook: 'Hero.HasDied', op: '==', value: true } },
+      done([run(1, { final_state: {} })])))
+    expect(playerUntil.runs[0].outcome).toBe('lost')
+  })
+
   it('readJson drops the number it was cut in', () => {
     expect(readJson('{"a":1,"b":[1,2,3').value).toEqual({ a: 1, b: [1, 2] })
     expect(readJson('not json').value).toBeUndefined()
@@ -61,6 +92,58 @@ describe('reading the replies', () => {
 describe('the card', () => {
   const steps = [call('play_session', { action: 'start' }, '{"success":true,"data":{"playing":true,"scene":"Assets/Scenes/Hall.unity"}}'),
     call('play_run', START, '{"success":true,"data":{"status":"running","runs":3}}'), call('play_run', { action: 'wait' }, done([run(1), run(2), run(3)]))]
+
+  it('shows a stopped run as stopped even if the last observed state said it had won', () => {
+    const tools = [call('play_run', START, done([
+      run(1, { stopped_by: 'stopped', captures: [] }),
+      run(2, { captures: [] }),
+    ]))]
+    render(<ToolGroup tools={tools} />)
+    const card = screen.getByTestId('playtest-card')
+    expect(card.querySelectorAll('.play-pips li[data-o=stopped]')).toHaveLength(1)
+    expect(card.querySelectorAll('.play-pips li[data-o=won]')).toHaveLength(1)
+    expect(card.textContent).toContain(cevir('play.wonSome', { n: 2, k: 1 }))
+  })
+
+  it('shows partial results in the card and done line when the turn ended before the runs', () => {
+    const tools = [call('play_run', START, done([run(1, { captures: [] })], { status: 'running', runs: 3 }))]
+    render(<>
+      <ToolGroup tools={tools} />
+      <ResultLine msg={{ id: 1, role: 'assistant', content: '', timestamp: '', smells: [], took_ms: 8000, tool_calls: tools }} />
+    </>)
+    const headline = cevir('play.partialWins', { n: 3, k: 1, w: 1 })
+    const card = screen.getByTestId('playtest-card')
+    expect(card.querySelector('.play-title')?.textContent).toBe(headline)
+    expect(card.textContent).not.toContain(cevir('play.cut', { k: 1, n: 3 }))
+    expect(card.textContent).not.toContain(cevir('play.clean'))
+    expect(screen.getByTestId('result-line').textContent).toContain(headline)
+  })
+
+  const unfinishedRun = call('play_run', { action: 'start' }, done([], { status: 'running', runs: 1 }))
+
+  it('says plainly when a run returned no result', () => {
+    const tools = [unfinishedRun]
+    render(<>
+      <ToolGroup tools={tools} />
+      <ResultLine msg={{ id: 1, role: 'assistant', content: '', timestamp: '', smells: [], took_ms: 8000, tool_calls: tools }} />
+    </>)
+    const card = screen.getByTestId('playtest-card')
+    const headline = 'Oyun turunun sonucu gelmedi'
+    expect(card.querySelector('.play-title')?.textContent).toBe(headline)
+    expect(card.textContent).not.toContain(cevir('play.cut', { k: 0, n: 1 }))
+    expect(screen.getByTestId('result-line').textContent).toContain(headline)
+  })
+
+  it.each([
+    [call('play_step', {}, '{"success":true,"data":{"frames_stepped":4,"errors":0}}'), cevir('play.stepped')],
+    [call('play_capture', {}, '{"success":true,"data":{"path":"frame.png"}}'), cevir('play.looked')],
+  ])('keeps an observed step or picture in the headline when no run result arrived (%#)', (observed, headline) => {
+    render(<ToolGroup tools={[unfinishedRun, observed]} />)
+    const card = screen.getByTestId('playtest-card')
+    expect(card.querySelector('.play-title')?.textContent).toBe(headline)
+    expect(card.querySelector('.play-small')?.textContent).toContain(cevir('play.cut', { k: 0, n: 1 }))
+    expect(card.textContent).not.toContain(cevir('play.clean'))
+  })
 
   it('shows the runs and the frame, read only through the guarded channel', async () => {
     const invoke = vi.fn().mockResolvedValue({ data: new Uint8Array([1]) })
