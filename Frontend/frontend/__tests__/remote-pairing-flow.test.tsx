@@ -107,12 +107,22 @@ describe('pairing links in /app/', () => {
     const { mount, pair } = setup()
     mount()
     expect(await screen.findByText('Add to your home screen first')).toBeTruthy()
-    expect(window.location.hash).toBe('')
+    expect(window.location.hash).toBe(hash) // the installed app starts with this address
     expect(pair).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: 'Copy pairing link' }))
     expect(writeText).toHaveBeenCalledExactlyOnceWith(url)
     fireEvent.click(screen.getByRole('button', { name: 'Pair here anyway' }))
     await waitFor(() => expect(pair).toHaveBeenCalledTimes(1))
+    expect(window.location.hash).toBe('')
+  })
+
+  it('goes straight to the paired PC when the home-screen icon brings its own link again', async () => {
+    const { mount, pair, start } = setup({ ...saved, pairId: 'new-pc' })
+    mount()
+    expect(await screen.findByText('Chat workspace')).toBeTruthy()
+    expect(pair).not.toHaveBeenCalled()
+    expect(start).toHaveBeenCalledExactlyOnceWith('new-pc')
+    expect(window.location.hash).toBe('')
   })
 
   it('clears the fragment from the address and both Next history fields before modules resolve', async () => {
