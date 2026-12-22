@@ -93,3 +93,13 @@ def test_code_error_has_no_picture(unity):
     unity.return_value = {"success": False, "error": "Compilation failed", "capture": {"image_base64": "aGVsbG8="}}
     reply = asyncio.run(execute_code(CTX, action="execute", code="bad", capture=True))
     assert reply == {"success": False, "message": "Compilation failed", "data": None}
+
+
+@pytest.mark.parametrize("action", ["get_history", "clear_history"])
+def test_history_actions_ignore_capture_even_when_unity_returns_an_image(unity, action):
+    unity.return_value = {**EXECUTION, "capture": {"image_base64": "aGVsbG8="}, "capture_error": "ignored"}
+    reply = asyncio.run(execute_code(
+        CTX, action=action, capture=True, capture_camera="", capture_max_size=1281,
+    ))
+    assert reply == EXECUTION
+    assert unity.await_args.args[3] == ({"action": action, "limit": 10} if action == "get_history" else {"action": action})

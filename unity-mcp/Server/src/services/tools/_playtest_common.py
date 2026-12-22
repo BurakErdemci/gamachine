@@ -20,6 +20,9 @@ from transport.unity_transport import send_with_unity_instance
 from transport.legacy.unity_connection import async_send_command_with_retry
 
 GROUP = "playtest"
+# Longest side of an inline picture, px.
+MIN_SIZE = 16
+MAX_SIZE = 1280
 
 # Same poll key the fork's RequiresPolling tools use (McpForUnityToolAttribute.PollAction
 # default, custom_tool_service._poll_until_complete).

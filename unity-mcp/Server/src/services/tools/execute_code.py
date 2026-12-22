@@ -16,8 +16,8 @@ from mcp.types import ToolAnnotations
 
 from services.registry import mcp_for_unity_tool
 from services.tools import get_unity_instance_from_context
-from services.tools._playtest_common import is_int, shape_image_result
-from services.tools.play_capture import MAX_SIZE, MIN_SIZE
+# Not from play_capture: importing a tool here would register it early and change the tool order.
+from services.tools._playtest_common import MAX_SIZE, MIN_SIZE, is_int, shape_image_result
 from transport.unity_transport import send_with_unity_instance
 from transport.legacy.unity_connection import async_send_command_with_retry
 

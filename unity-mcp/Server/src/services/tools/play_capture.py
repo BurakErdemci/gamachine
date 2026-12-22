@@ -6,10 +6,8 @@ from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 
 from services.registry import mcp_for_unity_tool
-from services.tools._playtest_common import GROUP, error, is_int, send, shape_image_result
+from services.tools._playtest_common import GROUP, MAX_SIZE, MIN_SIZE, error, is_int, send, shape_image_result
 
-MIN_SIZE = 16
-MAX_SIZE = 1280
 FORMATS = ("jpeg", "png")
 
 
