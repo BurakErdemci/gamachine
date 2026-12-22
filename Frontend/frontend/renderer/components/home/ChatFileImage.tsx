@@ -1,10 +1,12 @@
-import { useRef, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import axios from "axios";
 
 import { useDialogKeys } from "../../hooks/useDialogKeys";
 import { linkTuru, yerelYolaCevir } from "../../lib/chatLink";
 import { useLang } from "../../lib/i18n";
+import { NewsContext } from "../../lib/arrival";
+import { calm, glideHeight } from "../../lib/motion";
 import {
   backendBase, isReplyBusy, REMOTE_BASE, REMOTE_MAX_BYTES, resetChatMediaForTests, retryMedia, useChatMedia,
   type MediaRequest,
@@ -57,6 +59,37 @@ export const ImageLightbox = ({ url, label, onClose }: { url: string; label: str
   );
 };
 
+/**
+ * A picture the agent has just shown: its place stands first, the picture opens in it once it can be
+ * painted whole, and the words after it wait for that (`data-settling`, see AnswerBody). A picture in an
+ * older message is simply there when it is loaded.
+ */
+function useSettling(url: string | null) {
+  const news = useContext(NewsContext);
+  const fresh = useRef(news.current && !calm()).current;
+  const figure = useRef<HTMLElement>(null);
+  const [ready, setReady] = useState(!fresh);
+  const before = useRef(0);
+  useEffect(() => {
+    if (ready || !url) return;
+    let gone = false;
+    const image = new Image();
+    image.src = url;
+    const show = () => { if (!gone) { before.current = figure.current?.offsetHeight ?? 0; setReady(true); } };
+    if (image.decode) image.decode().then(show, show); else show();
+    return () => { gone = true; };
+  }, [url, ready]);
+  useLayoutEffect(() => {
+    const el = figure.current;
+    if (!ready || !fresh || !el || !before.current) return;
+    el.classList.add("is-settling");
+    glideHeight(el, before.current, el.offsetHeight);
+    const id = setTimeout(() => el.classList.remove("is-settling"), 400);
+    return () => clearTimeout(id);
+  }, [ready, fresh]);
+  return { figure, ready };
+}
+
 const StoredImage = ({ id, alt }: { id: string; alt: string }) => {
   const { t } = useLang();
   // show_image can request a resized rendition on remote; file cards need the original.
@@ -69,6 +102,8 @@ const StoredImage = ({ id, alt }: { id: string; alt: string }) => {
     setOpen(false);
     opener.current?.focus();
   };
+  const url = state && "url" in state ? state.url : null;
+  const { figure, ready } = useSettling(url);
 
   if (state && "reason" in state) {
     return <>
@@ -78,17 +113,16 @@ const StoredImage = ({ id, alt }: { id: string; alt: string }) => {
       )}
     </>;
   }
-  const url = state && "url" in state ? state.url : null;
   return (
-    <figure className="chat-img">
-      {url ? (
+    <figure ref={figure} className="chat-img">
+      {url && ready ? (
         <button ref={opener} type="button" aria-label={t("chat.image.chip", { name })} onClick={() => setOpen(true)}>
           <img src={url} alt={alt} />
         </button>
       ) : (
-        <span className="chat-img-ph" role="status" aria-label={t("chat.image.loading")} />
+        <span className="chat-img-ph" data-settling="" role="status" aria-label={t("chat.image.loading")} />
       )}
-      {alt && <figcaption>{alt}</figcaption>}
+      {alt && ready && <figcaption>{alt}</figcaption>}
       {open && url && <ImageLightbox url={url} label={name} onClose={close} />}
     </figure>
   );
