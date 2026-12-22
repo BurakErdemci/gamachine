@@ -511,8 +511,11 @@ namespace MCPForUnity.Editor.Tools.Playtest
             if (last != null)
             {
                 var frame = PlaytestCapture.LoadInlineImage(last["path"].Value<string>(), 640);
-                job.Images["last_frame"] = new JObject { ["path"] = frame.Path, ["width"] = frame.ImageWidth, ["height"] = frame.ImageHeight,
+                var preview = new JObject { ["path"] = frame.Path, ["width"] = frame.ImageWidth, ["height"] = frame.ImageHeight,
                     ["image_base64"] = frame.ImageBase64, ["mime"] = frame.Mime };
+                foreach (string key in new[] { "blank", "blank_reason", "shader_errors", "ui_panels", "hud_note" })
+                    if (last[key] is JToken value) preview[key] = value.DeepClone();
+                job.Images["last_frame"] = preview;
             }
         }
 

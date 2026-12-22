@@ -10,7 +10,9 @@ using MCPForUnity.Runtime.Playtest;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using UnityEngine.TestTools;
 using UnityEngine.UIElements;
 using Object = UnityEngine.Object;
@@ -27,6 +29,11 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
         public void SetUp()
         {
             _directory = Path.Combine(PlaytestStepper.CaptureDir, "VisibilityTests");
+            SetUpCamera();
+        }
+
+        private void SetUpCamera()
+        {
             _camera = Track(new GameObject("CaptureVisibilityCamera")).AddComponent<Camera>();
             _camera.transform.position = new Vector3(0, 0, -5);
             _camera.orthographic = true;
@@ -87,6 +94,101 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
             Assert.That(settings.clearDepthStencil, Is.False);
             Assert.That(settings.colorClearValue, Is.EqualTo(Color.yellow));
             Assert.That(settings.scale, Is.EqualTo(0.9f));
+        }
+
+        [Test]
+        public void SameFrameCapturesKeepUniqueFiles()
+        {
+            string label = $"same-frame-{Guid.NewGuid():N}";
+            var first = PlaytestCapture.Capture(_camera, _directory, label, 0, false);
+            byte[] original = File.ReadAllBytes(first.Path);
+            _camera.backgroundColor = Color.red;
+            var second = PlaytestCapture.Capture(_camera, _directory, label, 0, false);
+            var third = PlaytestCapture.Capture(_camera, _directory, label, 0, false);
+
+            Assert.That(second.Frame, Is.EqualTo(first.Frame));
+            Assert.That(third.Frame, Is.EqualTo(first.Frame));
+            Assert.That(Path.GetFileName(first.Path), Is.EqualTo($"{label}_f{first.Frame}.png"));
+            Assert.That(Path.GetFileName(second.Path), Is.EqualTo($"{label}_f{first.Frame}_1.png"));
+            Assert.That(Path.GetFileName(third.Path), Is.EqualTo($"{label}_f{first.Frame}_2.png"));
+            Assert.That(File.ReadAllBytes(first.Path), Is.EqualTo(original));
+            Assert.That(ReadCenter(first.Path).r, Is.LessThan(20));
+            Assert.That(ReadCenter(second.Path).r, Is.GreaterThan(180));
+            Assert.That(ReadCenter(third.Path).r, Is.GreaterThan(180));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void EditModeCaptureKeepsAssetsAndSceneClean(bool throwOnRepaint)
+        {
+            string folderName = $"CaptureVisibility-{Guid.NewGuid():N}";
+            string folder = $"Assets/{folderName}";
+            var previous = EditorSceneManager.GetSceneManagerSetup();
+            bool hasUntitled = string.IsNullOrEmpty(SceneManager.GetActiveScene().path);
+            var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene,
+                hasUntitled ? NewSceneMode.Single : NewSceneMode.Additive);
+            var originalActive = RenderTexture.active;
+            try
+            {
+                if (hasUntitled) SetUpCamera();
+                AssetDatabase.CreateFolder("Assets", folderName);
+                var document = AddPanel(Color.green, 0);
+                var settings = document.panelSettings;
+                settings.clearColor = true;
+                settings.clearDepthStencil = false;
+                AssetDatabase.CreateAsset(settings, $"{folder}/Panel.asset");
+                SceneManager.MoveGameObjectToScene(document.gameObject, scene);
+                if (_camera.gameObject.scene != scene) SceneManager.MoveGameObjectToScene(_camera.gameObject, scene);
+
+                var canvas = Track(new GameObject("CaptureOverlay")).AddComponent<Canvas>();
+                canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+                SceneManager.MoveGameObjectToScene(canvas.gameObject, scene);
+                Assert.That(EditorSceneManager.SaveScene(scene, $"{folder}/Capture.unity"), Is.True);
+                Assert.That(EditorUtility.IsPersistent(settings), Is.True);
+                Assert.That(EditorUtility.IsDirty(settings), Is.False);
+                Assert.That(scene.isDirty, Is.False);
+
+                var expectedTarget = Track(new RenderTexture(32, 32, 0));
+                var canvasTarget = Track(new RenderTexture(32, 32, 0));
+                RenderTexture.active = expectedTarget;
+                var panel = document.rootVisualElement.panel;
+                var beforeUpdate = GetBeforePanelUpdate();
+                Action<IPanel> fail = _ => throw new InvalidOperationException("forced dirty-check repaint error");
+                void RebindFromCanvas() => RenderTexture.active = canvasTarget;
+
+                if (throwOnRepaint) beforeUpdate.GetAddMethod(true).Invoke(panel, new object[] { fail });
+                Canvas.willRenderCanvases += RebindFromCanvas;
+                try
+                {
+                    var capture = PlaytestCapture.Capture(_camera, _directory, "dirty-check", 0, false);
+                    Assert.That(capture.UiPanels, Is.EqualTo(throwOnRepaint ? 0 : 1), capture.HudNote);
+                    if (throwOnRepaint) Assert.That(capture.HudNote, Does.Contain("forced dirty-check repaint error"));
+                    Assert.That(EditorUtility.IsDirty(settings), Is.False);
+                    Assert.That(scene.isDirty, Is.False);
+                    Assert.That(RenderTexture.active, Is.SameAs(expectedTarget));
+                    Assert.That(canvas.renderMode, Is.EqualTo(RenderMode.ScreenSpaceOverlay));
+                }
+                finally
+                {
+                    Canvas.willRenderCanvases -= RebindFromCanvas;
+                    if (throwOnRepaint) beforeUpdate.GetRemoveMethod(true).Invoke(panel, new object[] { fail });
+                }
+            }
+            finally
+            {
+                RenderTexture.active = originalActive;
+                if (hasUntitled)
+                {
+                    EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+                    var named = Array.FindAll(previous, item => !string.IsNullOrEmpty(item.path));
+                    if (Array.Exists(named, item => item.isLoaded)) EditorSceneManager.RestoreSceneManagerSetup(named);
+                }
+                else
+                {
+                    EditorSceneManager.CloseScene(scene, true);
+                }
+                AssetDatabase.DeleteAsset(folder);
+            }
         }
 
         [Test]
@@ -164,9 +266,7 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
             settings.colorClearValue = Color.blue;
             settings.scale = 0.8f;
             var panel = document.rootVisualElement.panel;
-            var panelType = typeof(UIDocument).Assembly.GetType("UnityEngine.UIElements.BaseVisualElementPanel");
-            var beforeUpdate = panelType.GetEvent("beforeUpdate",
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            var beforeUpdate = GetBeforePanelUpdate();
             bool retargeted = false;
             Action<IPanel> fail = _ =>
             {
@@ -190,6 +290,85 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
             {
                 beforeUpdate.GetRemoveMethod(true).Invoke(panel, new object[] { fail });
             }
+        }
+
+        private static EventInfo GetBeforePanelUpdate() =>
+            typeof(UIDocument).Assembly.GetType("UnityEngine.UIElements.BaseVisualElementPanel")
+                .GetEvent("beforeUpdate", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+        [TestCase(3)]
+        [TestCase(12)]
+        public void HudNoteListsOmittedPanelNamesUpToTen(int count)
+        {
+            var beforeUpdate = GetBeforePanelUpdate();
+            var failing = new List<IPanel>();
+            Action<IPanel> fail = _ => throw new InvalidOperationException("omitted panel repaint");
+            try
+            {
+                var detached = AddPanel(Color.green, 0);
+                detached.rootVisualElement.RemoveFromHierarchy();
+                Assert.That(detached.rootVisualElement.panel, Is.Null);
+                for (int i = 1; i < count; i++)
+                {
+                    var panel = AddPanel(Color.green, i).rootVisualElement.panel;
+                    beforeUpdate.GetAddMethod(true).Invoke(panel, new object[] { fail });
+                    failing.Add(panel);
+                }
+
+                var capture = PlaytestCapture.Capture(_camera, _directory, "omitted-panels", 0, false);
+                Assert.That(capture.UiPanels, Is.Zero);
+                Assert.That(capture.HudNote, Does.Contain($"omitted {count} panel(s)"));
+                Assert.That(capture.HudNote, Does.Contain("'CapturePanel0'").And.Contains("no attached runtime visual tree"));
+                Assert.That(capture.HudNote, Does.Contain("omitted panel repaint"));
+                if (count <= 10)
+                {
+                    for (int i = 1; i < count; i++)
+                        Assert.That(capture.HudNote, Does.Contain($"'CapturePanel{i}'"));
+                }
+                else
+                {
+                    Assert.That(capture.HudNote, Does.Contain("and 2 more"));
+                    Assert.That(capture.HudNote.Split('\'').Length - 1, Is.EqualTo(20));
+                }
+            }
+            finally
+            {
+                foreach (var panel in failing)
+                    beforeUpdate.GetRemoveMethod(true).Invoke(panel, new object[] { fail });
+            }
+        }
+
+        [Test]
+        public void FlatDetectionChecksPixelsBetweenGridSamplesAndMeasuresFullScan()
+        {
+            const int width = 1920, height = 1080, samples = 11;
+            var flat = Track(new Texture2D(width, height, TextureFormat.RGBA32, false));
+            var speck = Track(new Texture2D(width, height, TextureFormat.RGBA32, false));
+            var pixels = new Color32[width * height];
+            flat.SetPixels32(pixels);
+            flat.SetPixel(1, 0, new Color32(2, 2, 2, 2));
+            pixels[1] = new Color32(0, 0, 0, 3);
+            speck.SetPixels32(pixels);
+            var added = new double[samples];
+            for (int i = -1; i < samples; i++)
+            {
+                long start = Stopwatch.GetTimestamp();
+                bool isFlat = CaptureDiagnosis.IsFlat(flat);
+                long afterFlat = Stopwatch.GetTimestamp();
+                bool hasSpeck = !CaptureDiagnosis.IsFlat(speck);
+                long afterSpeck = Stopwatch.GetTimestamp();
+                Assert.That(isFlat, Is.True);
+                Assert.That(hasSpeck, Is.True);
+                // The speck passes the grid and exits the full scan at its first comparison.
+                if (i >= 0)
+                {
+                    long flatTicks = afterFlat - start;
+                    long speckTicks = afterSpeck - afterFlat;
+                    added[i] = (flatTicks - speckTicks) * 1000.0 / Stopwatch.Frequency;
+                }
+            }
+            Array.Sort(added);
+            TestContext.Out.WriteLine($"1920 x 1080 flat detection full scan added median: {added[samples / 2]:F2} ms");
         }
 
         [Test]

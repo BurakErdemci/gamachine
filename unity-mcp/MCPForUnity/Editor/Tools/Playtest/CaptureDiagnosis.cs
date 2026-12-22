@@ -41,14 +41,19 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 for (int column = 0; column < columns; column++)
                 {
                     int x = column * (image.width - 1) / Math.Max(1, columns - 1);
-                    Color32 pixel = pixels[y * image.width + x];
-                    if (Math.Abs(pixel.r - first.r) > 2 || Math.Abs(pixel.g - first.g) > 2
-                        || Math.Abs(pixel.b - first.b) > 2 || Math.Abs(pixel.a - first.a) > 2)
-                        return false;
+                    if (Differs(pixels[y * image.width + x], first)) return false;
                 }
             }
+            // A uniform grid can miss thin or distant shapes between its sample points.
+            int pixelCount = image.width * image.height;
+            for (int i = 1; i < pixelCount; i++)
+                if (Differs(pixels[i], first)) return false;
             return true;
         }
+
+        private static bool Differs(Color32 pixel, Color32 reference) =>
+            Math.Abs(pixel.r - reference.r) > 2 || Math.Abs(pixel.g - reference.g) > 2
+            || Math.Abs(pixel.b - reference.b) > 2 || Math.Abs(pixel.a - reference.a) > 2;
 
         internal static void AddSceneDiagnosis(Camera camera, bool blank, JObject fields)
         {

@@ -125,8 +125,7 @@ namespace MCPForUnity.Runtime.Playtest
                 int frame = Time.frameCount;
                 Directory.CreateDirectory(directory);
                 string safe = string.IsNullOrEmpty(label) ? "capture" : string.Join("_", label.Split(System.IO.Path.GetInvalidFileNameChars()));
-                string path = System.IO.Path.GetFullPath(System.IO.Path.Combine(directory, $"{safe}_f{frame}.png"));
-                File.WriteAllBytes(path, tex.EncodeToPNG());
+                string path = WriteCapture(directory, $"{safe}_f{frame}", tex.EncodeToPNG());
 
                 var result = new Result { Frame = frame, Path = path, Width = w, Height = h, Camera = cam.name, RenderMs = renderMs,
                     HudCanvases = canvasStates.Count, UiPanels = uiPanels, HudNote = hudNote };
@@ -182,6 +181,22 @@ namespace MCPForUnity.Runtime.Playtest
                 catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not destroy the capture texture: {ex.Message}"); }
                 try { if (small != null) UnityEngine.Object.DestroyImmediate(small); }
                 catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not destroy the downscaled texture: {ex.Message}"); }
+                try { RenderTexture.active = prevActive; }
+                catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not restore RenderTexture.active: {ex.Message}"); }
+            }
+        }
+
+        private static string WriteCapture(string directory, string stem, byte[] png)
+        {
+            string prefix = System.IO.Path.GetFullPath(System.IO.Path.Combine(directory, stem));
+            for (int index = 0; ; index++)
+            {
+                string path = index == 0 ? $"{prefix}.png" : $"{prefix}_{index}.png";
+                FileStream stream;
+                try { stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write); }
+                catch (IOException) when (File.Exists(path)) { continue; }
+                using (stream) stream.Write(png, 0, png.Length);
+                return path;
             }
         }
 

@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using MCPForUnity.Runtime.Helpers;
 using UnityEngine;
@@ -27,7 +28,6 @@ namespace MCPForUnity.Runtime.Playtest
 
         internal static int Draw(RenderTexture target, int display, out string note)
         {
-            note = null;
             var panels = new Dictionary<IPanel, PanelSettings>();
             var missing = new HashSet<PanelSettings>();
             foreach (var document in UnityFindObjectsCompat.FindAll<UIDocument>())
@@ -43,39 +43,58 @@ namespace MCPForUnity.Runtime.Playtest
             }
 
             missing.ExceptWith(panels.Values);
+            var reasons = new List<string>();
             if (missing.Count > 0)
-                note = $"UI Toolkit could not capture {missing.Count} panel(s) with no attached runtime visual tree.";
-            if (panels.Count == 0) return 0;
-
-            if (s_GetSortedPanels == null || s_RepaintPanel == null || s_RenderPanel == null || s_ApplySettings == null)
-            {
-                note = $"UI Toolkit panels were omitted because Unity {Application.unityVersion} has no compatible offscreen panel API.";
-                return 0;
-            }
+                reasons.Add($"{missing.Count} with no attached runtime visual tree.");
 
             int drawn = 0;
-            string firstError = null;
-            // Unity resolves ties in sortingOrder here. Select only the panels belonging to this capture.
-            var sorted = (IEnumerable)s_GetSortedPanels.Invoke(null, null);
-            foreach (var candidate in sorted)
+            if (panels.Count > 0)
             {
-                if (!(candidate is IPanel panel) || !panels.TryGetValue(panel, out var settings)) continue;
-                try
+                if (s_GetSortedPanels == null || s_RepaintPanel == null || s_RenderPanel == null || s_ApplySettings == null)
                 {
-                    DrawPanel(panel, settings, target);
-                    drawn++;
+                    reasons.Add($"Unity {Application.unityVersion} has no compatible offscreen panel API.");
                 }
-                catch (Exception ex)
+                else
                 {
-                    if (firstError == null) firstError = $"'{settings.name}': {ex.GetBaseException().Message}";
+                    // Unity resolves ties in sortingOrder here. Select only the panels belonging to this capture.
+                    string firstError = null;
+                    try
+                    {
+                        var sorted = (IEnumerable)s_GetSortedPanels.Invoke(null, null);
+                        foreach (var candidate in sorted)
+                        {
+                            if (!(candidate is IPanel panel) || !panels.TryGetValue(panel, out var settings)) continue;
+                            panels.Remove(panel);
+                            try
+                            {
+                                DrawPanel(panel, settings, target);
+                                drawn++;
+                            }
+                            catch (Exception ex)
+                            {
+                                missing.Add(settings);
+                                if (firstError == null) firstError = ex.GetBaseException().Message;
+                            }
+                        }
+                        if (panels.Count > 0)
+                            reasons.Add($"{panels.Count} not registered as runtime panels.");
+                    }
+                    catch (Exception ex)
+                    {
+                        if (firstError == null) firstError = ex.GetBaseException().Message;
+                    }
+                    if (firstError != null) reasons.Add(firstError);
                 }
+                missing.UnionWith(panels.Values);
             }
 
-            if (drawn < panels.Count)
+            note = null;
+            if (missing.Count > 0)
             {
-                string reason = firstError ?? "Unity did not register them as runtime panels.";
-                string skipped = $"UI Toolkit omitted {panels.Count - drawn} panel(s). {reason}";
-                note = note == null ? skipped : $"{note} {skipped}";
+                const int maxNames = 10;
+                string names = string.Join(", ", missing.Take(maxNames).Select(settings => $"'{settings.name}'"));
+                if (missing.Count > maxNames) names += $", and {missing.Count - maxNames} more";
+                note = $"UI Toolkit omitted {missing.Count} panel(s): {names}. {string.Join(" ", reasons.Distinct())}";
             }
             return drawn;
         }
