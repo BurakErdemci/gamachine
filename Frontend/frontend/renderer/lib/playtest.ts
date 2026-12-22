@@ -146,20 +146,24 @@ const GAME = /^(?:game|match|run|level|stage|session)$/i;
 const PLAYER = /^(?:player|hero)$/i;
 
 function outcomeKey(key: string): 'won' | 'lost' | null {
-  const words: string[] = key
+  const segments = key
     .replace(/([A-Z])([A-Z][a-z])/g, '$1_$2')
     .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-    .toLowerCase().match(/[^._\s]+|\./g) ?? [];
-  if (words.at(-1) === '.') return null;
-  const word = words.pop()?.replace(/^(?:is|has)/, '');
+    .toLowerCase().split('.');
+  const words = (part: string) => part.split(/[_\s\d]+/).map(w => w.replace(/^(?:is|has)/, '')).filter(Boolean);
+  const last = words(segments.pop()!);
+  const word = last.pop();
+  if (last.some(w => !PLAYER.test(w) && !GAME.test(w))) return null;
   if (['won', 'win', 'victory'].includes(word)) return 'won';
-  if (['lost', 'lose', 'defeat', 'gameover'].includes(word)) return 'lost';
-  // Dotted paths use the nearest owner. Predicate prefixes do not own a hook.
-  while (['.', 'is', 'has'].includes(words.at(-1))) words.pop();
-  if (word === 'over' && /^(?:is|has)?game$/.test(words.at(-1) ?? '')) return 'lost';
-  const owner = words.slice(words.lastIndexOf('.') + 1);
-  if (word === 'dead' || word === 'died') return !owner.length || owner.some(part => PLAYER.test(part)) ? 'lost' : null;
-  if (word === 'completed' || word === 'cleared') return !owner.length || owner.some(part => GAME.test(part)) ? 'won' : null;
+  if (['lost', 'lose', 'defeat', 'gameover'].includes(word) || (word === 'over' && last.at(-1) === 'game')) return 'lost';
+  // For a bare predicate the nearest dotted owner can be a compound name (PlayerHealth).
+  const owner = last.length ? last : words(segments.at(-1) ?? '');
+  if (word === 'dead' || word === 'died') {
+    // PlayerHealth describes the player. A player-owned object (PlayerBullet) has its own life.
+    const player = owner.some(part => PLAYER.test(part)) && owner.every(part => PLAYER.test(part) || /^(health|state|controller|stats)$/.test(part));
+    return !owner.length || player ? 'lost' : null;
+  }
+  if (['complete', 'completed', 'cleared'].includes(word)) return !owner.length || owner.some(part => GAME.test(part)) ? 'won' : null;
   return null;
 }
 const yes = (v: unknown) => v === true || v === 1;
@@ -214,7 +218,9 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
     runs: [], asked: 0, cut: false, frames: 0, errors: null, state: [], bench: false,
   };
   const jobs = new Set<PlayJob>();
-  const earlierStart = [...earlier].reverse().find(call => call.tool === 'play_run' && startsRun(call));
+  const acceptedStart = (call: PlayCall, reply = readReply(call.entry)) =>
+    call.tool === 'play_run' && startsRun(call) && (reply?.ok ?? call.entry.success !== false);
+  const earlierStart = earlier.findLast(call => acceptedStart(call));
   let current = newJob(earlierStart);
   const byId = new Map<string, PlayJob>();
   const setBench = (call: PlayCall) => { facts.bench = call.args.action === 'play_bench' || call.args.headless === true; };
@@ -229,13 +235,13 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
   const seeShot = (path: unknown) => { if (typeof path === 'string' && /\.(png|jpe?g)$/i.test(path)) facts.shot = path; };
 
   for (const call of calls) {
-    const starting = call.tool === 'play_run' && startsRun(call);
+    const reply = readReply(call.entry);
+    const starting = acceptedStart(call, reply);
     if (starting) {
       current = newJob(call);
       jobs.add(current);
       setBench(call);
     }
-    const reply = readReply(call.entry);
     if (!reply) {
       if (call.entry.success === false) facts.failed = (call.entry.output || call.entry.summary || '').split('\n')[0].slice(0, 160) || facts.failed;
       continue;

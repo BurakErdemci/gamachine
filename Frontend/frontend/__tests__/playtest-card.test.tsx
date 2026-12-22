@@ -2,6 +2,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import React from 'react'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { playHeadline } from '../renderer/components/home/PlaytestCard'
 import { ToolGroup } from '../renderer/components/home/ToolGroup'
 import { ResultLine } from '../renderer/components/home/ResultLine'
 import { LangContext, cevir, ceviriUygula } from '../renderer/lib/i18n'
@@ -97,6 +98,39 @@ describe('reading the replies', () => {
     ])))
     expect(f.runs[0].outcome).toBe(outcome)
     expect(f.state).toEqual(outcome === 'time' ? [[key, 'true']] : [])
+  })
+
+  it('distinguishes player and game outcomes from object counters and other owners', () => {
+    const groups = {
+      won: ['gameWon', 'playerWon', 'player1_won', 'level_complete', 'levelComplete', 'level1_completed', 'level1Completed', 'IsLevelComplete', 'LevelManager.IsComplete'],
+      lost: ['matchLost', 'player1HasDied', 'PlayerHealth.IsDead'],
+      time: ['coinsLost', 'lives_lost', 'rounds_won', 'enemies_defeated', 'bossDied', 'playerBullet.isDead', 'Tutorial.IsComplete'],
+    }
+    const states = Object.entries(groups).flatMap(([outcome, keys]) => keys.map(key => ({ key, outcome })))
+    const rows = states.map(({ key }, i) => run(i, { stopped_by: 'seconds', final_state: { [key]: 1 } }))
+    const result = facts(call('play_run', START, done([...rows, run(99, { final_state: { is_won: true, lives_lost: 1 } })])))
+    expect(result.runs.map(r => r.outcome)).toEqual([...states.map(s => s.outcome), 'won'])
+  })
+
+  it('uses a completed level as the until outcome', () => {
+    const start = { ...START, until: { ...START.until, hook: 'levelComplete' } }
+    expect(facts(call('play_run', start, done([run(1, { final_state: {} })]))).runs[0].outcome).toBe('won')
+  })
+
+  it('counts only accepted starts and keeps the refusal headline when nothing ran', () => {
+    const denied = call('play_run', START, '{"success":false,"error":"No session"}', { success: false })
+    const only = facts(denied)
+    expect([only.asked, playHeadline(only, cevir)]).toEqual([0, cevir('play.failed')])
+    const result = facts(denied, call('play_run', START, done([run(1), run(2), run(3)])))
+    expect([result.asked, playHeadline(result, cevir)]).toEqual([3, cevir('play.wonAll', { n: 3 })])
+  })
+
+  it('preserves a running job across a refused start', () => {
+    const result = facts(
+      call('play_run', START, done([], { status: 'running', runs: 3 })),
+      call('play_run', START, '{"success":false,"error":"Already running"}'),
+      call('play_run', { action: 'status' }, done([run(1), run(2), run(3)])))
+    expect(result.asked).toBe(3)
   })
 
   it('readJson drops the number it was cut in', () => {
