@@ -651,7 +651,8 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
             Assert.That(folderType, Is.Not.Null, "Capture retention is missing.");
             var prune = folderType.GetMethod("Prune", BindingFlags.Static | BindingFlags.NonPublic);
             Assert.That(prune, Is.Not.Null);
-            string project = Path.Combine(_directory, Guid.NewGuid().ToString("N"));
+            // Keep the long sheet filename below Windows' path limit in worktrees nested under scratch projects.
+            string project = Path.Combine(Path.GetDirectoryName(Application.dataPath), "Library", $"prune-{Guid.NewGuid():N}");
             string directory = Path.Combine(project, "Library", "GamachineCaptures");
             Directory.CreateDirectory(directory);
             DateTime now = DateTime.UtcNow;

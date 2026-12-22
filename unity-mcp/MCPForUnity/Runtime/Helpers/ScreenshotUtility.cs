@@ -204,13 +204,7 @@ namespace MCPForUnity.Runtime.Helpers
             int imgW = 0, imgH = 0;
             try
             {
-                camera.targetTexture = rt;
-                camera.Render();
-
-                RenderTexture.active = rt;
-                tex = new Texture2D(width, height, TextureFormat.RGBA32, false);
-                tex.ReadPixels(new Rect(0, 0, width, height), 0, 0);
-                tex.Apply();
+                tex = ProvenRender.Capture(camera, rt);
 
                 byte[] png = tex.EncodeToPNG();
                 File.WriteAllBytes(result.FullPath, png);
@@ -399,13 +393,7 @@ namespace MCPForUnity.Runtime.Helpers
             Texture2D downscaled = null;
             try
             {
-                camera.targetTexture = rt;
-                camera.Render();
-
-                RenderTexture.active = rt;
-                tex = new Texture2D(width, height, TextureFormat.RGBA32, false);
-                tex.ReadPixels(new Rect(0, 0, width, height), 0, 0);
-                tex.Apply();
+                tex = ProvenRender.Capture(camera, rt);
 
                 int targetMax = maxResolution > 0 ? maxResolution : 640;
                 if (width > targetMax || height > targetMax)
@@ -447,13 +435,7 @@ namespace MCPForUnity.Runtime.Helpers
             Texture2D tex = null;
             try
             {
-                camera.targetTexture = rt;
-                camera.Render();
-
-                RenderTexture.active = rt;
-                tex = new Texture2D(width, height, TextureFormat.RGBA32, false);
-                tex.ReadPixels(new Rect(0, 0, width, height), 0, 0);
-                tex.Apply();
+                tex = ProvenRender.Capture(camera, rt);
 
                 int targetMax = maxResolution > 0 ? maxResolution : 640;
                 if (width > targetMax || height > targetMax)
@@ -482,18 +464,19 @@ namespace MCPForUnity.Runtime.Helpers
         /// Returns base64 PNG plus dimensions. Destroys all input tile textures.
         /// </summary>
         public static (string base64, int width, int height) ComposeContactSheet(
-            List<Texture2D> tiles, List<string> labels, int padding = 4)
+            List<Texture2D> tiles, List<string> labels, int padding = 4,
+            int columns = 0, int maxSize = 0, bool jpeg = false)
         {
             if (tiles == null || tiles.Count == 0)
                 throw new ArgumentException("No tiles to compose.", nameof(tiles));
 
-            int tileW = tiles[0].width;
-            int tileH = tiles[0].height;
             int count = tiles.Count;
 
-            // Calculate grid: prefer wider than tall (cols >= rows)
-            int cols = Mathf.CeilToInt(Mathf.Sqrt(count));
+            // The numbered sheet uses fixed-size cells; other callers supply pre-sized tiles.
+            int cols = columns > 0 ? columns : Mathf.CeilToInt(Mathf.Sqrt(count));
             int rows = Mathf.CeilToInt((float)count / cols);
+            int tileW = maxSize > 0 ? Mathf.CeilToInt((Mathf.Max(128, maxSize) - (cols + 1) * padding) / (float)cols) : tiles[0].width;
+            int tileH = maxSize > 0 ? Mathf.Max(1, Mathf.RoundToInt(tileW * 9f / 16f)) : tiles[0].height;
 
             int labelHeight = Mathf.Max(14, tileH / 12);
             int cellW = tileW + padding;
@@ -502,7 +485,7 @@ namespace MCPForUnity.Runtime.Helpers
             int sheetW = cols * cellW + padding;
             int sheetH = rows * cellH + padding;
 
-            Texture2D sheet = null;
+            Texture2D sheet = null, small = null;
             try
             {
                 sheet = new Texture2D(sheetW, sheetH, TextureFormat.RGBA32, false);
@@ -524,12 +507,29 @@ namespace MCPForUnity.Runtime.Helpers
                     int y = sheetH - padding - (row + 1) * cellH + padding;
 
                     // Copy tile pixels row-by-row using bulk operations
-                    Color32[] tilePixels = tiles[idx].GetPixels32();
-                    for (int ty = 0; ty < tileH; ty++)
+                    var tile = tiles[idx];
+                    if (tile != null)
                     {
-                        int srcOffset = ty * tileW;
-                        int dstOffset = (y + labelHeight + ty) * sheetW + x;
-                        System.Array.Copy(tilePixels, srcOffset, sheetPixels, dstOffset, tileW);
+                        if (maxSize > 0)
+                        {
+                            float scale = Mathf.Min(tileW / (float)tile.width, tileH / (float)tile.height);
+                            int edge = Mathf.Max(1, Mathf.FloorToInt(Mathf.Max(tile.width, tile.height) * scale));
+                            if (edge < Mathf.Max(tile.width, tile.height))
+                            {
+                                tile = DownscaleTexture(tile, edge);
+                                DestroyTexture(tiles[idx]);
+                                tiles[idx] = tile;
+                            }
+                        }
+                        var tilePixels = tile.GetPixels32();
+                        int left = (tileW - tile.width) / 2;
+                        int bottom = (tileH - tile.height) / 2;
+                        for (int ty = 0; ty < tile.height; ty++)
+                        {
+                            int srcOffset = ty * tile.width;
+                            int dstOffset = (y + labelHeight + bottom + ty) * sheetW + x + left;
+                            System.Array.Copy(tilePixels, srcOffset, sheetPixels, dstOffset, tile.width);
+                        }
                     }
 
                     // Draw label banner (dark background strip below tile)
@@ -561,14 +561,17 @@ namespace MCPForUnity.Runtime.Helpers
 
                 sheet.Apply();
 
-                byte[] png = sheet.EncodeToPNG();
-                string b64 = System.Convert.ToBase64String(png);
-                return (b64, sheetW, sheetH);
+                var output = sheet;
+                if (maxSize > 0 && Mathf.Max(sheetW, sheetH) > maxSize)
+                    output = small = DownscaleTexture(sheet, maxSize);
+                byte[] bytes = jpeg ? output.EncodeToJPG(85) : output.EncodeToPNG();
+                return (System.Convert.ToBase64String(bytes), output.width, output.height);
             }
             finally
             {
                 foreach (var tile in tiles) DestroyTexture(tile);
                 DestroyTexture(sheet);
+                DestroyTexture(small);
             }
         }
 

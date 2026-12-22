@@ -5,7 +5,7 @@ using System.IO;
 using System.Linq;
 using MCPForUnity.Runtime.Helpers;
 using UnityEngine;
-using UnityEngine.Rendering;
+
 
 namespace MCPForUnity.Runtime.Playtest
 {
@@ -67,7 +67,7 @@ namespace MCPForUnity.Runtime.Playtest
             Capture(cam, directory, label, inlineMaxSize, jpeg, null);
 
         public static Result Capture(Camera cam, string directory, string label, int inlineMaxSize, bool jpeg,
-            Action<Texture2D> inspectImage)
+            Action<Texture2D> inspectImage, bool includeOverlay = true)
         {
             if (cam == null) throw new ArgumentNullException(nameof(cam));
             int w = Mathf.Max(1, cam.pixelWidth > 0 ? cam.pixelWidth : Screen.width);
@@ -82,48 +82,20 @@ namespace MCPForUnity.Runtime.Playtest
             try
             {
                 // Overlay UI is composited after cameras and never reaches their target textures, so retarget it while paused.
-                var canvases = UnityFindObjectsCompat.FindAll<Canvas>();
-                var sortingLayers = SortingLayer.layers;
-                int hudSortingLayerID = sortingLayers[sortingLayers.Length - 1].id;
-                foreach (var canvas in canvases)
+                if (includeOverlay)
                 {
-                    if (!canvas.isRootCanvas || !canvas.isActiveAndEnabled) continue;
-                    if (canvas.renderMode != RenderMode.ScreenSpaceOverlay
-                        && (canvas.renderMode != RenderMode.ScreenSpaceCamera || canvas.worldCamera == cam)) continue;
-                    var canvasCamera = canvas.worldCamera;
-                    int canvasDisplay = canvas.renderMode == RenderMode.ScreenSpaceCamera && canvasCamera != null
-                        ? canvasCamera.targetDisplay : canvas.targetDisplay;
-                    if (canvasDisplay != cam.targetDisplay) continue;
-                    canvasStates.Add(new CanvasState
-                    {
-                        Canvas = canvas,
-                        RenderMode = canvas.renderMode,
-                        WorldCamera = canvasCamera,
-                        PlaneDistance = canvas.planeDistance,
-                        SortingLayerID = canvas.sortingLayerID,
-                        SortingOrder = canvas.sortingOrder,
-                    });
-                    canvas.renderMode = RenderMode.ScreenSpaceCamera;
-                    canvas.worldCamera = cam;
-                    canvas.planeDistance = cam.nearClipPlane + 0.05f;
-                    canvas.sortingLayerID = hudSortingLayerID;
-                    cam.cullingMask |= 1 << canvas.gameObject.layer;
+                    RetargetOverlay(cam, canvasStates);
                 }
-                var orderedStates = canvasStates.OrderBy(state => state.SortingOrder).ToList();
-                for (int i = 0; i < orderedStates.Count; i++)
-                    orderedStates[i].Canvas.sortingOrder = Math.Max(-32768, 32767 - (orderedStates.Count - 1 - i));
-                foreach (var state in canvasStates) RebuildGraphics(state.Canvas);
-                Canvas.ForceUpdateCanvases();
-
-                Render(cam, rt);
                 int uiPanels = 0;
-                string hudNote;
-                try { uiPanels = PanelCapture.Draw(rt, cam.targetDisplay, out hudNote); }
-                catch (Exception ex) { hudNote = $"UI Toolkit capture failed: {ex.GetBaseException().Message}"; }
-                RenderTexture.active = rt;
-                tex = new Texture2D(w, h, TextureFormat.RGBA32, false);
-                tex.ReadPixels(new Rect(0, 0, w, h), 0, 0);
-                tex.Apply();
+                string hudNote = null;
+                tex = ProvenRender.Capture(cam, rt, includeOverlay ? new Func<bool>(DrawUiPanels) : null);
+
+                bool DrawUiPanels()
+                {
+                    try { uiPanels = PanelCapture.Draw(rt, cam.targetDisplay, out hudNote); }
+                    catch (Exception ex) { hudNote = $"UI Toolkit capture failed: {ex.GetBaseException().Message}"; }
+                    return uiPanels > 0;
+                }
                 double renderMs = sw.Elapsed.TotalMilliseconds;
 
                 int frame = Time.frameCount;
@@ -178,7 +150,7 @@ namespace MCPForUnity.Runtime.Playtest
                 catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not restore targetTexture: {ex.Message}"); }
                 try { RenderTexture.active = prevActive; }
                 catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not restore RenderTexture.active: {ex.Message}"); }
-                try { Canvas.ForceUpdateCanvases(); }
+                try { if (includeOverlay) Canvas.ForceUpdateCanvases(); }
                 catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] ForceUpdateCanvases failed: {ex.Message}"); }
                 try { RenderTexture.ReleaseTemporary(rt); }
                 catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not release the temporary RenderTexture: {ex.Message}"); }
@@ -290,20 +262,40 @@ namespace MCPForUnity.Runtime.Playtest
             }
         }
 
-        private static void Render(Camera cam, RenderTexture rt)
+        private static void RetargetOverlay(Camera cam, List<CanvasState> canvasStates)
         {
-#if UNITY_2023_1_OR_NEWER
-            // Scriptable pipelines (URP/HDRP) render off-screen through a render request; Camera.Render is the
-            // built-in path and the fallback.
-            var request = new RenderPipeline.StandardRequest { destination = rt };
-            if (RenderPipeline.SupportsRenderRequest(cam, request))
+            var canvases = UnityFindObjectsCompat.FindAll<Canvas>();
+            var sortingLayers = SortingLayer.layers;
+            int hudSortingLayerID = sortingLayers[sortingLayers.Length - 1].id;
+            foreach (var canvas in canvases)
             {
-                RenderPipeline.SubmitRenderRequest(cam, request);
-                return;
+                if (!canvas.isRootCanvas || !canvas.isActiveAndEnabled) continue;
+                if (canvas.renderMode != RenderMode.ScreenSpaceOverlay
+                    && (canvas.renderMode != RenderMode.ScreenSpaceCamera || canvas.worldCamera == cam)) continue;
+                var canvasCamera = canvas.worldCamera;
+                int canvasDisplay = canvas.renderMode == RenderMode.ScreenSpaceCamera && canvasCamera != null
+                    ? canvasCamera.targetDisplay : canvas.targetDisplay;
+                if (canvasDisplay != cam.targetDisplay) continue;
+                canvasStates.Add(new CanvasState
+                {
+                    Canvas = canvas,
+                    RenderMode = canvas.renderMode,
+                    WorldCamera = canvasCamera,
+                    PlaneDistance = canvas.planeDistance,
+                    SortingLayerID = canvas.sortingLayerID,
+                    SortingOrder = canvas.sortingOrder,
+                });
+                canvas.renderMode = RenderMode.ScreenSpaceCamera;
+                canvas.worldCamera = cam;
+                canvas.planeDistance = cam.nearClipPlane + 0.05f;
+                canvas.sortingLayerID = hudSortingLayerID;
+                cam.cullingMask |= 1 << canvas.gameObject.layer;
             }
-#endif
-            cam.targetTexture = rt;
-            cam.Render();
+            var orderedStates = canvasStates.OrderBy(state => state.SortingOrder).ToList();
+            for (int i = 0; i < orderedStates.Count; i++)
+                orderedStates[i].Canvas.sortingOrder = Math.Max(-32768, 32767 - (orderedStates.Count - 1 - i));
+            foreach (var state in canvasStates) RebuildGraphics(state.Canvas);
+            Canvas.ForceUpdateCanvases();
         }
     }
 }
