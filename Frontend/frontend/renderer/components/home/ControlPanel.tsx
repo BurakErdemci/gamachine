@@ -107,25 +107,51 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
       showToast?.(t('claudeSession.copyFailed'), 'error');
     }
   };
-  const [showThinkingMenu, setShowThinkingMenu] = useState(false);
-  const [showMore, setShowMore] = useState(false);
+  const [openPopover, setOpenPopover] = useState<'thinking' | 'more' | null>(null);
+  const showThinkingMenu = openPopover === 'thinking';
+  const showMore = openPopover === 'more';
+  const thinkingAnchorRef = useRef<HTMLDivElement>(null);
+  const moreAnchorRef = useRef<HTMLDivElement>(null);
+  const thinkingBtnRef = useRef<HTMLButtonElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
   const morePopRef = useRef<HTMLDivElement>(null);
   const menuId = useId();
 
-  const closeMore = (returnFocus: boolean) => {
-    setShowMore(false);
-    if (returnFocus) moreBtnRef.current?.focus();
+  useEffect(() => {
+    if (!openPopover) return;
+    const anchor = openPopover === 'thinking' ? thinkingAnchorRef : moreAnchorRef;
+    const trigger = openPopover === 'thinking' ? thinkingBtnRef : moreBtnRef;
+    const onOutsideClick = (e: MouseEvent) => {
+      if (e.target instanceof Node && !anchor.current?.contains(e.target)) setOpenPopover(null);
+    };
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOpenPopover(null);
+      trigger.current?.focus();
+    };
+    // Capture clicks even when the chat title stops bubbling.
+    document.addEventListener('click', onOutsideClick, true);
+    document.addEventListener('keydown', onEscape, true);
+    return () => {
+      document.removeEventListener('click', onOutsideClick, true);
+      document.removeEventListener('keydown', onEscape, true);
+    };
+  }, [openPopover]);
+
+  const closeMore = () => {
+    setOpenPopover(null);
+    moreBtnRef.current?.focus();
   };
   const menuItems = () =>
     Array.from(morePopRef.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? []);
   // Opening moves focus into the menu so the arrow keys work at once.
   useEffect(() => { if (showMore) menuItems()[0]?.focus(); }, [showMore]);
   const onMenuKey = (e: React.KeyboardEvent) => {
-    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMore(true); return; }
     // Tab leaves a menu (WAI-ARIA menu button): close it and hand focus to the trigger without
     // preventing the default, so the browser's Tab / Shift+Tab then moves on from the trigger.
-    if (e.key === 'Tab') { closeMore(true); return; }
+    if (e.key === 'Tab') { closeMore(); return; }
     const items = menuItems();
     if (!items.length) return;
     const i = items.indexOf(document.activeElement as HTMLElement);
@@ -158,7 +184,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
         aria-labelledby={`${menuId}-${o.key}-t`}
         aria-describedby={`${menuId}-${o.key}-d`}
         title={o.reason || undefined}
-        onClick={() => { if (off) return; closeMore(true); o.run!(); }}
+        onClick={() => { if (off) return; closeMore(); o.run!(); }}
       >
         <span className="menu-row-ic" aria-hidden="true">{o.icon}</span>
         <span className="menu-row-txt">
@@ -211,14 +237,15 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
     // composer's attach/video pickers, summarising and the usage report; it stays
     // mounted (hidden) so nothing it holds loses state.
     <div className="strip" data-testid="composer-strip">
-      <div className="strip-anchor">
+      <div className="strip-anchor" ref={thinkingAnchorRef}>
         <button
+          ref={thinkingBtnRef}
           type="button"
           className="strip-item"
           data-level={ultra ? 'ultracode' : effLevel}
           aria-expanded={showThinkingMenu}
           aria-label={t('strip.thinkingAria', { seviye: shownLabel })}
-          onClick={() => setShowThinkingMenu(!showThinkingMenu)}
+          onClick={() => setOpenPopover(showThinkingMenu ? null : 'thinking')}
           title={effortCaps?.note || t('effort.title')}
         >
           {t('strip.thinking')}
@@ -230,61 +257,58 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
 
         <AnimatePresence>
           {showThinkingMenu && (
-            <>
-              <div className="fixed inset-0 z-40" onClick={() => setShowThinkingMenu(false)} />
-              <motion.div
-                initial={{ opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: 6 }}
-                className="strip-pop strip-effort"
-              >
-                <div className="strip-pop-head">
-                  <span className="strip-pop-k">Effort</span>
-                  <span className="strip-pop-v">{activeMeta.label}</span>
-                </div>
+            <motion.div
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 6 }}
+              className="strip-pop strip-effort"
+            >
+              <div className="strip-pop-head">
+                <span className="strip-pop-k">{t('effort.heading')}</span>
+                <span className="strip-pop-v">{activeMeta.label}</span>
+              </div>
 
-                {/* Segmented bar: only the levels the model really supports */}
-                <div className="seg" role="group" aria-label="Effort">
-                  {levels.map((id) => {
-                    const meta = LEVEL_META[id];
-                    const active = effLevel === id && !ultra;
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => setThinkingLevel(id as ThinkingLevel)}
-                        title={meta.desc}
-                        className="seg-btn"
-                      >
-                        {meta.label}
-                      </button>
-                    );
-                  })}
-                </div>
+              {/* Segmented bar: only the levels the model really supports */}
+              <div className="seg" role="group" aria-label={t('effort.heading')}>
+                {levels.map((id) => {
+                  const meta = LEVEL_META[id];
+                  const active = effLevel === id && !ultra;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setThinkingLevel(id as ThinkingLevel)}
+                      title={meta.desc}
+                      className="seg-btn"
+                    >
+                      {meta.label}
+                    </button>
+                  );
+                })}
+              </div>
 
-                {/* The active level's description, or the model's own note */}
-                <p className="strip-pop-note">
-                  {ultra
-                    ? t('effort.ultracodeDesc')
-                    : (onlyAuto && effortCaps?.note) ? effortCaps.note : activeMeta.desc}
-                </p>
+              {/* The active level's description, or the model's own note */}
+              <p className="strip-pop-note">
+                {ultra
+                  ? t('effort.ultracodeDesc')
+                  : (onlyAuto && effortCaps?.note) ? effortCaps.note : activeMeta.desc}
+              </p>
 
-                {/* Claude only: Ultracode, its own switch row */}
-                {isClaudeSubscription && (
-                  <button
-                    type="button"
-                    onClick={() => setUltracode?.(!ultracode)}
-                    title={t('ultracode.title')}
-                    aria-pressed={ultracode}
-                    className="strip-pop-row"
-                  >
-                    <span className="strip-pop-row-l"><Rocket size={14} aria-hidden="true" />Ultracode</span>
-                    <span className="strip-pop-dot" data-on={ultracode || undefined} aria-hidden="true" />
-                  </button>
-                )}
-              </motion.div>
-            </>
+              {/* Claude only: Ultracode, its own switch row */}
+              {isClaudeSubscription && (
+                <button
+                  type="button"
+                  onClick={() => setUltracode?.(!ultracode)}
+                  title={t('ultracode.title')}
+                  aria-pressed={ultracode}
+                  className="strip-pop-row"
+                >
+                  <span className="strip-pop-row-l"><Rocket size={14} aria-hidden="true" />Ultracode</span>
+                  <span className="strip-pop-dot" data-on={ultracode || undefined} aria-hidden="true" />
+                </button>
+              )}
+            </motion.div>
           )}
         </AnimatePresence>
       </div>
@@ -348,7 +372,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
       <StripUse limits={usage} family={usageFamily} modelId={modelId} withSep />
 
       <span className="strip-sep strip-sep-last" aria-hidden="true" />
-      <div className="strip-anchor">
+      <div className="strip-anchor" ref={moreAnchorRef}>
         <button
           ref={moreBtnRef}
           type="button"
@@ -357,12 +381,11 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
           aria-haspopup="menu"
           aria-expanded={showMore}
           aria-controls="strip-more-pop"
-          onClick={() => (showMore ? closeMore(false) : setShowMore(true))}
+          onClick={() => setOpenPopover(showMore ? null : 'more')}
         >
           <span className="strip-more-t">{t('strip.more')}</span>
           <svg className="ic ic-sm" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 8l4 4 4-4" /></svg>
         </button>
-        {showMore && <div className="fixed inset-0 z-40" onClick={() => closeMore(false)} />}
         {/* No mode list here: the top bar's mode chip and Settings > Onay modu set it (owner, 3 Oct 2026).
             Every row names itself and says what it does: icons alone were not understood (owner, 3 Oct 2026). */}
         <div
