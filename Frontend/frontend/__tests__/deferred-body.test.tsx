@@ -2,6 +2,7 @@ import { act, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DeferredBody, estimateBodyHeight } from '../renderer/components/home/DeferredBody';
 import { stepChatMessage } from '../renderer/lib/chatNav';
+import { ChatPanel } from '../renderer/components/home/ChatPanel';
 
 let fire: (el: Element, near: boolean) => void = () => {};
 const seen = new Set<Element>();
@@ -88,6 +89,32 @@ describe('DeferredBody', () => {
     expect(drawn).not.toBeNull();
     rerender(view(false));
     expect(container.querySelector('b')).toBe(drawn);
+  });
+
+  it('keeps the same DOM node after a waiting body becomes immediate and then ages out', () => {
+    const { container, rerender } = render(view(false));
+    expect(container.querySelector('.msg-deferred')?.textContent).toBe('**raw**');
+    rerender(view(true));
+    const drawn = container.querySelector('b');
+    expect(drawn?.textContent).toBe('drawn');
+    rerender(view(false));
+    expect(container.querySelector('b')).toBe(drawn);
+    expect(container.querySelector('.msg-deferred')).toBeNull();
+  });
+
+  it('passes the same marker-stripped text from the chat to the stand-in and the renderer', async () => {
+    const messages = Array.from({ length: 10 }, (_, id) => ({
+      id, role: 'assistant', content: id === 0 ? '**Answer**<!-- SCOPE_WARNING_ACTIVE -->' : 'Other answer',
+    }));
+    const props = { messages, activeConvId: 1, loading: false, workspacePath: null, mcpGate: null };
+    const { container } = render(
+      <div className="thread"><ChatPanel {...(props as React.ComponentProps<typeof ChatPanel>)} /></div>,
+    );
+    const body = container.querySelector('.msg-deferred')!;
+    expect(body.textContent).toBe('**Answer**');
+    fire(body, true);
+    await frame();
+    expect(container.querySelector('article .msg-body strong')?.textContent).toBe('Answer');
   });
 
   it('draws at once where there is no IntersectionObserver', () => {

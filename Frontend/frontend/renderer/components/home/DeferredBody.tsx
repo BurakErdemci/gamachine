@@ -30,6 +30,7 @@ export function estimateBodyHeight(text: string): number {
 export function DeferredBody({ now, text, children }: { now: boolean; text: string; children: React.ReactNode }) {
   const [drawn, setDrawn] = useState(() => now || typeof IntersectionObserver === 'undefined');
   const ref = useRef<HTMLDivElement>(null);
+  if (now && !drawn) setDrawn(true);
   const waiting = !drawn && !now;
   useEffect(() => {
     if (!waiting || !ref.current) return;

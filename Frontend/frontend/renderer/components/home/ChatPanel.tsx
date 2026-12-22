@@ -473,6 +473,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           // 27 Sep 2026): an answer from before a switch keeps its writer.
           const agent = msg.role === 'assistant' ? messageAgent(msg.provider, msg.model) : null;
           const teamNote = teamNoteParts(msg);
+          const bodyText = msg.role === 'assistant' ? (msg.content ?? '').replace('<!-- SCOPE_WARNING_ACTIVE -->', '') : '';
           const row = (
           <React.Fragment key={msg.id}>
             {isHelperResult(msg) ? (
@@ -618,9 +619,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                     <SlashCommandCard command={slashCmd} text={msg.content} workspacePath={workspacePath} onOpenFile={openFile} />
                   ) : (
                     <div className="msg-body">
-                      <DeferredBody now={now} text={msg.content}>
+                      <DeferredBody now={now} text={bodyText}>
                         <MarkdownRenderer
-                          content={msg.content.replace('<!-- SCOPE_WARNING_ACTIVE -->', '')}
+                          content={bodyText}
                           workspacePath={workspacePath}
                           onExportToUnity={handleExportToUnity}
                           onOpenFile={openFile}
