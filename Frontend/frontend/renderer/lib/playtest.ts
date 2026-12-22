@@ -142,7 +142,7 @@ export interface PlayFacts {
   failed?: string;
 }
 
-const GAME = /^(?:game|match|run|level|stage|session)$/i;
+const GAME = /^(?:game|match|round|run|level|stage|session)$/i;
 const PLAYER = /^(?:player|hero)$/i;
 
 function outcomeKey(key: string): 'won' | 'lost' | null {
@@ -153,17 +153,21 @@ function outcomeKey(key: string): 'won' | 'lost' | null {
   const words = (part: string) => part.split(/[_\s\d]+/).map(w => w.replace(/^(?:is|has)/, '')).filter(Boolean);
   const last = words(segments.pop()!);
   const word = last.pop();
-  if (last.some(w => !PLAYER.test(w) && !GAME.test(w))) return null;
-  if (['won', 'win', 'victory'].includes(word)) return 'won';
-  if (['lost', 'lose', 'defeat', 'gameover'].includes(word) || (word === 'over' && last.at(-1) === 'game')) return 'lost';
   // For a bare predicate the nearest dotted owner can be a compound name (PlayerHealth).
   const owner = last.length ? last : words(segments.at(-1) ?? '');
+  if (word === 'over') return owner.length === 1 && owner[0] === 'game' ? 'lost' : null;
+  if (word === 'gameover') return last.length ? null : 'lost';
   if (word === 'dead' || word === 'died') {
     // PlayerHealth describes the player. A player-owned object (PlayerBullet) has its own life.
     const player = owner.some(part => PLAYER.test(part)) && owner.every(part => PLAYER.test(part) || /^(health|state|controller|stats)$/.test(part));
     return !owner.length || player ? 'lost' : null;
   }
-  if (['complete', 'completed', 'cleared'].includes(word)) return !owner.length || owner.some(part => GAME.test(part)) ? 'won' : null;
+  // LevelManager owns the level's flag. A loader, asset or animation has its own completion.
+  const game = owner.every(part => GAME.test(part)) || owner.join('_') === 'level_manager';
+  if (['complete', 'completed', 'cleared'].includes(word)) return game ? 'won' : null;
+  if (!game && !owner.every(part => PLAYER.test(part))) return null;
+  if (['won', 'win', 'victory'].includes(word)) return 'won';
+  if (['lost', 'lose', 'defeat'].includes(word)) return 'lost';
   return null;
 }
 const yes = (v: unknown) => v === true || v === 1;

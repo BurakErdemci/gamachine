@@ -92,6 +92,16 @@ describe('reading the replies', () => {
     ['isCompleted', 'won'], ['hasDied', 'lost'], ['hasdied', 'lost'], ['Player Health.Dead', 'lost'],
     ['bossDied', 'time'], ['tutorialCompleted', 'time'], ['wonderful', 'time'], ['window', 'time'],
     ['player.Boss.Died', 'time'], ['game.tutorial.Completed', 'time'],
+    ['won', 'won'], ['isWon', 'won'], ['playerWon', 'won'], ['roundWon', 'won'], ['victory', 'won'],
+    ['game.won', 'won'], ['level.completed', 'won'], ['levelComplete', 'won'], ['level_complete', 'won'],
+    ['isLevelComplete', 'won'], ['run.complete', 'won'], ['stageCleared', 'won'], ['completed', 'won'], ['complete', 'won'],
+    ['lost', 'lost'], ['isGameOver', 'lost'], ['gameOver', 'lost'], ['game.over', 'lost'], ['game.isOver', 'lost'],
+    ['playerLost', 'lost'], ['playerDead', 'lost'], ['PlayerHealth.isDead', 'lost'], ['hero.died', 'lost'],
+    ['isDead', 'lost'], ['dead', 'lost'],
+    ['levelLoader.isComplete', 'time'], ['levelLoader.complete', 'time'], ['levelLoad.completed', 'time'],
+    ['gameAssets.complete', 'time'], ['runAnimation.complete', 'time'], ['stageTransition.complete', 'time'],
+    ['enemy.isDead', 'time'], ['enemyDead', 'time'], ['playerBullet.isDead', 'time'], ['bossDefeated', 'time'],
+    ['livesLost', 'time'], ['connectionLost', 'time'], ['round.over', 'time'], ['match.over', 'time'],
   ])('classifies the outcome hook %s as %s', (key, outcome) => {
     const f = facts(call('play_run', { action: 'start' }, done([
       run(1, { stopped_by: 'seconds', final_state: { [key]: true } }),
