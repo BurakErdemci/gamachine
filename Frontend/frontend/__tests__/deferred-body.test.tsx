@@ -17,23 +17,45 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+const frame = () => act(async () => { await new Promise(r => requestAnimationFrame(r)); });
 const view = (now: boolean) => (
   <div className="thread"><DeferredBody now={now} text="**raw**"><b>drawn</b></DeferredBody></div>
 );
 
 describe('DeferredBody', () => {
-  it('holds the raw text until the body is near, then draws it for good', () => {
+  it('holds the raw text until the body is near, then draws it for good', async () => {
     const { container, rerender } = render(view(false));
     const body = container.querySelector('.msg-deferred')!;
     expect(body.textContent).toBe('**raw**');
-    act(() => fire(body, false));
+    fire(body, true);
+    fire(body, false);
+    await frame();
     expect(container.querySelector('b')).toBeNull();
-    act(() => fire(body, true));
+    fire(body, true);
+    await frame();
     expect(container.querySelector('b')?.textContent).toBe('drawn');
     expect(container.querySelector('.msg-deferred')).toBeNull();
     expect(seen.size).toBe(0);
     rerender(view(false));
     expect(container.querySelector('b')).not.toBeNull();
+  });
+
+  it('draws what is in view at once and the rest one a frame, nearest first', async () => {
+    const at: Record<string, number> = { a: -900, b: 100, c: 300, d: 1200 };
+    const { container } = render(
+      <div className="thread">{Object.keys(at).map(k => <DeferredBody key={k} now={false} text={k}><b>{k}</b></DeferredBody>)}</div>);
+    const box = (top: number, height: number) => () => ({ top, bottom: top + height }) as DOMRect;
+    container.querySelector<HTMLElement>('.thread')!.getBoundingClientRect = box(0, 600);
+    const bodies = [...container.querySelectorAll<HTMLElement>('.msg-deferred')];
+    bodies.forEach(el => { el.getBoundingClientRect = box(at[el.textContent!], 100); });
+    bodies.forEach(el => fire(el, true));
+    const drawn = () => [...container.querySelectorAll('b')].map(b => b.textContent).join('');
+    await frame();
+    expect(drawn()).toBe('bc');
+    await frame();
+    expect(drawn()).toBe('bcd');
+    await frame();
+    expect(drawn()).toBe('abcd');
   });
 
   it('draws at once when told to, and keeps the body when the message is no longer among the newest', () => {
