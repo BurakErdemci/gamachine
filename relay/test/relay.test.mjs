@@ -28,6 +28,7 @@ afterEach(() => {
 });
 
 const ASSET_FILES = {
+  '/app/index.html': '<html>app</html>',
   '/index.html': '<!doctype html><title>x</title>',
   '/sw.js': 'self.addEventListener("push", () => {});',
   '/manifest.webmanifest': '{}',
@@ -407,9 +408,6 @@ test('bundled fonts: every face in fonts.css is served as woff2 with a long cach
       return new Response('nope', { status: 404 });
     }
   } } };
-  const page = await worker.fetch(new Request('https://relay.test/p'), env);
-  assert.match(page.headers.get('Content-Security-Policy'), /font-src 'self'/);
-  assert.match(await page.text(), /href="\/fonts\.css"/);
   const css = await worker.fetch(new Request('https://relay.test/fonts.css'), env);
   assert.equal(css.headers.get('Content-Type'), 'text/css; charset=utf-8');
   const urls = [...(await css.text()).matchAll(/url\((\/fonts\/[^)]+\.woff2)\)/g)].map((m) => m[1]);
@@ -426,13 +424,13 @@ test('bundled fonts: every face in fonts.css is served as woff2 with a long cach
 
 test('HTTP routes: page with CSP, whitelist only, sockets need an upgrade and a valid id', async () => {
   const env = makeEnv();
-  const page = await worker.fetch(new Request('https://relay.test/p'), env);
+  const page = await worker.fetch(new Request('https://relay.test/app/'), env);
   assert.equal(page.status, 200);
   assert.equal(page.headers.get('Content-Type'), 'text/html; charset=utf-8');
   const policy = page.headers.get('Content-Security-Policy');
   assert.match(policy, /script-src 'self'/);
   assert.match(policy, /connect-src 'self' wss:\/\/relay\.test/);
-  assert.doesNotMatch(policy, /unsafe-inline/);
+  assert.doesNotMatch(policy, /script-src[^;]*unsafe-inline/);
   assert.equal(page.headers.get('Referrer-Policy'), 'no-referrer');
 
   const sw = await worker.fetch(new Request('https://relay.test/sw.js'), env);
@@ -444,7 +442,7 @@ test('HTTP routes: page with CSP, whitelist only, sockets need an upgrade and a 
   assert.equal((await worker.fetch(new Request('https://relay.test/wrangler.toml'), env)).status, 404);
   const root = await worker.fetch(new Request('https://relay.test/'), env);
   assert.equal(root.status, 302);
-  assert.equal(root.headers.get('Location'), 'https://relay.test/p');
+  assert.equal(root.headers.get('Location'), 'https://relay.test/app/');
   assert.equal((await worker.fetch(new Request('https://relay.test/p', { method: 'POST' }), env)).status, 405);
 
   assert.equal((await open(env, 'phone', ['gamachine.v1', 'tok.' + TOKEN], { upgrade: false })).status, 426);
@@ -453,9 +451,9 @@ test('HTTP routes: page with CSP, whitelist only, sockets need an upgrade and a 
 });
 
 // The /app/ renderer shows data:/blob: images (attachments, previews, live panel frames), a
-// data: font and blob: workers, as the desktop CSP allows; the v1 /p page keeps the narrow set.
-test('/app/ CSP allows the renderer data:/blob: sources; /p stays narrow', async () => {
-  const files = { '/app/index.html': '<html>app</html>', '/app-csp.json': '{"index.html":[]}', '/index.html': '<html>p</html>' };
+// data: font and blob: workers, as the desktop CSP allows.
+test('/app/ CSP allows the renderer data:/blob: sources', async () => {
+  const files = { '/app/index.html': '<html>app</html>', '/app-csp.json': '{"index.html":[]}' };
   const env = { ASSETS: { fetch: async (req) => {
     const p = new URL(req.url).pathname;
     return files[p] ? new Response(files[p]) : new Response('no', { status: 404 });
@@ -472,12 +470,4 @@ test('/app/ CSP allows the renderer data:/blob: sources; /p stays narrow', async
   assert.equal(app['worker-src'], "'self' blob:");
   assert.equal(app['default-src'], "'none'");
   assert.equal(app['script-src'], "'self'");
-  const page = await worker.fetch(new Request('https://relay.test/p'), env);
-  assert.equal(page.status, 200);
-  const p = directives(page);
-  assert.equal(p['img-src'], "'self'");
-  assert.equal(Object.hasOwn(p, 'media-src'), false);
-  assert.equal(p['font-src'], "'self'");
-  assert.equal(p['worker-src'], "'self'");
-  assert.equal(p['connect-src'], "'self' wss://relay.test");
 });
