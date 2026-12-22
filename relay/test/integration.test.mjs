@@ -42,7 +42,7 @@ let stateDir = null;
 before(async () => {
   if (!enabled || REMOTE) return;
   // Refuse to run against something already on the port: the test must hit its own instance.
-  const busy = await fetch(HTTP + '/p').then(() => true, () => false);
+  const busy = await fetch(HTTP + '/net.js').then(() => true, () => false);
   if (busy) throw new Error(`port ${PORT} is already in use`);
   stateDir = mkdtempSync(join(tmpdir(), 'gm-relay-it-'));
   proc = spawn(`wrangler dev --local --port ${PORT} --ip 127.0.0.1 --persist-to "${stateDir}"`, {
@@ -52,7 +52,7 @@ before(async () => {
   });
   for (let i = 0; i < 120; i++) {
     try {
-      const r = await fetch(HTTP + '/p');
+      const r = await fetch(HTTP + '/net.js');
       if (r.status === 200) return;
     } catch {}
     await new Promise((r) => setTimeout(r, 500));
@@ -159,10 +159,9 @@ async function resetRoom(pc) {
 }
 
 test('static routes on the real runtime', { skip: !enabled }, async () => {
-  const page = await fetch(HTTP + '/p');
-  assert.equal(page.status, 200);
-  assert.match(page.headers.get('content-security-policy'), /connect-src 'self' wss?:\/\//);
-  assert.match(await page.text(), /rel="manifest"/);
+  const page = await fetch(HTTP + '/p', { redirect: 'manual' });
+  assert.equal(page.status, 302);
+  assert.equal(page.headers.get('location'), HTTP + '/app/');
   for (const p of ['/sw.js', '/manifest.webmanifest', '/app.js', '/i18n.js', '/crypto.js', '/net.js', '/store.js', '/style.css', '/fonts.css', '/fonts/ChakraPetch-600-latin.woff2', '/fonts/ChakraPetch-600-latin-ext.woff2', '/fonts/ChakraPetch-700-latin.woff2', '/fonts/ChakraPetch-700-latin-ext.woff2', '/fonts/Figtree-300-900-latin.woff2', '/fonts/Figtree-300-900-latin-ext.woff2', '/fonts/JetBrainsMono-400-700-latin.woff2', '/fonts/JetBrainsMono-400-700-latin-ext.woff2', '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png']) {
     assert.equal((await fetch(HTTP + p)).status, 200, p);
   }

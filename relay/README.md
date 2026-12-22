@@ -35,10 +35,9 @@ add it to a commit.
 
 | Path | What |
 |---|---|
-| `GET /p` | the phone page (strict CSP, no inline code) |
 | `GET /app.js` `/net.js` `/crypto.js` `/store.js` `/style.css` `/sw.js` `/manifest.webmanifest` `/icon-192.png` `/icon-512.png` `/apple-touch-icon.png` | page files; nothing else in `public/` is served |
 | `GET/HEAD /app/*` | the web remote bundle, served by prefix; an extension-less unknown path falls back to `/app/index.html`; its own request budget (`RELAY_APP_RATE_LIMIT`) |
-| `GET /` | redirect to `/p` |
+| `GET /`, `GET /p` | redirect to `/app/`; released apps still print `/p#…` pairing links, and the browser keeps the fragment |
 | `WSS /ws/pc/<pair_id>` | the PC. Subprotocols: `gamachine.v1`, `key.<room_key>` |
 | `WSS /ws/phone/<pair_id>` | a paired phone. Subprotocols: `gamachine.v1`, `tok.<token>` |
 | `WSS /ws/pair/<pair_id>` | a phone that is pairing (no token yet). Subprotocol: `gamachine.v1` |

@@ -6,7 +6,6 @@ export { Room, IpLimiter };
 
 // Only these paths are served; anything else in the assets folder stays private.
 const STATIC = {
-  '/p': '/index.html',
   '/app.js': '/app.js',
   '/i18n.js': '/i18n.js',
   '/crypto.js': '/crypto.js',
@@ -180,7 +179,9 @@ export default {
     }
     if (request.method !== 'GET' && request.method !== 'HEAD') return plain(405, 'method not allowed');
     if (isApp) return serveApp(request, env, url);
-    if (url.pathname === '/') return Response.redirect(url.origin + '/p', 302);
+    // The app is the only page. Pairing links of released apps, home-screen icons and notifications
+    // still say /p; a browser carries their #fragment (the pairing secret) over to the new address.
+    if (url.pathname === '/' || url.pathname === '/p' || url.pathname === '/p/') return Response.redirect(url.origin + '/app/', 302);
     return serveStatic(request, env, url);
   },
 };

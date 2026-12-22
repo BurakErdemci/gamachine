@@ -46,6 +46,17 @@ test('/app/ and /app serve index.html with no-cache and the page security header
   }
 });
 
+test('/, /p and /p/ lead to the app without a fragment of their own, and the old page is not served', async () => {
+  for (const p of ['/', '/p', '/p/']) {
+    const env = makeEnv();
+    const res = await get(p, env);
+    assert.equal(res.status, 302, p);
+    assert.equal(res.headers.get('Location'), PAGE + '/app/', p);
+    assert.deepEqual(env.fetched, [], p);
+  }
+  assert.equal((await get('/index.html', makeEnv({}, { '/index.html': ['old', 200] }))).status, 404);
+});
+
 test('hashed files under /app/_next/static/ are immutable, other files are not', async () => {
   const env = makeEnv();
   const js = await get('/app/_next/static/chunks/main-abc.js', env);
