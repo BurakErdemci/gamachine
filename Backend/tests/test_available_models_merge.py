@@ -193,7 +193,7 @@ class _Cevap:
         return False
 
 
-def _canli_uc(anahtarlar: dict, cevap_ver, refresh: bool = False):
+def _canli_uc(anahtarlar: dict, cevap_ver, refresh: bool = False, ollama=None):
     """Gerçek katalogla `/available-models`; yalnız soket sahte.
 
     Önbelleği KENDİ temizlemiyor: kısma testleri iki çağrı arasında sıcak
@@ -204,6 +204,7 @@ def _canli_uc(anahtarlar: dict, cevap_ver, refresh: bool = False):
     route = next(r for r in router.routes if r.path == "/available-models")
     with patch("routes.config_routes._check_token"), \
          patch("routes.config_routes.get_current_user", return_value=(1, None)), \
+         patch("routes.config_routes._require_ollama_port", side_effect=ollama), \
          patch("urllib.request.urlopen", side_effect=cevap_ver) as urlopen:
         sonuc = asyncio.run(route.endpoint(refresh=refresh, x_session_token="valid"))
     return sonuc, urlopen.call_count
@@ -227,6 +228,16 @@ def test_an_object_valued_remote_name_never_reaches_the_endpoint():
     satir = _bul(sonuc["cloud"], "remote-object-name", "openai")
     assert satir is not None, "model yine listelenmeli — sadece adı düzeltilmiş olmalı"
     assert isinstance(satir["name"], str)
+
+
+def test_nothing_on_ollamas_port_leaves_the_rest_of_the_list():
+    model_catalog.clear_cache()
+    try:
+        sonuc, sayi = _canli_uc({}, _dokuz_saglayici_cevabi, ollama=OSError("closed"))
+    finally:
+        model_catalog.clear_cache()
+    assert sonuc["local"] == [] and sonuc["subscription"]
+    assert sayi == 1, "only the open catalogue is asked"
 
 
 def _dokuz_saglayici_cevabi(request, timeout=None):

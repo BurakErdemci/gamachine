@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -59,6 +60,15 @@ def _forced_refresh_allowed() -> bool:
         return False
     _last_forced_refresh = now
     return True
+
+
+def _require_ollama_port() -> None:
+    """Raise OSError soon when nothing listens on Ollama's port.
+
+    Windows retries a refused loopback connection for 2 s, so without Ollama every
+    model list came 2 s late. A listening port accepts at once, however busy Ollama is.
+    """
+    socket.create_connection(("127.0.0.1", 11434), timeout=0.3).close()
 
 
 _WINDOWS_INSTALL_CMDS = {
@@ -686,6 +696,7 @@ def create_config_router(db):
 
         try:
             def fetch_ollama():
+                _require_ollama_port()
                 req = urllib.request.Request("http://127.0.0.1:11434/api/tags")
                 with urllib.request.urlopen(req, timeout=3) as response:
                     return json.loads(response.read())
