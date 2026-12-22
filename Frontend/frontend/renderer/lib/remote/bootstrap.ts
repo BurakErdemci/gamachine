@@ -140,10 +140,18 @@ export class RemoteSession {
 
     if (hash && !hash.startsWith('#chat=')) {
       const parsed = this.mods.C.parsePairFragment(hash)
+      if (parsed && device && parsed.pairId === device.pairId) {
+        // A home-screen icon keeps the link it was added with and brings it on every start.
+        this.connect(device)
+        return
+      }
       if (parsed) {
         const pairingPrompt = needsHomeScreen() ? 'install' : device ? 'replace' : null
         if (pairingPrompt) {
           this.pendingPairing = { parsed, url: href, previous: device }
+          // iOS adds the page to the home screen with its address (measured on an iPhone, 28 Sep 2026),
+          // so with the link still in it the installed app pairs by itself. The link works once.
+          if (pairingPrompt === 'install') window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search + hash)
           this.set({ screen: 'pairing', paired: !!device, pairingPrompt })
         } else {
           await this.pair(parsed)
@@ -180,6 +188,7 @@ export class RemoteSession {
       return
     }
     this.pendingPairing = null
+    this.stripHash()
     await this.pair(pending.parsed, pending.previous)
   }
 
@@ -187,6 +196,7 @@ export class RemoteSession {
     const previous = this.pendingPairing?.previous
     if (!previous) return
     this.pendingPairing = null
+    this.stripHash()
     this.set({ pairingPrompt: null, message: { key: 'remoteWeb.pairKept' } })
     this.connect(previous)
   }
