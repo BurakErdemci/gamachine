@@ -54,8 +54,10 @@ interface Room {
   until: number;
   given: number;
   asked: number;
+  /** The empty box at the end of the thread. */
+  box: HTMLElement | null;
 }
-const NO_ROOM: Room = { until: 0, given: 0, asked: 0 };
+const NO_ROOM: Room = { until: 0, given: 0, asked: 0, box: null };
 /** A fold that was announced starts within this time. */
 const FOLD_STARTS_MS = 700;
 
@@ -177,22 +179,22 @@ export const useAutoScroll = ({ glide = false }: { glide?: boolean } = {}): Auto
    */
   const keepRoom = useCallback((thread: HTMLElement, list: HTMLElement) => {
     const room = roomRef.current;
-    const end = endRef.current;
-    if (!room.until || !end) return;
-    const content = list.offsetHeight - room.given;
+    if (!room.until || !room.box) return;
+    const content = list.offsetHeight;
     const give = Math.round(Math.min(Math.max(0, room.until - content), thread.clientHeight * ROOM_SHARE));
     // The list is as tall as before: filled again, or the fold has not begun yet.
     if (content >= room.until && (room.given || performance.now() - room.asked > FOLD_STARTS_MS)) room.until = 0;
     if (give === room.given) return;
     const top = lastTopRef.current?.el === thread ? Math.max(lastTopRef.current.top, thread.scrollTop) : thread.scrollTop;
     room.given = give;
-    end.style.marginBottom = give ? `${give}px` : '';
+    room.box.style.height = `${give}px`;
     if (pinnedRef.current && thread.scrollTop < top) thread.scrollTop = top;
   }, []);
   const stopRef = useRef<AbortController | null>(null);
   const dropRoom = useCallback(() => {
-    roomRef.current = { ...NO_ROOM };
-    if (endRef.current) endRef.current.style.marginBottom = '';
+    const { box } = roomRef.current;
+    if (box) box.style.height = '0px';
+    roomRef.current = { ...NO_ROOM, box };
   }, []);
 
   /**
@@ -217,7 +219,16 @@ export const useAutoScroll = ({ glide = false }: { glide?: boolean } = {}): Auto
       followerRef.current = new Follower(thread, () => pinnedRef.current);
       thread.dataset.follow = pinnedRef.current ? 'on' : 'off';
     }
+    roomRef.current.box?.remove();
     roomRef.current = { ...NO_ROOM };
+    if (thread) {
+      // After the list, not in it: its size is watched, and a watcher that changes it is told off by the browser.
+      const box = document.createElement('div');
+      box.setAttribute('aria-hidden', 'true');
+      box.className = 'thread-room';
+      thread.append(box);
+      roomRef.current.box = box;
+    }
     const observer = new ResizeObserver(() => {
       if (thread) keepRoom(thread, target as HTMLElement);
       if (pinnedRef.current) scrollEnd('auto');
@@ -236,8 +247,12 @@ export const useAutoScroll = ({ glide = false }: { glide?: boolean } = {}): Auto
       thread.addEventListener(HOLD_ROOM, () => {
         const room = roomRef.current;
         if (!pinnedRef.current) return;
-        room.until = Math.max(room.until, (target as HTMLElement).offsetHeight - room.given);
+        room.until = Math.max(room.until, (target as HTMLElement).offsetHeight);
         room.asked = performance.now();
+        // The card and its line change places in one pass; a layout asked for in between is short by a
+        // card and pulls the view up. The end result is as tall as before, so no observer would say so.
+        const top = thread.scrollTop;
+        queueMicrotask(() => { if (pinnedRef.current && thread.scrollTop < top) thread.scrollTop = top; });
       }, on);
       thread.addEventListener(HOLD_VIEW, e => {
         const below = thread.scrollHeight - thread.scrollTop - thread.clientHeight;
@@ -254,6 +269,7 @@ export const useAutoScroll = ({ glide = false }: { glide?: boolean } = {}): Auto
     growthRef.current = null;
     stopRef.current?.abort();
     followerRef.current?.stop();
+    roomRef.current.box?.remove();
   }, []);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {

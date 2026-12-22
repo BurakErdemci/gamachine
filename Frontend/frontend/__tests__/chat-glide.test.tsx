@@ -25,14 +25,14 @@ const Chat: React.FC<{ n: number; chat?: number }> = ({ n, chat = 1 }) => {
     </div>
   )
 }
-const room = () => parseFloat(screen.getByTestId('end').style.marginBottom || '0')
+const room = () => parseFloat(document.querySelector<HTMLElement>('.thread-room')?.style.height || '0')
 const total = () => list + room()
 const layout = () => {
   const thread = screen.getByTestId('thread')
   Object.defineProperty(thread, 'clientHeight', { get: () => VIEW, configurable: true })
   Object.defineProperty(thread, 'scrollHeight', { get: total, configurable: true })
   Object.defineProperty(thread, 'scrollTop', { get: () => top, set: v => { top = Math.max(0, Math.min(v, total() - VIEW)) }, configurable: true })
-  Object.defineProperty(screen.getByTestId('list'), 'offsetHeight', { get: total, configurable: true })
+  Object.defineProperty(screen.getByTestId('list'), 'offsetHeight', { get: () => list, configurable: true })
 }
 /** New height, as the browser does it: clamp, then the observers. */
 const resize = (to: number) => act(() => { list = to; top = Math.min(top, Math.max(0, total() - VIEW)); grown.forEach(f => f()) })
