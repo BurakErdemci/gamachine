@@ -147,6 +147,49 @@ describe('a decided card becomes one line', () => {
     await waitFor(() => expect(screen.getByTestId('decision-line').textContent).toBe('CevaplandıVursun'))
   })
 
+  describe('and its words never stand on the words of the card', () => {
+    // jsdom has no layout: every box is 300 px tall and stands 200 px down.
+    beforeEach(() => {
+      vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(300)
+      const box = { left: 40, top: 200, right: 240, bottom: 220, width: 200, height: 20 }
+      for (const kind of [Element, Range]) (kind.prototype as any).getClientRects = () => [box]
+    })
+    afterEach(() => { vi.restoreAllMocks(); for (const kind of [Element, Range]) delete (kind.prototype as any).getClientRects })
+    const played = () => animate.mock.results.map(r => r.value as { el: HTMLElement; frames: any[]; options: any })
+    const ends = (a: { options: any }) => (a.options.delay ?? 0) + a.options.duration
+
+    const answer = async (questions: any[], choose: () => void) => {
+      const state = asking({ pendingCommand: null, pendingQuestion: { questions, gateId: 'q1', messageId: 4 } })
+      // As in the app: the card leaves as soon as the answer is delivered, and its line comes in the same breath.
+      const onAnswerQuestion = vi.fn(async () => { view.rerender(panel({ ...state, pendingQuestion: null })); return null })
+      const view = render(panel({ ...state, onAnswerQuestion }))
+      choose()
+      animate.mockClear()
+      fireEvent.click(screen.getByTestId('question-send'))
+      await waitFor(() => expect(screen.getByTestId('decision-line')).toBeTruthy())
+      const old = played().find(a => a.el.className === 'card-picture')!
+      return { gone: ends(old), line: played().filter(a => a.el.closest('[data-testid=decision-line]')), closing: played().filter(a => a.frames[0].height) }
+    }
+
+    it.each([
+      ['a picked option', 'Vursun', () => fireEvent.click(screen.getByText('Vursun'))],
+      ['an answer in own words', 'Yarısına', () => fireEvent.change(screen.getByTestId('question-custom'), { target: { value: 'Yarısına' } })],
+    ])('%s stays in sight and goes to its line', async (_, text, choose) => {
+      const { gone, line, closing } = await answer([{ question: 'Zırha da vursun mu?', options: [{ label: 'Vursun' }, { label: 'Vurmasın' }] }], choose)
+      const [chosen, tag] = [line.find(a => a.el.textContent === text)!, line.find(a => a.el.textContent === 'Cevaplandı')!]
+      expect(chosen.frames[0]).toMatchObject({ opacity: '1', transform: expect.stringContaining('translate(') })
+      // Nothing moves over the old words, nothing cuts them from below, nothing new comes up through them.
+      for (const a of [chosen, tag, ...closing]) expect(a.options.delay).toBeGreaterThanOrEqual(gone)
+    })
+
+    it('several answers have no single place to come from: the line waits for the card to go', async () => {
+      const questions = [1, 2].map(n => ({ question: `Soru ${n}`, options: [{ label: `Evet ${n}` }] }))
+      const { gone, line } = await answer(questions, () => { fireEvent.click(screen.getByText('Evet 1')); fireEvent.click(screen.getByText('Evet 2')) })
+      expect(line.length).toBeGreaterThanOrEqual(2)
+      for (const a of line) { expect(a.options.delay).toBeGreaterThanOrEqual(gone); expect(a.frames[0].transform).toBeUndefined() }
+    })
+  })
+
   it('is still there after another chat, and a waiting card does not arrive twice', () => {
     const view = render(panel(asking()))
     const arrived = () => document.querySelectorAll('.approval.is-arriving').length

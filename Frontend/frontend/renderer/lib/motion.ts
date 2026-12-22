@@ -46,16 +46,17 @@ export function gliding(root: Element): boolean {
 /**
  * Takes `el` from one height to another. It is an animation over the finished layout, so stopping it at
  * any moment leaves the element at its real size. Opening from nothing or folding to nothing takes the
- * gap to its neighbour along, which would otherwise come or go in one frame.
+ * gap to its neighbour along, which would otherwise come or go in one frame. `delay` holds the first height
+ * for that long before it moves.
  */
-export function glideHeight(el: HTMLElement, from: number, to: number, speed?: number): Animation | null {
+export function glideHeight(el: HTMLElement, from: number, to: number, { speed, delay = 0 }: { speed?: number; delay?: number } = {}): Animation | null {
   if (calm() || Math.abs(to - from) < 1) return null;
   const { duration, easing } = glideTiming(Math.abs(to - from), speed);
   el.classList.add('is-gliding');
   moving.add(el);
   const gap = el.parentElement && (!from || !to) ? parseFloat(getComputedStyle(el.parentElement).rowGap) || 0 : 0;
   const frame = (h: number) => ({ height: `${h}px`, ...(gap ? { marginTop: `${h ? 0 : -gap}px` } : {}) });
-  const move = el.animate([frame(from), frame(to)], { duration, easing });
+  const move = el.animate([frame(from), frame(to)], { duration, easing, delay, fill: 'backwards' });
   const done = () => {
     if (el.getAnimations().some(a => a !== move && a.id === 'glide')) return;
     el.classList.remove('is-gliding');

@@ -106,7 +106,7 @@ export const CommandApproval: React.FC<CommandApprovalProps> = ({ command, onCon
           <p data-testid="mail-body" className="approval-mail-body">{stripBidi(mailBody)}</p>
         </div>
       ) : (
-        <pre className="approval-cmd custom-scrollbar"><code>
+        <pre className="approval-cmd custom-scrollbar"><code data-choice>
           {!unity && <span className="approval-cmd-prompt" aria-hidden="true">$</span>}
           {/* Yalnız GÖSTERİM temizleniyor; `onConfirm` hâlâ gerçek komutu
               çalıştırıyor. Sanitize edilmiş metni geri göndermek, sunucuya

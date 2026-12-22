@@ -167,7 +167,7 @@ const QuestionGateCard: React.FC<QuestionApprovalProps> = ({ questions, onSubmit
                             : String.fromCharCode(65 + oi)}
                         </span>
                         <span className="approval-opt-text">
-                          <span className="approval-opt-label">{label}</span>
+                          <span className="approval-opt-label" data-choice={isSel || undefined}>{label}</span>
                           {opt.description && <span className="approval-opt-desc">{stripBidi(opt.description)}</span>}
                         </span>
                       </button>
@@ -180,6 +180,7 @@ const QuestionGateCard: React.FC<QuestionApprovalProps> = ({ questions, onSubmit
                   type="text"
                   disabled={isSkipped}
                   value={custom[qi] || ''}
+                  data-choice={(!isSkipped && !!custom[qi]?.trim()) || undefined}
                   onChange={(e) => typeCustom(qi, q, e.target.value)}
                   placeholder={t('question.otherPlaceholder')}
                   className="approval-input"

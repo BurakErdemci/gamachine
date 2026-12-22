@@ -78,6 +78,7 @@
 .card-slot.is-held { height: 0; margin-bottom: -12px; overflow: clip; }
 .card-fold { position: relative; }
 .card-picture { position: absolute; left: 0; right: 0; top: 0; pointer-events: none; }
+.card-choice { position: absolute; overflow: hidden; white-space: nowrap; }
 .decided-slot { position: relative; min-width: 0; }
 .decided-slot > .card-picture { z-index: 1; }
 /* the card draws itself in: the line's plate is as tall as the closing place, and what follows stands at its edge */
@@ -96,6 +97,8 @@
 .decided-who { flex: none; color: var(--ink); font-weight: 600; }
 .decided-what { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 code.decided-what { font-size: 13px; color: var(--ink); }
+/* an answer is your own words: it keeps the weight it had on the card */
+.decided[data-verdict="answered"] .decided-what { color: var(--ink); font-weight: 600; }
 .decided[data-verdict="rejected"] .decided-what { color: var(--ink-faint); }
 .decided pre { margin: 0; padding: 4px 16px 14px 17px; max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 20px; color: var(--ink-dim); }
 
