@@ -23,6 +23,7 @@ import { useSendMotion } from '../../lib/sendMotion';
 import { foldClick } from '../../lib/foldMotion';
 import { addDecision, decisionsOf, onDecisions, type Verdict } from '../../lib/decisions';
 import { stripBidi } from '../../lib/modelText';
+import { playGoing } from '../../lib/playtest';
 import { parseBrowserContext } from '../../lib/browserNotes';
 import { SlashCommandCard } from './SlashCommandCard';
 import { ThinkingBlock } from './ThinkingBlock';
@@ -417,6 +418,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       diffData={pendingFix.data}
       filename={target.path?.split(/[\\/]/).pop() || pendingFix.data?.editor_hint?.split('/').pop()}
       filePath={target.path}
+  const game = loading ? playGoing(lastAnswer?.tool_calls, lastAnswer?.content ?? '') : null;
       applied={pendingFix.applied}
       onAccept={async (fixedCode) => {
         const isOpenTarget = () => currentEditor.current.path === target.path
@@ -868,7 +870,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         {/* One line for the whole turn, always at the end: a counter that moves proves the turn is alive ("is it stuck?"). */}
         {loading && messages.length > 0 && (
           <NowLine
-            text={nowText(t, { waiting: cardWaits, decided: !!lastAnswer && decisionsOf(lastAnswer.id).some(d => d.at === lastAnswer.content.length), activity, steps: lastAnswer?.tool_calls, text: lastAnswer?.content })}
+            text={nowText(t, { waiting: cardWaits, playing: !!game, decided: !!lastAnswer && decisionsOf(lastAnswer.id).some(d => d.at === lastAnswer.content.length), activity, steps: lastAnswer?.tool_calls, text: lastAnswer?.content })}
             waiting={cardWaits}
             tokens={fmtTok(activity?.tokens) ? `${fmtTok(activity?.tokens)} token` : null}
             elapsed={fmtElapsed(elapsedSec)}
@@ -878,5 +880,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         <div ref={messagesEndRef} className="thread-end" aria-hidden="true" />
 
     </div>
+            still={!!game && game.asked > 1}
   );
 };

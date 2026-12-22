@@ -30,9 +30,11 @@ const plain = (s: string) => s.replace(/^\p{Extended_Pictographic}\uFE0F?\s*/u, 
 /** What the agent is doing right now, in plain words. The provider's own line is kept when it says more than a tool name. */
 export function nowText(
   t: (key: TKey, values?: Record<string, string | number>) => string,
-  { waiting, decided, activity, steps, text }: { waiting?: boolean; decided?: boolean; activity?: ChatActivity | null; steps?: ToolCallEntry[]; text?: string },
+  { waiting, playing, decided, activity, steps, text }: { waiting?: boolean; playing?: boolean; decided?: boolean; activity?: ChatActivity | null; steps?: ToolCallEntry[]; text?: string },
 ): string {
   if (waiting) return t('now.yours');
+  // The play test card says that the game is being played; the agent itself waits for how it ends.
+  if (playing) return t('now.playWait');
   const detail = activity?.detail ?? '';
   const running = steps?.length ? steps[steps.length - 1] : null;
   if (running && running.success === undefined && (!detail || detail.startsWith('🔧'))) {
@@ -90,9 +92,9 @@ function useSteady(ref: React.RefObject<HTMLElement>) {
     const thread = el?.closest<HTMLElement>('.thread');
     if (!el || !thread || calm()) return;
     let shown: number | null = null;
+    let before = 0;
     let last = performance.now();
     let shift = 0;
-    let before = 0;
     let frame = 0;
     const place = () => {
       const now = performance.now();
@@ -100,12 +102,13 @@ function useSteady(ref: React.RefObject<HTMLElement>) {
       const following = thread.dataset.follow === 'on';
       const goal = at - (following ? Math.max(0, thread.scrollHeight - thread.clientHeight - thread.scrollTop) : 0);
       const reach = GLIDE_PX_PER_MS * Math.min(17, now - last);
+      const step = GLIDE_PX_PER_MS * Math.max(17, now - last) + 1;
       last = now;
+      if (shown !== null && gliding(thread)) shown += Math.max(-step, Math.min(step, goal - before));
+      before = goal;
       // Opened, scrolled by hand or jumped: it belongs to the page there, there is nothing to ease.
       if (shown === null || !following || Math.abs(goal - shown) > 400) shown = goal;
       else shown += Math.max(-reach, Math.min(reach, (goal - shown) * 0.28));
-      if (shown !== null && gliding(thread)) shown += Math.max(-step, Math.min(step, goal - before));
-      before = goal;
       if (Math.abs(goal - shown) < 0.4) shown = goal;
       const next = Math.round((shown - at) * 10) / 10;
       if (next !== shift) {
@@ -124,22 +127,26 @@ function useSteady(ref: React.RefObject<HTMLElement>) {
       thread.removeEventListener(FOLLOWED, place);
       cancelAnimationFrame(frame);
       el.style.transform = '';
+      el.style.removeProperty('--under');
     };
   }, [ref]);
 }
-      el.style.removeProperty('--under');
 
 /**
  * One line at the end of the thread that says what is happening while a turn runs. It has its own room in
  * the thread's lower margin, so its coming and going moves nothing.
  */
-export const NowLine: React.FC<{ text: string; tokens?: string | null; elapsed: string; waiting?: boolean }> = ({ text, tokens, elapsed, waiting }) => {
+export const NowLine: React.FC<{
+  text: string; tokens?: string | null; elapsed: string; waiting?: boolean;
+  /** Something above already shows that work goes on: one moving sign is enough. */
+  still?: boolean;
+}> = ({ text, tokens, elapsed, waiting, still }) => {
   const ref = useRef<HTMLDivElement>(null);
   useSteady(ref);
   // At the start of a turn it waits for the sent words to land; they pass over this place.
   const first = useRef(elapsed === '0:00').current;
   return (
-    <div ref={ref} className={`working is-on now-line${first ? ' is-first' : ''}`} data-waiting={waiting || undefined} aria-live="polite" data-testid="now-line">
+    <div ref={ref} className={`working is-on now-line${first ? ' is-first' : ''}`} data-waiting={waiting || undefined} data-still={still || undefined} aria-live="polite" data-testid="now-line">
       {/* The seat for the agent's face; three slanted bars until it has one. */}
       <span className="now-seat" aria-hidden="true"><i /><i /><i /></span>
       <StepText text={text} />

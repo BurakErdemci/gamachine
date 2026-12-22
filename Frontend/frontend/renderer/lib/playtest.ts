@@ -254,5 +254,20 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
   return facts;
 }
 
+/**
+ * The game is being played right now and the card at the end of the answer says so. `text` is the answer,
+ * `steps` its calls; the card is the one drawn from the calls after the last word.
+ */
+export function playGoing(steps: ToolCallEntry[] | undefined, text: string): PlayFacts | null {
+  if (!steps?.length) return null;
+  let first = steps.length;
+  while (first > 0 && !text.slice(steps[first - 1].at ?? 0).trim()) first--;
+  const plays = (list: ToolCallEntry[]) => list.map(playCall).filter((c): c is PlayCall => c !== null);
+  const calls = plays(steps.slice(first));
+  if (!calls.length) return null;
+  const facts = playFacts(calls, plays(steps.slice(0, first)));
+  return facts.busy ? facts : null;
+}
+
 /** Something was really played or seen, so it is worth more than a line in the step list. */
 export const playShows = (f: PlayFacts): boolean => f.runs.length > 0 || !!f.shot || f.frames > 0 || !!f.scenarios;

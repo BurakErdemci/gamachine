@@ -58,6 +58,8 @@
 .now-seat i:nth-child(2) { animation-delay: .18s; }
 .now-seat i:nth-child(3) { animation-delay: .36s; }
 @keyframes now-bar { 0%, 45%, 100% { opacity: .28; } 18% { opacity: 1; } }
+/* the card above already moves for both */
+.now-line[data-still] .now-seat i { animation: none; opacity: .5; }
 /* it waits for you: the bars stand still in the colour of a request */
 .now-line[data-waiting] .now-seat i { background: var(--accent); animation: none; opacity: 1; }
 .now-line[data-waiting] .step-text { color: var(--ink); }
@@ -78,10 +80,10 @@
 .card-picture { position: absolute; left: 0; right: 0; top: 0; pointer-events: none; }
 .decided-slot { position: relative; min-width: 0; }
 .decided-slot > .card-picture { z-index: 1; }
-.decided { position: relative; min-width: 0; border-radius: var(--radius-md); background: var(--paper-raised); clip-path: var(--clip-md); font-size: 14px; line-height: 22px; color: var(--ink-dim); }
-:is(div.decided, .decided > summary) { display: flex; align-items: flex-start; gap: 12px; min-width: 0; padding: 9px 16px 9px 14px; }
 /* the card draws itself in: the line's plate is as tall as the closing place, and what follows stands at its edge */
 .decided-slot.is-gliding > .decided { min-height: 100%; }
+.decided { position: relative; min-width: 0; border-radius: var(--radius-md); background: var(--paper-raised); clip-path: var(--clip-md); font-size: 14px; line-height: 22px; color: var(--ink-dim); }
+:is(div.decided, .decided > summary) { display: flex; align-items: flex-start; gap: 12px; min-width: 0; padding: 9px 16px 9px 14px; }
 .decided > summary { list-style: none; cursor: pointer; }
 .decided > summary::-webkit-details-marker { display: none; }
 .decided > summary .tool-chev { align-self: center; margin-left: auto; flex: none; color: var(--ink-faint); }
@@ -165,9 +167,9 @@ code.decided-what { font-size: 13px; color: var(--ink); }
 @container stage (max-width: 520px) {
   .thread-col { padding-bottom: 48px; }
   .now-line { left: 18px; right: 18px; bottom: 10px; }
+  .play { --play-shot: 100%; }
   .play-main { flex-direction: column; gap: 12px; }
   .play[data-full] .play-text { flex: none; }
-  .play { --play-shot: 100%; }
 }
 
 /* ---------- calm ---------- */

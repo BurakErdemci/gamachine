@@ -3,7 +3,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest'
 import React from 'react'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { ToolGroup } from '../renderer/components/home/ToolGroup'
-import { playCall, playFacts, readJson, type PlayCall } from '../renderer/lib/playtest'
+import { playCall, playFacts, playGoing, readJson, type PlayCall } from '../renderer/lib/playtest'
 import { NewsContext } from '../renderer/lib/arrival'
 import { answerFlow, keepPlaces } from '../renderer/lib/answerFlow'
 import type { ToolCallEntry } from '../renderer/components/home/types'
@@ -95,6 +95,14 @@ describe('the card', () => {
     expect(card().hasAttribute('data-full')).toBe(false)
     await waitFor(() => expect(card().hasAttribute('data-full')).toBe(true), { timeout: 1500 })
     expect(card().querySelector('.play-shot')).toBeNull()
+  })
+
+  it('knows when the card at the end of the answer already says that the game is being played', () => {
+    const playing = [call('play_run', START, '{"success":true,"data":{"status":"running","runs":3}}', { at: 5 })]
+    expect(playGoing(playing, 'Oynuyorum'.slice(0, 5))?.asked).toBe(3)
+    expect(playGoing(playing, 'Oyna\n ve bir söz daha')).toBeNull()
+    expect(playGoing([...playing, ...steps.slice(2).map(s => ({ ...s, at: 5 }))], 'Oyna\n')).toBeNull()
+    expect(playGoing([{ tool: 'Read', at: 0 }], '')).toBeNull()
   })
 
   it('closing the session alone is an ordinary step, and other steps keep their own line', () => {
