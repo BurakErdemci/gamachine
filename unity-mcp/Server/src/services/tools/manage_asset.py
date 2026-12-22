@@ -18,7 +18,8 @@ from services.tools.preflight import preflight
 
 @mcp_for_unity_tool(
     description=(
-        "Performs asset operations (import, create, modify, delete, etc.) in Unity.\n\n"
+        "Performs asset operations (import, create, modify, delete, etc.) in Unity.\n"
+        "Material property rejections appear in data.not_applied.\n\n"
         "Tip (payload safety): for `action=\"search\"`, prefer paging (`page_size`, `page_number`) and keep "
         "`generate_preview=false` (previews can add large base64 blobs)."
     ),

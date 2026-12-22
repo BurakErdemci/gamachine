@@ -91,107 +91,57 @@ namespace MCPForUnity.Editor.Tools
                 return new ErrorResponse($"Could not find material at path: {materialPath}");
             }
 
+            string requested = property;
+            property = MaterialOps.ResolvePropertyName(mat, requested);
+            if (!mat.HasProperty(property))
+                return new ErrorResponse(MaterialOps.MissingPropertyMessage(mat, requested));
+
             Undo.RecordObject(mat, "Set Material Property");
 
-            // Normalize alias/casing once for all code paths
-            property = MaterialOps.ResolvePropertyName(mat, property);
-
-            // 1. Try handling Texture instruction explicitly (ManageMaterial special feature)
-            if (value.Type == JTokenType.Object)
+            if (value is JObject instruction && (instruction.ContainsKey("find") || instruction.ContainsKey("method")))
             {
-                // Check if it looks like an instruction
-                if (value is JObject obj && (obj.ContainsKey("find") || obj.ContainsKey("method")))
+                var texture = ObjectResolver.Resolve(instruction, typeof(Texture)) as Texture;
+                if (texture != null && MaterialOps.TrySetTexture(mat, property, texture))
                 {
-                    Texture tex = ObjectResolver.Resolve(obj, typeof(Texture)) as Texture;
-                    if (tex != null && mat.HasProperty(property))
-                    {
-                        mat.SetTexture(property, tex);
-                        EditorUtility.SetDirty(mat);
-                        return new SuccessResponse($"Set texture property {property} on {mat.name}");
-                    }
+                    MaterialOps.ValidateKeywords(mat, new[] { property });
+                    EditorUtility.SetDirty(mat);
+                    return new SuccessResponse($"Set texture property {property} on {mat.name}");
                 }
             }
 
-            // 2. Fallback to standard logic via MaterialOps (handles Colors, Floats, Strings->Path)
-            bool success = MaterialOps.TrySetShaderProperty(mat, property, value, UnityJsonSerializer.Instance);
+            if (!MaterialOps.TrySetShaderProperty(mat, property, value, UnityJsonSerializer.Instance))
+                return new ErrorResponse($"Failed to set property '{property}'. Value format is invalid or the texture could not be resolved.");
 
-            if (success)
-            {
-                EditorUtility.SetDirty(mat);
-                return new SuccessResponse($"Set property {property} on {mat.name}");
-            }
-            else
-            {
-                return new ErrorResponse($"Failed to set property {property}. Value format might be unsupported or texture not found.");
-            }
+            EditorUtility.SetDirty(mat);
+            return new SuccessResponse($"Set property {property} on {mat.name}");
         }
 
         private static object SetMaterialColor(JObject @params)
         {
             string materialPath = NormalizePath(@params["materialPath"]?.ToString());
-            JToken colorToken = @params["color"];
+            JToken color = @params["color"];
             string property = @params["property"]?.ToString();
 
-            if (string.IsNullOrEmpty(materialPath) || colorToken == null)
-            {
+            if (string.IsNullOrEmpty(materialPath) || color == null)
                 return new ErrorResponse("materialPath and color are required");
-            }
 
             var findInstruction = new JObject { ["find"] = materialPath };
-            Material mat = ObjectResolver.Resolve(findInstruction, typeof(Material)) as Material;
-
-            if (mat == null)
-            {
+            var material = ObjectResolver.Resolve(findInstruction, typeof(Material)) as Material;
+            if (material == null)
                 return new ErrorResponse($"Could not find material at path: {materialPath}");
-            }
 
-            Color color;
-            try
-            {
-                color = MaterialOps.ParseColor(colorToken, UnityJsonSerializer.Instance);
-            }
-            catch (Exception e)
-            {
-                return new ErrorResponse($"Invalid color format: {e.Message}");
-            }
+            property = string.IsNullOrEmpty(property)
+                ? MaterialOps.GetMainColorPropertyName(material) : MaterialOps.ResolvePropertyName(material, property);
+            if (!material.HasColor(property))
+                return new ErrorResponse(material.HasProperty(property)
+                    ? $"Property '{property}' does not accept a color." : MaterialOps.MissingPropertyMessage(material, property));
 
-            Undo.RecordObject(mat, "Set Material Color");
+            Undo.RecordObject(material, "Set Material Color");
+            if (!MaterialOps.TrySetShaderProperty(material, property, color, UnityJsonSerializer.Instance))
+                return new ErrorResponse($"Invalid color format for '{property}'.");
 
-            bool foundProp = false;
-            if (!string.IsNullOrEmpty(property))
-            {
-                if (mat.HasProperty(property))
-                {
-                    mat.SetColor(property, color);
-                    foundProp = true;
-                }
-            }
-            else
-            {
-                // Fallback logic: _BaseColor (URP/HDRP) then _Color (Built-in)
-                if (mat.HasProperty("_BaseColor"))
-                {
-                    mat.SetColor("_BaseColor", color);
-                    foundProp = true;
-                    property = "_BaseColor";
-                }
-                else if (mat.HasProperty("_Color"))
-                {
-                    mat.SetColor("_Color", color);
-                    foundProp = true;
-                    property = "_Color";
-                }
-            }
-
-            if (foundProp)
-            {
-                EditorUtility.SetDirty(mat);
-                return new SuccessResponse($"Set color on {property}");
-            }
-            else
-            {
-                return new ErrorResponse("Could not find suitable color property (_BaseColor or _Color) or specified property does not exist.");
-            }
+            EditorUtility.SetDirty(material);
+            return new SuccessResponse($"Set color on {property}");
         }
 
         private static object AssignMaterialToRenderer(JObject @params)
@@ -656,55 +606,30 @@ namespace MCPForUnity.Editor.Tools
                     }
                 }
 
+                var requestedProperties = properties ?? new JObject();
                 if (shouldApplyColor)
                 {
-                    Color color;
-                    try
-                    {
-                        color = MaterialOps.ParseColor(colorToken, UnityJsonSerializer.Instance);
-                    }
-                    catch (Exception e)
-                    {
-                        return new ErrorResponse($"Invalid color format: {e.Message}");
-                    }
-
-                    if (!string.IsNullOrEmpty(colorProperty))
-                    {
-                        if (material.HasProperty(colorProperty))
-                        {
-                            material.SetColor(colorProperty, color);
-                        }
-                        else
-                        {
-                            return new ErrorResponse($"Specified color property '{colorProperty}' does not exist on this material.");
-                        }
-                    }
-                    else if (material.HasProperty("_BaseColor"))
-                    {
-                        material.SetColor("_BaseColor", color);
-                    }
-                    else if (material.HasProperty("_Color"))
-                    {
-                        material.SetColor("_Color", color);
-                    }
-                    else
-                    {
-                        return new ErrorResponse("Could not find suitable color property (_BaseColor or _Color) on this material's shader.");
-                    }
+                    requestedProperties = (JObject)requestedProperties.DeepClone();
+                    string target = string.IsNullOrEmpty(colorProperty)
+                        ? MaterialOps.GetMainColorPropertyName(material) : colorProperty;
+                    if (!requestedProperties.ContainsKey(target)) requestedProperties.Add(target, colorToken.DeepClone());
                 }
+
+                bool applied = MaterialOps.ApplyProperties(material, requestedProperties,
+                    UnityJsonSerializer.Instance, out var notApplied);
+                if (!applied && notApplied.Count > 0)
+                    return new ErrorResponse("material_properties_not_applied", "No material properties were applied.",
+                        new { not_applied = notApplied });
 
                 AssetDatabase.CreateAsset(material, materialPath);
                 shouldDestroyMaterial = false; // material is now owned by the AssetDatabase
-
-                if (properties != null)
-                {
-                    MaterialOps.ApplyProperties(material, properties, UnityJsonSerializer.Instance);
-                }
-
                 EditorUtility.SetDirty(material);
-                AssetDatabase.SaveAssets();
+                AssetDatabase.SaveAssetIfDirty(material);
 
-                return new SuccessResponse($"Created material at {materialPath} with shader {shaderName}");
+                string message = $"Created material at {materialPath} with shader {material.shader.name}.";
+                return notApplied.Count == 0
+                    ? new SuccessResponse(message)
+                    : new SuccessResponse($"{message} Some properties were not applied.", new { not_applied = notApplied });
             }
             finally
             {

@@ -190,6 +190,7 @@ namespace MCPForUnity.Editor.Tools
             try
             {
                 UnityEngine.Object newAsset = null;
+                JArray notApplied = null;
                 string lowerAssetType = assetType.ToLowerInvariant();
 
                 // Handle common asset types
@@ -214,9 +215,12 @@ namespace MCPForUnity.Editor.Tools
                             propertiesForApply.Remove("shader");
                         }
 
-                        if (propertiesForApply.HasValues)
+                        if (propertiesForApply.HasValues
+                            && !MaterialOps.ApplyProperties(mat, propertiesForApply, UnityJsonSerializer.Instance, out notApplied)
+                            && notApplied.Count > 0)
                         {
-                            MaterialOps.ApplyProperties(mat, propertiesForApply, UnityJsonSerializer.Instance);
+                            UnityEngine.Object.DestroyImmediate(mat);
+                            return NoMaterialPropertiesApplied(notApplied);
                         }
                     }
                     AssetDatabase.CreateAsset(mat, fullPath);
@@ -264,12 +268,10 @@ namespace MCPForUnity.Editor.Tools
                     );
                 }
 
-                AssetDatabase.SaveAssets();
+                if (newAsset is Material) AssetDatabase.SaveAssetIfDirty(newAsset);
+                else AssetDatabase.SaveAssets();
                 // AssetDatabase.Refresh(); // CreateAsset often handles refresh
-                return new SuccessResponse(
-                    $"Asset '{fullPath}' created successfully.",
-                    GetAssetData(fullPath)
-                );
+                return AssetWriteResponse($"Asset '{fullPath}' created successfully.", fullPath, notApplied);
             }
             catch (Exception e)
             {
@@ -352,6 +354,7 @@ namespace MCPForUnity.Editor.Tools
                     return new ErrorResponse($"Failed to load asset at path: {fullPath}");
 
                 bool modified = false; // Flag to track if any changes were made
+                JArray notApplied = null;
 
                 // --- NEW: Handle GameObject / Prefab Component Modification ---
                 if (asset is GameObject gameObject)
@@ -419,7 +422,9 @@ namespace MCPForUnity.Editor.Tools
                 {
                     // Apply properties directly to the material. If this modifies, it sets modified=true.
                     // Use |= in case the asset was already marked modified by previous logic (though unlikely here)
-                    modified |= MaterialOps.ApplyProperties(material, properties, UnityJsonSerializer.Instance);
+                    modified = MaterialOps.ApplyProperties(material, properties, UnityJsonSerializer.Instance, out notApplied);
+                    if (!modified && notApplied.Count > 0)
+                        return NoMaterialPropertiesApplied(notApplied);
                 }
                 // Example: Modifying a ScriptableObject (Use manage_scriptable_object instead!)
                 else if (asset is ScriptableObject so)
@@ -466,13 +471,11 @@ namespace MCPForUnity.Editor.Tools
                     // Mark the asset as dirty (important for prefabs/SOs) so Unity knows to save it.
                     EditorUtility.SetDirty(asset);
                     // Save all modified assets to disk.
-                    AssetDatabase.SaveAssets();
+                    if (asset is Material) AssetDatabase.SaveAssetIfDirty(asset);
+                    else AssetDatabase.SaveAssets();
                     // Refresh might be needed in some edge cases, but SaveAssets usually covers it.
                     // AssetDatabase.Refresh();
-                    return new SuccessResponse(
-                        $"Asset '{fullPath}' modified successfully.",
-                        GetAssetData(fullPath)
-                    );
+                    return AssetWriteResponse($"Asset '{fullPath}' modified successfully.", fullPath, notApplied);
                 }
                 else
                 {
@@ -1032,6 +1035,19 @@ namespace MCPForUnity.Editor.Tools
         /// <summary>
         /// Creates a serializable representation of an asset.
         /// </summary>
+        private static ErrorResponse NoMaterialPropertiesApplied(JArray notApplied) =>
+            new ErrorResponse("material_properties_not_applied", "No material properties were applied.",
+                new { not_applied = notApplied });
+
+        private static SuccessResponse AssetWriteResponse(string message, string path, JArray notApplied)
+        {
+            var data = GetAssetData(path);
+            if (notApplied == null || notApplied.Count == 0) return new SuccessResponse(message, data);
+            var fields = JObject.FromObject(data);
+            fields["not_applied"] = notApplied;
+            return new SuccessResponse($"{message} Some properties were not applied.", fields);
+        }
+
         private static object GetAssetData(string path, bool generatePreview = false)
         {
             if (string.IsNullOrEmpty(path) || !AssetExists(path))
