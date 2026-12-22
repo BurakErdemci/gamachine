@@ -23,8 +23,12 @@ const left = new Map<string, { height: number; picture: HTMLElement; fold: HTMLE
 /** False when the card inside was already seen: ApprovalCard then leaves out its own arrival. */
 export const CardIsNews = createContext(true);
 
-const fadeOut = (picture: HTMLElement) =>
-  picture.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 150, easing: 'ease-out', fill: 'forwards' });
+/** The leaving card stays to be seen while its place closes, so what follows it is never crossing an empty gap. */
+const fadeOut = (picture: HTMLElement, closing: Animation | null) => {
+  const whole = Number(closing?.effect?.getTiming().duration) || 0;
+  return picture.animate([{ opacity: getComputedStyle(picture).opacity }, { opacity: 0 }],
+    { duration: Math.max(150, whole * 0.6), easing: 'ease-in', fill: 'forwards' });
+};
 
 /** The sentence that explains the card is still being written: the card waits for it, but never longer than this. */
 const WORDS_MS = 500;
@@ -70,8 +74,8 @@ export const CardSlot: React.FC<{ id: string; className?: string; children: Reac
       fold.append(picture);
       el.after(fold);
       left.set(id, { height, picture, fold });
-      fadeOut(picture);
       const move = glideHeight(fold, height, 0);
+      fadeOut(picture, move);
       const done = () => { fold.remove(); left.delete(id); };
       if (move) { move.onfinish = done; move.oncancel = done; } else done();
     };
@@ -101,11 +105,14 @@ export const DecisionLine: React.FC<{ decision: Decision }> = ({ decision }) => 
     from.fold.remove();
     left.delete(decision.key);
     el.append(from.picture);
-    fadeOut(from.picture).onfinish = () => from.picture.remove();
-    glideHeight(el, height, el.offsetHeight);
-    // The plate is there from the start; only its words come up through the leaving card.
+    const move = glideHeight(el, height, el.offsetHeight);
+    const fade = fadeOut(from.picture, move);
+    fade.onfinish = () => from.picture.remove();
+    const delay = Number(fade.effect?.getTiming().duration ?? 0) * 0.7;
+    // The card's plate draws itself in to one line (`.is-gliding > .decided` fills the closing place);
+    // the words of the line come up through the leaving ones.
     const line = el.querySelector('.decided > summary') ?? el.querySelector('.decided');
-    for (const word of Array.from(line?.children ?? [])) word.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, delay: 110, easing: 'ease-out', fill: 'backwards' });
+    for (const word of Array.from(line?.children ?? [])) word.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 200, delay, easing: 'ease-out', fill: 'backwards' });
   }, [decision.key, news]);
 
   const what = stripBidi(decision.what).trim();
