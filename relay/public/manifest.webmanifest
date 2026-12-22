@@ -1,12 +1,12 @@
 {
-  "name": "Gamachine Uzaktan",
+  "name": "Gamachine",
   "short_name": "Gamachine",
   "lang": "tr",
-  "start_url": "/p",
+  "start_url": "/app/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#101214",
-  "theme_color": "#101214",
+  "background_color": "#0D1018",
+  "theme_color": "#0D1018",
   "icons": [
     { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
     { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" }

@@ -1,7 +1,7 @@
 # Gamachine relay
 
 Cloudflare Worker + Durable Objects that connect the Gamachine desktop app
-(the PC) with the phone page, plus the phone page itself. Protocol:
+(the PC) with the web remote at /app/. Protocol:
 [`docs/remote-control.md`](../docs/remote-control.md), which is binding and
 also holds the byte layouts. This file adds what only the relay needs: control
 frames, storage and close codes. No npm dependencies; `wrangler` is only used to run and deploy.
@@ -10,7 +10,7 @@ frames, storage and close codes. No npm dependencies; `wrangler` is only used to
 relay/
   worker/      index.js (routes, static files, CSP), room.js (Durable Object per pairing id),
                limiter.js (Durable Object per client IP), util.js
-  public/      phone page: index.html, app.js (UI), net.js (sockets), crypto.js (protocol crypto),
+  public/      app/ (generated web remote), net.js (sockets), crypto.js (protocol crypto),
                store.js (IndexedDB), sw.js (web push), manifest + icons
   test/        node:test suites, vectors.json (shared test vectors), nodeimpl.mjs (node:crypto reference)
   tools/       gen-icons.mjs
@@ -35,9 +35,9 @@ add it to a commit.
 
 | Path | What |
 |---|---|
-| `GET /app.js` `/net.js` `/crypto.js` `/store.js` `/style.css` `/sw.js` `/manifest.webmanifest` `/icon-192.png` `/icon-512.png` `/apple-touch-icon.png` | page files; nothing else in `public/` is served |
+| `GET /net.js` `/crypto.js` `/store.js` `/sw.js` `/manifest.webmanifest` `/icon-192.png` `/icon-512.png` `/apple-touch-icon.png` `/favicon.ico` | browser modules and install assets at the origin root |
 | `GET/HEAD /app/*` | the web remote bundle, served by prefix; an extension-less unknown path falls back to `/app/index.html`; its own request budget (`RELAY_APP_RATE_LIMIT`) |
-| `GET /`, `GET /p` | redirect to `/app/`; released apps still print `/p#…` pairing links, and the browser keeps the fragment |
+| `GET /`, `GET /p`, `GET /p/` | redirect to `/app/`; pairing links keep the `/p#…` form, and the browser keeps the fragment |
 | `WSS /ws/pc/<pair_id>` | the PC. Subprotocols: `gamachine.v1`, `key.<room_key>` |
 | `WSS /ws/phone/<pair_id>` | a paired phone. Subprotocols: `gamachine.v1`, `tok.<token>` |
 | `WSS /ws/pair/<pair_id>` | a phone that is pairing (no token yet). Subprotocol: `gamachine.v1` |
@@ -169,9 +169,9 @@ shows the PC's checks (`pcHandlePairRequest`, `pcHandleHello`).
 
 ## What the page expects inside the channel
 
-The doc fixes the request names; these reply shapes are what `app.js` reads
-(Backend/app/remote/rpc.py and chats.py send them). The bridge may add fields.
-The DOM-free logic is in `net.js` and tested in `test/page.test.mjs`.
+The doc fixes the request names; these reply shapes are what
+Backend/app/remote/rpc.py and chats.py send. The bridge may add fields.
+The socket side is in `net.js` and tested in `test/page.test.mjs`.
 
 - reply: `{id, ok:true, result}` or `{id, ok:false, error, ...}`;
   `answer_card` conflict: `{id, ok:false, error:"already_answered", by, at}`
@@ -213,14 +213,13 @@ The DOM-free logic is in `net.js` and tested in `test/page.test.mjs`.
   opens the shown chat again.
 
 Web push payload (sent by the PC, shown by `sw.js`): JSON
-`{title, body, url, tag?}`. `url` must be `/p#chat=<chat_id>` to open that
-chat; anything else opens `/p`. `tag` lets a later push replace an earlier one.
+`{title, body, url, tag?}`. The desktop can keep sending `/p#chat=<chat_id>`.
+The worker accepts same-origin `/p`, `/p/`, `/app`, and `/app/` URLs and opens
+`/app/` with the chat fragment. Other URLs open `/app/` without a fragment.
+`tag` lets a later push replace an earlier one.
 
 ## iPhone notes
 
-Web push only works when the page runs from the home screen. Scanning the QR
-opens Safari; on an iPhone outside the home-screen app the page first shows
-the install guide, keeps the pairing link in the address bar and offers
-"copy link" (to paste in the installed app) or "pair here anyway". Whether iOS
-carries the `#...` part into the home-screen app, and whether the app shares
-storage with Safari, is not verified yet; the paste field covers both cases.
+Add `/app/` to the home screen from Safari and open Gamachine from its icon.
+Pair from the paste field if the installed app asks for a pairing link.
+Open a chat, tap the more-actions menu, then tap Notifications to allow web push.

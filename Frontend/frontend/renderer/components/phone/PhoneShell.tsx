@@ -1,4 +1,4 @@
-import React, { useRef, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useLang } from '../../lib/i18n';
 import { remoteSession, type RemoteSession, type RemoteView } from '../../lib/remote/bootstrap';
 import { useMarkPhoneShell, type usePhoneRoute } from '../../lib/mobile';
@@ -8,7 +8,7 @@ import { PhoneChatList, type PhoneChatListProps } from './PhoneChatList';
 import { PhoneChatScreen, type PhoneChatScreenProps } from './PhoneChatScreen';
 
 type Connection = Pick<RemoteView, 'connection' | 'lastSeen'>;
-type SessionLike = Pick<RemoteSession, 'subscribe' | 'view'>;
+type SessionLike = Pick<RemoteSession, 'subscribe' | 'view'> & Partial<Pick<RemoteSession, 'consumeNotificationChat'>>;
 /** The connection the phone shows when it has no remote session (it then talks to nothing remote). */
 const READY: Connection = { connection: 'ready', lastSeen: null };
 const noSubscribe = () => () => {};
@@ -20,6 +20,26 @@ function useConnection(session: SessionLike | null): Connection {
     () => session?.view ?? READY,
     () => session?.view ?? READY,
   );
+}
+
+/** Wait for the initial chat list before discarding a notification for an unknown chat. */
+export function useNotificationChat(
+  session: SessionLike | null,
+  conversations: Conversation[],
+  conversationsReady: boolean,
+  open: (conv: Conversation) => unknown,
+) {
+  const id = useSyncExternalStore(
+    session ? (cb: () => void) => session.subscribe(cb) : noSubscribe,
+    () => session?.view.notificationChatId ?? null,
+    () => null,
+  );
+  useEffect(() => {
+    if (id == null) return;
+    const chat = conversations.find(conv => conv.id === id);
+    if (!chat && !conversationsReady) return;
+    if (session?.consumeNotificationChat?.(id) && chat) void open(chat);
+  }, [id, session, conversations, conversationsReady, open]);
 }
 
 /** "● Bağlı", or offline with the last time the PC was seen; what is on screen stays, marked as possibly stale. */
@@ -41,6 +61,7 @@ function ConnectionLine({ connection, lastSeen }: Connection) {
 export interface PhoneShellProps {
   route: ReturnType<typeof usePhoneRoute>;
   conversations: Conversation[];
+  conversationsReady?: boolean;
   activeConvId: number | null;
   convStatus: PhoneChatListProps['convStatus'];
   unknownGates: number;
@@ -72,9 +93,11 @@ export function PhoneShell(props: PhoneShellProps) {
   const ownDrafts = useRef(new Map<string, ComposerDraft>()).current;
   const drafts = props.drafts ?? ownDrafts;
   const [creating, setCreating] = useState(false);
-  const conn = useConnection(props.session === undefined ? remoteSession() : props.session);
+  const session = props.session === undefined ? remoteSession() : props.session;
+  const conn = useConnection(session);
   const line = <ConnectionLine {...conn} />;
   const open = (conv: Conversation) => { void props.selectConversation(conv); route.openChat(); };
+  useNotificationChat(session, conversations, props.conversationsReady ?? true, open);
   // The new chat opens once it exists; until then the list stays, not the chat the user came from.
   const startNew = async () => {
     if (creating) return;

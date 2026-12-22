@@ -85,10 +85,10 @@ counts it.
    random clients cannot join a room) and recent pairing-attempt times. If the
    PC is not connected it answers `pc_offline {last_seen}` and drops the frame
    (no offline queue in v1). Rules: "Relay connection" below.
-2. **Phone page** (`relay/public/`): one screen - chat list with status, a
-   chat view with live progress, pending cards, a composer with a `/` command
-   picker, a Stop button, model and effort selects in the chat view, and an
-   approval-mode selector on the main screen.
+2. **Phone page** (`/app/`, the renderer's web remote export): chat list
+   with status, a chat view with live progress, pending cards, and a composer
+   with a `/` command picker. The chat menu includes model, effort, approval
+   mode, Stop and Notifications.
    Strict CSP, no third-party scripts. Keys live in IndexedDB as
    non-extractable WebCrypto keys.
 3. **Remote bridge** (`Backend/app/remote/`): zero network traffic while off.
@@ -133,7 +133,8 @@ counts it.
 
 ## Pairing
 
-QR content: `https://<relay>/p#<pair_id>.<pc_pub>.<pair_secret>`
+QR content: `https://<relay>/p#<pair_id>.<pc_pub>.<pair_secret>`.
+The relay redirects `/p` to `/app/` and the browser preserves the fragment.
 - `pair_id`: 128 bits derived from the room key (above), base64url.
   `pc_pub`: the PC's long-term P-256 public key (raw, base64url).
   `pair_secret`: 128-bit random, single use, valid 5 minutes.
@@ -471,54 +472,6 @@ Facts about `Backend/app/remote/`; the protocol above stays the contract.
 - Extra PC -> phone push: `{type:"gap", chat_id, epoch, last_seq}` when live
   events of an open chat were lost.
 
-## Phone page notes (commands, mode, model and effort)
-
-Plain look on purpose; a native app will reuse the same requests.
-
-- Composer: a `/` button beside "Gönder" opens a panel (outside the `<form>`,
-  so Enter in its search box cannot send the message) with `list_slash_commands`
-  for the shown chat (cached 5 minutes per chat), a search box, and one row per
-  command or skill: `commands` first, then `skills` the list lacks. A pick
-  writes `meta.insert` (Codex skills carry their own text) or `/<name> ` into
-  the composer: an empty composer or a half-typed `/word` is replaced, any
-  other text stays and the command follows it. Sending is the ordinary
-  `send_message`; a sent `/compact` says it runs on the PC.
-- Main screen: a selector with the desktop's two modes and Turkish labels
-  (Otomatik, Güvenli Otomatik); a legacy `step` from an old desktop is shown as
-  Güvenli Otomatik. It reads `get_config` whenever the
-  main screen shows and when the link comes back, is disabled while the PC is
-  not connected, and calls `set_approval_mode` on change. Choosing Otomatik asks
-  for confirmation first (the desktop warns about it in red). A refused switch
-  puts the selector back on the real mode and says why in Turkish
-  (`agy_step_refused` names the agy process id). The page does not learn of a
-  change made on the desktop until the main screen shows again.
-- Chat view: a model select for the open chat and an effort select for the
-  desktop. The page keeps no setting of its own. It reads `get_config {chat_id}`
-  (and `list_models`, cached 5 minutes) when a chat opens, when the link comes
-  back, when the page becomes visible and when the PC says something changed
-  (`chat_model_changed` for any chat, since every pick also moves the default a
-  chat with no model of its own follows; `default_model_changed`,
-  `effort_changed`, a `chat_changed` whose model differs). The frames of one pick
-  share one `get_config` read (a 100 ms coalescing timer). The model select
-  groups the catalog (subscription, cloud with a key, local), always shows the
-  chat's own model even when the catalog lacks it, and lists a plan-locked
-  model disabled ("planında kilitli"). A refused `set_model` puts the select
-  back and says why in Turkish (`not_ready` names what is missing, `plan_locked`
-  says the plan does not include the model; `unknown_type` says the desktop's
-  Gamachine does not know the request and must be updated; `bad_request`). The
-  effort select shows the desktop's level and its levels, with the desktop's
-  labels (`effort.label.*`, `none` included). A `set_effort` that comes back
-  `accepted` shows the level as asked, then re-reads after 1.5 s: the note says
-  whether the desktop applied it or refused it (its model does not offer the
-  level). While Ultracode is on at the desktop the select shows an "Ultracode"
-  entry with a short note, and choosing any level, even the one under it,
-  switches it off, as on the desktop; the phone cannot turn Ultracode on. Both
-  selects are disabled while the PC is not connected or a request is out, and
-  the effort select also while no desktop effort is known.
-- `page.test.mjs` checks the helpers in `net.js`, that every id `app.js` looks
-  up exists in `index.html`, and that the desktop's mode labels in
-  `Frontend/frontend/renderer/lib/i18n.tsx` are the ones the page uses.
-
 ## Model and effort from the phone
 
 The order a client follows: `get_config {chat_id}` for the chat's current model,
@@ -527,7 +480,7 @@ can be chosen; `set_model` to switch (a `not_ready` refusal names what the
 provider lacks, `plan_locked` says the plan does not include the model);
 `set_effort` to change the desktop's level. The effort is the desktop's one
 level, not the chat's: a phone message runs with it unless `send_message` is
-given an `effort` for that one message (the phone page does not use that). After
+given an `effort` for that one message. After
 a model switch, read `get_config` again, because the levels belong to the
 model; the desktop's effort follows the model the desktop shows, which may
 differ from the phone's chat, so a level the desktop does not offer is not

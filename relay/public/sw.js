@@ -9,9 +9,11 @@ self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim(
 function safeUrl(raw) {
   try {
     const url = new URL(raw, self.location.origin);
-    if (url.origin === self.location.origin && url.pathname === '/p') return '/p' + url.hash;
+    if (url.origin === self.location.origin && ['/p', '/p/', '/app', '/app/'].includes(url.pathname)) {
+      return '/app/' + url.hash;
+    }
   } catch {}
-  return '/p';
+  return '/app/';
 }
 
 self.addEventListener('push', (event) => {

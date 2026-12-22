@@ -4,11 +4,11 @@ import { RemoteGate } from '../../components/remote/RemotePairing'
 import { cevir, type TKey } from '../i18n'
 import { installFetchShim, installAxiosShim } from './httpShim'
 import { createIpcShim } from './ipcShim'
-import { RemoteTransport, isRemotePage, type LinkStatus } from './transport'
+import { RemoteError, RemoteTransport, isRemotePage, type LinkStatus } from './transport'
 
 // Remote mode (docs/remote-control-web.md W2): the renderer served by the relay, without
-// Electron. The pairing, keys and encrypted Link are the v1 phone page's own modules, loaded
-// from the relay at run time so both pages share one implementation and one IndexedDB record.
+// Electron. The pairing, keys and encrypted Link use the relay's browser modules and the
+// same IndexedDB record as the retired phone page.
 
 /** No preload bridge and served over https from a non-app origin. */
 export function isRemoteMode(win: any = typeof window === 'undefined' ? undefined : window): boolean {
@@ -18,6 +18,18 @@ export function isRemoteMode(win: any = typeof window === 'undefined' ? undefine
 
 export type PairStep = 'idle' | 'working' | 'failed'
 export type Connection = 'connecting' | 'ready' | 'offline' | 'rejected'
+export type NotificationResult = 'on' | 'homeScreenRequired' | 'unsupported' | 'denied'
+  | 'noKey' | 'notConnected' | 'failed'
+
+interface RemoteDevice {
+  pairId: string
+  pcPub: string
+  deviceId: string
+  token: string
+  privateKey: CryptoKey
+  vapidPub?: string
+  pushDone?: boolean
+}
 
 export interface RemoteView {
   /** 'pairing' until the first session is up; after that the app stays mounted. */
@@ -30,6 +42,7 @@ export interface RemoteView {
   connection: Connection
   lastSeen: number | null
   rejectReason: string | null
+  notificationChatId?: number | null
 }
 
 const PAIR_ERRORS: Record<string, string> = {
@@ -59,12 +72,18 @@ export class RemoteSession {
     connection: 'connecting',
     lastSeen: null,
     rejectReason: null,
+    notificationChatId: null,
   }
   private viewListeners = new Set<(v: RemoteView) => void>()
   private unavailableListeners = new Set<(channel: string) => void>()
   private mods: { net: any; C: any; store: any } | null = null
   private link: any = null
+  private device: RemoteDevice | null = null
+  private workerRegistration: Promise<ServiceWorkerRegistration | null> | null = null
+  private notificationSetup: Promise<NotificationResult> | null = null
   private started = false
+
+  constructor(private readonly loadModule = loadRelayModule) {}
 
   subscribe(listener: (v: RemoteView) => void): () => void {
     this.viewListeners.add(listener)
@@ -88,15 +107,20 @@ export class RemoteSession {
   async start(): Promise<void> {
     if (this.started) return
     this.started = true
+    const workers = navigator.serviceWorker
+    if (workers) {
+      workers.addEventListener('message', this.onWorkerMessage)
+      this.workerRegistration = workers.register('/sw.js', { scope: '/' }).catch(() => null)
+    }
     try {
-      const [net, C, store] = await Promise.all(['/net.js', '/crypto.js', '/store.js'].map(loadRelayModule))
+      const [net, C, store] = await Promise.all(['/net.js', '/crypto.js', '/store.js'].map(this.loadModule))
       this.mods = { net, C, store }
     } catch (err) {
       console.error('[remote] relay modules', err)
       this.set({ screen: 'pairing', pairStep: 'failed', message: { key: 'remoteWeb.err.loadFailed' } })
       return
     }
-    let device: any = null
+    let device: RemoteDevice | null = null
     try {
       device = (await this.mods.store.get(DEVICE_KEY)) || null
     } catch {}
@@ -109,9 +133,11 @@ export class RemoteSession {
     const parsed = hash.length > 1 ? this.mods.C.parsePairFragment(hash) : null
     if (hash.length > 1) this.stripHash()
     if (parsed) {
+      this.set({ notificationChatId: null })
       await this.pair(parsed)
       return
     }
+    this.rememberNotificationChat(hash)
     if (device) this.connect(device)
     else this.set({ screen: 'pairing' })
   }
@@ -122,7 +148,87 @@ export class RemoteSession {
     window.history.replaceState(window.history.state, '', pathname + search)
   }
 
-  /** Pairs from a pasted link or bare fragment (relay/public/app.js pasteToFragment). */
+  private onWorkerMessage = (event: MessageEvent): void => {
+    if (event.data?.type !== 'navigate' || typeof event.data.url !== 'string' || this.view.pairStep === 'working') return
+    let url: URL
+    try {
+      url = new URL(event.data.url, window.location.origin)
+    } catch {
+      return
+    }
+    if (url.origin !== window.location.origin || !['/p', '/p/', '/app', '/app/'].includes(url.pathname)) return
+    if (window.location.hash.startsWith('#chat=')) this.stripHash()
+    this.rememberNotificationChat(url.hash)
+  }
+
+  private rememberNotificationChat(hash: string): void {
+    if (!hash.startsWith('#chat=')) return
+    const value = new URLSearchParams(hash.slice(1)).get('chat')
+    if (!value || !/^[1-9]\d*$/.test(value)) return
+    const id = Number(value)
+    if (Number.isSafeInteger(id)) this.set({ notificationChatId: id })
+  }
+
+  consumeNotificationChat(id: number): boolean {
+    if (this.view.notificationChatId !== id) return false
+    this.set({ notificationChatId: null })
+    return true
+  }
+
+  get notificationsOn(): boolean {
+    return Boolean(this.device?.pushDone && typeof Notification !== 'undefined' && Notification.permission === 'granted')
+  }
+
+  enableNotifications(): Promise<NotificationResult> {
+    this.notificationSetup ??= this.subscribeToNotifications().finally(() => { this.notificationSetup = null })
+    return this.notificationSetup
+  }
+
+  private async subscribeToNotifications(): Promise<NotificationResult> {
+    const workers = navigator.serviceWorker
+    if (!workers || typeof Notification === 'undefined' || typeof PushManager === 'undefined') {
+      const agent = navigator.userAgent
+      const ios = /iPhone|iPad|iPod/.test(agent) || (agent.includes('Macintosh') && navigator.maxTouchPoints > 1)
+      const standalone = window.matchMedia?.('(display-mode: standalone)').matches
+        || (navigator as Navigator & { standalone?: boolean }).standalone
+      return ios && !standalone ? 'homeScreenRequired' : 'unsupported'
+    }
+
+    const device = this.device
+    try {
+      // Safari requires the permission request to run directly in the tap handler.
+      if (await Notification.requestPermission() !== 'granted') return 'denied'
+      if (!device?.vapidPub) return 'noKey'
+      if (this.device !== device || !this.transport.ready) return 'notConnected'
+
+      const registration = await this.workerRegistration
+      if (!registration || !this.mods) return 'failed'
+      const { pushManager } = await workers.ready
+      const existing = await pushManager.getSubscription()
+      if (this.device !== device || !this.transport.ready) return 'notConnected'
+      const subscription = existing ?? await pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: this.mods.C.fromB64u(device.vapidPub),
+      })
+      if (this.device !== device) {
+        if (!existing) await subscription.unsubscribe()
+        return 'notConnected'
+      }
+
+      await this.transport.request('push_subscribe', { subscription: subscription.toJSON() })
+      if (this.device !== device) return 'notConnected'
+      const enrolled = { ...device, pushDone: true }
+      await this.mods.store.put(DEVICE_KEY, enrolled)
+      if (this.device !== device) return 'notConnected'
+      this.device = enrolled
+      return 'on'
+    } catch (error) {
+      return error instanceof RemoteError && ['not_ready', 'disconnected'].includes(error.code)
+        ? 'notConnected' : 'failed'
+    }
+  }
+
+  /** Pairs from a pasted link or bare fragment. */
   async pairFromText(text: string): Promise<void> {
     const v = text.trim()
     const fail = (key: string, values?: Record<string, string>) =>
@@ -146,7 +252,7 @@ export class RemoteSession {
 
   private async pair(parsed: any): Promise<void> {
     const { net, C, store } = this.mods!
-    this.set({ screen: 'pairing', pairStep: 'working', sas: null, message: null })
+    this.set({ screen: 'pairing', pairStep: 'working', sas: null, message: null, notificationChatId: null })
     try {
       const res = await net.pair({
         origin: net.wsOrigin(window.location),
@@ -185,7 +291,7 @@ export class RemoteSession {
     }
   }
 
-  private connect(d: any): void {
+  private connect(d: RemoteDevice): void {
     const { net, C } = this.mods!
     this.link?.stop()
     const link = new net.Link({
@@ -199,6 +305,7 @@ export class RemoteSession {
       },
     })
     this.link = link
+    this.device = d
     this.transport.attach(link)
     this.set({ paired: true, connection: 'connecting', rejectReason: null })
     if (this.view.screen === 'loading') this.set({ screen: 'pairing' })
@@ -224,12 +331,18 @@ export class RemoteSession {
   async forget(message: RemoteView['message'] = null): Promise<void> {
     const link = this.link
     this.link = null
+    this.device = null
     link?.stop()
     this.transport.handleStatus('removed')
     try {
       await this.mods?.store.del(DEVICE_KEY)
     } catch {}
-    this.set({ screen: 'pairing', paired: false, pairStep: 'idle', sas: null, message, connection: 'connecting' })
+    try {
+      const registration = await navigator.serviceWorker?.getRegistration()
+      const subscription = await registration?.pushManager?.getSubscription()
+      await subscription?.unsubscribe()
+    } catch {}
+    this.set({ screen: 'pairing', paired: false, pairStep: 'idle', sas: null, message, connection: 'connecting', notificationChatId: null })
   }
 }
 

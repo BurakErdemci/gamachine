@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useLang, type TKey } from '../../lib/i18n';
-import { remoteSession } from '../../lib/remote/bootstrap';
+import { remoteSession, type NotificationResult } from '../../lib/remote/bootstrap';
 import { modelLabel } from '../../lib/modelText';
 import { RemoteError } from '../../lib/remote/transport';
 import type { AvailableModels, GenerationMode } from '../home/types';
@@ -18,6 +18,15 @@ const MODES: Array<{ id: GenerationMode; label: TKey; desc: TKey }> = [
   { id: 'auto', label: 'mode.auto', desc: 'mode.autoDesc' },
   { id: 'balanced', label: 'mode.balanced', desc: 'mode.balancedDesc' },
 ];
+
+const NOTIFICATION_NOTES: Record<Exclude<NotificationResult, 'on'>, TKey> = {
+  homeScreenRequired: 'phone.notifications.homeScreenRequired',
+  unsupported: 'phone.notifications.unsupported',
+  denied: 'phone.notifications.denied',
+  noKey: 'phone.notifications.noKey',
+  notConnected: 'phone.notifications.notConnected',
+  failed: 'phone.notifications.failed',
+};
 
 type View = 'menu' | 'model' | 'effort' | 'mode' | 'confirm-auto';
 type ModelPick = { provider_type: string; model_name: string; label: string };
@@ -72,7 +81,10 @@ export function PhoneMenuSheet(props: PhoneMenuSheetProps) {
   const request = props.request ?? linkRequest;
   const [view, setView] = useState<View>('menu');
   const [busy, setBusy] = useState(false);
-  useEffect(() => { if (!open) { setView('menu'); setBusy(false); } }, [open]);
+  const session = remoteSession();
+  const [enabling, setEnabling] = useState(false);
+  const [notificationNote, setNotificationNote] = useState<TKey | null>(null);
+  useEffect(() => { if (!open) { setView('menu'); setBusy(false); setNotificationNote(null); } }, [open]);
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
@@ -80,6 +92,19 @@ export function PhoneMenuSheet(props: PhoneMenuSheetProps) {
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
   if (!open) return null;
+
+  const notificationsOn = session?.notificationsOn;
+  const turnOnNotifications = async () => {
+    if (!session || enabling || notificationsOn) return;
+    setNotificationNote(null);
+    setEnabling(true);
+    try {
+      const result = await session.enableNotifications();
+      if (result !== 'on') setNotificationNote(NOTIFICATION_NOTES[result]);
+    } finally {
+      setEnabling(false);
+    }
+  };
 
   const fail = (err: unknown) => {
     const code = err instanceof RemoteError ? err.code : err instanceof Error ? err.message : String(err);
@@ -196,6 +221,21 @@ export function PhoneMenuSheet(props: PhoneMenuSheetProps) {
           {nav('model', t('phone.sheet.model'), currentPick?.label ?? (currentModel.model_name || null), convId != null)}
           {nav('effort', t('phone.sheet.effort'), levels.includes(thinkingLevel) ? t(`effort.label.${thinkingLevel}` as TKey) : null, levels.length > 0)}
           {nav('mode', t('phone.sheet.mode'), t(currentMode.label))}
+          {session && (
+            <button type="button" className="phone-sheet-row" data-row="notifications"
+              disabled={notificationsOn || enabling} onClick={turnOnNotifications}
+              aria-label={notificationsOn ? t('phone.notifications.enabled') : t('phone.notifications.title')}>
+              <span className="phone-sheet-row-t">
+                {t('phone.notifications.title')}
+                <span className="phone-sheet-row-d" role="status">{notificationNote && t(notificationNote)}</span>
+              </span>
+              {(notificationsOn || enabling) && (
+                <span className="phone-sheet-row-v">
+                  {t(notificationsOn ? 'phone.notifications.on' : 'phone.notifications.settingUp')}
+                </span>
+              )}
+            </button>
+          )}
           <button type="button" className="phone-sheet-row" data-row="compact" disabled={convId == null || isCompacting}
             onClick={() => { onClose(); props.onCompact(); }}>
             <span className="phone-sheet-row-t">{t('phone.sheet.compact')}</span>
