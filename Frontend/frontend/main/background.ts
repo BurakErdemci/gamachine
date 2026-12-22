@@ -1309,6 +1309,10 @@ async function waitForBackendHealth(timeoutMs: number): Promise<void> {
   const started = Date.now()
 
   while (Date.now() - started < timeoutMs) {
+    // The window is already open and empty: a backend that died must say so now, not at the deadline.
+    if (pyBackendProcess && pyBackendProcess.exitCode != null) {
+      throw new Error(`Backend exited during its start (code ${pyBackendProcess.exitCode}).`)
+    }
     try {
       const response = await axios.get(`${getBackendBaseUrl()}/health`, { timeout: 500 })
       if (response.data?.status === 'ok' && response.data?.service === 'gamachine') {
