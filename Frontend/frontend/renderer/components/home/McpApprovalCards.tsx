@@ -112,8 +112,8 @@ interface McpApprovalCardsProps {
   setCode?: (code: string) => void;
   /** A paired phone can decide these cards too ("Or approve on your phone"). */
   phonePaired?: boolean;
-  /** A decision that reached the backend, called while the card is still drawn: the chat keeps it as one line. */
-  onDecided?: (gateId: string, verdict: Verdict, what: string, more?: { code?: boolean; who?: string }) => void;
+  /** A decision that reached the backend, called while the card is still drawn: the chat keeps it as one line. True when it did. */
+  onDecided?: (gateId: string, verdict: Verdict, what: string, more?: { code?: boolean; who?: string }) => boolean;
   /** Opens a helper's read-only conversation (the card's "Open tester's conversation"). */
   onOpenHelper?: (ref: { agentId?: string; chatId?: number | null }) => void;
 }
@@ -293,11 +293,13 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
   // `=== false`, `!result.sent` DEĞİL: bu depoda `strict: false` (tsconfig:11)
   // ve truthiness daraltması ayrık birleşimi ayırmıyor; literal karşılaştırma
   // ayırıyor. Aynı sebep aşağıdaki iki çağrı yerinde de geçerli.
-  const reportDecision = (result: DecisionResult, deliveredMessage: string) => {
+  // `said`: the decision already stands in the chat as a line, so a delivered one is not announced a second time.
+  const reportDecision = (result: DecisionResult, deliveredMessage: string, said = false) => {
     if (result.sent === false) {
       showToast(t(SUPPRESSED_MESSAGE_KEYS[result.reason]), 'warning');
       return;
     }
+    if (said && !result.failure) return;
     const bildirim = decisionToast(result.failure, deliveredMessage);
     showToast(bildirim.message, bildirim.type);
   };
@@ -377,9 +379,8 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
 
   const helperName = gate.helper ? splitLabel(gate.helper.label).name || undefined : undefined;
   /** Only a decision that was sent and arrived is kept; "not delivered" is said by the warning alone. */
-  const keep = (result: DecisionResult, approved: boolean, what: string, code = false) => {
-    if (result.sent && !result.failure) onDecided?.(gateId, approved ? 'approved' : 'rejected', what, { code, who: helperName });
-  };
+  const keep = (result: DecisionResult, approved: boolean, what: string, code = false): boolean =>
+    result.sent && !result.failure && !!onDecided?.(gateId, approved ? 'approved' : 'rejected', what, { code, who: helperName });
 
   const computer = gate.computer;
   const browser = gate.browser;
@@ -418,8 +419,8 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
       if (!onApproveCommand) return;
       const result = await sendDecision(() => onApproveCommand(gateId, approved));
       if (!result.sent) return;
-      if (!result.failure) showToast(t(approved ? 'mcp.sentCommand' : 'mcp.commandCancelled'), 'info');
-      if (helperCard.kind === 'command') keep(result, approved, helperCard.command, true);
+      const said = helperCard.kind === 'command' && keep(result, approved, helperCard.command, true);
+      if (!result.failure && !said) showToast(t(approved ? 'mcp.sentCommand' : 'mcp.commandCancelled'), 'info');
       onResolved();
     };
     const answer = async (answers: Record<string, string>) => {
@@ -454,10 +455,12 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             onAnswer={async (approved, remember) => {
               const result = await decide(approved, remember);
               const app = stripBidi(computer.appName ?? computer.bundleId ?? t('cu.card.unknownApp'));
-              keep(result, approved, app);
+              const said = keep(result, approved, app);
               onResolved();
               reportDecision(result, !approved ? t('cu.card.rejected')
-                : remember ? t('cu.card.sentAlways', { ad: app }) : t('cu.card.sent'));
+                : remember ? t('cu.card.sentAlways', { ad: app }) : t('cu.card.sent'),
+                // "Always" is more than the line says.
+                said && !(approved && remember));
             }}
           />)}
         </CardSlot>
@@ -471,9 +474,9 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             phonePaired={phonePaired}
             onAnswer={async (approved) => {
               const result = await decide(approved);
-              keep(result, approved, [browser.filename || browser.element || browser.action, browser.host].filter(Boolean).join(' · '));
+              const said = keep(result, approved, [browser.filename || browser.element || browser.action, browser.host].filter(Boolean).join(' · '));
               onResolved();
-              reportDecision(result, approved ? t('cu.card.sent') : t('cu.card.rejected'));
+              reportDecision(result, approved ? t('cu.card.sent') : t('cu.card.rejected'), said);
             }}
           />)}
         </CardSlot>
@@ -487,9 +490,9 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             phonePaired={phonePaired}
             onAnswer={async (approved) => {
               const result = await decide(approved);
-              keep(result, approved, blender.code, true);
+              const said = keep(result, approved, blender.code, true);
               onResolved();
-              reportDecision(result, approved ? t('cu.card.sent') : t('cu.card.rejected'));
+              reportDecision(result, approved ? t('cu.card.sent') : t('cu.card.rejected'), said);
             }}
           />)}
         </CardSlot>
@@ -517,7 +520,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
               // (ölçüldü 2026-07-29: hedefin üst dizini normal bir dosyaysa
               // `os.makedirs` → FileExistsError, dosya diske hiç yazılmıyor —
               // ekranda ise "✅ oluşturuldu" duruyordu).
-              reportDecision(result, t('mcp.sentWriteFile', { ad: file.name }));
+              reportDecision(result, t('mcp.sentWriteFile', { ad: file.name }), !!onDecided && pendingGenFiles.files.length === 1);
               // ⚠️ BİLİNEN BOŞLUK: dönen `true` FileCreationApproval'ın kartında
               // dosyayı "oluşturuldu" listesine taşıyor. O sözleşme (bkz.
               // FileCreationApproval.tsx:34) yerel IPC yolunda GERÇEKTEN
@@ -536,13 +539,14 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
               const result = await decide(true);
               refreshFileTree();
               // Kardeş satır: yukarıdaki tek-dosya yoluyla AYNI sınıf, aynı dil.
-              reportDecision(result, t('mcp.sentWriteFiles'));
+              reportDecision(result, t('mcp.sentWriteFiles'), !!onDecided);
               return result.sent && !result.failure;
             }}
             // "Kapat" (kararlar bitti) ile "İptal" (kullanıcının kararı) AYRI:
             // ikisi tek prop'tayken İptal'in reddi sessizce yutuluyordu.
             onAllWritten={onDecided && (names => {
-              onDecided(gateId, 'approved', names.length === 1 ? t('card.nameCreateOne', { ad: names[0] }) : names.join(', '), { who: helperName });
+              const said = onDecided(gateId, 'approved', names.length === 1 ? t('card.nameCreateOne', { ad: names[0] }) : names.join(', '), { who: helperName });
+              if (!said) showToast(names.length === 1 ? t('mcp.sentWriteFile', { ad: names[0] }) : t('mcp.sentWriteFiles'), 'info');
               setPendingGenFiles(null);
               onResolved();
             })}
@@ -561,7 +565,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             {...risk}
             onConfirm={async () => {
               const result = await decide(true);
-              keep(result, true, t('card.nameDelete', { ad: pendingDelete.path.split(/[\\/]/).pop() || pendingDelete.path }));
+              const said = keep(result, true, t('card.nameDelete', { ad: pendingDelete.path.split(/[\\/]/).pop() || pendingDelete.path }));
               setPendingDelete(null);
               onResolved();
               // MCP server approval'ı polling ile ~500ms gecikmeli görür → dosyayı siler.
@@ -570,7 +574,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
               // "silindi" DEĞİL "siliniyor": onayın iletilmesi silmenin
               // yapıldığını değil, köprünün onu ~500ms sonra DENEYECEĞİNİ
               // gösteriyor (üstteki refreshFileTree gecikmesi tam bu yüzden var).
-              reportDecision(result, t('mcp.sentDelete'));
+              reportDecision(result, t('mcp.sentDelete'), said);
             }}
             onCancel={() => { const path = pendingDelete.path; setPendingDelete(null); void rejectByUser(t('card.nameDelete', { ad: path.split(/[\\/]/).pop() || path })); }}
           />)}
@@ -587,16 +591,16 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             {...risk}
             onConfirm={async () => {
               const result = await decide(true);
-              keep(result, true, pendingCommand.command, true);
+              const said = keep(result, true, pendingCommand.command, true);
               setPendingCommand(null);
               onResolved();
               // "çalışıyor" iddiası onay iletilse BİLE erken: komutu köprü
               // bundan sonra başlatıyor ve başlatma da düşebilir.
-              reportDecision(result, t(pendingCommand.kind === 'mail' ? 'mcp.sentMail' : 'mcp.sentCommand'));
+              reportDecision(result, t(pendingCommand.kind === 'mail' ? 'mcp.sentMail' : 'mcp.sentCommand'), said);
             }}
             onCancel={async () => {
               const result = await decide(false);
-              keep(result, false, pendingCommand.command, true);
+              const said = keep(result, false, pendingCommand.command, true);
               setPendingCommand(null);
               onResolved();
               // RET tarafı ASİMETRİK ve bilerek "oldu" diyor: köprü kararı
@@ -610,7 +614,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
               // basılan İptal bastırılıyor, `reportDecision` olmadan ekrana
               // "Komut iptal edildi" yazılıyor ve komut çalışıyordu — yani
               // fail-closed garantisi hiç var olmayan bir POST'a dayandırılıyordu.
-              reportDecision(result, t('mcp.commandCancelled'));
+              reportDecision(result, t('mcp.commandCancelled'), said);
             }}
           />)}
         </CardSlot>
@@ -632,13 +636,13 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
               // Bastırılan çağrıda da tazelenmiyor: gönderilmemiş bir onayın
               // sonucunu editörde göstermek aynı yalanın başka biçimi.
               if (result.sent && !result.failure) setCode?.(fixedCode);
-              keep(result, true, pendingFix.data?.editor_hint?.split('/').pop() || t('diff.fileFallback'));
+              const said = keep(result, true, pendingFix.data?.editor_hint?.split('/').pop() || t('diff.fileFallback'));
               setPendingFix(null);
               onResolved();
               refreshFileTree();
               // "Onaylandı" değil "gönderildi": dosyayı MCP köprüsü
               // BUNDAN SONRA yazıyor ve orada düşebiliyor.
-              reportDecision(result, t('mcp.sentDiff'));
+              reportDecision(result, t('mcp.sentDiff'), said);
             }}
             onReject={() => { const name = pendingFix.data?.editor_hint?.split('/').pop(); setPendingFix(null); void rejectByUser(name || t('diff.fileFallback')); }}
             phonePaired={phonePaired}

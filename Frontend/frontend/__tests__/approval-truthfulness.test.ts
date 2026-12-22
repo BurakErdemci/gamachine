@@ -38,6 +38,7 @@ vi.mock('@monaco-editor/react', () => ({
 import { ChatPanel } from '../renderer/components/home/ChatPanel'
 import { FileCreationApproval, PendingFile } from '../renderer/components/home/FileCreationApproval'
 import { postMcpDecision, decisionToast } from '../renderer/hooks/home/gateResponse'
+import { resetDecisionsForTests } from '../renderer/lib/decisions'
 import { useMCPApproval, MCP_MSG_ID, McpActiveGate } from '../renderer/hooks/home/useMCPApproval'
 import { useChat } from '../renderer/hooks/home/useChat'
 import { renderHook, act } from '@testing-library/react'
@@ -135,6 +136,13 @@ const renderPanel = (overrides: PanelOverrides = {}) => {
 const successToasts = (showToast: ReturnType<typeof vi.fn>) =>
   showToast.mock.calls.filter(([, type]) => type === 'success')
 
+/** A delivered decision is said once, as the line in the chat; a toast beside it was the same news twice. */
+const decisionLine = async (showToast: ReturnType<typeof vi.fn>) => {
+  const line = (await screen.findByTestId('decision-line')).textContent ?? ''
+  expect(showToast).not.toHaveBeenCalled()
+  return line
+}
+
 /** Basılmış tüm toast metinleri, tek dizgede. */
 const toastText = (showToast: ReturnType<typeof vi.fn>) =>
   showToast.mock.calls.map(c => String(c[0])).join('|')
@@ -154,6 +162,7 @@ const deferred = <T,>() => {
 }
 
 beforeEach(() => {
+  resetDecisionsForTests()
   mockedAxios.post.mockReset()
   mockedAxios.get.mockReset()
   vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -405,7 +414,7 @@ describe('KÖK A · komut onay kartı — iletilmemiş onay "çalışıyor" deme
     expect(toastText(showToast)).not.toContain('iptal edildi')
   })
 
-  it('KARŞI YÖN: onay iletildiyse teslimat toast\'ı hâlâ basılır (ama yeşil değil)', async () => {
+  it('KARŞI YÖN: iletilmiş onay sessiz kalmaz: sohbette bir satır olur, bildirim olarak yinelenmez', async () => {
     // ⚠️ 2026-07-29'da SIKILAŞTIRILDI: eskiden `successToasts(...)===1` ve
     // metinde "çalışıyor" bekleniyordu. İkisi de aşırı iddiaydı — onayın
     // iletilmesi komutun ÇALIŞTIĞINI göstermez, köprü onu bundan sonra
@@ -420,9 +429,7 @@ describe('KÖK A · komut onay kartı — iletilmemiş onay "çalışıyor" deme
     fireEvent.click(screen.getByText('Komutu Çalıştır'))
     await act(async () => { d.resolve(null) })
 
-    expect(showToast).toHaveBeenCalledTimes(1)
-    expect(successToasts(showToast)).toHaveLength(0)
-    expect(toastText(showToast)).toContain('gönderildi')
+    expect(await decisionLine(showToast)).toBe('Onaylandıls')
   })
 
   /**
@@ -513,7 +520,7 @@ describe('KÖK A · MCP gate kimliği — kartın kendi kaydında, global slot y
     })
     fireEvent.click(screen.getByText('Uygula'))
 
-    await waitFor(() => expect(showToast).toHaveBeenCalled())
+    await decisionLine(showToast)
     // The card folds into one line by itself, so the queue goes on without a "Close" click.
     await waitFor(() => expect(onMcpResolved).toHaveBeenCalled())
   })
@@ -528,7 +535,7 @@ describe('KÖK A · MCP gate kimliği — kartın kendi kaydında, global slot y
     const { showToast } = renderPanel({
       pendingGenFiles: { files: [FILE], messageId: MCP_MSG_ID }, mcpGate: WRITE_GATE })
     fireEvent.click(screen.getByText('Uygula'))
-    await waitFor(() => expect(showToast).toHaveBeenCalled())
+    await decisionLine(showToast)
     // The setters are mocks here, so the card is still drawn: one more click must not send anything.
     fireEvent.click(screen.getByText('Uygula'))
     fireEvent.click(screen.getByText('İptal'))
@@ -591,9 +598,7 @@ describe('KÖK C · onay iletildi diye "oldu" denmez', () => {
       pendingGenFiles: { files: [FILE], messageId: MCP_MSG_ID }, mcpGate: WRITE_GATE })
     fireEvent.click(screen.getByText('Uygula'))
 
-    await waitFor(() => expect(showToast).toHaveBeenCalled())
-    expect(toastText(showToast)).not.toContain('oluşturuldu')
-    expect(successToasts(showToast)).toHaveLength(0)
+    expect(await decisionLine(showToast)).not.toContain('oluşturuldu')
   })
 
   it('MCP oluşturma kartı (tümü): "oluşturuldu" DEMEZ', async () => {
@@ -604,9 +609,7 @@ describe('KÖK C · onay iletildi diye "oldu" denmez', () => {
     })
     fireEvent.click(screen.getByText('Tümünü Onayla'))
 
-    await waitFor(() => expect(showToast).toHaveBeenCalled())
-    expect(toastText(showToast)).not.toContain('oluşturuldu')
-    expect(successToasts(showToast)).toHaveLength(0)
+    expect(await decisionLine(showToast)).not.toContain('oluşturuldu')
   })
 
   it('MCP silme kartı: onay iletilse bile "silindi" DEMEZ', async () => {
@@ -615,8 +618,7 @@ describe('KÖK C · onay iletildi diye "oldu" denmez', () => {
       pendingDelete: { path: 'Player.cs', messageId: MCP_MSG_ID }, mcpGate: DELETE_GATE })
     fireEvent.click(screen.getByText('Evet, Dosyayı Sil'))
 
-    await waitFor(() => expect(showToast).toHaveBeenCalled())
-    expect(toastText(showToast)).not.toContain('Dosya silindi')
+    expect(await decisionLine(showToast)).not.toContain('silindi')
   })
 
   it('MCP komut kartı: onay iletilse bile YEŞİL başarı basılmaz', async () => {
@@ -627,8 +629,7 @@ describe('KÖK C · onay iletildi diye "oldu" denmez', () => {
     })
     fireEvent.click(screen.getByText('Komutu Çalıştır'))
 
-    await waitFor(() => expect(showToast).toHaveBeenCalled())
-    expect(successToasts(showToast)).toHaveLength(0)
+    expect(await decisionLine(showToast)).toBe('Onaylandıls')
   })
 
   it('DiffViewer MCP yolu: onay iletilse bile YEŞİL başarı basılmaz', async () => {
@@ -645,8 +646,7 @@ describe('KÖK C · onay iletildi diye "oldu" denmez', () => {
     })
     fireEvent.click(screen.getByText('Kabul Et'))
 
-    await waitFor(() => expect(showToast).toHaveBeenCalled())
-    expect(successToasts(showToast)).toHaveLength(0)
+    expect(await decisionLine(showToast)).toBe('OnaylandıPlayer.cs')
   })
 
   /**
@@ -671,14 +671,26 @@ describe('KÖK C · onay iletildi diye "oldu" denmez', () => {
     await waitFor(() => expect(successToasts(showToast)).toHaveLength(1))
   })
 
-  it('KARŞI YÖN: iletilmiş RET hâlâ "iptal edildi" der', async () => {
+  it('KARŞI YÖN: iletilmiş RET sohbette "Reddedildi" diye durur', async () => {
     okFetch()
     const { showToast } = renderPanel({
       pendingCommand: { command: 'ls', gateId: 'g1', messageId: MCP_MSG_ID },
       mcpGate: { gateId: 'g1', tool: 'bash', workspacePath: '/ws' },
     })
     fireEvent.click(screen.getByText('İptal'))
-    await waitFor(() => expect(showToast).toHaveBeenCalled())
-    expect(toastText(showToast)).toContain('iptal edildi')
+    expect(await decisionLine(showToast)).toBe('Reddedildils')
+  })
+
+  it('satırın yazılacağı bir cevap yoksa bildirim basılır: kullanıcı sessizlikle kalmaz', async () => {
+    okFetch()
+    const { showToast } = renderPanel({
+      messages: [{ id: 1, role: 'user', content: 'selam', smells: [], timestamp: '2026-07-29 10:00:00' }],
+      pendingCommand: { command: 'ls', gateId: 'g1', messageId: MCP_MSG_ID },
+      mcpGate: { gateId: 'g1', tool: 'bash', workspacePath: '/ws' },
+    })
+    fireEvent.click(screen.getByText('Komutu Çalıştır'))
+    await waitFor(() => expect(toastText(showToast)).toContain('gönderildi'))
+    expect(successToasts(showToast)).toHaveLength(0)
+    expect(screen.queryByTestId('decision-line')).toBeNull()
   })
 })

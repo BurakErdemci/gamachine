@@ -383,8 +383,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
    */
   const hasMcpCard = mcpGate !== null;
 
-  /** The card is about to leave: keep what was decided as a line in the answer it interrupted. */
-  const decided = (messageId: number, key: string, verdict: Verdict, what: string, more: { code?: boolean; who?: string } = {}) => {
+  /**
+   * The card is about to leave: keep what was decided as a line in the answer it interrupted. True when it
+   * is written there; the chat then says it, and a toast would be the same news in a second place.
+   */
+  const decided = (messageId: number, key: string, verdict: Verdict, what: string, more: { code?: boolean; who?: string } = {}): boolean => {
     const answer = messages.find(m => m.id === messageId && m.role === 'assistant');
     if (answer) addDecision(messageId, { key, verdict, what, at: answer.content.length, steps: answer.tool_calls?.filter(s => s.success !== undefined).length ?? 0, ...more });
   };
@@ -392,6 +395,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
   // The empty new chat is drawn by home.tsx in the thread's place (mission board).
   if (isChatEmpty(activeConvId, messages.length, loading, hasMcpCard)) return null;
+    return !!answer;
 
   /**
    * Mesaja bağlı (API akışı) düzeltme kartı — `messageId === msg.id`.
@@ -749,14 +753,12 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                         // iki satırdan biri düzeltilip diğeri unutulursa aynı sınıf
                         // yarım kapanmış olur.
                         if (failure) return;
-                        decided(msg.id, pendingCommand.gateId, 'approved', pendingCommand.command, { code: true });
-                        showToast(t('mcp.sentCommand'), 'info');
+                        if (!decided(msg.id, pendingCommand.gateId, 'approved', pendingCommand.command, { code: true })) showToast(t('mcp.sentCommand'), 'info');
                       }}
                       onCancel={async () => {
                         const failure = await onApproveCommand(pendingCommand.gateId, false);
                         if (failure) return;
-                        decided(msg.id, pendingCommand.gateId, 'rejected', pendingCommand.command, { code: true });
-                        showToast(t('mcp.commandCancelled'), 'info');
+                        if (!decided(msg.id, pendingCommand.gateId, 'rejected', pendingCommand.command, { code: true })) showToast(t('mcp.commandCancelled'), 'info');
                       }}
                     /></CardSlot>
                   )}
@@ -864,7 +866,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           onOpenHelper={onOpenHelper}
           onApproveCommand={onApproveCommand}
           onAnswerQuestion={onAnswerQuestion}
-          onDecided={(gateId, verdict, what, more) => { if (lastAnswer) decided(lastAnswer.id, gateId, verdict, what, more); }}
+          onDecided={(gateId, verdict, what, more) => !!lastAnswer && decided(lastAnswer.id, gateId, verdict, what, more)}
         />
 
         {/* One line for the whole turn, always at the end: a counter that moves proves the turn is alive ("is it stuck?"). */}
