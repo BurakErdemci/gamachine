@@ -13,6 +13,8 @@ import { motion, AnimatePresence } from "framer-motion";
 import * as React from "react"
 import { SkillsGallery, CommandMeta } from "../home/SkillsGallery";
 import { ZoomableImage } from "../home/ZoomableImage";
+import { calm } from '../../lib/motion';
+import { launch } from '../../lib/sendMotion';
 import { useLang } from "../../lib/i18n";
 import { useVoiceInput, formatElapsed } from "../../hooks/home/useVoiceInput";
 import type { Conversation } from "../home/types";
@@ -871,12 +873,21 @@ export function AnimatedChatInput({
         } else if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             if (internalValue.trim() || attachments.length > 0 || chips.length > 0) handleSendMessage();
+            else if (!e.repeat) shake();
         } else if (e.key === 'Escape' && isLoading && onStop && !showSkillsGallery) {
             // Claude Code's Esc: stops the running turn (menus and dictation took theirs above).
             e.preventDefault();
             // A held key repeats keydown: one press is one Stop.
             if (!e.repeat) onStop();
         }
+    };
+
+    // #14 hata: Enter with nothing to send. The class comes off by itself, so the next one shakes again.
+    const shake = () => {
+        const box = textareaRef.current?.closest('.composer');
+        if (!box || calm()) return;
+        box.classList.add('is-shaking');
+        box.addEventListener('animationend', () => box.classList.remove('is-shaking'), { once: true });
     };
 
     const handleSendMessage = async () => {
@@ -927,6 +938,7 @@ export function AnimatedChatInput({
                 setFileError(phoneChatSizeError(new Blob([minimumBody]).size, content));
                 return;
             }
+            launch(textareaRef.current);
             const sent = onSendMessage(finalMsg, images, videos, filesToSend.length > 0 ? filesToSend : undefined);
             if (onPhone && sent) {
                 pendingSends.current.add(draftKey);
