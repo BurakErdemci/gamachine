@@ -2,6 +2,7 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import net from 'net'
+import { setTimeout as delay } from 'timers/promises'
 import { randomUUID, createHash, randomBytes } from 'crypto'
 import { app, ipcMain, dialog, shell, BrowserWindow, Notification, powerSaveBlocker, systemPreferences, globalShortcut, screen, desktopCapturer, WebContentsView, session } from 'electron'
 import serve from 'electron-serve'
@@ -1264,8 +1265,7 @@ handleSecure('host-workspace-path', (_event, backendPath: unknown) => {
   return toBackendPath(real, root) ? real : ''
 })
 // The window opens while the backend is still starting; the page's first question waits here for it.
-// Settles once the start succeeded or failed; a failed start then throws below, as it always did.
-let backendStarted: Promise<unknown> = Promise.resolve()
+let backendStarted: Promise<void> = Promise.resolve()
 handleSecure('get-backend-base-url', async () => {
   await backendStarted
   return getBackendBaseUrl()
@@ -1305,25 +1305,23 @@ function findAvailablePort(): Promise<number> {
   })
 }
 
-async function waitForBackendHealth(timeoutMs: number): Promise<void> {
+async function waitForBackendHealth(timeoutMs: number, signal?: AbortSignal): Promise<void> {
   const started = Date.now()
 
-  while (Date.now() - started < timeoutMs) {
-    // The window is already open and empty: a backend that died must say so now, not at the deadline.
-    if (pyBackendProcess && pyBackendProcess.exitCode != null) {
-      throw new Error(`Backend exited during its start (code ${pyBackendProcess.exitCode}).`)
-    }
-    try {
-      const response = await axios.get(`${getBackendBaseUrl()}/health`, { timeout: 500 })
-      if (response.data?.status === 'ok' && response.data?.service === 'gamachine') {
+  try {
+    while (Date.now() - started < timeoutMs) {
+      const response = await axios.get(`${getBackendBaseUrl()}/health`, { timeout: 500, signal })
+        .catch(() => undefined)
+      signal?.throwIfAborted()
+      if (response?.data?.status === 'ok' && response.data?.service === 'gamachine') {
         console.log(`--- BACKEND HAZIR (${((Date.now() - started) / 1000).toFixed(1)}s) ${getBackendBaseUrl()} ---`)
         return
       }
-    } catch {
-      // backend henüz hazır değil
+      await delay(100, undefined, { signal })
     }
-
-    await new Promise(resolve => setTimeout(resolve, 100))
+  } catch (err) {
+    signal?.throwIfAborted()
+    throw err
   }
 
   throw new Error(`Backend ${timeoutMs}ms içinde hazır olmadı.`)
@@ -1597,32 +1595,37 @@ async function startPythonBackend() {
       GAMACHINE_NODE_PATH: process.execPath,
     }),
   });
-  pyBackendProcess.stdin?.on('error', (err) => console.error('[approval-mode] UI secret not delivered:', err))
-  pyBackendProcess.stdin?.end(`${uiSecret}\n`)
+  const proc = pyBackendProcess
+  const startup = new AbortController()
+  proc.stdin?.on('error', (err) => console.error('[approval-mode] UI secret not delivered:', err))
+  proc.stdin?.end(`${uiSecret}\n`)
 
   const safeLog = (...args: any[]) => { try { console.log(...args) } catch { /* EIO — socket kapandı */ } }
   const safeErr = (...args: any[]) => { try { console.error(...args) } catch { /* EIO — socket kapandı */ } }
 
-  pyBackendProcess.stdout?.on('data', (data) => {
+  proc.stdout?.on('data', (data) => {
     safeLog(`[Backend] ${data.toString().trim()}`)
   })
-  pyBackendProcess.stderr?.on('data', (data) => {
+  proc.stderr?.on('data', (data) => {
     safeErr(`[Backend] ${data.toString().trim()}`)
   })
-  pyBackendProcess.on('error', (err) => {
+  proc.on('error', (err) => {
+    startup.abort(new Error(`Backend could not start: ${err.message}`))
     safeErr('Backend başlatılamadı:', err)
   })
-  pyBackendProcess.on('exit', (code) => {
-    safeLog(`--- BACKEND KAPANDI (exit code: ${code}) ---`)
+  proc.on('exit', (code, signal) => {
+    const reason = signal ? `signal ${signal}` : `code ${code}`
+    startup.abort(new Error(`Backend exited during its start (${reason}).`))
+    safeLog(`--- BACKEND KAPANDI (${reason}) ---`)
   })
 
   try {
     // One minute: the old loop counted attempts and really waited up to this long on a slow machine.
-    await waitForBackendHealth(60000)
+    await waitForBackendHealth(60000, startup.signal)
   } catch (err) {
-    // Sağlık kontrolü başarısız — port'u sıfırla, pencere yine de açılacak
     backendPort = null
-    // Same wait as quit/install: the handle stays until the process exited or the cap passed.
+    // A failed spawn has no PID and need not wait for killBackend's exit deadline.
+    if (proc.pid == null && pyBackendProcess === proc) pyBackendProcess = null
     await killBackend()
     throw err
   }
@@ -1674,7 +1677,8 @@ if (!gotTheLock) {
         computerUse.beginPolling()
         computerLive.beginPolling()
       })()
-      backendStarted = starting.catch((err) => {
+      backendStarted = starting
+      void starting.catch((err) => {
         console.error('--- BACKEND BAŞLATILAMADI ---', err)
         backendPort = null
       })
@@ -1726,7 +1730,7 @@ if (!gotTheLock) {
       }
       // The indicator alone must not keep the app alive once the main window is gone.
       mainWindow.on('closed', () => { killLoginPtys(); mainWindowRef = null; computerLive.shutdown(); browserHost.destroyView() })
-      void backendStarted.then(startBrowserHost)
+      void starting.then(startBrowserHost, () => undefined)
 
       if (isProd) {
         await mainWindow.loadURL('app://./home')

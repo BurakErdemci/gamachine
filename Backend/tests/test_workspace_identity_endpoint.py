@@ -565,15 +565,11 @@ def test_a_docker_startup_refusal_is_shown_rather_than_only_logged():
     Docker mode only. The ordinary path keeps opening its window."""
     src = _electron_main()
     catch = re.search(
-        r"await startPythonBackend\(\).*?catch \([^)]*\) \{(.*?)\n      \}", src, re.S)
-    assert catch, "the startup catch is not where this test can find it"
-    b = catch.group(1)
-    # The exact condition, not merely the name: a mutation round on 31 Aug 2026
-    # turned the guard into `if (false && useDockerBackend)` and this test
-    # stayed green while nothing was shown and the window opened as before.
-    assert re.search(r"if \(useDockerBackend\) \{", b), \
-        "the ordinary path must be untouched; the handling has to be gated on Docker mode"
-    assert re.search(r"dialog\.(showErrorBox|showMessageBox)", b), \
-        "the actionable message never reaches the user"
-    assert re.search(r"\bapp\.quit\(\)|\breturn\b", b), \
+        r"if \(useDockerBackend\) try \{\s*await starting\s*\} catch \([^)]*\) \{"
+        r"(.*?)\n      \}\s*const iconPath", src, re.S)
+    assert catch, "the startup rejection must reach a Docker-only catch before window creation"
+    body = catch.group(1)
+    dialog = re.search(r"\bdialog\.(showErrorBox|showMessageBox)\(", body)
+    assert dialog, "the actionable message never reaches the user"
+    assert re.search(r"^\s*(?:app\.quit\(\)|return)\s*$", body[dialog.end():], re.M), \
         "opening the window after a Docker refusal shows the wrong advice anyway"
