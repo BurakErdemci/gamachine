@@ -41,6 +41,8 @@ def _sunucu_baslat(status: int, body, content_type: str = "application/json"):
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            # Closing with the request unread makes Windows abort the connection now and then (3 of 250).
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
