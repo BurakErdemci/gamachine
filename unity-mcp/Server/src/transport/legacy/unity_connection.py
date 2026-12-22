@@ -281,6 +281,7 @@ class UnityConnection:
         attempts = max(config.max_retries,
                        5) if max_attempts is None else max_attempts
         base_backoff = max(0.5, config.retry_delay)
+        runs_code = command_type == "execute_code" and params.get("action", "execute") in ("execute", "replay")
 
         def read_status_file(target_hash: str | None = None) -> dict | None:
             try:
@@ -336,6 +337,7 @@ class UnityConnection:
             logger.debug(f"Preflight status check failed: {exc}")
 
         for attempt in range(attempts + 1):
+            send_started = False
             try:
                 # Discard stale sockets left over from a previous domain reload
                 # so we reconnect instead of writing to a dead connection.
@@ -362,6 +364,7 @@ class UnityConnection:
                         logger.debug(
                             f"send {len(payload)} bytes; mode={mode}; head={payload[:32].decode('utf-8', 'ignore')}")
                     t_send_start = time.time()
+                    send_started = True
                     if self.use_framing:
                         header = struct.pack('>Q', len(payload))
                         self.sock.sendall(header)
@@ -372,7 +375,7 @@ class UnityConnection:
 
                     # During retry bursts use a short receive timeout and ensure restoration
                     restore_timeout = None
-                    if attempt > 0 and last_short_timeout is None:
+                    if attempt > 0 and last_short_timeout is None and not runs_code:
                         restore_timeout = self.sock.gettimeout()
                         self.sock.settimeout(1.0)
                     try:
@@ -398,6 +401,10 @@ class UnityConnection:
                 if resp.get('status') == 'error':
                     err = resp.get('error') or resp.get(
                         'message', 'Unknown Unity error')
+                    if runs_code:
+                        # The legacy Unity bridge may time out while the editor is still executing.
+                        reason = "execute_code_reply_unknown" if err.startswith("Command processing timed out") else "execute_code_error"
+                        return {"success": False, "error": err, "data": {"reason": reason}}
                     raise Exception(err)
                 return resp.get('result', {})
             except Exception as e:
@@ -408,6 +415,14 @@ class UnityConnection:
                         self.sock.close()
                 finally:
                     self.sock = None
+
+                # After any part of an execute/replay is sent, retrying could run it twice.
+                if runs_code and send_started:
+                    return {
+                        "success": False,
+                        "error": str(e) or type(e).__name__,
+                        "data": {"reason": "execute_code_reply_unknown"},
+                    }
 
                 # Re-discover the port for this specific instance
                 try:

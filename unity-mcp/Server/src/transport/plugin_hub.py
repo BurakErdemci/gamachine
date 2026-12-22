@@ -144,8 +144,10 @@ class PluginHub(WebSocketEndpoint):
 
     _registry: PluginRegistry | None = None
     _connections: dict[str, WebSocket] = {}
-    # command_id -> {"future": Future, "session_id": str}
+    # command_id -> future and session id
     _pending: dict[str, dict[str, Any]] = {}
+    # A session queues sends while a snippet holds the first slot or its waiters drain.
+    _send_queues: ClassVar[dict[str, dict[asyncio.Future[bool], None]]] = {}
     _lock: asyncio.Lock | None = None
     _loop: asyncio.AbstractEventLoop | None = None
     # session_id -> last pong timestamp (monotonic)
@@ -273,6 +275,7 @@ class PluginHub(WebSocketEndpoint):
                 (sid for sid, ws in cls._connections.items() if ws is websocket), None)
             if session_id:
                 cls._connections.pop(session_id, None)
+                cls._close_send_queue(session_id)
                 # Stop the ping loop for this session
                 ping_task = cls._ping_tasks.pop(session_id, None)
                 if ping_task and not ping_task.done():
@@ -288,7 +291,7 @@ class PluginHub(WebSocketEndpoint):
                 if pending_ids:
                     logger.debug(f"Cancelling {len(pending_ids)} pending commands for disconnected session")
                 for command_id in pending_ids:
-                    entry = cls._pending.get(command_id)
+                    entry = cls._pending.pop(command_id, None)
                     future = entry.get("future") if isinstance(
                         entry, dict) else None
                     if future and not future.done():
@@ -308,8 +311,10 @@ class PluginHub(WebSocketEndpoint):
     @classmethod
     async def send_command(cls, session_id: str, command_type: str, params: dict[str, Any]) -> dict[str, Any]:
         websocket = await cls._get_connection(session_id)
+        loop = asyncio.get_running_loop()
         command_id = str(uuid.uuid4())
-        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        future: asyncio.Future = loop.create_future()
+        runs_code = command_type == "execute_code" and params.get("action", "execute") in ("execute", "replay")
         # Compute a per-command timeout:
         # - fast-path commands: short timeout (encourage retry)
         # - long-running commands: allow caller to request a longer timeout via params
@@ -341,38 +346,50 @@ class PluginHub(WebSocketEndpoint):
                 except Exception:
                     pass
 
-        lock = cls._lock
-        if lock is None:
-            raise RuntimeError("PluginHub not configured")
-
-        # Only this session's own editor can block this command.
-        session = await cls._registry.get_session(session_id) if cls._registry else None
-        project_name = session.project_name if session else None
-
-        async with lock:
-            if command_id in cls._pending:
-                raise RuntimeError(
-                    f"Duplicate command id generated: {command_id}")
-            cls._pending[command_id] = {
-                "future": future, "session_id": session_id}
+        deadline = loop.time() + server_wait_s
+        slot = None
+        queue = cls._send_queues.get(session_id)
+        if runs_code and queue is None:
+            queue = cls._send_queues[session_id] = {}
+        if queue is not None:
+            slot = loop.create_future()
+            queue[slot] = None
+            if len(queue) == 1:
+                slot.set_result(True)
 
         try:
+            session = await cls._registry.get_session(session_id) if cls._registry else None
+            project_name = session.project_name if session else None
+            if slot is not None and not slot.done():
+                await asyncio.wait({slot}, timeout=max(0, deadline - loop.time()))
+            if cls._connections.get(session_id) is not websocket:
+                return cls._unavailable_retry_response("stale_connection")
+            if slot is not None:
+                if slot.done() and not slot.result():
+                    return cls._unavailable_retry_response("stale_connection")
+                if not slot.done() or loop.time() >= deadline:
+                    message = "An execute_code call is still running in this Unity Editor. Wait for it to finish."
+                    return MCPResponse(
+                        success=False, message=message, error=message, data={"reason": "execute_code_busy"}
+                    ).model_dump()
+
+            if command_id in cls._pending:
+                raise RuntimeError(f"Duplicate command id generated: {command_id}")
+            cls._pending[command_id] = {"future": future, "session_id": session_id}
+            if runs_code:
+                future.add_done_callback(lambda _: cls._release_send_slot(session_id, slot))
+
             msg = ExecuteCommandMessage(
                 id=command_id,
                 name=command_type,
                 params=params,
                 timeout=unity_timeout_s,
             )
+            await websocket.send_json(msg.model_dump())
+            if not runs_code:
+                cls._release_send_slot(session_id, slot)
+
             try:
-                await websocket.send_json(msg.model_dump())
-            except Exception as exc:
-                # If send fails (socket already closing), fail the future so callers don't hang.
-                if not future.done():
-                    future.set_exception(exc)
-                raise
-            try:
-                loop = asyncio.get_running_loop()
-                deadline = loop.time() + server_wait_s
                 dialog_seen = False
                 while True:
                     if future.done():
@@ -404,6 +421,10 @@ class PluginHub(WebSocketEndpoint):
                 dialogs = await asyncio.to_thread(_scoped_dialogs, project_name)
                 titles = list(dict.fromkeys(dialog["title"] for dialog in dialogs))
                 error = str(exc)
+                if runs_code and not titles:
+                    return MCPResponse(
+                        success=False, error=error, data={"reason": "execute_code_reply_unknown"},
+                    ).model_dump()
                 if titles:
                     error += (
                         f" Unity is showing {_dialog_name(titles, dialogs)} that blocks the editor; "
@@ -416,6 +437,18 @@ class PluginHub(WebSocketEndpoint):
                 future.cancel()
                 dialogs = await asyncio.to_thread(_scoped_dialogs, project_name)
                 titles = list(dict.fromkeys(dialog["title"] for dialog in dialogs))
+                if runs_code:
+                    error = f"Unity did not respond to '{command_type}' within {server_wait_s:.1f}s."
+                    if titles:
+                        error += (
+                            f" Unity is showing {_dialog_name(titles, dialogs)} that blocks the editor. "
+                            "Answer it with unity_dialog (action press) or ask the user to close it."
+                        )
+                    return MCPResponse(
+                        success=False,
+                        error=error,
+                        data={"reason": "execute_code_reply_unknown"},
+                    ).model_dump()
                 if command_type in cls._FAST_FAIL_COMMANDS or titles:
                     error = f"Unity did not respond to '{command_type}' within {server_wait_s:.1f}s; please retry"
                     if titles:
@@ -431,8 +464,31 @@ class PluginHub(WebSocketEndpoint):
                     ).model_dump()
                 raise
         finally:
-            async with lock:
-                cls._pending.pop(command_id, None)
+            entry = cls._pending.get(command_id)
+            if entry is not None and entry["future"] is future:
+                cls._pending.pop(command_id)
+            if future.done() and not future.cancelled():
+                future.exception()
+            cls._release_send_slot(session_id, slot)
+
+    @classmethod
+    def _release_send_slot(cls, session_id: str, slot: asyncio.Future[bool] | None) -> None:
+        # Slot changes are synchronous on the hub event loop.
+        queue = cls._send_queues.get(session_id)
+        if queue is None or slot is None or slot not in queue:
+            return
+        was_first = next(iter(queue)) is slot
+        del queue[slot]
+        if not queue:
+            del cls._send_queues[session_id]
+        elif was_first:
+            next(iter(queue)).set_result(True)
+
+    @classmethod
+    def _close_send_queue(cls, session_id: str) -> None:
+        for slot in cls._send_queues.pop(session_id, {}):
+            if not slot.done():
+                slot.set_result(False)
 
     @classmethod
     async def get_sessions(cls, user_id: str | None = None) -> SessionList:
@@ -560,6 +616,7 @@ class PluginHub(WebSocketEndpoint):
             # so they don't linger as orphans after a domain-reload reconnection race.
             if evicted_session_id:
                 evicted_ws = cls._connections.pop(evicted_session_id, None)
+                cls._close_send_queue(evicted_session_id)
                 old_ping = cls._ping_tasks.pop(evicted_session_id, None)
                 if old_ping and not old_ping.done():
                     old_ping.cancel()
@@ -835,6 +892,7 @@ class PluginHub(WebSocketEndpoint):
         pending_futures: list[asyncio.Future] = []
         async with lock:
             websocket = cls._connections.pop(session_id, None)
+            cls._close_send_queue(session_id)
             ping_task = cls._ping_tasks.pop(session_id, None)
             cls._last_pong.pop(session_id, None)
             keys_to_remove: list[object] = []
@@ -1105,7 +1163,14 @@ class PluginHub(WebSocketEndpoint):
         # the Unity Editor is unfocused). For fast-path commands, we do a bounded readiness probe using
         # a main-thread ping command (handled by TransportCommandDispatcher) rather than waiting on
         # register_tools (which can be delayed by EditorApplication.delayCall).
-        if retry_on_reload and command_type in cls._FAST_FAIL_COMMANDS and command_type != "ping":
+        # An overlapping read queues directly, so its own short deadline and
+        # arrival order are preserved without an extra readiness round trip.
+        if (
+            retry_on_reload
+            and command_type in cls._FAST_FAIL_COMMANDS
+            and command_type != "ping"
+            and session_id not in cls._send_queues
+        ):
             # Play-stop / reimport sonrası domain reload 6 sn'yi rahat aşabiliyor;
             # 12 sn istemci tool-timeout'larının (Cursor ~30s) hâlâ güvenli altında.
             try:
@@ -1126,6 +1191,10 @@ class PluginHub(WebSocketEndpoint):
                         probe = await cls.send_command(session_id, "ping", {})
                     except Exception:
                         probe = None
+
+                    data = probe.get("data") if isinstance(probe, dict) else None
+                    if isinstance(data, dict) and data.get("reason") in ("execute_code_busy", "stale_connection"):
+                        return probe
 
                     # The Unity-side dispatcher responds with {status:"success", result:{message:"pong"}}
                     if isinstance(probe, dict) and probe.get("status") == "success":
