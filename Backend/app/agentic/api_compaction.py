@@ -11,6 +11,8 @@ from __future__ import annotations
 import logging
 from typing import Callable, List, Optional
 
+import lazy_sdk
+
 logger = logging.getLogger(__name__)
 
 # Providers that run on the API-key loop (agent_runner._run_inner dispatch).
@@ -117,6 +119,7 @@ async def summarize(provider_type: str, api_key: str, model_name: str, prompt: s
     """One plain request to the chat's own model; returns the summary text."""
     from agentic import agent_runner as ar
 
+    await lazy_sdk.load_for(provider_type)
     if provider_type == "anthropic":
         client = ar.anthropic.AsyncAnthropic(api_key=api_key)
         reply = await client.messages.create(

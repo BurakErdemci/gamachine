@@ -4,7 +4,9 @@ import os
 import subprocess
 import sys
 import threading
+from importlib.util import spec_from_loader
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -58,4 +60,91 @@ def test_the_first_api_turn_loads_its_sdk_off_the_event_loop(monkeypatch, provid
     assert len(ran_on) == 1 and ran_on[0] is not threading.main_thread()
     monkeypatch.setitem(sys.modules, module, object())
     asyncio.run(lazy_sdk.load_for(provider))
-    assert len(ran_on) == 1
+    assert len(ran_on) == 2 and ran_on[1] is not threading.main_thread()
+
+
+def test_a_second_request_keeps_the_loop_ticking_during_the_first_import(monkeypatch):
+    importing = threading.Event()
+    allow_finish = threading.Event()
+    finished_on_timer = []
+
+    class SlowOpenAI:
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            importing.set()
+            finished_on_timer.append(allow_finish.wait(2))
+            module.ready = True
+
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "openai":
+                return spec_from_loader(fullname, self)
+            return None
+
+    monkeypatch.delitem(sys.modules, "openai", raising=False)
+    monkeypatch.setattr(sys, "meta_path", [SlowOpenAI(), *sys.meta_path])
+
+    async def read_sdk():
+        await lazy_sdk.load_for("openai")
+        return lazy_sdk.openai.ready
+
+    async def run():
+        first = asyncio.create_task(lazy_sdk.load_for("openai"))
+        try:
+            assert await asyncio.to_thread(importing.wait, 2)
+            assert "openai" in sys.modules
+            second = asyncio.create_task(read_sdk())
+            for _ in range(5):
+                await asyncio.sleep(0.01)
+            allow_finish.set()
+            assert await second is True
+        finally:
+            allow_finish.set()
+            await first
+
+    asyncio.run(run())
+    assert finished_on_timer == [True]
+
+
+def test_the_agent_dispatch_awaits_the_loader_before_entering_the_provider(monkeypatch):
+    from agentic import agent_runner
+
+    loaded = []
+
+    async def load_for(provider):
+        await asyncio.sleep(0)
+        loaded.append(provider)
+
+    async def run_openai(message):
+        assert loaded == ["openrouter"]
+        yield message
+
+    monkeypatch.setattr(lazy_sdk, "load_for", load_for)
+    runner = SimpleNamespace(read_only=True, provider_type="openrouter", _run_openai=run_openai)
+
+    async def run():
+        return [event async for event in agent_runner.AgentRunner._run_inner(runner, "hello")]
+
+    assert asyncio.run(run()) == ["hello"]
+
+
+def test_compaction_awaits_the_loader_before_accessing_the_sdk(monkeypatch):
+    from agentic import agent_runner, api_compaction
+
+    loaded = []
+
+    async def load_for(provider):
+        await asyncio.sleep(0)
+        loaded.append(provider)
+
+    async def generate_content(**kwargs):
+        return SimpleNamespace(text=" summary ")
+
+    def client(**kwargs):
+        assert loaded == ["google"]
+        return SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+
+    monkeypatch.setattr(lazy_sdk, "load_for", load_for)
+    monkeypatch.setattr(agent_runner, "genai", SimpleNamespace(Client=client))
+    assert asyncio.run(api_compaction.summarize("google", "key", "model", "prompt")) == "summary"
