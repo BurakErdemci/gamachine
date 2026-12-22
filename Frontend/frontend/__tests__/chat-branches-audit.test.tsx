@@ -128,7 +128,7 @@ describe('audit · stale conversation list', () => {
     const { result } = hook()
     await act(async () => { await result.current.fetchConversations(1) })
     holdNextList = true
-    let pending!: Promise<void>
+    let pending!: Promise<unknown>
     act(() => { pending = result.current.fetchConversations(1) })
     await act(async () => { await result.current.closeBranch(2) })
     expect(result.current.conversations.find(c => c.id === 2)?.hidden).toBe(true)
@@ -142,7 +142,7 @@ describe('audit · stale conversation list', () => {
     const { result } = hook()
     await act(async () => { await result.current.fetchConversations(1) })
     holdNextList = true
-    let pending!: Promise<void>
+    let pending!: Promise<unknown>
     act(() => { pending = result.current.fetchConversations(1) })
     await act(async () => { await result.current.branchConversation(1) })
     expect(result.current.activeConvId).toBe(3)

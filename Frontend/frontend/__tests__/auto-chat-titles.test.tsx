@@ -194,7 +194,7 @@ describe('useChat · AI title frames', () => {
     await act(async () => { await result.current.fetchConversations(1) })
     let release: (v: any) => void = () => {}
     mocked.get.mockImplementationOnce(() => new Promise(r => { release = r }))
-    let slowRead: Promise<void> = Promise.resolve()
+    let slowRead: Promise<unknown> = Promise.resolve()
     act(() => { slowRead = result.current.fetchConversations(1) })
     ch.push({ type: 'title', conversation_id: 5, title: 'Yeni Başlık' })
     await tick()

@@ -44,9 +44,9 @@ export function RemotePairing({ session, view }: { session: RemoteSession; view:
         {prompt === 'install' && (
           <div className="gm-remote-form">
             <ol className="list-decimal space-y-2 pl-5">
+              <li>{t('remoteWeb.installCopy')}</li>
               <li>{t('remoteWeb.installAdd')}</li>
               <li>{t('remoteWeb.installOpen')}</li>
-              <li>{t('remoteWeb.installPaste')}</li>
             </ol>
             <button type="button" className="gm-remote-btn" onClick={() => void copyLink()}>
               {t('remoteWeb.copyLink')}
