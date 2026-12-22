@@ -66,7 +66,10 @@ def _parse_at(at):
     # The stored form takes the fast parser; strptime cost 0.3 s over 6,000 turns (22 Dec 2026).
     if (isinstance(at, str) and len(at) == 19 and at[4] == at[7] == "-" and at[10] == " "
             and at[13] == at[16] == ":"):
-        return datetime.fromisoformat(at)
+        try:
+            return datetime.fromisoformat(at)
+        except ValueError:
+            pass  # strptime also accepts a space-padded day.
     return datetime.strptime(at, TIME_FORMAT)
 
 
