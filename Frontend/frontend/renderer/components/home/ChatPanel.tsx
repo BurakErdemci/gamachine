@@ -16,6 +16,7 @@ import { Message, UserData, FileEntry, GenerationMode, ChatActivity, Conversatio
 import { ModelAvatar } from './ModelAvatar';
 import { messageAgent } from './messageAgent';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { DeferredBody } from './DeferredBody';
 import { stripBidi } from '../../lib/modelText';
 import { parseBrowserContext } from '../../lib/browserNotes';
 import { SlashCommandCard } from './SlashCommandCard';
@@ -80,6 +81,9 @@ const Working: React.FC<{ text: string; tokens?: string | null; elapsed: string 
     <span className="working-meta num">· {elapsed}</span>
   </div>
 );
+
+/** The newest messages are drawn with the chat itself: it opens at its end. */
+const DRAWN_AT_ONCE = 8;
 
 /** At most this many task names in the background row, then "+k". */
 const BG_TASK_NAMES = 3;
@@ -596,13 +600,15 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                     <SlashCommandCard command={slashCmd} text={msg.content} workspacePath={workspacePath} onOpenFile={openFile} />
                   ) : (
                     <div className="msg-body">
-                      <MarkdownRenderer
-                        content={msg.content.replace('<!-- SCOPE_WARNING_ACTIVE -->', '')}
-                        workspacePath={workspacePath}
-                        onExportToUnity={handleExportToUnity}
-                        onOpenFile={openFile}
-                        streaming={loading && msgIdx === messages.length - 1}
-                      />
+                      <DeferredBody now={msgIdx >= messages.length - DRAWN_AT_ONCE} text={msg.content}>
+                        <MarkdownRenderer
+                          content={msg.content.replace('<!-- SCOPE_WARNING_ACTIVE -->', '')}
+                          workspacePath={workspacePath}
+                          onExportToUnity={handleExportToUnity}
+                          onOpenFile={openFile}
+                          streaming={loading && msgIdx === messages.length - 1}
+                        />
+                      </DeferredBody>
                     </div>
                   )}
 

@@ -781,6 +781,8 @@
 
 /* markdown prose on the paper token (replaces globals.css .chat-prose for the thread) */
 .msg-body { overflow-wrap: anywhere; }
+/* An answer far from the view (DeferredBody.tsx): raw text at about its drawn height, not laid out until seen. */
+.msg-deferred { overflow: hidden; white-space: pre-wrap; content-visibility: auto; color: var(--ink-dim); }
 .msg-ai .msg-body > :first-child { margin-top: 0; }
 .msg-ai .msg-body p + p, .msg-ai .msg-body p + ul, .msg-ai .msg-body p + ol { margin-top: 8px; }
 .msg-body strong { font-weight: 600; color: var(--ink); }
