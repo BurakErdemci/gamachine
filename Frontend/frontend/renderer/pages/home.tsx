@@ -62,6 +62,7 @@ import { HelperStrip } from '../components/home/HelperStrip';
 import { HelperPane, HelperTabLabel } from '../components/home/HelperPane';
 import { useChatNotifications } from '../hooks/home/useChatNotifications';
 import { useAutoScroll } from '../hooks/home/useAutoScroll';
+import { ModelLamp } from '../components/home/ModelLamp';
 import { chatNavShortcutDirection, stepChatMessage, type ChatNavDirection } from '../lib/chatNav';
 import { useLiveDiagnostics } from '../hooks/home/useLiveDiagnostics';
 import { McpApprovalCards } from '../components/home/McpApprovalCards';
@@ -590,7 +591,7 @@ export default function Home() {
       .then(r => { setSlashCommands(r.data?.commands || []); setSkills(r.data?.skills || []); setCommandMeta(r.data?.meta || []); })
       .catch(() => {});
   }, [API, chat.loading, slashProvider]);  // mesaj bitince session dolar + provider değişince yeniden çek
-  const chatScroll = useAutoScroll();
+  const chatScroll = useAutoScroll({ glide: true });
   const chatEndRef = chatScroll.endRef;
   const threadRef = useRef<HTMLDivElement>(null);
   // "There is something new below" badge. Separate from `isPinned`: the button
@@ -1499,7 +1500,7 @@ export default function Home() {
         data-empty={chatEmpty || undefined}
       >
         {/* #9 model light: a pool of the current model's colour at the top of the stage. */}
-        <div className="lamp" aria-hidden="true" />
+        <ModelLamp chat={chat.activeConvId} model={ai.aiConfig?.model_name} />
 
         {/* Browser full screen: the floating chat's own title bar, in place of the title block and tabs. */}
         {browserFull.full && (
