@@ -1,4 +1,4 @@
-import { Children, isValidElement, memo, useMemo, useRef, useState } from "react";
+import { Children, Fragment, isValidElement, memo, useMemo, useRef, useState } from "react";
 import { Check, Copy, FileDown, Eye, EyeOff } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -8,6 +8,7 @@ import { linkTuru, chatUrlTransform, yerelYolaCevir, chatFileId } from "../../li
 import { useLang } from "../../lib/i18n";
 import { findMentions, mentionLabel } from "../../lib/chatMentions";
 import { holdBackPartialMarkdown } from "../../lib/streamingMarkdown";
+import { splitMarkdownBlocks } from "../../lib/markdownBlocks";
 import { ChatFileImage } from "./ChatFileImage";
 import { ChatFileCard } from "./ChatFileCard";
 
@@ -143,6 +144,29 @@ const containsBlock = (children: React.ReactNode): boolean =>
     isValidElement<{ href?: string; children?: React.ReactNode }>(child) &&
     (child.type === MarkdownImage || chatFileId(child.props.href) !== null || containsBlock(child.props.children)),
   );
+
+const REMARK_PLUGINS = [remarkGfm];
+
+/**
+ * One piece of the answer (lib/markdownBlocks.ts). `deps` is not read here: the overrides read the
+ * live props through a ref, so a change of any of them has to break this memo.
+ */
+const MarkdownBlock = memo(({ text, components }: { text: string; components: any; deps: readonly unknown[] }) => (
+  <ReactMarkdown
+    remarkPlugins={REMARK_PLUGINS}
+    // ⚠️ Bu prop OLMADAN aşağıdaki override'a BOŞ DİZGE ulaşıyordu.
+    // `defaultUrlTransform` mutlak Windows yolunu (`C:\...`) güvensiz bir
+    // protokol sanıp siliyor; gerekçesi `chatLink.ts`'te ölçümüyle yazılı.
+    urlTransform={chatUrlTransform}
+    // One identity for the overrides: functions created inline on every render are new component
+    // types to React, so each stream frame unmounted and remounted every paragraph, code block and
+    // image under them (the chat image never settled and the thread jumped, 4 Nov 2026). They read
+    // the live props from `live`.
+    components={components}
+  >
+    {text}
+  </ReactMarkdown>
+), (a, b) => a.text === b.text && a.components === b.components && a.deps.every((d, i) => d === b.deps[i]));
 
 const MarkdownRendererInner = ({
   content,
@@ -289,21 +313,19 @@ const MarkdownRendererInner = ({
         },
   }), [hasMentions]);
 
+  const text = streaming ? holdBackPartialMarkdown(content) : content;
+  // Cut the same way after the stream, so its end does not remount the answer.
+  const blocks = useMemo(() => splitMarkdownBlocks(text), [text]);
+  const deps = [t, mentionTitles, onOpenFile, workspacePath, onExportToUnity, copiedBlock];
   return (
-    <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
-      // ⚠️ Bu prop OLMADAN aşağıdaki override'a BOŞ DİZGE ulaşıyordu.
-      // `defaultUrlTransform` mutlak Windows yolunu (`C:\...`) güvensiz bir
-      // protokol sanıp siliyor; gerekçesi `chatLink.ts`'te ölçümüyle yazılı.
-      urlTransform={chatUrlTransform}
-      // One identity for the overrides: functions created inline on every render are new component
-      // types to React, so each stream frame unmounted and remounted every paragraph, code block and
-      // image under them (the chat image never settled and the thread jumped, 4 Nov 2026). They read
-      // the live props from `live`.
-      components={components}
-    >
-      {streaming ? holdBackPartialMarkdown(content) : content}
-    </ReactMarkdown>
+    <>
+      {blocks.map((block, i) => (
+        <Fragment key={i}>
+          {i > 0 && "\n"}
+          <MarkdownBlock text={block} components={components} deps={deps} />
+        </Fragment>
+      ))}
+    </>
   );
 };
 

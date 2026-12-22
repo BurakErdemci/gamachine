@@ -1,0 +1,59 @@
+import { Profiler } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { render } from '@testing-library/react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { describe, expect, it } from 'vitest';
+import { splitMarkdownBlocks } from '../renderer/lib/markdownBlocks';
+import { MarkdownRenderer } from '../renderer/components/home/MarkdownRenderer';
+
+const html = (text: string) => renderToStaticMarkup(<ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>);
+const pieces = (text: string) => splitMarkdownBlocks(text).map(html).join('\n');
+const same = (text: string) => expect({ text, html: pieces(text) }).toEqual({ text, html: html(text) });
+
+describe('splitMarkdownBlocks', () => {
+  it('cuts plain blocks at blank lines', () => {
+    expect(splitMarkdownBlocks('# A\n\npara\n\n```cs\nx\n\ny\n```\n\nend')).toEqual(['# A\n', 'para\n', '```cs\nx\n\ny\n```\n', 'end']);
+  });
+
+  it.each([
+    ['a loose list', '1. a\n\n2. b\n\n3. c\n\ntext'],
+    ['a list with an indented paragraph', '- a\n\n  more a\n\n- b\n\ndone'],
+    ['a list with a fence inside', '- a\n\n  ```cs\n  x\n\n  y\n  ```\n\n- b\n\nend\n\nend 2'],
+    ['indented code over blank lines', 'a\n\n    x\n\n    y\n\nb'],
+    ['a longer fence around a shorter one', '````md\n```cs\n\nx\n```\n\nstill code\n````\n\nafter'],
+    ['a tilde fence holding backticks', '~~~\n```\n\nx\n~~~\n\nafter\n\nafter 2'],
+    ['an unfinished fence', 'a\n\n```cs\nx\n\ny\n\nz'],
+    ['a fence line too deep to close', '```\n     ```\n\nstill code\n\n```\n\nafter'],
+    ['link definitions', '[a][x]\n\nb\n\n[x]: https://e.com'],
+    ['footnotes', 'a[^1]\n\nb\n\n[^1]: note'],
+    ['raw html over blank lines', '<!-- a\n\nb -->\n\nc'],
+    ['tables and rules', 'a\n\n| x | y |\n|---|---|\n| 1 | 2 |\n\n---\n\nTitle\n===\n\nb'],
+    ['two quotes', '> a\n\n> b\n\nc'],
+    ['many blank lines', 'a\n\n\n\nb\n\n\n'],
+  ])('draws %s as the whole answer would', (_name, text) => same(text));
+
+  it('draws random mixes as the whole answer would, at every length a stream passes through', () => {
+    const parts = ['# H', 'text **b** `c`', 'two\nlines', '- a\n- b', '1. a\n\n2. b', '  indented', '    code', '```cs\nint x;\n\nint y;\n```',
+      '  ```\n  x\n  ```', '> q', '> q\n\n> r', '| a |\n|---|\n| 1 |', '---', '* s\n\n  t', '~~~\n```\n~~~', '10) x', '-', '+ y\n  ```\n\n  z\n  ```', '\\- no', '***'];
+    let seed = 5;
+    const pick = (n: number) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+    for (let i = 0; i < 250; i++) {
+      const text = Array.from({ length: 2 + pick(6) }, () => parts[pick(parts.length)]).join(['\n\n', '\n\n\n', '\n'][pick(8) < 6 ? 0 : pick(3)]);
+      same(text);
+      same(text.slice(0, pick(text.length)));
+    }
+  });
+});
+
+describe('a streamed answer', () => {
+  it('keeps the finished blocks on screen untouched while the rest arrives', () => {
+    const head = 'First paragraph.\n\n```cs\nint x = 1;\n```\n\n';
+    const view = render(<Profiler id="m" onRender={() => {}}><MarkdownRenderer content={`${head}Sec`} streaming /></Profiler>);
+    const p = view.container.querySelector('p'), code = view.container.querySelector('figure.code code');
+    view.rerender(<Profiler id="m" onRender={() => {}}><MarkdownRenderer content={`${head}Second.\n\nThird.`} /></Profiler>);
+    expect(view.container.querySelector('p')).toBe(p);
+    expect(view.container.querySelector('figure.code code')).toBe(code);
+    expect([...view.container.querySelectorAll('p')].map(e => e.textContent)).toEqual(['First paragraph.', 'Second.', 'Third.']);
+  });
+});
