@@ -13,7 +13,7 @@ namespace MCPForUnity.Runtime.Playtest
 
         internal struct Sample
         {
-            public int Frame;
+            public int Frame, FrameAdvance;
             public double Time;
             public float Dt;
             public Vector3 Position, Left, Right, TranslationFromSupport;
@@ -30,18 +30,19 @@ namespace MCPForUnity.Runtime.Playtest
             public double Time;
             public float Severity, A, B;
             public Transform Cause;
+            public Vector3 Step;
         }
 
         internal struct Track
         {
             public Sample Previous;
-            public Vector3 LastStep, FrozenTravel, StuckAnchor;
+            public Vector3 LastStep, FrozenTravel, StuckAnchor, Origin;
             public bool Started, EverVisible, HasFeet, FeetSlipping, HasFallen;
             public float LastAngle, LastDistance, Warm, NormalSpeed, NormalTurn, FrozenTime, DrivenTime, DriveLapse;
             public float WalkingTime, SlidingTime, SlidingDistance, LeftLow, RightLow, ContactAge;
-            public int LastPlantedFoot, FootChanges, Reversals, FallingFrames, RetainedFrames;
+            public int LastPlantedFoot, FootChanges, Reversals, FallingFrames;
             public Hit Pending;
-            public Vector3 PendingStep;
+            public Vector3 PendingStep, PendingOrigin;
             public Quaternion PendingPose;
         }
 
@@ -59,7 +60,10 @@ namespace MCPForUnity.Runtime.Playtest
             // The next frame must be quiet, with most of the displacement retained.
             public const float QuietRatio = 0.35f;
             public const float RetainedRatio = 0.7f;
-            public const float RetainedSeconds = 0.045f;
+            public const float CameraRetainedSeconds = 0.15f; // Short impact kicks return without changing the shot.
+            public const float UnexplainedRelocationRank = 2.8f;
+            public const float ObstructedCameraRank = 8f;
+            public const float ReturnInSizes = 0.1f; // The destination matches a position already visited.
             // Avoid mistaking sparse input pulses for an idle actor between commands.
             public const float DriveGraceSeconds = 0.18f;
             // One second of visible, bone-still translation is unlikely to be an idle blend or blink.
@@ -78,6 +82,7 @@ namespace MCPForUnity.Runtime.Playtest
             // A drive request can briefly lapse between strides; the displacement limit is in meters.
             public const float StuckSeconds = 3f;
             public const float StuckRadius = 0.2f;
+            public const float StuckRadiusInSizes = 0.12f; // Leave room for small characters to visibly advance.
             // Require a drop below the lowest drawn world plus clearance, and persistent descent.
             public const float FallClearanceInSizes = 2f;
             public const int FallFrames = 4;
@@ -93,7 +98,7 @@ namespace MCPForUnity.Runtime.Playtest
         private static bool Finite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
 
         private static bool Continuous(in Track state, in Sample pose) =>
-            state.Started && pose.Frame == state.Previous.Frame + 1 && pose.Dt > 0 && !pose.Cut;
+            state.Started && pose.Frame == state.Previous.Frame + System.Math.Max(1, pose.FrameAdvance) && pose.Dt > 0 && !pose.Cut;
 
         private static Hit At(Kind kind, in Sample pose, float severity, float a, float b = 0) =>
             new Hit { Kind = kind, Frame = pose.Frame, Time = pose.Time, Severity = severity, A = a, B = b };
@@ -114,24 +119,20 @@ namespace MCPForUnity.Runtime.Playtest
             if (state.Pending.Kind != Kind.None)
             {
                 float moved = state.PendingStep.magnitude;
+                Vector3 fromBefore = pose.Position - state.PendingOrigin;
                 bool quiet = distance <= Mathf.Max(moved * Limits.QuietRatio, size * 0.035f)
                     && angle <= Mathf.Max(state.Pending.B * Limits.QuietRatio, 2f);
-                bool retained = Vector3.Dot(state.PendingStep, pose.Position - state.Previous.Position + state.PendingStep)
-                    >= moved * moved * Limits.RetainedRatio
+                bool retained = Vector3.Dot(state.PendingStep, fromBefore) >= moved * moved * Limits.RetainedRatio
                     && Quaternion.Angle(state.PendingPose, pose.Rotation) >= state.Pending.B * Limits.RetainedRatio;
                 if (!quiet || !retained)
                 {
-                    returned = !retained && (Vector3.Dot(step, state.PendingStep) < 0
-                        || state.Pending.B >= Limits.CameraAngleDegrees
-                        && Quaternion.Angle(state.PendingPose, pose.Rotation) < state.Pending.B * Limits.QuietRatio);
+                    returned = !retained;
                     state.Pending = default;
-                    state.RetainedFrames = 0;
                 }
-                else if (++state.RetainedFrames * pose.Dt >= Limits.RetainedSeconds)
+                else if (pose.Time - state.Pending.Time >= Limits.CameraRetainedSeconds)
                 {
                     hit = state.Pending;
                     state.Pending = default;
-                    state.RetainedFrames = 0;
                 }
             }
             float distanceLimit = Mathf.Max(size * Limits.CameraStepInSizes, Limits.CameraRatio * state.NormalSpeed * pose.Dt);
@@ -141,9 +142,11 @@ namespace MCPForUnity.Runtime.Playtest
                 && state.LastStep.magnitude < Mathf.Max(distanceLimit, distance * Limits.QuietRatio)
                 && state.LastAngle < Mathf.Max(angleLimit, angle * Limits.QuietRatio))
             {
-                state.Pending = At(Kind.CameraJump, pose, 3 + ratio, distance, angle);
+                state.Pending = At(Kind.CameraJump, pose, Limits.UnexplainedRelocationRank, distance, angle);
                 state.Pending.Cause = pose.Blocker != null ? pose.Blocker : state.Previous.Blocker;
+                if (state.Pending.Cause != null) state.Pending.Severity = Limits.ObstructedCameraRank + ratio;
                 state.PendingStep = step;
+                state.PendingOrigin = state.Previous.Position;
                 state.PendingPose = state.Previous.Rotation;
             }
             float blend = Mathf.Min(1, pose.Dt / Limits.BaselineSeconds);
@@ -167,7 +170,7 @@ namespace MCPForUnity.Runtime.Playtest
             }
             if (!Continuous(state, pose))
             {
-                state = new Track { Started = true, Previous = pose, EverVisible = pose.Visible };
+                state = new Track { Started = true, Previous = pose, Origin = pose.Position, EverVisible = pose.Visible };
                 return default;
             }
             state.EverVisible |= pose.Visible;
@@ -187,8 +190,12 @@ namespace MCPForUnity.Runtime.Playtest
                 hit = state.Pending;
             state.Pending = default;
             if (canPop && pose.Visible && state.Previous.Visible && state.Warm >= Limits.WarmSeconds
-                && distance > limit && state.LastDistance < distance * Limits.QuietRatio)
-                state.Pending = At(Kind.Pop, pose, 2 + distance / limit, distance, limit);
+                && distance > limit && state.LastDistance < distance * Limits.QuietRatio
+                && (actor || !NearPreviousPosition(pose.Position, state.Origin, size)))
+            {
+                state.Pending = At(Kind.Pop, pose, Limits.UnexplainedRelocationRank, distance, limit);
+                state.Pending.Step = step;
+            }
 
             state.FallingFrames = step.y < -size * pose.Dt * 0.3f ? state.FallingFrames + 1 : 0;
             float drop = pose.Floor - pose.Position.y;
@@ -299,8 +306,7 @@ namespace MCPForUnity.Runtime.Playtest
                         float speed = Horizontal(delta) / pose.Dt;
                         if (state.ContactAge >= Limits.MinFootContactSeconds
                             && Mathf.Abs(delta.y) < size * 0.3f * pose.Dt
-                            && speed > Mathf.Max(size * Limits.FootGroundSpeedInSizes, rootSpeed * Limits.FootSpeedAgainstRoot)
-                            && speed < rootSpeed * 1.8f)
+                            && speed > Mathf.Max(size * Limits.FootGroundSpeedInSizes, rootSpeed * Limits.FootSpeedAgainstRoot))
                         {
                             state.SlidingTime += pose.Dt;
                             state.SlidingDistance += speed * pose.Dt;
@@ -326,7 +332,13 @@ namespace MCPForUnity.Runtime.Playtest
 
         private static float Horizontal(Vector3 delta) => Mathf.Sqrt(delta.x * delta.x + delta.z * delta.z);
 
-        internal static Hit Stuck(ref Track state, in Sample pose)
+        internal static bool NearPreviousPosition(Vector3 current, Vector3 previous, float size)
+        {
+            float radius = size * Limits.ReturnInSizes;
+            return (current - previous).sqrMagnitude <= radius * radius;
+        }
+
+        internal static Hit Stuck(ref Track state, in Sample pose, float size = 1.8f)
         {
             if (!Finite(pose.Position))
             {
@@ -335,8 +347,9 @@ namespace MCPForUnity.Runtime.Playtest
             }
             state.DriveLapse = pose.Driven ? 0 : state.DriveLapse + pose.Dt;
             bool driven = pose.Driven || (state.DrivenTime > 0 && state.DriveLapse <= Limits.DriveGraceSeconds);
+            float radius = Mathf.Min(Limits.StuckRadius, size * Limits.StuckRadiusInSizes);
             if (!Continuous(state, pose) || !driven
-                || (pose.Position - state.StuckAnchor).sqrMagnitude > Limits.StuckRadius * Limits.StuckRadius)
+                || (pose.Position - state.StuckAnchor).sqrMagnitude > radius * radius)
             {
                 state.StuckAnchor = pose.Position;
                 state.DrivenTime = 0;
@@ -346,7 +359,7 @@ namespace MCPForUnity.Runtime.Playtest
             state.Started = true;
             state.Previous = pose;
             return prior < Limits.StuckSeconds && state.DrivenTime >= Limits.StuckSeconds
-                ? At(Kind.Stuck, pose, 7, state.DrivenTime, Limits.StuckRadius) : default;
+                ? At(Kind.Stuck, pose, 7, state.DrivenTime, radius) : default;
         }
     }
 }

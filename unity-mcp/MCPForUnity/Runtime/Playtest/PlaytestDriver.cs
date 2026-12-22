@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using System.Linq;
 using Newtonsoft.Json.Linq;
 using Unity.Profiling;
@@ -27,6 +28,8 @@ namespace MCPForUnity.Runtime.Playtest
             public Action Begin, Pose, End;
             public int Frame = -1;
             public bool AutopilotDrives;
+            public long PoseTicks;
+            public double FixedTime;
 
             public void Dispose()
             {
@@ -40,6 +43,9 @@ namespace MCPForUnity.Runtime.Playtest
                 Begin = Pose = End = null;
             }
         }
+
+        internal static long ObservationTicks => s_Observer?.PoseTicks ?? 0;
+        internal static bool PhysicsStepped => s_Observer != null && Time.fixedTimeAsDouble != s_Observer.FixedTime;
 
         internal static int ObserverCount => s_Observer == null ? 0 : 1;
         internal static bool ActorDriven => (s_Observer?.AutopilotDrives ?? false) || PlaytestInput.MovementHeld;
@@ -68,6 +74,8 @@ namespace MCPForUnity.Runtime.Playtest
             var observer = s_Observer;
             if (!Armed || observer == null) return;
             observer.AutopilotDrives = false;
+            observer.PoseTicks = 0;
+            observer.FixedTime = Time.fixedTimeAsDouble;
             observer.Frame = Time.frameCount;
             observer.Begin?.Invoke();
         }
@@ -75,7 +83,10 @@ namespace MCPForUnity.Runtime.Playtest
         private static void ObservePose()
         {
             var observer = s_Observer;
-            if (observer != null && observer.Frame == Time.frameCount) observer.Pose?.Invoke();
+            if (observer == null || observer.Frame != Time.frameCount || observer.Pose == null) return;
+            long started = Stopwatch.GetTimestamp();
+            try { observer.Pose?.Invoke(); }
+            finally { observer.PoseTicks = Stopwatch.GetTimestamp() - started; }
         }
 
         private static void EndObservation()
@@ -83,7 +94,8 @@ namespace MCPForUnity.Runtime.Playtest
             var observer = s_Observer;
             if (observer == null || observer.Frame != Time.frameCount) return;
             observer.Frame = -1;
-            observer.End?.Invoke();
+            try { observer.End?.Invoke(); }
+            finally { observer.PoseTicks = 0; }
         }
 
         internal static void PauseForObservation()
@@ -166,10 +178,10 @@ namespace MCPForUnity.Runtime.Playtest
                 Debug.LogError("[Playtest] autopilot: " + error);
                 return null;
             }
-            // A hook returning null can drive the game directly. Hooks that return input are
-            // assessed from the dispatched locomotion controls instead.
-            if (s_Observer != null) s_Observer.AutopilotDrives = result == null || result.Type == JTokenType.Null
-                || result.Type == JTokenType.Boolean && result.Value<bool>();
+            // A direct-driving hook can return true while requesting movement.
+            // Input sequences are assessed from the dispatched locomotion controls.
+            if (s_Observer != null)
+                s_Observer.AutopilotDrives = result?.Type == JTokenType.Boolean && result.Value<bool>();
             return result as JArray;
         }
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Linq;
+using MCPForUnity.Runtime.Playtest;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
 using UnityEditor.Compilation;
@@ -31,7 +32,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
         private readonly FrameTiming[] timing = new FrameTiming[1];
         private readonly Dictionary<int, ProcessTime> processes = new Dictionary<int, ProcessTime>();
         private readonly int ownPid;
-        private readonly long processStart;
+        private readonly long processStart, processStartUtc;
         private readonly bool timingEnabled;
         private int wallCount, gpuCount, spanFrames;
         private ulong lastTiming;
@@ -49,12 +50,13 @@ namespace MCPForUnity.Editor.Tools.Playtest
             timingEnabled = true;
 #endif
             using (var own = Process.GetCurrentProcess()) ownPid = own.Id;
+            processStartUtc = DateTime.UtcNow.Ticks;
+            processStart = Stopwatch.GetTimestamp();
             foreach (var p in AllProcesses())
             {
                 using (p)
                     if (p.Id != ownPid && TryRead(p, out var sample)) processes[p.Id] = sample;
             }
-            processStart = Stopwatch.GetTimestamp();
             assetActivity = EditorApplication.isCompiling || EditorApplication.isUpdating;
             s_Active = this;
             CompilationPipeline.compilationStarted += MarkCompilation;
@@ -64,7 +66,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
 
         internal void EndFrame()
         {
-            double elapsed = (Stopwatch.GetTimestamp() - frameStart) * 1000.0 / Stopwatch.Frequency;
+            double elapsed = Math.Max(0, Stopwatch.GetTimestamp() - frameStart - PlaytestDriver.ObservationTicks)
+                * 1000.0 / Stopwatch.Frequency;
             if (wallCount < wall.Length) wall[wallCount++] = elapsed;
             if (!timingEnabled) return;
 
@@ -109,11 +112,17 @@ namespace MCPForUnity.Editor.Tools.Playtest
             {
                 using (p)
                 {
-                    if (!processes.TryGetValue(p.Id, out var start) || !TryRead(p, out var end)
-                        || end.Started != start.Started || end.CpuSeconds <= start.CpuSeconds || elapsed <= 0)
+                    if (p.Id == ownPid || elapsed <= 0 || !TryRead(p, out var end)) continue;
+                    double priorCpu;
+                    if (processes.TryGetValue(p.Id, out var start) && start.Started == end.Started)
+                        priorCpu = start.CpuSeconds;
+                    else if (end.Started >= processStartUtc)
+                        priorCpu = 0;
+                    else
                         continue;
+                    if (end.CpuSeconds <= priorCpu) continue;
                     cpu.TryGetValue(end.Name, out double share);
-                    cpu[end.Name] = share + (end.CpuSeconds - start.CpuSeconds) / (elapsed * Environment.ProcessorCount);
+                    cpu[end.Name] = share + (end.CpuSeconds - priorCpu) / (elapsed * Environment.ProcessorCount);
                 }
             }
 

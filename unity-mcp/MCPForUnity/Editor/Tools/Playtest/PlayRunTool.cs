@@ -387,7 +387,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 if (!StopForErrors(job, ref stoppedBy, ref reason)) Sample(result, spec, 0);
                 frameObserver = PlaytestDriver.ObserveFrames(frameClock.BeginFrame, motion == null ? (Action)null : () =>
                 {
-                    motion.Sample(Time.frameCount, Time.deltaTime, PlaytestDriver.ActorDriven);
+                    motion.Sample(Time.frameCount, Time.deltaTime, PlaytestDriver.ActorDriven, PlaytestDriver.PhysicsStepped);
                     if (motion.HasPendingCapture) PlaytestDriver.PauseForObservation();
                 }, frameClock.EndFrame);
                 while (frames < spec.Frames && job.EndBy == null)
@@ -464,7 +464,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     result["motion"] = motion.Report();
                     var faults = motion.Faults();
                     if (faults.Count > 0) result["motion_faults"] = faults;
-                    if (result["motion"]["actor"].Type == JTokenType.Null && !job.ActorHintShown)
+                    if (result["motion"]["actor"].Value<string>() == null && !job.ActorHintShown)
                     {
                         job.ActorHintShown = true;
                         result["motion_note"] = "Register an actor state hook returning the actor's name or scene path.";

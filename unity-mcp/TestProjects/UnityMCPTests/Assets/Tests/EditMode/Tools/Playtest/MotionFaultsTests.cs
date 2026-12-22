@@ -44,7 +44,7 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
             for (int i = 0; i < 90; i++)
             {
                 float z = example == "cut" && i >= 40 ? 10 : example == "shake" && i % 2 == 0
-                    || example == "pulse" && i >= 40 && i <= 42 ? 0.8f : 0;
+                    || example == "pulse" && i >= 40 && i <= 46 ? 0.8f : 0;
                 var pose = Pose(i, 1f / 60, Vector3.forward * z);
                 if (example == "cut") pose.Cut = i == 40;
                 if (example == "turn") pose.Rotation = Quaternion.Euler(0, i * 8, 0);
@@ -105,9 +105,10 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
             Assert.That(found, Is.EqualTo(expected));
         }
 
-        [TestCase(true)]
-        [TestCase(false)]
-        public void FootSlideNeedsRepeatedLowFootSlips(bool slides)
+        [TestCase(1f)]
+        [TestCase(2.4f)]
+        [TestCase(0f)]
+        public void FootSlideNeedsRepeatedLowFootSlips(float slipSpeed)
         {
             var track = new MotionFaults.Track();
             bool found = false;
@@ -116,15 +117,15 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
                 var pose = Pose(i, 1f / 60, Vector3.right * (i / 60f));
                 float cycle = Mathf.Repeat(i / 30f, 1);
                 int stance = i / 30;
-                pose.Left = new Vector3(slides ? i / 60f : stance / 2 * 1f, cycle < 0.55f ? 0 : 0.24f, -0.1f);
-                pose.Right = new Vector3(slides ? i / 60f : (stance + 1) / 2 * 1f, cycle >= 0.55f ? 0 : 0.24f, 0.1f);
+                pose.Left = new Vector3(slipSpeed > 0 ? i * slipSpeed / 60f : stance / 2 * 1f, cycle < 0.55f ? 0 : 0.24f, -0.1f);
+                pose.Right = new Vector3(slipSpeed > 0 ? i * slipSpeed / 60f : (stance + 1) / 2 * 1f, cycle >= 0.55f ? 0 : 0.24f, 0.1f);
                 found |= MotionFaults.Feet(ref track, pose, Size, true).Kind == MotionFaults.Kind.FootSlide;
             }
-            Assert.That(found, Is.EqualTo(slides));
+            Assert.That(found, Is.EqualTo(slipSpeed > 0));
         }
 
         [Test]
-        public void RecorderUsesNamedCameraAndControllerBeforePlayerAndFollowsBothPhysicsSystems()
+        public void RecorderUsesNamedCameraAndPlayerBeforeControllerAndFollowsBothPhysicsSystems()
         {
             var root = new GameObject("Motion discovery test");
             try
@@ -147,7 +148,7 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
                 recorder.Sample(1, 1f / 60, false);
                 var report = recorder.Report();
                 Assert.That((string)report["camera"], Is.EqualTo(eye.name));
-                Assert.That((string)report["actor"], Is.EqualTo("/Motion discovery test/Motion actor"));
+                Assert.That((string)report["actor"], Is.EqualTo("/Motion discovery test/Player decoy"));
                 Assert.That((int)report["bodies"], Is.GreaterThanOrEqualTo(2));
                 Assert.That((int)report["figures"], Is.GreaterThanOrEqualTo(1));
                 Assert.That((int)report["frames"], Is.EqualTo(1));
@@ -155,6 +156,152 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
                 Assert.That(PlaytestDriver.ObserverCount, Is.Zero);
             }
             finally { Object.DestroyImmediate(root); }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void RecorderRequestsPictureForAnIsolatedJumpButIgnoresCameraTakeover(bool cameraSwitch)
+        {
+            var eye = new GameObject("Motion test camera", typeof(Camera));
+            var nextEye = new GameObject(eye.name, typeof(Camera));
+            var crate = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            try
+            {
+                nextEye.SetActive(false);
+                crate.name = "Motion test crate";
+                crate.AddComponent<Rigidbody>();
+                crate.transform.position = Vector3.forward * 15;
+                var recorder = new MotionRecorder(eye.name);
+                for (int i = 1; i <= 90; i++)
+                {
+                    if (i == 60)
+                    {
+                        crate.transform.position += Vector3.right * 4;
+                        crate.name = "Renamed test crate";
+                        if (cameraSwitch)
+                        {
+                            eye.SetActive(false);
+                            nextEye.SetActive(true);
+                        }
+                    }
+                    recorder.Sample(i, 1f / 60, false);
+                }
+
+                var faults = recorder.Faults();
+                Assert.That(faults.Count, Is.EqualTo(cameraSwitch ? 0 : 1), faults.ToString());
+                Assert.That(recorder.HasPendingCapture, Is.EqualTo(!cameraSwitch));
+                if (cameraSwitch) return;
+                Assert.That((string)faults[0]["kind"], Is.EqualTo("pop"));
+                Assert.That((string)faults[0]["object"], Is.EqualTo("/Renamed test crate"));
+                Assert.That(recorder.PendingNumber, Is.EqualTo((int)faults[0]["number"]));
+                recorder.Captured("fault.png");
+                Assert.That((string)recorder.Faults()[0]["path"], Is.EqualTo("fault.png"));
+            }
+            finally
+            {
+                Object.DestroyImmediate(crate);
+                Object.DestroyImmediate(nextEye);
+                Object.DestroyImmediate(eye);
+            }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void RecorderFindsAFallBelowAColliderOnlyWorld(bool solid)
+        {
+            var eye = new GameObject("Motion test camera", typeof(Camera));
+            var actor = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            var floor = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            try
+            {
+                actor.tag = "Player";
+                actor.transform.position = Vector3.forward * 15;
+                floor.transform.position = Vector3.down;
+                Object.DestroyImmediate(floor.GetComponent<MeshRenderer>());
+                floor.GetComponent<Collider>().isTrigger = !solid;
+                Physics.SyncTransforms();
+                var recorder = new MotionRecorder(eye.name);
+                for (int i = 1; i <= 120; i++)
+                {
+                    if (i > 60) actor.transform.position += Vector3.down * 0.2f;
+                    recorder.Sample(i, 1f / 60, false);
+                }
+                var faults = recorder.Faults();
+                Assert.That(faults.Count, Is.EqualTo(solid ? 1 : 0), faults.ToString());
+                if (solid) Assert.That((string)faults[0]["kind"], Is.EqualTo("fell"));
+            }
+            finally
+            {
+                Object.DestroyImmediate(actor);
+                Object.DestroyImmediate(floor);
+                Object.DestroyImmediate(eye);
+            }
+        }
+
+        [TestCase(1)]
+        [TestCase(3)]
+        public void RecorderReportsSingleRelocationsAndIgnoresAGroupMovedTogether(int count)
+        {
+            var eye = new GameObject("Motion test camera", typeof(Camera));
+            var crates = new GameObject[count];
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    crates[i] = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                    crates[i].name = $"Pool body {i}";
+                    crates[i].AddComponent<Rigidbody>();
+                    crates[i].transform.position = new Vector3(0, i * 2.0f, 15);
+                }
+                var recorder = new MotionRecorder(eye.name);
+                for (int i = 1; i <= 140; i++)
+                {
+                    if (i == 60 || i == 120)
+                        foreach (var crate in crates)
+                            crate.transform.position += Vector3.right * (i == 60 ? 4 : -4);
+                    recorder.Sample(i, 1f / 60, false);
+                }
+                var faults = recorder.Faults();
+                Assert.That(faults.Count, Is.EqualTo(count == 1 ? 1 : 0), faults.ToString());
+                if (count == 1) Assert.That(faults[0]["count"], Is.Null, "Returning to the spawn position is explained.");
+            }
+            finally
+            {
+                foreach (var crate in crates)
+                    if (crate != null) Object.DestroyImmediate(crate);
+                Object.DestroyImmediate(eye);
+            }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void RecorderDistinguishesAFrozenFigureFromAPassenger(bool rides)
+        {
+            var eye = new GameObject("Motion test camera", typeof(Camera));
+            var platform = new GameObject("Platform");
+            var figure = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            try
+            {
+                figure.transform.SetParent(platform.transform);
+                figure.AddComponent<Animator>();
+                new GameObject("LeftFoot").transform.SetParent(figure.transform);
+                new GameObject("RightFoot").transform.SetParent(figure.transform);
+                var recorder = new MotionRecorder(eye.name);
+                for (int i = 1; i <= 120; i++)
+                {
+                    if (rides) platform.transform.position = Vector3.right * (i / 60f);
+                    figure.transform.position = Vector3.forward * 12 + Vector3.right * (i / 60f);
+                    recorder.Sample(i, 1f / 60, false);
+                }
+                var faults = recorder.Faults();
+                Assert.That(faults.Count, Is.EqualTo(rides ? 0 : 1));
+                if (!rides) Assert.That((string)faults[0]["kind"], Is.EqualTo("frozen_slide"));
+            }
+            finally
+            {
+                Object.DestroyImmediate(platform);
+                Object.DestroyImmediate(eye);
+            }
         }
 
         [TestCase(true, false, true)]
