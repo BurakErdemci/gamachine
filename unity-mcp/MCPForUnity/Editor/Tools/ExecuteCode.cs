@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -64,23 +65,71 @@ namespace MCPForUnity.Editor.Tools
 
             string action = actionResult.Value.ToLowerInvariant();
 
-            switch (action)
+            bool executesCode = action == ActionExecute || action == ActionReplay;
+            if (executesCode || action == ActionGetHistory || action == ActionClearHistory)
             {
-                case ActionExecute:
-                    return await HandleExecute(@params);
-                case ActionGetHistory:
-                    return HandleGetHistory(@params);
-                case ActionClearHistory:
-                    return HandleClearHistory();
-                case ActionReplay:
-                    return await HandleReplay(@params);
-                default:
-                    return new ErrorResponse(
-                        $"Unknown action: '{action}'. Valid actions: {ActionExecute}, {ActionGetHistory}, {ActionClearHistory}, {ActionReplay}");
+                var validationError = ReadCaptureOptions(p, executesCode, out var captureOptions);
+                if (validationError != null) return new ErrorResponse(validationError);
+                switch (action)
+                {
+                    case ActionExecute:
+                        return await HandleExecute(@params, captureOptions);
+                    case ActionGetHistory:
+                        return HandleGetHistory(@params);
+                    case ActionClearHistory:
+                        return HandleClearHistory();
+                    case ActionReplay:
+                        return await HandleReplay(@params, captureOptions);
+                }
+            }
+            return new ErrorResponse(
+                $"Unknown action: '{action}'. Valid actions: {ActionExecute}, {ActionGetHistory}, {ActionClearHistory}, {ActionReplay}");
+        }
+
+        private static string ReadCaptureOptions(ToolParams p, bool executesCode, out JObject options)
+        {
+            options = null;
+            var capture = p.GetRaw("capture");
+            if (capture == null) return null;
+            if (capture.Type != JTokenType.Boolean) return "capture must be a boolean.";
+            if (!capture.Value<bool>() || !executesCode) return null;
+
+            var size = p.GetRaw("capture_max_size") ?? new JValue(640);
+            if (size.Type != JTokenType.Integer
+                || !int.TryParse(size.ToString(Formatting.None), NumberStyles.Integer, CultureInfo.InvariantCulture, out int maxSize)
+                || maxSize < 16 || maxSize > 1280)
+                return $"capture_max_size must be an integer in 16..1280, got {FormatCaptureValue(size)}.";
+
+            var camera = p.GetRaw("capture_camera");
+            if (camera != null && camera.Type != JTokenType.Null
+                && (camera.Type != JTokenType.String || string.IsNullOrWhiteSpace(camera.Value<string>())))
+                return "capture_camera must be a non-empty camera name.";
+
+            options = new JObject { ["max_size"] = maxSize };
+            if (camera?.Type == JTokenType.String) options["camera"] = camera.Value<string>().Trim();
+            return null;
+        }
+
+        private static string FormatCaptureValue(JToken value)
+        {
+            switch (value.Type)
+            {
+                case JTokenType.Null: return "None";
+                case JTokenType.Boolean: return value.Value<bool>() ? "True" : "False";
+                case JTokenType.String:
+                    string text = value.Value<string>();
+                    char quote = text.Contains("'") && !text.Contains("\"") ? '"' : '\'';
+                    return JsonConvert.ToString(text, quote);
+                case JTokenType.Array:
+                    return "[" + string.Join(", ", value.Select(FormatCaptureValue)) + "]";
+                case JTokenType.Object:
+                    return "{" + string.Join(", ", ((JObject)value).Properties().Select(property =>
+                        $"{FormatCaptureValue(new JValue(property.Name))}: {FormatCaptureValue(property.Value)}")) + "}";
+                default: return value.ToString(Formatting.None);
             }
         }
 
-        private static async Task<object> HandleExecute(JObject @params)
+        private static async Task<object> HandleExecute(JObject @params, JObject captureOptions)
         {
             string code = @params["code"]?.ToString();
             if (string.IsNullOrWhiteSpace(code))
@@ -105,9 +154,8 @@ namespace MCPForUnity.Editor.Tools
                 var elapsed = (DateTime.UtcNow - startTime).TotalMilliseconds;
 
                 AddToHistory(code, result, elapsed, safetyChecks);
-                return result is SuccessResponse success && @params["capture"]?.Type == JTokenType.Boolean
-                    && @params["capture"].Value<bool>()
-                    ? CaptureExecution(success, @params)
+                return captureOptions != null && result is SuccessResponse success
+                    ? CaptureExecution(success, captureOptions)
                     : result;
             }
             catch (Exception e)
@@ -153,7 +201,7 @@ namespace MCPForUnity.Editor.Tools
             return new SuccessResponse($"Cleared {count} history entries.");
         }
 
-        private static async Task<object> HandleReplay(JObject @params)
+        private static async Task<object> HandleReplay(JObject @params, JObject captureOptions)
         {
             if (_history.Count == 0)
                 return new ErrorResponse("No execution history to replay.");
@@ -180,21 +228,13 @@ namespace MCPForUnity.Editor.Tools
                 code = entry.code,
                 safety_checks = replaySafety,
             });
-            foreach (string key in new[] { "capture", "capture_camera", "capture_max_size" })
-            {
-                if (@params.TryGetValue(key, out var value)) replayParams[key] = value.DeepClone();
-            }
-            return await HandleExecute(replayParams);
+            return await HandleExecute(replayParams, captureOptions);
         }
 
-        private static CaptureExecutionResponse CaptureExecution(SuccessResponse execution, JObject parameters)
+        private static CaptureExecutionResponse CaptureExecution(SuccessResponse execution, JObject options)
         {
             try
             {
-                var options = new JObject();
-                if (parameters.TryGetValue("capture_camera", out var camera)) options["camera"] = camera.DeepClone();
-                if (parameters.TryGetValue("capture_max_size", out var size)) options["max_size"] = size.DeepClone();
-
                 var response = PlayCaptureTool.HandleCommand(options);
                 if (response is SuccessResponse captured)
                     return new CaptureExecutionResponse(execution, (JObject)captured.Data);

@@ -84,18 +84,23 @@ namespace MCPForUnity.Editor.Tools.Playtest
         internal static string Parse(JObject p, out Spec spec)
         {
             spec = new Spec();
+            var parameters = new ToolParams(p);
+            var captureInterval = parameters.GetRaw("capture_every_seconds");
             if (!Number(p["seconds"] ?? new JValue(120), 1, 1800, out spec.Seconds)) return "seconds must be a finite number in 1..1800.";
-            if (!Number(p["sample_seconds"] ?? new JValue(5), 0.5, 60, out spec.SampleSeconds)) return "sample_seconds must be a finite number in 0.5..60.";
+            if (!Number(parameters.GetRaw("sample_seconds") ?? new JValue(5), 0.5, 60, out spec.SampleSeconds)) return "sample_seconds must be a finite number in 0.5..60.";
             double seconds = spec.Seconds;
-            if (!Number(p["capture_every_seconds"] ?? new JValue(Math.Max(1, seconds / 8)), 1, double.MaxValue, out spec.CaptureSeconds))
+            if (!Number(captureInterval ?? new JValue(Math.Max(1, seconds / 8)), 1, double.MaxValue, out spec.CaptureSeconds))
                 return "capture_every_seconds must be a finite number >= 1.";
             spec.CaptureSeconds = Math.Max(spec.CaptureSeconds, seconds / 8);
             foreach (string name in new[] { "autopilot", "stop_on_error", "headless" })
-                if (p[name] != null && p[name].Type != JTokenType.Boolean) return name + " must be a boolean.";
+            {
+                var value = parameters.GetRaw(name);
+                if (value != null && value.Type != JTokenType.Boolean) return name + " must be a boolean.";
+            }
             spec.Headless = p["headless"]?.Value<bool>() ?? false;
-            if (spec.Headless && (Present(p["camera"]) || Present(p["capture_every_seconds"])))
+            if (spec.Headless && (Present(p["camera"]) || Present(captureInterval)))
                 return "headless runs cannot take camera or capture_every_seconds.";
-            spec.StopOnError = p["stop_on_error"]?.Value<bool>() ?? true;
+            spec.StopOnError = parameters.GetRaw("stop_on_error")?.Value<bool>() ?? true;
             if (Present(p["seeds"]))
             {
                 if (!(p["seeds"] is JArray seeds) || seeds.Count < 1 || seeds.Count > 50) return "seeds must contain 1..50 integers.";
@@ -110,7 +115,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 if (GameHooks.KindOf("level.restart") != GameHooks.KindAction)
                     return "Batch runs need a level.restart action hook (GameHooks.Action(\"level.restart\", args => ...)) so each seed restarts without leaving play mode.";
             }
-            if (spec.Runs > 1 && Present(p["capture_every_seconds"]))
+            if (spec.Runs > 1 && Present(captureInterval))
                 return "capture_every_seconds applies to a single run; a batch of seeds captures only each run's final frame. Remove capture_every_seconds or run one seed.";
             if ((p["autopilot"]?.Value<bool>() ?? true) && GameHooks.KindOf("autopilot") != GameHooks.KindAction)
                 return "autopilot requires an 'autopilot' action hook before starting.";
@@ -513,7 +518,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 var frame = PlaytestCapture.LoadInlineImage(last["path"].Value<string>(), 640);
                 var preview = new JObject { ["path"] = frame.Path, ["width"] = frame.ImageWidth, ["height"] = frame.ImageHeight,
                     ["image_base64"] = frame.ImageBase64, ["mime"] = frame.Mime };
-                foreach (string key in new[] { "blank", "blank_reason", "shader_errors", "ui_panels", "hud_note" })
+                foreach (string key in new[] { "blank", "blank_reason", "shader_errors", "ui_panels", "hud_note", "diagnosis_error", "shader_error_count" })
                     if (last[key] is JToken value) preview[key] = value.DeepClone();
                 job.Images["last_frame"] = preview;
             }

@@ -118,7 +118,10 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 else if (mode != "none") return "'capture' must be \"none\", \"end\" or a list of frames.";
             }
 
-            if (TryReadSeconds(p["timeout_seconds"], out var to) && to > 0) spec.TimeoutS = to;
+            var parameters = new ToolParams(p);
+            var maxSize = parameters.GetRaw("max_size");
+            if (maxSize != null) spec.ImageMaxSize = Math.Max(16, Math.Min(1280, maxSize.Value<int>()));
+            if (TryReadSeconds(parameters.GetRaw("timeout_seconds"), out var to) && to > 0) spec.TimeoutS = to;
             return null;
         }
 

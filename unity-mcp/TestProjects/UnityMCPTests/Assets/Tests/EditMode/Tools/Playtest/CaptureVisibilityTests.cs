@@ -491,6 +491,200 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
             AssertCapture(JObject.FromObject(replay.Result), 64);
         }
 
+
+        [Test]
+        public void CaptureExcludesOverlayCanvasesFromAnotherDisplay()
+        {
+            var primary = Track(new GameObject("CaptureDisplayCanvas")).AddComponent<Canvas>();
+            primary.renderMode = RenderMode.ScreenSpaceOverlay;
+            primary.targetDisplay = _camera.targetDisplay;
+            var secondary = Track(new GameObject("OtherDisplayCanvas")).AddComponent<Canvas>();
+            secondary.renderMode = RenderMode.ScreenSpaceOverlay;
+            secondary.targetDisplay = _camera.targetDisplay + 1;
+
+            var capture = PlaytestCapture.Capture(_camera, _directory, "display-canvas", 0, false);
+            Assert.That(capture.HudCanvases, Is.EqualTo(1));
+            Assert.That(secondary.renderMode, Is.EqualTo(RenderMode.ScreenSpaceOverlay));
+            Assert.That(secondary.worldCamera, Is.Null);
+        }
+
+        [Test]
+        public void CaptureLeavesOtherDisplayAndWorldSpacePanelsAlone()
+        {
+            var mode = typeof(PanelSettings).GetProperty("renderMode",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (mode == null) Assert.Ignore("This Unity version predates world-space panels.");
+
+            var primary = AddPanel(Color.green, 0);
+            var secondary = AddPanel(Color.red, 1);
+            secondary.panelSettings.targetDisplay = _camera.targetDisplay + 1;
+            var world = AddPanel(Color.blue, 2);
+            mode.SetValue(world.panelSettings, Enum.Parse(mode.PropertyType, "WorldSpace"));
+            _camera.cullingMask = 0;
+
+            var capture = PlaytestCapture.Capture(_camera, _directory, "display-panels", 0, false);
+            Assert.That(capture.UiPanels, Is.EqualTo(1));
+            Assert.That(capture.HudNote, Is.Null);
+            Assert.That(ReadCenter(capture.Path).g, Is.GreaterThan(180));
+            Assert.That(secondary.panelSettings.targetTexture, Is.Null);
+            Assert.That(world.panelSettings.targetTexture, Is.Null);
+            Assert.That(mode.GetValue(world.panelSettings).ToString(), Is.EqualTo("WorldSpace"));
+            Assert.That(primary.panelSettings.targetTexture, Is.Null);
+        }
+
+        [Test]
+        public void CaptureParsersReadBatchedKeySpelling()
+        {
+            var response = JObject.FromObject(PlayCaptureTool.HandleCommand(new JObject
+            {
+                ["camera"] = _camera.name, ["maxSize"] = 128,
+            }));
+            Assert.That(response["data"]?.Value<int>("width"), Is.EqualTo(128), response.ToString());
+            string stepError = PlaytestStepper.Parse(new JObject
+            {
+                ["frames"] = 1, ["capture"] = "end", ["maxSize"] = 321, ["timeoutSeconds"] = 3,
+            }, out var step);
+            Assert.That(stepError, Is.Null);
+            Assert.That(step.ImageMaxSize, Is.EqualTo(321));
+            Assert.That(step.TimeoutS, Is.EqualTo(3));
+            string runError = PlaytestRun.Parse(new JObject
+            {
+                ["headless"] = true, ["captureEverySeconds"] = 2, ["autopilot"] = false,
+            }, out _);
+            Assert.That(runError, Is.EqualTo("headless runs cannot take camera or capture_every_seconds."));
+        }
+
+        [UnityTest]
+        public IEnumerator ExecuteAndReplayReadBatchedCaptureOptions()
+        {
+            var execute = ExecuteCode.HandleCommand(new JObject
+            {
+                ["action"] = "execute", ["code"] = "return 42;", ["capture"] = true,
+                ["captureCamera"] = $"  {_camera.name}  ", ["captureMaxSize"] = 96,
+            });
+            while (!execute.IsCompleted) yield return null;
+            AssertCapture(JObject.FromObject(execute.Result), 96);
+            Assert.That(JObject.FromObject(execute.Result)["capture"].Value<string>("camera"), Is.EqualTo(_camera.name));
+
+            var history = ExecuteCode.HandleCommand(new JObject { ["action"] = "get_history" });
+            var replay = ExecuteCode.HandleCommand(new JObject
+            {
+                ["action"] = "replay", ["index"] = JObject.FromObject(history.Result)["data"].Value<int>("total") - 1,
+                ["capture"] = true, ["captureCamera"] = _camera.name, ["captureMaxSize"] = 96,
+            });
+            while (!replay.IsCompleted) yield return null;
+            AssertCapture(JObject.FromObject(replay.Result), 96);
+        }
+
+        [UnityTest]
+        public IEnumerator InvalidCaptureOptionsAreRejectedBeforeExecuting()
+        {
+            var invalid = new[]
+            {
+                (JObject.Parse(@"{""capture"":""yes""}"), "capture must be a boolean."),
+                (JObject.Parse(@"{""capture"":true,""captureMaxSize"":true}"), "capture_max_size must be an integer in 16..1280, got True."),
+                (JObject.Parse(@"{""capture"":true,""captureMaxSize"":1281}"), "capture_max_size must be an integer in 16..1280, got 1281."),
+                (JObject.Parse(@"{""capture"":true,""captureMaxSize"":20.0}"), "capture_max_size must be an integer in 16..1280, got 20.0."),
+                (JObject.Parse(@"{""capture"":true,""captureMaxSize"":""123""}"), "capture_max_size must be an integer in 16..1280, got '123'."),
+                (JObject.Parse(@"{""capture"":true,""captureCamera"":""  ""}"), "capture_camera must be a non-empty camera name."),
+            };
+            var history = ExecuteCode.HandleCommand(new JObject { ["action"] = "get_history" });
+            int before = JObject.FromObject(history.Result)["data"].Value<int>("total");
+            foreach (var (parameters, message) in invalid)
+            {
+                parameters["action"] = "execute";
+                parameters["code"] = "return 42;";
+                var execute = ExecuteCode.HandleCommand(parameters);
+                while (!execute.IsCompleted) yield return null;
+                var response = JObject.FromObject(execute.Result);
+                Assert.That(response.Value<bool>("success"), Is.False, response.ToString());
+                Assert.That(response.Value<string>("error"), Is.EqualTo(message));
+            }
+            history = ExecuteCode.HandleCommand(new JObject { ["action"] = "get_history" });
+            Assert.That(JObject.FromObject(history.Result)["data"].Value<int>("total"), Is.EqualTo(before));
+        }
+
+        [Test]
+        public void BlankDiagnosisCountsForceHiddenRenderersInTheFrustum()
+        {
+            AddCube(Color.blue).GetComponent<Renderer>().forceRenderingOff = true;
+            var result = PlayCapture();
+            Assert.That(result.Value<bool>("blank"), Is.True, result.ToString());
+            Assert.That(result["blank_reason"].ToString(), Does.Contain("1 in frustum").And.Contain("1 forced off"));
+        }
+
+        [Test]
+        public void InterruptedBlankDiagnosisReportsIncompleteChecks()
+        {
+            var fields = new JObject();
+            CaptureDiagnosis.AddSceneDiagnosis(null, true, fields);
+            Assert.That(fields.Value<bool>("blank"), Is.True);
+            Assert.That(fields.Value<string>("diagnosis_error"), Does.StartWith("Capture diagnosis failed:"));
+            Assert.That(fields["blank_reason"].ToString(), Does.Contain("could not finish"));
+        }
+
+        [Test]
+        public void FinalFramePreviewCopiesDiagnosisErrorsAndShaderCount()
+        {
+            var frame = PlaytestCapture.Capture(_camera, _directory, "last-frame", 0, false);
+            var last = new JObject
+            {
+                ["why"] = "end", ["frame"] = frame.Frame, ["path"] = frame.Path,
+                ["shader_error_count"] = 7, ["diagnosis_error"] = "Capture diagnosis failed: fixture",
+            };
+            var jobType = typeof(PlaytestRun).GetNestedType("Job", BindingFlags.NonPublic);
+            var job = Activator.CreateInstance(jobType, nonPublic: true);
+            jobType.GetField("Spec").SetValue(job, new PlaytestRun.Spec());
+            var results = (JArray)jobType.GetField("Results").GetValue(job);
+            results.Add(new JObject { ["captures"] = new JArray(last) });
+            typeof(PlaytestRun).GetMethod("BuildImages", BindingFlags.Static | BindingFlags.NonPublic)
+                .Invoke(null, new[] { job });
+            var images = (JObject)jobType.GetField("Images").GetValue(job);
+            Assert.That(images["last_frame"]?.Value<int>("shader_error_count"), Is.EqualTo(7));
+            Assert.That(images["last_frame"]?.Value<string>("diagnosis_error"), Is.EqualTo(last.Value<string>("diagnosis_error")));
+        }
+
+        [Test]
+        public void CaptureFolderTrimsOldOwnedFilesAndPreservesProtectedFiles()
+        {
+            var folderType = typeof(PlaytestCapture).Assembly.GetType("MCPForUnity.Runtime.Playtest.CaptureFolder");
+            Assert.That(folderType, Is.Not.Null, "Capture retention is missing.");
+            var prune = folderType.GetMethod("Prune", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.That(prune, Is.Not.Null);
+            string project = Path.Combine(_directory, Guid.NewGuid().ToString("N"));
+            string directory = Path.Combine(project, "Library", "GamachineCaptures");
+            Directory.CreateDirectory(directory);
+            DateTime now = DateTime.UtcNow;
+            for (int i = 0; i < 401; i++)
+            {
+                string file = Path.Combine(directory, $"retention_f{i}.png");
+                File.WriteAllText(file, "capture");
+                File.SetLastWriteTimeUtc(file, now.AddHours(-3).AddSeconds(i));
+            }
+            string sheet = Path.Combine(directory, $"playrun_{Guid.NewGuid():N}_sheet.jpg");
+            File.WriteAllText(sheet, "sheet");
+            File.SetLastWriteTimeUtc(sheet, now.AddHours(-2));
+            string recent = Path.Combine(directory, "recent_f1.png");
+            File.WriteAllText(recent, "recent");
+            File.SetLastWriteTimeUtc(recent, now);
+            string unrelated = Path.Combine(directory, "user.png");
+            File.WriteAllText(unrelated, "unrelated");
+            string nested = Path.Combine(directory, "nested");
+            Directory.CreateDirectory(nested);
+            string nestedCapture = Path.Combine(nested, "nested_f1.png");
+            File.WriteAllText(nestedCapture, "nested");
+            string locked = Path.Combine(directory, "retention_f0.png");
+            using (File.Open(locked, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                prune.Invoke(null, new object[] { directory, now });
+
+            Assert.That(Directory.GetFiles(directory).Length, Is.EqualTo(301));
+            Assert.That(File.Exists(locked), Is.True);
+            Assert.That(File.Exists(Path.Combine(directory, "retention_f1.png")), Is.False);
+            Assert.That(File.Exists(Path.Combine(directory, "retention_f400.png")), Is.True);
+            foreach (string protectedPath in new[] { sheet, recent, unrelated, nestedCapture })
+                Assert.That(File.Exists(protectedPath), Is.True, protectedPath);
+        }
+
         private static void AssertCapture(JObject response, int width)
         {
             Assert.That(response.Value<bool>("success"), Is.True, response.ToString());

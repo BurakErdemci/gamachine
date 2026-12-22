@@ -90,11 +90,15 @@ namespace MCPForUnity.Runtime.Playtest
                     if (!canvas.isRootCanvas || !canvas.isActiveAndEnabled) continue;
                     if (canvas.renderMode != RenderMode.ScreenSpaceOverlay
                         && (canvas.renderMode != RenderMode.ScreenSpaceCamera || canvas.worldCamera == cam)) continue;
+                    var canvasCamera = canvas.worldCamera;
+                    int canvasDisplay = canvas.renderMode == RenderMode.ScreenSpaceCamera && canvasCamera != null
+                        ? canvasCamera.targetDisplay : canvas.targetDisplay;
+                    if (canvasDisplay != cam.targetDisplay) continue;
                     canvasStates.Add(new CanvasState
                     {
                         Canvas = canvas,
                         RenderMode = canvas.renderMode,
-                        WorldCamera = canvas.worldCamera,
+                        WorldCamera = canvasCamera,
                         PlaneDistance = canvas.planeDistance,
                         SortingLayerID = canvas.sortingLayerID,
                         SortingOrder = canvas.sortingOrder,
@@ -126,6 +130,7 @@ namespace MCPForUnity.Runtime.Playtest
                 Directory.CreateDirectory(directory);
                 string safe = string.IsNullOrEmpty(label) ? "capture" : string.Join("_", label.Split(System.IO.Path.GetInvalidFileNameChars()));
                 string path = WriteCapture(directory, $"{safe}_f{frame}", tex.EncodeToPNG());
+                CaptureFolder.AfterWrite(directory);
 
                 var result = new Result { Frame = frame, Path = path, Width = w, Height = h, Camera = cam.name, RenderMs = renderMs,
                     HudCanvases = canvasStates.Count, UiPanels = uiPanels, HudNote = hudNote };
@@ -235,6 +240,7 @@ namespace MCPForUnity.Runtime.Playtest
                 sheet.Apply();
                 Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
                 File.WriteAllBytes(path, sheet.EncodeToJPG(85));
+                CaptureFolder.AfterWrite(System.IO.Path.GetDirectoryName(path));
                 return InlineImage(sheet, path, 1280);
             }
             finally

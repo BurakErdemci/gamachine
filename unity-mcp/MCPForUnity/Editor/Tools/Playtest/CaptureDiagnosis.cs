@@ -67,7 +67,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 var shaderMessages = new Dictionary<Shader, string>();
                 var brokenMaterials = new HashSet<Material>();
                 var errors = new JArray();
-                int enabled = 0, inFrustum = 0, visible = 0;
+                int enabled = 0, inFrustum = 0, visible = 0, forcedOff = 0;
                 int cullingMask = camera.cullingMask;
                 string containingBounds = null;
                 Vector3 position = camera.transform.position;
@@ -75,13 +75,15 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 {
                     if (!renderer.enabled || !renderer.gameObject.activeInHierarchy) continue;
                     enabled++;
-                    if (blank && !renderer.forceRenderingOff)
+                    if (blank)
                     {
                         var bounds = renderer.bounds;
                         if (GeometryUtility.TestPlanesAABB(planes, bounds))
                         {
                             inFrustum++;
-                            if ((cullingMask & (1 << renderer.gameObject.layer)) != 0)
+                            if (renderer.forceRenderingOff)
+                                forcedOff++;
+                            else if ((cullingMask & (1 << renderer.gameObject.layer)) != 0)
                             {
                                 visible++;
                                 if (containingBounds == null && bounds.Contains(position))
@@ -116,6 +118,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
                         reasons.Add($"Camera '{camera.name}' has no enabled renderer in view on a visible layer "
                             + $"({renderers.Length} in scene, {enabled} enabled, {inFrustum} in frustum).");
                     }
+                    if (forcedOff > 0)
+                        reasons.Add($"Camera '{camera.name}' has {forcedOff} forced off by forceRenderingOff in its frustum.");
                     if (containingBounds != null)
                         reasons.Add($"Camera '{camera.name}' is inside the render bounds of '{containingBounds}'.");
                     foreach (var error in errors) reasons.Add(error.DeepClone());
@@ -124,6 +128,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             catch (Exception ex)
             {
                 AddError(fields, ex);
+                if (blank) reasons.Add("The blank image checks could not finish.");
             }
             if (blank)
             {

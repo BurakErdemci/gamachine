@@ -18,7 +18,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
             @params ??= new JObject();
             if (FixtureRunner.Running) return new ErrorResponse("A fixture batch is running. Poll run_playtest status.");
             if (PlaytestStepper.Running) return new ErrorResponse("a play_step is running; capture after it returns.");
-            int maxSize = @params["max_size"]?.Value<int?>() ?? 640;
+            var p = new ToolParams(@params);
+            int maxSize = p.GetRaw("max_size")?.Value<int?>() ?? 640;
             if (maxSize < 16 || maxSize > 1280) return new ErrorResponse($"max_size must be in 16..1280 (got {maxSize}).");
             string format = @params["format"]?.ToString()?.ToLowerInvariant() ?? "jpeg";
             if (format == "jpg") format = "jpeg";
