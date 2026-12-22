@@ -212,7 +212,7 @@ it('reopens login for the CLI family on the failed chat message', () => {
     messagesEndRef={React.createRef<HTMLDivElement>()} ipc={null} showToast={noop}
     diffFile={null} setDiffFile={noop} pendingDelete={null} setPendingDelete={noop} pendingCommand={null}
     setPendingCommand={noop} onApproveCommand={async () => null} pendingQuestion={null}
-    setPendingQuestion={noop} onAnswerQuestion={async () => {}} deleteFile={async () => {}}
+    setPendingQuestion={noop} onAnswerQuestion={async () => {}} deleteFile={async () => false}
     setIsTerminalOpen={noop} apiBase={API} mcpGate={null} mcpWorkspaceMismatch={false}
     mcpOpenWorkspacePath={null} onMcpResolved={noop}
   />)

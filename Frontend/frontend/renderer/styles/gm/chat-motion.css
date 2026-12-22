@@ -94,8 +94,13 @@
 .decided[data-verdict="approved"] .tag-cut { color: var(--ok-text); }
 .decided[data-verdict="approved"] .tag-cut::before { background: color-mix(in srgb, var(--ok) 24%, var(--paper-raised)); }
 .decided[data-verdict="rejected"] .tag-cut::before { background: transparent; box-shadow: inset 0 0 0 1px var(--ink-faint); }
+.decided[data-verdict="undelivered"] .tag-cut { color: var(--toast-err); }
+.decided[data-verdict="unsure"] .tag-cut { color: var(--toast-warn); }
+:is(div.decided, .decided > summary):focus-visible { outline: 2px solid var(--focus); outline-offset: -4px; }
 .decided-who { flex: none; color: var(--ink); font-weight: 600; }
-.decided-what { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.decided-what { min-width: 0; }
+div.decided .decided-what { white-space: normal; overflow-wrap: anywhere; }
+.decided > summary .decided-what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 code.decided-what { font-size: 13px; color: var(--ink); }
 /* an answer is your own words: it keeps the weight it had on the card */
 .decided[data-verdict="answered"] .decided-what { color: var(--ink); font-weight: 600; }

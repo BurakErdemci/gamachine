@@ -30,8 +30,8 @@ import { BlenderApproval } from './BlenderApproval';
 import { RiskReasonLine } from './RiskReasonLine';
 import { ApprovalSourceContext, type ApprovalSource } from './ApprovalCard';
 import { ModelLogo } from '../ui/ModelLogos';
-import { CardSlot } from './CardSlot';
-import type { Verdict } from '../../lib/decisions';
+import { CardSlot, markCardDecision } from './CardSlot';
+import { deliveryVerdict, type Verdict } from '../../lib/decisions';
 import { GateFailure, gateFailure, postMcpDecision, postComputerDecision, postBrowserDecision, decisionToast } from '../../hooks/home/gateResponse';
 import { MCP_MSG_ID, McpActiveGate } from '../../hooks/home/useMCPApproval';
 import { useLang, type TKey } from '../../lib/i18n';
@@ -262,6 +262,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
   const sendDecision = async (send: () => Promise<GateFailure | null>): Promise<DecisionResult> => {
     if (inFlightRef.current.has(gateId)) return { sent: false, reason: 'in-flight' };
     if (decidedRef.current === gateId) return { sent: false, reason: 'already-decided' };
+    markCardDecision(gateId);
     inFlightRef.current.add(gateId);
     setInFlight(new Set(inFlightRef.current));
     try {
@@ -337,7 +338,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
    */
   const rejectByUser = async (what?: string) => {
     const result = await decide(false);
-    if (what) keep(result, false, what);
+    if (what) keep(result, 'rejected', what);
     if (result.sent === false) showToast(t(SUPPRESSED_MESSAGE_KEYS[result.reason]), 'warning');
     else if (result.failure) showToast(result.failure.message, result.failure.type);
     onResolved();
@@ -378,9 +379,20 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
   const risk = { riskReason: gate.riskReason, riskDetail: gate.riskDetail, phonePaired };
 
   const helperName = gate.helper ? splitLabel(gate.helper.label).name || undefined : undefined;
-  /** Only a decision that was sent and arrived is kept; "not delivered" is said by the warning alone. */
-  const keep = (result: DecisionResult, approved: boolean, what: string, code = false): boolean =>
-    result.sent && !result.failure && !!onDecided?.(gateId, approved ? 'approved' : 'rejected', what, { code, who: helperName });
+  /** Keep the attempted choice with its delivery verdict when there is an answer to attach it to. */
+  const keep = (result: DecisionResult, choice: 'approved' | 'rejected' | 'answered', what: string, code = false): boolean => {
+    if (!result.sent) return false;
+    const verdict = deliveryVerdict(choice, result.failure);
+    return verdict !== null && !!onDecided?.(gateId, verdict, what, { code, who: helperName });
+  };
+
+  const namesForWrite = (names: string[]) => names.length === 1 ? t('card.nameCreateOne', { ad: names[0] }) : names.join(', ');
+  const keepWriteFailure = (result: DecisionResult, names: string[]) => {
+    if (!onDecided || !result.sent || !result.failure) return;
+    keep(result, 'approved', namesForWrite(names));
+    setPendingGenFiles(null);
+    onResolved();
+  };
 
   const computer = gate.computer;
   const browser = gate.browser;
@@ -419,7 +431,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
       if (!onApproveCommand) return;
       const result = await sendDecision(() => onApproveCommand(gateId, approved));
       if (!result.sent) return;
-      const said = helperCard.kind === 'command' && keep(result, approved, helperCard.command, true);
+      const said = helperCard.kind === 'command' && keep(result, approved ? 'approved' : 'rejected', helperCard.command, true);
       if (!result.failure && !said) showToast(t(approved ? 'mcp.sentCommand' : 'mcp.commandCancelled'), 'info');
       onResolved();
     };
@@ -427,7 +439,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
       if (!onAnswerQuestion) return;
       const result = await sendDecision(async () => (await onAnswerQuestion(gateId, answers)) || null);
       if (result.sent) {
-        if (!result.failure) onDecided?.(gateId, 'answered', Object.values(answers).join('\n') || '–', { who: helperName });
+        keep(result, 'answered', Object.values(answers).join('\n') || '–');
         onResolved();
       }
     };
@@ -455,7 +467,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             onAnswer={async (approved, remember) => {
               const result = await decide(approved, remember);
               const app = stripBidi(computer.appName ?? computer.bundleId ?? t('cu.card.unknownApp'));
-              const said = keep(result, approved, app);
+              const said = keep(result, approved ? 'approved' : 'rejected', app);
               onResolved();
               reportDecision(result, !approved ? t('cu.card.rejected')
                 : remember ? t('cu.card.sentAlways', { ad: app }) : t('cu.card.sent'),
@@ -474,7 +486,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             phonePaired={phonePaired}
             onAnswer={async (approved) => {
               const result = await decide(approved);
-              const said = keep(result, approved, [browser.filename || browser.element || browser.action, browser.host].filter(Boolean).join(' · '));
+              const said = keep(result, approved ? 'approved' : 'rejected', [browser.filename || browser.element || browser.action, browser.host].filter(Boolean).join(' · '));
               onResolved();
               reportDecision(result, approved ? t('cu.card.sent') : t('cu.card.rejected'), said);
             }}
@@ -490,7 +502,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             phonePaired={phonePaired}
             onAnswer={async (approved) => {
               const result = await decide(approved);
-              const said = keep(result, approved, blender.code, true);
+              const said = keep(result, approved ? 'approved' : 'rejected', blender.code, true);
               onResolved();
               reportDecision(result, approved ? t('cu.card.sent') : t('cu.card.rejected'), said);
             }}
@@ -521,6 +533,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
               // `os.makedirs` → FileExistsError, dosya diske hiç yazılmıyor —
               // ekranda ise "✅ oluşturuldu" duruyordu).
               reportDecision(result, t('mcp.sentWriteFile', { ad: file.name }), !!onDecided && pendingGenFiles.files.length === 1);
+              keepWriteFailure(result, [file.name]);
               // ⚠️ BİLİNEN BOŞLUK: dönen `true` FileCreationApproval'ın kartında
               // dosyayı "oluşturuldu" listesine taşıyor. O sözleşme (bkz.
               // FileCreationApproval.tsx:34) yerel IPC yolunda GERÇEKTEN
@@ -540,12 +553,13 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
               refreshFileTree();
               // Kardeş satır: yukarıdaki tek-dosya yoluyla AYNI sınıf, aynı dil.
               reportDecision(result, t('mcp.sentWriteFiles'), !!onDecided);
+              keepWriteFailure(result, pendingGenFiles.files.map(f => f.name));
               return result.sent && !result.failure;
             }}
             // "Kapat" (kararlar bitti) ile "İptal" (kullanıcının kararı) AYRI:
             // ikisi tek prop'tayken İptal'in reddi sessizce yutuluyordu.
             onAllWritten={onDecided && (names => {
-              const said = onDecided(gateId, 'approved', names.length === 1 ? t('card.nameCreateOne', { ad: names[0] }) : names.join(', '), { who: helperName });
+              const said = onDecided(gateId, 'approved', namesForWrite(names), { who: helperName });
               if (!said) showToast(names.length === 1 ? t('mcp.sentWriteFile', { ad: names[0] }) : t('mcp.sentWriteFiles'), 'info');
               setPendingGenFiles(null);
               onResolved();
@@ -565,7 +579,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             {...risk}
             onConfirm={async () => {
               const result = await decide(true);
-              const said = keep(result, true, t('card.nameDelete', { ad: pendingDelete.path.split(/[\\/]/).pop() || pendingDelete.path }));
+              const said = keep(result, 'approved', t('card.nameDelete', { ad: pendingDelete.path.split(/[\\/]/).pop() || pendingDelete.path }));
               setPendingDelete(null);
               onResolved();
               // MCP server approval'ı polling ile ~500ms gecikmeli görür → dosyayı siler.
@@ -591,7 +605,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             {...risk}
             onConfirm={async () => {
               const result = await decide(true);
-              const said = keep(result, true, pendingCommand.command, true);
+              const said = keep(result, 'approved', pendingCommand.command, true);
               setPendingCommand(null);
               onResolved();
               // "çalışıyor" iddiası onay iletilse BİLE erken: komutu köprü
@@ -600,7 +614,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             }}
             onCancel={async () => {
               const result = await decide(false);
-              const said = keep(result, false, pendingCommand.command, true);
+              const said = keep(result, 'rejected', pendingCommand.command, true);
               setPendingCommand(null);
               onResolved();
               // RET tarafı ASİMETRİK ve bilerek "oldu" diyor: köprü kararı
@@ -636,7 +650,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
               // Bastırılan çağrıda da tazelenmiyor: gönderilmemiş bir onayın
               // sonucunu editörde göstermek aynı yalanın başka biçimi.
               if (result.sent && !result.failure) setCode?.(fixedCode);
-              const said = keep(result, true, pendingFix.data?.editor_hint?.split('/').pop() || t('diff.fileFallback'));
+              const said = keep(result, 'approved', pendingFix.data?.editor_hint?.split('/').pop() || t('diff.fileFallback'));
               setPendingFix(null);
               onResolved();
               refreshFileTree();

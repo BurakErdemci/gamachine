@@ -1,5 +1,5 @@
 import type { Message } from '../components/home/types';
-import { moveDecisions } from './decisions';
+import { decisionsOf, moveDecisions } from './decisions';
 
 /**
  * The backend stores an answer's text and nothing of how it came about: no steps, no play test, no
@@ -10,21 +10,29 @@ import { moveDecisions } from './decisions';
  */
 export function keepLiveFacts(before: Message[], stored: Message[]): Message[] {
   if (!Array.isArray(stored)) return stored;
-  const known = before.filter(m => m.role === 'assistant' && m.content && (m.tool_calls?.length || m.took_ms != null || m.thinking));
+  const known = before.filter(m => m.role === 'assistant' && (
+    decisionsOf(m.id).length || (m.content && (m.tool_calls?.length || m.took_ms != null || m.thinking))
+  ));
   if (!known.length) return stored;
   const out = [...stored];
   // From the end: the same short answer given twice belongs to the later turn first.
   for (let i = out.length - 1; i >= 0 && known.length; i--) {
     const row = out[i];
-    if (row.role !== 'assistant' || !row.content || row.tool_calls?.length) continue;
-    let k = known.length - 1;
-    while (k >= 0 && !(known[k].content.startsWith(row.content) && !known[k].content.slice(row.content.length).trim())) k--;
+    if (row.role !== 'assistant') continue;
+    const sameId = known.findIndex(live => live.id === row.id);
+    let k = sameId < 0 ? known.length - 1 : sameId;
+    if (sameId < 0) {
+      while (k >= 0 && !(known[k].content.startsWith(row.content) && !known[k].content.slice(row.content.length).trim())) k--;
+    }
     if (k < 0) continue;
     const [live] = known.splice(k, 1);
     moveDecisions(live.id, row.id);
     out[i] = {
-      ...row, tool_calls: live.tool_calls, took_ms: live.took_ms,
-      thinking: row.thinking ?? live.thinking, thinking_duration_ms: row.thinking_duration_ms ?? live.thinking_duration_ms,
+      ...row,
+      ...(!row.tool_calls?.length && live.tool_calls?.length ? { tool_calls: live.tool_calls } : {}),
+      ...(live.took_ms != null ? { took_ms: live.took_ms } : {}),
+      ...(row.thinking == null && live.thinking != null ? { thinking: live.thinking } : {}),
+      ...(row.thinking_duration_ms == null && live.thinking_duration_ms != null ? { thinking_duration_ms: live.thinking_duration_ms } : {}),
     };
   }
   return out;

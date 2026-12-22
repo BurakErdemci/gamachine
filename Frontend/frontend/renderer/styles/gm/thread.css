@@ -297,10 +297,7 @@
 /* #5 katla: folded detail opens on grid rows 0fr -> 1fr */
 .fold { display: grid; grid-template-rows: 1fr; }
 .fold-in { min-height: 0; overflow: hidden; }
-.fold-host.is-unfolding .fold { animation: fold-open 200ms var(--g-ease-enter); }
-.fold-host.is-folding .fold { animation: fold-close 140ms var(--g-ease-exit) forwards; }
 @keyframes fold-open { from { grid-template-rows: 0fr; opacity: 0; } }
-@keyframes fold-close { to { grid-template-rows: 0fr; opacity: 0; } }
 
 /* chat -> workspace links (round 7): file chips, tool "Ayrıntı", code "Panelde aç" */
 .chip-file { border-radius: var(--radius-sm); }

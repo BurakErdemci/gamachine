@@ -12,6 +12,7 @@ import { addDecision, decisionsOf, resetDecisionsForTests } from '../renderer/li
 import { keepLiveFacts } from '../renderer/lib/liveFacts'
 import { streamDraw } from '../renderer/lib/streamDraw'
 import { Ink } from '../renderer/lib/ink'
+import { calm } from '../renderer/lib/motion'
 import type { Message } from '../renderer/components/home/types'
 
 const animate = vi.fn(function (this: Element, frames: any, options: any) {
@@ -94,6 +95,22 @@ describe('a new message moves once, an old one never', () => {
     expect(opening()).toBe(0)
   })
 
+  it('uses the app motion setting even when the system allows animation', () => {
+    const before = window.matchMedia
+    const motion = document.documentElement.dataset.motion
+    window.matchMedia = (() => ({ matches: false })) as any
+    try {
+      delete document.documentElement.dataset.motion
+      expect(calm()).toBe(false)
+      document.documentElement.dataset.motion = 'reduced'
+      expect(calm()).toBe(true)
+    } finally {
+      window.matchMedia = before
+      if (motion === undefined) delete document.documentElement.dataset.motion
+      else document.documentElement.dataset.motion = motion
+    }
+  })
+
   it('moves nothing when the system asks for less motion', () => {
     const before = window.matchMedia
     window.matchMedia = ((q: string) => ({ matches: q.includes('reduce') })) as any
@@ -125,7 +142,7 @@ describe('a decided card becomes one line', () => {
     expect(Array.from(flow.children).map(c => c.textContent)).toEqual(['Şimdi derliyorum.', 'Onaylandıdotnet test', 'Testler geçti.'])
   })
 
-  it('says "rejected" for a refusal, and keeps nothing when the decision was not delivered', async () => {
+  it('says "rejected" for a delivered refusal and "undelivered" for a failed delivery', async () => {
     const view = render(panel(asking()))
     fireEvent.click(screen.getByText('İptal'))
     await waitFor(() => expect(decisionsOf(4)[0]?.verdict).toBe('rejected'))
@@ -136,7 +153,7 @@ describe('a decided card becomes one line', () => {
     fireEvent.click(screen.getByText('Komutu Çalıştır'))
     await act(async () => { await Promise.resolve() })
     expect(onApproveCommand).toHaveBeenCalled()
-    expect(decisionsOf(4)).toEqual([])
+    expect(decisionsOf(4).map(d => d.verdict)).toEqual(['undelivered'])
   })
 
   it('keeps the answer to a question', async () => {

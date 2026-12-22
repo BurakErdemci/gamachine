@@ -1,4 +1,4 @@
-import React, { useCallback, useState, useEffect, useRef, useMemo } from 'react';
+import React, { useCallback, useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
 import { useLang } from '../../lib/i18n';
 import { ZoomableImage } from './ZoomableImage';
 import {
@@ -17,11 +17,11 @@ import { ModelAvatar } from './ModelAvatar';
 import { messageAgent, type MessageModelCatalog } from './messageAgent';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { AnswerBody } from './AnswerBody';
-import { CardSlot, showChat } from './CardSlot';
+import { CardSlot, markCardDecision, showChat } from './CardSlot';
 import { NowLine, nowText } from './NowLine';
 import { useSendMotion } from '../../lib/sendMotion';
 import { foldClick } from '../../lib/foldMotion';
-import { addDecision, decisionsOf, onDecisions, type Verdict } from '../../lib/decisions';
+import { addDecision, decisionsOf, deliveryVerdict, onDecisions, verdictKey, type Verdict } from '../../lib/decisions';
 import { stripBidi } from '../../lib/modelText';
 import { playGoing } from '../../lib/playtest';
 import { parseBrowserContext } from '../../lib/browserNotes';
@@ -33,7 +33,7 @@ import { FileDeleteApproval } from './FileDeleteApproval';
 import { CommandApproval } from './CommandApproval';
 import { QuestionApproval } from './QuestionApproval';
 import { DiffViewer, DiffData } from './DiffViewer';
-import { postMcpDecision, decisionToast, GateFailure } from '../../hooks/home/gateResponse';
+import type { GateFailure } from '../../hooks/home/gateResponse';
 import { McpActiveGate } from '../../hooks/home/useMCPApproval';
 import { McpApprovalCards } from './McpApprovalCards';
 import { MessageNotices } from './MessageNotices';
@@ -191,6 +191,7 @@ interface ChatPanelProps {
   activeConvId: number | null;
   user: UserData | null;
   loading: boolean;
+  turnStartedAt?: number | null;
   lang: string;
   thinkingLevel: 'auto' | 'off' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   workspacePath: string | null;
@@ -221,7 +222,7 @@ interface ChatPanelProps {
   pendingQuestion: { questions: any[]; gateId: string; messageId: number } | null;
   setPendingQuestion: (val: any | null) => void;
   onAnswerQuestion: (gateId: string, answers: Record<string, string>) => Promise<GateFailure | null | void>;
-  deleteFile: (path: string) => Promise<void>;
+  deleteFile: (path: string) => Promise<boolean>;
   setIsTerminalOpen: (val: boolean) => void;
   /** Backend kök adresi. Kart kararları buraya POST'lanır. Eskiden
    *  `window.__API__` global'inden okunuyordu — test edilemez ve sessizce boş
@@ -260,6 +261,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   activeConvId,
   user,
   loading,
+  turnStartedAt,
   thinkingLevel,
   workspacePath,
   handleExportToUnity,
@@ -312,6 +314,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const bgTasks = useBgTasks(activeConvId);
   const columnRef = useRef<HTMLDivElement>(null);
   showChat(activeConvId);
+  const shownConv = useRef(activeConvId);
+  shownConv.current = activeConvId;
+  const [announcement, setAnnouncement] = useState<{ key: string; text: string } | null>(null);
+  useLayoutEffect(() => { setAnnouncement(null); }, [activeConvId]);
   // A plain state update, so the line is drawn in the same pass that takes its card away. A store
   // subscription draws at once: the line came first and pushed the card down.
   const [, redraw] = useState(0);
@@ -351,18 +357,17 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   // değişmese bile (örn. büyük bir dosya okunurken) kullanıcı "hala çalışıyor mu
   // yoksa dondu mu" diye soruyordu — bu sayaç ilerliyorsa süreç KESİN canlı,
   // donarsa (donmuş sayı) gerçekten bir renderer/bağlantı sorunu var demektir.
-  const turnStartRef = useRef<number | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const fallbackChat = turnStartedAt == null ? activeConvId : null;
 
-  useEffect(() => {
-    if (!loading) { turnStartRef.current = null; return; }
-    turnStartRef.current = Date.now();
-    setElapsedSec(0);
-    const iv = setInterval(() => {
-      if (turnStartRef.current) setElapsedSec(Math.floor((Date.now() - turnStartRef.current) / 1000));
-    }, 1000);
+  useLayoutEffect(() => {
+    if (!loading) return;
+    const start = turnStartedAt ?? Date.now();
+    const tick = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - start) / 1000)));
+    tick();
+    const iv = setInterval(tick, 1000);
     return () => clearInterval(iv);
-  }, [loading]);
+  }, [loading, turnStartedAt, fallbackChat]);
   // The turn can end while its last words are still being written; until they stand the work is not over for the reader.
   const [writing, setWriting] = useState<number | null>(null);
   const onWriting = useCallback((id: number, on: boolean) => setWriting(was => (on ? id : was === id ? null : was)), []);
@@ -394,8 +399,12 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
    */
   const decided = (messageId: number, key: string, verdict: Verdict, what: string, more: { code?: boolean; who?: string } = {}): boolean => {
     const answer = messages.find(m => m.id === messageId && m.role === 'assistant');
-    if (answer) addDecision(messageId, { key, verdict, what, at: answer.content.length, steps: answer.tool_calls?.filter(s => s.success !== undefined).length ?? 0, ...more });
-    return !!answer;
+    if (!answer) return false;
+    const added = addDecision(messageId, { key, verdict, what, at: answer.content.length, steps: answer.tool_calls?.filter(s => s.success !== undefined).length ?? 0, ...more });
+    if (added && shownConv.current === activeConvId) {
+      setAnnouncement({ key, text: [t(verdictKey(verdict)), more.who, what].filter(Boolean).map(stripBidi).join(' · ') });
+    }
+    return true;
   };
   const lastAnswer = messages[messages.length - 1]?.role === 'assistant' ? messages[messages.length - 1] : null;
 
@@ -451,12 +460,15 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         refreshFileTree();
         showToast(t('chat.fileUpdated'), 'success');
       }}
-      onReject={() => setPendingFix(null)}
+      onReject={() => { markCardDecision(`fix-${pendingFix.messageId}`); setPendingFix(null); }}
     />
   ) : null;
 
   return (
     <div ref={columnRef} className="thread-col" data-testid="thread-col" onClick={foldClick}>
+        <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {announcement && <span key={announcement.key}>{announcement.text}</span>}
+        </div>
         {messages.map((msg, msgIdx) => {
           const now = msgIdx >= messages.length - DRAWN_AT_ONCE;
           // Everything a settled message is drawn from. The newest one, and one that carries a card
@@ -683,6 +695,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                         setDiffFile(null);
                       }}
                       onAcceptOne={async (file) => {
+                        markCardDecision(`gen-${msg.id}`);
                         if (!ipc || !workspacePath) return false;
                         const res = await invokeVia(ipc, 'write-file', file.suggestedPath, file.code, workspacePath);
                         if (!res?.success) { showToast(writeErrorText(file.name, res), 'error'); return false; }
@@ -692,6 +705,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                       }}
                       onSkipOne={() => { }}
                       onAcceptAll={async (files) => {
+                        markCardDecision(`gen-${msg.id}`);
                         if (!ipc || !workspacePath) return false;
                         let allWritten = true;
                         for (const file of files) {
@@ -724,8 +738,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                     // No phone hint: a local delete, not a registry card (see the create card above).
                     <CardSlot id={`del-${msg.id}-${pendingDelete.path}`}><FileDeleteApproval
                       path={pendingDelete.path}
+                      lockWhileConfirming
                       onConfirm={async () => {
-                        await deleteFile(pendingDelete.path);
+                        markCardDecision(`del-${msg.id}-${pendingDelete.path}`);
+                        if (await deleteFile(pendingDelete.path) !== true) return;
                         decided(msg.id, `del-${msg.id}-${pendingDelete.path}`, 'approved', t('card.nameDelete', { ad: baseName(pendingDelete.path) }));
                         setPendingDelete(null);
                       }}
@@ -745,26 +761,18 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                       riskDetail={pendingCommand.riskDetail}
                       phonePaired={phonePaired}
                       onConfirm={async () => {
-                        // onApproveCommand kuyruktaki sıradaki onayı kendi gösterir → burada setPendingCommand(null) ÇAĞIRMA
-                        const failure = await onApproveCommand(pendingCommand.gateId, true);
-                        // Hata metnini `useChat.approveCommand`'ın KENDİSİ basıyor
-                        // (useChat.ts:457) — burada `decisionToast` kullanmak aynı
-                        // mesajı ikinci kez basardı. Toast'lar diziye EKLENİYOR
-                        // (Toast.tsx:32), yani kullanıcı sarı "iletilemedi" ile yeşil
-                        // "çalışıyor"u AYNI ANDA görüyordu; burada koşullanan tek şey
-                        // teslimat iddiası.
-                        // Metin ve tip aşağıdaki -999 kardeşiyle AYNI olmak zorunda:
-                        // ikisi de "onay iletildi"yi raporluyor, komutun çalıştığını
-                        // değil (bkz. decisionToast'ın gerekçesi). 2026-07-29'da bu
-                        // iki satırdan biri düzeltilip diğeri unutulursa aynı sınıf
-                        // yarım kapanmış olur.
-                        if (failure) return;
-                        if (!decided(msg.id, pendingCommand.gateId, 'approved', pendingCommand.command, { code: true })) showToast(t('mcp.sentCommand'), 'info');
+                        const { gateId, command } = pendingCommand;
+                        markCardDecision(gateId);
+                        const failure = await onApproveCommand(gateId, true);
+                        const verdict = deliveryVerdict('approved', failure);
+                        if (verdict && !decided(msg.id, gateId, verdict, command, { code: true }) && !failure) showToast(t('mcp.sentCommand'), 'info');
                       }}
                       onCancel={async () => {
-                        const failure = await onApproveCommand(pendingCommand.gateId, false);
-                        if (failure) return;
-                        if (!decided(msg.id, pendingCommand.gateId, 'rejected', pendingCommand.command, { code: true })) showToast(t('mcp.commandCancelled'), 'info');
+                        const { gateId, command } = pendingCommand;
+                        markCardDecision(gateId);
+                        const failure = await onApproveCommand(gateId, false);
+                        const verdict = deliveryVerdict('rejected', failure);
+                        if (verdict && !decided(msg.id, gateId, verdict, command, { code: true }) && !failure) showToast(t('mcp.commandCancelled'), 'info');
                       }}
                     /></CardSlot>
                   )}
@@ -775,9 +783,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                       questions={pendingQuestion.questions}
                       phonePaired={phonePaired}
                       onSubmit={async (answers) => {
-                        // onAnswerQuestion kuyruktaki sıradaki soruyu kendi gösterir
-                        const failure = await onAnswerQuestion(pendingQuestion.gateId, answers);
-                        if (!failure) decided(msg.id, pendingQuestion.gateId, 'answered', answerText(answers));
+                        const { gateId } = pendingQuestion;
+                        markCardDecision(gateId);
+                        const verdict = deliveryVerdict('answered', await onAnswerQuestion(gateId, answers));
+                        if (verdict) decided(msg.id, gateId, verdict, answerText(answers));
                       }}
                     /></CardSlot>
                   )}
@@ -878,7 +887,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         {/* One line for the whole turn, always at the end: a counter that moves proves the turn is alive ("is it stuck?"). */}
         {working && messages.length > 0 && (
           <NowLine
-            text={nowText(t, { waiting: cardWaits, playing: !!game, decided: !!lastAnswer && decisionsOf(lastAnswer.id).some(d => d.at === lastAnswer.content.length), activity, steps: lastAnswer?.tool_calls, text: lastAnswer?.content })}
+            text={nowText(t, { waiting: cardWaits, playing: !!game, decided: !!lastAnswer && decisionsOf(lastAnswer.id).some(d => d.at === lastAnswer.content.length && d.verdict !== 'undelivered' && d.verdict !== 'unsure'), activity, steps: lastAnswer?.tool_calls, text: lastAnswer?.content })}
             waiting={cardWaits}
             still={!!game && game.asked > 1}
             tokens={fmtTok(activity?.tokens) ? `${fmtTok(activity?.tokens)} token` : null}

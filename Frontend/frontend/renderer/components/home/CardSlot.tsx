@@ -2,7 +2,7 @@ import React, { createContext, useContext, useLayoutEffect, useRef } from 'react
 import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { calm, glideHeight, holdRoom } from '../../lib/motion';
-import type { Decision } from '../../lib/decisions';
+import { verdictKey, type Decision } from '../../lib/decisions';
 import { NewsContext } from '../../lib/arrival';
 
 /**
@@ -20,6 +20,46 @@ const seen = new Set<string>();
 interface Leaving { height: number; picture: HTMLElement; fade: Animation; fold: HTMLElement; choice: Choice | null }
 /** What a card looked like when it left, for whoever takes over its place in the same breath. */
 const left = new Map<string, Leaving>();
+const deciding = new WeakSet<Element>();
+
+/** Keep track of the starting focus even when the pending request disables its button. */
+export function markCardDecision(id: string) {
+  const card = document.activeElement?.closest('[data-card]');
+  if (card?.getAttribute('data-card') === id) deciding.add(card);
+}
+
+function handOffFocus(card: HTMLElement, thread: HTMLElement, id: string, chat: number | null) {
+  const focused = document.activeElement;
+  if (!card.contains(focused) && !(deciding.has(card) && focused === document.body)) return;
+  const preceding = new Set<HTMLElement>();
+  for (const slot of Array.from(thread.querySelectorAll<HTMLElement>('.card-slot'))) {
+    if (slot === card) break;
+    preceding.add(slot);
+  }
+  queueMicrotask(() => {
+    if (card.isConnected || !thread.isConnected || chat !== shownChat || document.activeElement !== document.body) return;
+    const line = Array.from(thread.querySelectorAll<HTMLElement>('[data-decision]'))
+      .find(el => el.dataset.decision === id);
+    if (line) {
+      (line.querySelector<HTMLElement>('summary') ?? line).focus({ preventScroll: true });
+      return;
+    }
+
+    const controls = 'button, input, select, textarea, summary, a[href], [tabindex]';
+    const waiting = Array.from(thread.querySelectorAll<HTMLElement>('.card-slot')).flatMap(slot =>
+      preceding.has(slot) || slot.querySelector('.approval:not(.is-waiting)')
+        ? [] : Array.from(slot.querySelectorAll<HTMLElement>(controls))
+    ).find(el => {
+      if (el.tabIndex < 0 || el.matches(':disabled, [aria-disabled="true"]')
+        || el.closest('[hidden], [inert], [aria-hidden="true"], fieldset:disabled')) return false;
+      const closed = el.closest('details:not([open])');
+      return !closed || !!closed.querySelector(':scope > summary')?.contains(el);
+    });
+    const composer = thread.closest('.stage')?.querySelector<HTMLElement>('.composer textarea')
+      ?? document.querySelector<HTMLElement>('.composer textarea');
+    (waiting ?? composer)?.focus({ preventScroll: true });
+  });
+}
 
 /** False when the card inside was already seen: ApprovalCard then leaves out its own arrival. */
 export const CardIsNews = createContext(true);
@@ -91,6 +131,8 @@ export const CardSlot: React.FC<{ id: string; className?: string; children: Reac
     }
     // The cleanup runs while the card is still in the page: the last moment to take its measure.
     return () => {
+      const thread = el.closest<HTMLElement>('.thread-col');
+      if (thread && chat === shownChat) handOffFocus(el, thread, id, chat);
       const height = el.offsetHeight;
       if (calm() || !height || chat !== shownChat || !el.parentNode) return;
       holdRoom(el);
@@ -118,12 +160,13 @@ export const CardSlot: React.FC<{ id: string; className?: string; children: Reac
   }, [id, chat]);
   return (
     <CardIsNews.Provider value={news}>
-      <div ref={ref} className={`card-slot ${className}`.trim()} data-card={id}>{children}</div>
+      <div ref={ref} className={`card-slot ${className}`.trim()} data-card={id}
+        onBlur={e => { if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) deciding.delete(e.currentTarget); }}>
+        {children}
+      </div>
     </CardIsNews.Provider>
   );
 };
-
-const VERDICT = { approved: 'decided.approved', rejected: 'decided.rejected', answered: 'decided.answered' } as const;
 
 /** What a decided card becomes: one line that says what you chose and about what. Long text unfolds. */
 export const DecisionLine: React.FC<{ decision: Decision }> = ({ decision }) => {
@@ -177,7 +220,7 @@ export const DecisionLine: React.FC<{ decision: Decision }> = ({ decision }) => 
   const folded = first !== what || first.length > 72;
   const line = (
     <>
-      <span className="tag-cut">{t(VERDICT[decision.verdict])}</span>
+      <span className="tag-cut">{t(verdictKey(decision.verdict))}</span>
       {decision.who && <span className="decided-who">{stripBidi(decision.who)}</span>}
       {decision.code ? <code className="decided-what">{first}</code> : <span className="decided-what">{first}</span>}
     </>
@@ -185,12 +228,12 @@ export const DecisionLine: React.FC<{ decision: Decision }> = ({ decision }) => 
   return (
     <div ref={ref} className="decided-slot">
       {folded ? (
-        <details className="decided fold-host" data-verdict={decision.verdict} data-testid="decision-line">
+        <details className="decided fold-host" data-decision={decision.key} data-verdict={decision.verdict} data-testid="decision-line">
           <summary>{line}<svg className="ic ic-sm tool-chev" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 8l4 4 4-4" /></svg></summary>
           <div className="fold"><div className="fold-in"><pre className="custom-scrollbar">{what}</pre></div></div>
         </details>
       ) : (
-        <div className="decided" data-verdict={decision.verdict} data-testid="decision-line">{line}</div>
+        <div className="decided" tabIndex={-1} data-decision={decision.key} data-verdict={decision.verdict} data-testid="decision-line">{line}</div>
       )}
     </div>
   );

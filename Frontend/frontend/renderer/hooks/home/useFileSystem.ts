@@ -692,16 +692,20 @@ export const useFileSystem = (API: string, user: UserData | null, showToast: (ms
     return `Assets/${name}`;
   }, [dirContents]);
 
-  const deleteFile = useCallback(async (relativePath: string) => {
-    if (!ipc || !workspacePath) return;
+  const deleteFile = useCallback(async (relativePath: string): Promise<boolean> => {
+    if (!ipc?.invoke || !workspacePath) {
+      showToast(cevir('file.deleteError', { hata: cevir('common.unknown') }), 'error');
+      return false;
+    }
     const halaGecerli = pathOperationScope();
     const res = await runTreeOp('file.deleteError', 'delete-file', relativePath, workspacePath);
-    if (!res) return;
+    if (!res) return false;
     showToast(cevir('file.deleted'), 'success');
     refreshFileTree();
     // Only the workspace this delete started in: after a workspace switch the
     // same relative path can name a different, still-present file.
     if (halaGecerli()) applyContentPathChange(relativePath, null);
+    return true;
   }, [ipc, workspacePath, showToast, refreshFileTree, applyContentPathChange, pathOperationScope, runTreeOp]);
 
   const handleExportToUnity = useCallback(async (codeString: string) => {

@@ -1150,7 +1150,7 @@ export default function Home() {
   const modelCatalog = { ...ai.availableModels, dynamic: cli.dynamicModels };
   const chatPanelProps: Omit<React.ComponentProps<typeof ChatPanel>, 'mcpWorkspaceCheckPending'> = {
     modelCatalog,
-    messages: chat.messages, activeConvId: chat.activeConvId, conversations: chat.conversations, user: auth.user, loading: chat.loading, lang,
+    messages: chat.messages, activeConvId: chat.activeConvId, conversations: chat.conversations, user: auth.user, loading: chat.loading, turnStartedAt: chat.startedAt, lang,
     thinkingLevel, workspacePath: fs.workspacePath, handleExportToUnity: fs.handleExportToUnity,
     pendingGenFiles: fs.pendingGenFiles, setPendingGenFiles: fs.setPendingGenFiles, pendingFix: chat.pendingFix, setPendingFix: chat.setPendingFix, openedFilePath: fs.openedFilePath,
     setCode: fs.setCode, setOriginalCode: fs.setOriginalCode, refreshFileTree: fs.refreshFileTree, openFile: openInPanel, sendMessage: handleSendMessage,

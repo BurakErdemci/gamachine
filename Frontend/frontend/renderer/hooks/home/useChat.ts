@@ -13,6 +13,7 @@ import { stripBidi } from '../../lib/modelText';
 import { streamDraw } from '../../lib/streamDraw';
 import { keepPlaces } from '../../lib/answerFlow';
 import { keepLiveFacts } from '../../lib/liveFacts';
+import { forgetDecisions } from '../../lib/decisions';
 import { isBranchIn, leftTabOf } from '../../lib/convFamily';
 import {
   claimRemoteMessage, deliverEffortRequest, onCardClosed, parseEffortRequest, parseChatModelChanged, parseModeChanged, parseRemoteMessage, phoneDeviceName,
@@ -168,6 +169,7 @@ interface ConvRuntime {
   // chat and not "not read yet" (a frame that adds a message needs to know).
   loaded: boolean;
   loading: boolean;
+  startedAt: number | null;
   // Canlı aktivite: Claude'un o an ne yaptığı (düşünüyor/araç/subagent) + token sayacı.
   // Backend status event'lerinden beslenir; done/error/stop'ta temizlenir.
   activity: ChatActivity | null;
@@ -220,7 +222,7 @@ interface ConvRuntime {
 }
 
 const EMPTY_RUNTIME: ConvRuntime = {
-  messages: [], loaded: false, loading: false, activity: null, contextUsage: null,
+  messages: [], loaded: false, loading: false, startedAt: null, activity: null, contextUsage: null,
   pendingCommand: null, commandQueue: [], pendingQuestion: null, questionQueue: [],
   parkedCards: [], bridgeGates: [], lastCard: 0, turnEnd: null,
   unread: false, unsynced: false, clientOnly: false, queue: [], queuePaused: false,
@@ -306,7 +308,10 @@ export const useChat = (
   // streamDraw.everyMs, together with what arrived meanwhile. Any other change draws at once.
   const patchConv = useCallback((id: number, fn: (r: ConvRuntime) => Partial<ConvRuntime>, piece = false) => {
     const cur = runtimesRef.current[id] ?? EMPTY_RUNTIME;
-    runtimesRef.current = { ...runtimesRef.current, [id]: { ...cur, ...fn(cur) } };
+    const patch = fn(cur);
+    const next = { ...cur, ...patch };
+    if (next.loading !== cur.loading) next.startedAt = next.loading ? patch.startedAt ?? Date.now() : null;
+    runtimesRef.current = { ...runtimesRef.current, [id]: next };
     const draw = drawRef.current;
     const wait = piece ? draw.at + streamDraw.everyMs - Date.now() : 0;
     // More than the whole wait means the clock was set back.
@@ -889,6 +894,7 @@ export const useChat = (
         earlySplits.current.delete(id);
         controllersRef.current.get(id)?.abort();
         controllersRef.current.delete(id);
+        forgetDecisions(rt(id).messages.map(message => message.id));
         dropConv(id);
         dropChatBrowser(id);
         // Its browser tab goes with it; a failure only leaves an idle tab behind.
@@ -908,7 +914,7 @@ export const useChat = (
       if (failKey) showToast(apiHataMesaji(err, cevir(failKey)), 'error');
       return false;
     }
-  }, [API, dropConv, fetchConversations, openConversation, releaseCards, setActiveConvId, showToast, user]);
+  }, [API, dropConv, fetchConversations, openConversation, releaseCards, rt, setActiveConvId, showToast, user]);
 
   const deleteConversation = useCallback(async (e: React.MouseEvent, convId: number) => {
     e.stopPropagation();
@@ -1153,10 +1159,10 @@ export const useChat = (
       // while the conversation is being created; anything queued there in
       // that window belongs to the new chat.
       created = await createNewConversation();
-      const waiting = rt(NO_CONV).queue;
+      const { queue: waiting, startedAt } = rt(NO_CONV);
       patchConv(NO_CONV, () => ({ loading: false, ...(created ? { queue: [] } : { queuePaused: waiting.length > 0 }) }));
       if (!created) { addBrowserChips(requested, chips); return; }
-      patchConv(created, r => ({ loading: true, queue: [...waiting, ...r.queue] }));
+      patchConv(created, r => ({ loading: true, startedAt, queue: [...waiting, ...r.queue] }));
     }
     const targetConvId: number = requested || created!;
     // A user message hands the chat's browser tab back to the agent (a queued one does the
@@ -1826,7 +1832,7 @@ export const useChat = (
       model: typeof agent?.model === 'string' ? agent.model : null,
     };
     patchConv(convId, r => ({
-      messages: [...(list ?? r.messages), placeholder],
+      messages: [...(list ? keepLiveFacts(r.messages, list) : r.messages), placeholder],
       ...(list ? { unsynced: false, clientOnly: false } : {}),
     }));
   };
@@ -1889,7 +1895,7 @@ export const useChat = (
       // A newer turn owns the chat now.
       if (f.aiId !== aiId || f.start !== null || rt(convId).loading) return;
       if (list && list[list.length - 1]?.role === 'assistant') {
-        patchConv(convId, () => ({ messages: list, unsynced: false, clientOnly: false }));
+        patchConv(convId, r => ({ messages: keepLiveFacts(r.messages, list), unsynced: false, clientOnly: false }));
       } else rereadReply(convId, aiId, attempt + 1);
     }, REREAD_AT_MS[attempt] - (attempt ? REREAD_AT_MS[attempt - 1] : 0));
   };
@@ -1924,14 +1930,17 @@ export const useChat = (
     if (awaitStore) rereadReply(convId, f.aiId);
     if (f.start === null && !rt(convId).loading) {
       // Stopped here meanwhile: Stop already cleared the turn.
-      if (list && !awaitStore) patchConv(convId, () => ({ messages: list!, unsynced: false, clientOnly: false }));
+      if (list && !awaitStore) {
+        const stored = list;
+        patchConv(convId, r => ({ messages: keepLiveFacts(r.messages, stored), unsynced: false, clientOnly: false }));
+      }
       return;
     }
     f.start = null;
     const visible = activeConvIdRef.current === convId;
     const failed = status === 'error';
     patchConv(convId, r => ({
-      ...(list && !awaitStore ? { messages: list, unsynced: false, clientOnly: false } : { unsynced: !visible }),
+      ...(list && !awaitStore ? { messages: keepLiveFacts(r.messages, list), unsynced: false, clientOnly: false } : { unsynced: !visible }),
       loading: false, activity: null, unread: !visible,
       // As after this chat's own turn: a user Stop records no turn end and
       // pauses the queue; an error pauses it too.
@@ -2302,7 +2311,7 @@ export const useChat = (
         await refreshContextUsage(target);
         if (res.data.summary) {
           const msgRes = await axios.get(`${API}/conversations/${target}/messages`);
-          patchConv(target, () => ({ messages: msgRes.data, loaded: true, unsynced: false, clientOnly: false }));
+          patchConv(target, r => ({ messages: keepLiveFacts(r.messages, msgRes.data), loaded: true, unsynced: false, clientOnly: false }));
           // Eskiden buraya sabit `percent: 5` yazılıyordu — sıkıştırmadan sonra
           // doluluğun ne olduğu ölçülmeden, makul görünen bir sayıyla. Gösterge
           // artık tek kaynaktan tazeleniyor.
@@ -2464,7 +2473,7 @@ export const useChat = (
     conversations, setConversations,
     activeConvId, setActiveConvId,
     messages, setMessages,
-    loading, setLoading,
+    loading, setLoading, startedAt: screen.startedAt,
     chatInput, setChatInput,
     contextUsage, setContextUsage, applyContextReport,
     isCompacting, setIsCompacting,
@@ -2541,7 +2550,6 @@ export const useChat = (
       patchConv(ownerOf(r => r.pendingQuestion?.gateId === gateId), r => r.pendingQuestion?.gateId === gateId ? {
         pendingQuestion: r.questionQueue[0] ?? null, questionQueue: r.questionQueue.slice(1),
       } : {});
-      // The card is kept as "Answered" only when the answer arrived.
       return failure;
     },
   };

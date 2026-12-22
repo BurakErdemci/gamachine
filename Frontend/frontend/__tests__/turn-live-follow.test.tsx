@@ -199,7 +199,10 @@ describe('turn_live · a renderer that did not start the turn', () => {
 
     stored[5] = [USER_ROW, REPLY_ROW]
     await emit(5, 'turn_end', { status: 'done' })
-    expect(result.current.messages).toEqual([USER_ROW, REPLY_ROW])
+    expect(result.current.messages).toStrictEqual([
+      USER_ROW,
+      { ...REPLY_ROW, tool_calls: [{ tool: 'Read', args: undefined, summary: 'a.ts' }] },
+    ])
     expect(result.current.loading).toBe(false)
     // Nothing here opened /chat-stream: the turn was never this renderer's.
     expect(turns).toEqual([])

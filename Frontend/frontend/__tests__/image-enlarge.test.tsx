@@ -87,7 +87,7 @@ describe('picture thumbnails', () => {
       ipc={{ invoke: noop }} showToast={noop} diffFile={null} setDiffFile={noop}
       pendingDelete={null} setPendingDelete={noop} pendingCommand={null} setPendingCommand={noop}
       onApproveCommand={async () => null} pendingQuestion={null} setPendingQuestion={noop}
-      onAnswerQuestion={async () => {}} deleteFile={async () => {}} setIsTerminalOpen={noop}
+      onAnswerQuestion={async () => {}} deleteFile={async () => false} setIsTerminalOpen={noop}
       apiBase="" mcpGate={null} mcpWorkspaceMismatch={false} mcpOpenWorkspacePath={null} onMcpResolved={noop}
     />)
     const opener = screen.getByRole('button', { name: 'Enlarge image: Image 1' })

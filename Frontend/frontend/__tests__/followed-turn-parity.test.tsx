@@ -29,6 +29,7 @@ import axios from 'axios'
 import { useChat } from '../renderer/hooks/home/useChat'
 import { ChatPanel } from '../renderer/components/home/ChatPanel'
 import { cevir } from '../renderer/lib/i18n'
+import { addDecision, decisionsOf, resetDecisionsForTests } from '../renderer/lib/decisions'
 
 const mockedAxios = axios as unknown as {
   post: ReturnType<typeof vi.fn>; get: ReturnType<typeof vi.fn>
@@ -160,9 +161,9 @@ beforeEach(() => {
   })
 })
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); resetDecisionsForTests() })
 
-const USER_ROW = { id: 11, role: 'user', content: 'wake', smells: [], timestamp: 't1' }
+const USER_ROW = { id: 11, role: 'user' as const, content: 'wake', smells: [], timestamp: 't1' }
 
 const drawn = (result: any) => render(<ChatPanel {...({
   messages: result.current.messages, activeConvId: 5, user: USER, loading: result.current.loading, lang: 'en',
@@ -179,6 +180,28 @@ const drawn = (result: any) => render(<ChatPanel {...({
 } as any)} />)
 
 describe('turn_live · a turn the agent runs by itself', () => {
+  it('retains earlier steps on followed start and retains the final decision when the saved reply arrives', async () => {
+    const saved = { id: 12, role: 'assistant' as const, content: 'Earlier answer', smells: [], timestamp: 't2' }
+    stored[5] = [USER_ROW, saved]
+    const { result } = hook()
+    await open(result, 5)
+    act(() => result.current.setMessages([USER_ROW, { ...saved, id: 120, tool_calls: [{ tool: 'Read', success: true }] }]))
+    const userNext = { ...USER_ROW, id: 13, content: 'next' }
+    stored[5].push(userNext)
+    await emit(5, 'turn_start', { provider: 'claude' })
+    expect(result.current.messages.find((m: any) => m.id === 12)?.tool_calls).toEqual([{ tool: 'Read', success: true }])
+
+    await emit(5, 'text', { content: 'Followed answer' })
+    const live = result.current.messages.at(-1)
+    expect(live?.content).toBe('Followed answer')
+    addDecision(live!.id, { key: 'followed', verdict: 'approved', what: 'Read file', at: live!.content.length, steps: 0 })
+    stored[5].push({ ...saved, id: 14, content: live!.content })
+    await emit(5, 'turn_end', { status: 'done' })
+    expect(result.current.messages.at(-1)?.id).toBe(14)
+    expect(decisionsOf(14).map(d => d.what)).toEqual(['Read file'])
+    expect(decisionsOf(live!.id)).toHaveLength(0)
+  })
+
   it('shows the agent label, the running tool, tokens and the tool card, then clears at turn_end', async () => {
     const { result } = hook()
     await open(result, 5)
