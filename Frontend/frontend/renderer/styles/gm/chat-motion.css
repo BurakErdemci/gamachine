@@ -42,6 +42,9 @@
 
 /* ---------- what happens now ---------- */
 .now-line { position: absolute; left: 40px; right: 40px; bottom: 16px; z-index: 2; height: 28px; background: var(--paper-bg); font-size: 14px; animation: now-in 200ms ease-out backwards; }
+/* what is still under the line comes out from below it: its cover goes down to where the line belongs, and
+   closes the gap above it softly, so a card or a sentence is never seen on both sides */
+.now-line::before { content: ""; position: absolute; z-index: -1; left: -8px; right: -8px; top: -12px; bottom: calc(-16px - var(--under, 0px)); background: linear-gradient(to bottom, transparent, var(--paper-bg) 12px); }
 .now-line .step { position: relative; display: inline-grid; overflow: hidden; min-width: 0; line-height: 24px; }
 .now-line .step-text { grid-area: 1 / 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .now-line .step-text.is-out { justify-self: start; }

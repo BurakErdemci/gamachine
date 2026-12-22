@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useLang, type TKey } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
-import { calm, FOLLOWED, GLIDE_PX_PER_MS } from '../../lib/motion';
+import { calm, FOLLOWED, GLIDE_PX_PER_MS, gliding } from '../../lib/motion';
 import { toolKind, toolTarget } from './ToolBlock';
 import { playCall } from '../../lib/playtest';
 import type { ChatActivity, ToolCallEntry } from './types';
@@ -78,10 +78,11 @@ const StepText: React.FC<{ text: string }> = ({ text }) => {
 };
 
 /**
- * Keeps the line where the eye left it. A new line of text pushes it down 24 px at once and the thread
- * then glides up by the same 24 px; drawn as it is, it would hop on every line. It is drawn where it
- * will come to rest and moves there at the reading pace. Room a folded card left behind (useAutoScroll) is
- * below the line, so it stays right under the last thing that happened.
+ * The line is the lower edge of the chat: it stands right under the last thing that happened. While
+ * something opens or folds it goes with that edge, step for step. A new line of text pushes it down 24 px
+ * at once and the thread then glides up by the same 24 px; there it is drawn where it will come to rest
+ * and moves at the reading pace. What is still under it comes out from below the line: `--under` is how
+ * far its cover has to reach (chat-motion.css), so nothing is ever seen below it.
  */
 function useSteady(ref: React.RefObject<HTMLElement>) {
   useEffect(() => {
@@ -91,6 +92,7 @@ function useSteady(ref: React.RefObject<HTMLElement>) {
     let shown: number | null = null;
     let last = performance.now();
     let shift = 0;
+    let before = 0;
     let frame = 0;
     const place = () => {
       const now = performance.now();
@@ -102,9 +104,15 @@ function useSteady(ref: React.RefObject<HTMLElement>) {
       // Opened, scrolled by hand or jumped: it belongs to the page there, there is nothing to ease.
       if (shown === null || !following || Math.abs(goal - shown) > 400) shown = goal;
       else shown += Math.max(-reach, Math.min(reach, (goal - shown) * 0.28));
+      if (shown !== null && gliding(thread)) shown += Math.max(-step, Math.min(step, goal - before));
+      before = goal;
       if (Math.abs(goal - shown) < 0.4) shown = goal;
       const next = Math.round((shown - at) * 10) / 10;
-      if (next !== shift) { shift = next; el.style.transform = shift ? `translateY(${shift}px)` : ''; }
+      if (next !== shift) {
+        shift = next;
+        el.style.transform = shift ? `translateY(${shift}px)` : '';
+        el.style.setProperty('--under', `${Math.max(0, -shift)}px`);
+      }
       if (shown !== goal) frame ||= requestAnimationFrame(() => { frame = 0; place(); });
     };
     // Between layout and paint, and right after the thread moved, so no frame shows it out of place.
@@ -119,6 +127,7 @@ function useSteady(ref: React.RefObject<HTMLElement>) {
     };
   }, [ref]);
 }
+      el.style.removeProperty('--under');
 
 /**
  * One line at the end of the thread that says what is happening while a turn runs. It has its own room in
