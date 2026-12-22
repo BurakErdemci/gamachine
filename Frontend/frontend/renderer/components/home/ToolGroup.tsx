@@ -5,6 +5,9 @@ import { stripBidi } from '../../lib/modelText';
 import { userStopped } from '../../lib/computerStep';
 import { isScriptTool } from '../../lib/scriptReply';
 import { ScriptBlock } from './ScriptBlock';
+import { PlaytestCard } from './PlaytestCard';
+import { playCall, playFacts, playShows, type PlayCall } from '../../lib/playtest';
+import { useArrival } from '../../lib/arrival';
 
 interface ToolItem { tool: string; args?: any; summary?: string; success?: boolean; output?: string; id?: string; }
 
@@ -51,33 +54,53 @@ export function summarizeTools(tools: ToolItem[]): ToolSummaryPart[] {
  * into the step list (each step still opens its parameters and output). "Details" opens the last
  * file the turn wrote (or read) in the workspace, when its path can be opened as is.
  */
-export const ToolGroup = ({ tools, onOpenFile, live }: {
+export const ToolGroup = ({ tools, onOpenFile, live, last: newest = true, earlier, workspacePath }: {
   tools?: ToolItem[]; onOpenFile?: (path: string) => void;
   /** The turn is still streaming: a script call without a result is running, not lost. */
   live?: boolean;
+  /** The newest part of the answer: only there can the game still be playing. */
+  last?: boolean;
+  /** Play calls from before the words in between. */
+  earlier?: PlayCall[];
+  workspacePath?: string | null;
 }) => {
   if (!tools || tools.length === 0) return null;
-  if (!tools.some(tc => isScriptTool(tc.tool))) return <ToolRow tools={tools} onOpenFile={onOpenFile} />;
+  // The calls that play the game are one card, at the place of the first of them; alone, a call that
+  // showed nothing (the session closing) stays an ordinary step.
+  const plays = tools.map(playCall).filter((c): c is PlayCall => c !== null);
+  const facts = plays.length ? playFacts(plays, earlier) : null;
+  const played = !!facts && (playShows(facts) || !!facts.failed || (!!live && newest && facts.busy));
+  const isPlay = (tc: ToolItem) => played && plays.some(c => c.entry === tc);
+  if (!played && !tools.some(tc => isScriptTool(tc.tool))) return <ToolRow tools={tools} onOpenFile={onOpenFile} live={live} />;
   // A script is its own row (INFO_DESIGN.md A): the steps around it keep their summary rows,
   // in the order they ran.
-  const segments: (ToolItem | ToolItem[])[] = [];
+  const segments: (ToolItem | ToolItem[] | 'play')[] = [];
   for (const tc of tools) {
     const last = segments[segments.length - 1];
-    if (isScriptTool(tc.tool)) segments.push(tc);
+    if (isPlay(tc)) { if (!segments.includes('play')) segments.push('play'); }
+    else if (isScriptTool(tc.tool)) segments.push(tc);
     else if (Array.isArray(last)) last.push(tc);
     else segments.push([tc]);
   }
   return <>
-    {segments.map((seg, i) => Array.isArray(seg)
-      ? <ToolRow key={i} tools={seg} onOpenFile={onOpenFile} />
+    {segments.map((seg, i) => seg === 'play'
+      ? <PlaytestCard key="play" calls={plays} earlier={earlier} live={live && newest} workspacePath={workspacePath} />
+      : Array.isArray(seg)
+      ? <ToolRow key={i} tools={seg} onOpenFile={onOpenFile} live={live} />
       : <ScriptBlock key={seg.id || i} args={seg.args} output={seg.output} success={seg.success}
           live={live} onOpenFile={onOpenFile} />)}
   </>;
 };
 
-const ToolRow = ({ tools, onOpenFile }: { tools?: ToolItem[]; onOpenFile?: (path: string) => void }) => {
+/** While the turn runs only finished steps are in the line: "read BellGlow.cs" is not true yet while it reads. */
+const ToolRow = ({ tools, onOpenFile, live }: { tools: ToolItem[]; onOpenFile?: (path: string) => void; live?: boolean }) => {
+  const done = live ? tools.filter(tc => tc.success !== undefined) : tools;
+  return done.length ? <ToolSummary tools={done} onOpenFile={onOpenFile} /> : null;
+};
+
+const ToolSummary = ({ tools, onOpenFile }: { tools: ToolItem[]; onOpenFile?: (path: string) => void }) => {
   const { t } = useLang();
-  if (!tools || tools.length === 0) return null;
+  const row = useArrival<HTMLDivElement>();
   const parts = summarizeTools(tools);
   const failed = tools.some(tc => tc.success === false && !userStopped(tc.tool, tc.output));
   const fileTargets = tools
@@ -90,7 +113,7 @@ const ToolRow = ({ tools, onOpenFile }: { tools?: ToolItem[]; onOpenFile?: (path
   const openTarget = lastWritten || fileTargets[fileTargets.length - 1];
 
   return (
-    <div className="tool-row" data-testid="tool-row">
+    <div ref={row} className="tool-row" data-testid="tool-row">
       <details className="tool fold-host" data-failed={failed || undefined}>
         <summary>
           <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M12.5 3.5a3.5 3.5 0 00-3.2 4.9L3.8 14a1.5 1.5 0 002.1 2.1l5.6-5.5a3.5 3.5 0 004.9-3.2l-2 2-2.1-.5-.5-2.1z" /></svg>
