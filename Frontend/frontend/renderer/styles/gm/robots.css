@@ -25,6 +25,7 @@
 .rb .rb-glove.rb-right { transform-origin: 75% 91.5%; }
 .rb.is-full .rb-body { transform-origin: 50% 96%; }
 .rb.is-full .rb-upper { transform-origin: 50% 79%; }
+.rb.is-full .rb-torso { transform-origin: 50% 58%; }
 .rb.is-full .rb-head { transform-origin: 50% 58%; }
 .rb.is-full .rb-gear { transform-origin: 50% 28.4%; }
 .rb.is-full .rb-eyes { transform-origin: 50% 40%; }

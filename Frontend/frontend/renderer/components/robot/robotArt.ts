@@ -144,7 +144,7 @@ export function robotMarkup(cast: Cast, full: boolean): string {
   const flip = (s: string) => `<span class="rb-p rb-flip">${s}</span>`;
   const arm = part('arm', ARM, part('fore', FOREARM));
   return `<span class="rb-shadow"></span>${part('leg rb-left', LEG)}${flip(part('leg rb-right', LEG))}`
-    + `<span class="rb-p rb-upper">${sheet(TORSO, cast, box, ink)}${head}${part('thought', THOUGHT)}${part('held', held(lower))}<span class="rb-p rb-side rb-left">${arm}</span>${flip(`<span class="rb-p rb-side rb-right">${arm}</span>`)}</span>`;
+    + `<span class="rb-p rb-upper"><span class="rb-p rb-torso">${sheet(TORSO, cast, box, ink)}</span>${head}${part('thought', THOUGHT)}${part('held', held(lower))}<span class="rb-p rb-side rb-left">${arm}</span>${flip(`<span class="rb-p rb-side rb-right">${arm}</span>`)}</span>`;
 }
 
 export type Mood = 'calm' | 'glad' | 'hurt' | 'shut';

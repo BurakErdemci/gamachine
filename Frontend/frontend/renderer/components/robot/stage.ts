@@ -29,6 +29,7 @@ export class Rig {
   private held?: string;
   private readonly at = new Map<Part, HTMLElement>();
   private running: Animation[] = [];
+  private way: Animation[] = [];
 
   constructor(readonly el: HTMLElement, private readonly full: boolean) {
     this.at.set('body', el.querySelector<HTMLElement>('.rb-body')!);
@@ -136,16 +137,65 @@ export class Rig {
     });
   }
 
+  /** Where it is seen right now, on its way or at rest: the box of the whole drawing. */
+  seenAt(): DOMRect { return (this.el.querySelector('.rb-y') ?? this.el).getBoundingClientRect(); }
+
+  /**
+   * A leap across a full-screen scene. `from`: it starts there; without it, from where it is seen at this moment,
+   * so a leap can be turned round in mid-air. `to`: it goes there and stays; without it, home to its own place.
+   */
+  leap({ from, to, ms = 520, late = 0, arc = 0 }: { from?: DOMRect; to?: DOMRect; ms?: number; late?: number; arc?: number }): Promise<void> {
+    const across = this.el.querySelector<HTMLElement>('.rb-x');
+    const body = this.el.querySelector<HTMLElement>('.rb-y');
+    const here = this.el.getBoundingClientRect();
+    if (!across || !body || calm() || !here.width || typeof body.animate !== 'function') return Promise.resolve();
+    const way = (r: DOMRect) => ({ x: r.left + r.width / 2 - here.left - here.width / 2, y: r.bottom - here.bottom, s: r.width / here.width });
+    const a = way(from ?? this.seenAt());
+    const b = to ? way(to) : { x: 0, y: 0, s: 1 };
+    this.way.forEach(w => w.cancel());
+    this.flying = true;
+    this.el.classList.add('is-flying');
+    const timing = { duration: ms, delay: late, fill: to ? 'both' as const : 'backwards' as const };
+    const top = { transform: `translateY(${Math.min(a.y, b.y) - arc}px) scale(${a.s + (b.s - a.s) * 0.5})`, offset: 0.42, easing: 'cubic-bezier(.5,0,.6,1)' };
+    const mine = this.way = [
+      across.animate([{ transform: `translateX(${a.x}px)` }, { transform: `translateX(${b.x}px)` }], { ...timing, easing: 'cubic-bezier(.4,.1,.3,1)' }),
+      body.animate([{ transform: `translateY(${a.y}px) scale(${a.s})`, easing: arc ? 'cubic-bezier(.2,.6,.4,1)' : 'cubic-bezier(.4,.1,.2,1)' }, ...(arc ? [top] : []), { transform: `translateY(${b.y}px) scale(${b.s})` }], timing),
+    ];
+    return Promise.allSettled(mine.map(w => w.finished)).then(() => {
+      if (this.way !== mine) return;
+      this.flying = false;
+      this.el.classList.remove('is-flying');
+      if (!to && this.el.isConnected) this.play(LAND);
+    });
+  }
+
+  /** A whole body comes out of its face, or goes back into it, on the way between a small place and a large one. */
+  unfold(open: boolean, ms: number, late = 0) {
+    if (!this.full || calm()) return;
+    const part = (where: string, folded: string, from: number, to: number) => this.el.querySelectorAll<HTMLElement>(where).forEach(el => {
+      const shut = { opacity: 0, transform: folded };
+      const steps: Keyframe[] = open ? [shut, { ...shut, offset: from }, { opacity: 1, offset: (from + to) / 2 }, { opacity: 1, transform: 'none', offset: to }, { opacity: 1, transform: 'none' }]
+        : [{ opacity: 1, transform: 'none' }, { opacity: 1, offset: 1 - (from + to) / 2 }, { ...shut, offset: 1 - from }, shut];
+      if (typeof el.animate === 'function') el.animate(steps, { duration: ms, delay: late, easing: 'ease-out', fill: open ? 'backwards' : 'both' });
+    });
+    part('.rb-torso, .rb-side > .rb-arm', 'translateY(-14%) scale(.55)', 0.12, 0.5);
+    part('.rb-leg', 'translateY(-22%) scale(.6,.35)', 0.24, 0.66);
+    part('.rb-held', 'translateY(-10%) scale(.5)', 0.2, 0.6);
+    part('.rb-shadow', 'scale(.3)', 0.5, 0.95);
+  }
+
   end() { clearTimeout(this.swap); this.stop(); }
 }
 
 /** One gesture at a time, by whoever has waited longest; a robot that waits for the user goes first. */
 class Stage {
   private readonly rigs = new Map<Element, Rig>();
-  private timer = 0;
-  private until = 0;
+  /** Turns are taken in the crowd; the one in front of a scene has turns of its own. */
+  private readonly lines = [{ timer: 0, until: 0 }, { timer: 0, until: 0 }];
   private eye: IntersectionObserver | null = null;
   private lastTurn = 0;
+  private set: Element | null = null;
+  private front: Element | null = null;
 
   constructor() {
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') this.wake(); else this.rest(); });
@@ -162,6 +212,9 @@ class Stage {
   leave(rig: Rig) { this.rigs.delete(rig.el); this.eye?.unobserve(rig.el); rig.end(); if (!this.rigs.size) this.rest(); }
   rigOf(el: Element | null | undefined): Rig | undefined { return el ? this.rigs.get(el) : undefined; }
 
+  /** A full-screen scene stands over the page: only who is in it moves, and whoever is inside `front` never waits for the others. */
+  scene(set: Element | null, front: Element | null = null) { this.set = set; this.front = front; this.wake(); }
+
   /** Two robots never change what they do in the same moment: the second one follows a little later, the last of a crowd within a second. */
   inTurn(change: () => void): () => void {
     const now = performance.now();
@@ -172,18 +225,20 @@ class Stage {
     return () => clearTimeout(id);
   }
 
-  wake() { clearTimeout(this.timer); this.timer = window.setTimeout(this.next, Math.max(0, this.until - performance.now())); }
-  private rest() { clearTimeout(this.timer); this.timer = 0; }
-  private next = () => {
-    this.timer = 0;
+  wake() { this.lines.forEach((line, i) => { clearTimeout(line.timer); line.timer = window.setTimeout(this.next, Math.max(0, line.until - performance.now()), i); }); }
+  private rest() { for (const line of this.lines) { clearTimeout(line.timer); line.timer = 0; } }
+  private next = (i: number) => {
+    const line = this.lines[i];
+    line.timer = 0;
     if (calm() || document.visibilityState === 'hidden') return;
     const now = performance.now();
-    const there = [...this.rigs.values()].filter(r => r.seen && !r.flying && r.ready !== Infinity);
+    const there = [...this.rigs.values()].filter(r => r.seen && !r.flying && r.ready !== Infinity
+      && (!this.set || this.set.contains(r.el)) && !!this.front?.contains(r.el) === (i === 1));
     if (!there.length) return;
     const free = there.filter(r => r.ready <= now && r.busy <= now).sort((a, b) => Number(b.phase === 'ask') - Number(a.phase === 'ask') || a.ready - b.ready)[0];
-    if (free) this.until = now + free.habit(now) + 90;
-    else this.until = Math.max(now + 60, Math.min(...there.map(r => Math.max(r.ready, r.busy))));
-    this.timer = window.setTimeout(this.next, this.until - now);
+    if (free) line.until = now + free.habit(now) + 90;
+    else line.until = Math.max(now + 60, Math.min(...there.map(r => Math.max(r.ready, r.busy))));
+    line.timer = window.setTimeout(this.next, line.until - now, i);
   };
 }
 export const stage = new Stage();
