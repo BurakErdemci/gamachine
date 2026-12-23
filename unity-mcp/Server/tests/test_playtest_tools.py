@@ -408,6 +408,29 @@ def _assert_image_result(result, b64, mime, expect_keys=()):
     return payload
 
 
+@pytest.mark.parametrize(("action", "sample_seconds", "used"), [
+    ("start", -2, 0.5),
+    ("start", 0.5, 0.5),
+    ("start", 10, 10),
+    ("start", 60, 60),
+    ("play_bench", 1e300, 60),
+])
+def test_play_run_starts_with_clamped_sample_seconds(unity, action, sample_seconds, used):
+    result = run(play_run(CTX, action=action, sample_seconds=sample_seconds))
+    assert result["success"] is True
+    command, params = unity.calls[0]
+    assert command == "play_run" and params["action"] == "start"
+    assert params["sample_seconds"] == result["data"]["sample_seconds"] == used
+
+
+@pytest.mark.parametrize("sample_seconds", ["5", None, True, float("nan"), float("inf"), float("-inf")])
+def test_play_run_rejects_invalid_sample_seconds(unity, sample_seconds):
+    result = run(play_run(CTX, sample_seconds=sample_seconds))
+    assert result["success"] is False
+    assert "sample_seconds must be a finite number" in result["error"]
+    assert not unity.calls
+
+
 def test_play_run_compact_completed_results_keep_final_capture_and_diagnosis(unity):
     final = {"why": "end", "path": "last.png", "blank": True, "blank_reason": ["No enabled renderer."]}
     unity.responses = [{"success": True, "data": {

@@ -26,7 +26,7 @@ def sender(monkeypatch):
     {"seconds": 1800, "seeds": [1, 2, 3]},
     {"until": {"hook": "hp", "op": "contains", "value": 0}},
     {"until": {"hook": "hp", "op": "=="}},
-    {"sample_seconds": 0}, {"sample_seconds": 61},
+    {"sample_seconds": float("inf")}, {"sample_seconds": True},
     {"capture_every_seconds": 0.5}, {"watch": ["hp"] * 21},
     {"autopilot": 1}, {"stop_on_error": "true"}, {"camera": 1},
     {"input": [{"frame": 0, "do": "invalid", "key": "space"}]},

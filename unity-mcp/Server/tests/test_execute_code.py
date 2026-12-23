@@ -126,6 +126,18 @@ def test_error_response_normalized(mock_unity_error):
     assert "Compilation failed" in result["message"]
 
 
+@pytest.mark.parametrize(("action", "args"), [("execute", {"code": "return 1;"}), ("replay", {"index": 0})])
+def test_asset_delete_refusal_keeps_the_approval_route(monkeypatch, mock_unity, action, args):
+    refusal = 'Blocked pattern detected: AssetDatabase.DeleteAsset. Use manage_asset(action="delete", path=...).'
+    monkeypatch.setattr(
+        "services.tools.execute_code.send_with_unity_instance",
+        AsyncMock(return_value={"success": False, "error": refusal}),
+    )
+    result = asyncio.run(execute_code(SimpleNamespace(), action=action, **args))
+    assert result["success"] is False
+    assert result["message"] == refusal
+
+
 def test_non_dict_response_handled(monkeypatch):
     async def fake_send(send_fn, unity_instance, tool_name, params):
         return "unexpected"

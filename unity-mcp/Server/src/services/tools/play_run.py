@@ -94,7 +94,7 @@ async def play_run(
     until: Annotated[dict[str, Any] | None, "{hook: state hook name, op: == != < > <= >=, value}"] = None,
     stop_on_error: bool = True,
     watch: list[str] | None = None,
-    sample_seconds: Annotated[float, "game seconds between samples, 0.5..60"] = 5,
+    sample_seconds: Annotated[float, "game seconds between samples, clamped to 0.5..60"] = 5,
     capture_every_seconds: Annotated[float | None, "single run only, >= 1"] = None,
     camera: str | None = None,
     timeout_seconds: float = 180,
@@ -152,8 +152,9 @@ async def play_run(
         )
     if not isinstance(autopilot, bool) or not isinstance(stop_on_error, bool):
         return error("autopilot and stop_on_error must be booleans.")
-    if not _number(sample_seconds, 0.5, 60):
-        return error("sample_seconds must be a finite number in 0.5..60.")
+    if not is_number(sample_seconds) or not -math.inf < sample_seconds < math.inf:
+        return error("sample_seconds must be a finite number.")
+    sample_seconds = max(0.5, min(60, sample_seconds))
     if capture_every_seconds is not None and not _number(capture_every_seconds, 1):
         return error("capture_every_seconds must be a finite number >= 1.")
     if camera is not None and (not isinstance(camera, str) or not camera.strip()):
@@ -188,4 +189,8 @@ async def play_run(
                        ("watch", hooks), ("capture_every_seconds", capture_every_seconds), ("camera", camera)):
         if value is not None:
             params[key] = value
-    return _result(await send(ctx, "play_run", params), full)
+    response = await send(ctx, "play_run", params)
+    data = response.get("data")
+    if response.get("success") and isinstance(data, dict):
+        response = {**response, "data": {**data, "sample_seconds": sample_seconds}}
+    return _result(response, full)
