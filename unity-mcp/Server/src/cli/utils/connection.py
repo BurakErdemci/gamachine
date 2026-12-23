@@ -9,7 +9,7 @@ import httpx
 
 from cli.utils.config import get_config, CLIConfig
 from core.constants import API_KEY_HEADER, LOCAL_API_TOKEN_ENV
-from transport.plugin_hub import SNIPPET_CHECK, runs_snippet
+from transport.plugin_hub import SNIPPET_CALL_BUDGET, SNIPPET_CHECK, runs_snippet
 
 
 class UnityConnectionError(Exception):
@@ -103,6 +103,10 @@ async def send_command(
         UnityConnectionError: If connection fails
     """
     cfg = config or get_config()
+    snippet = isinstance(params, dict) and runs_snippet(command_type, params)
+    request_timeout = timeout or cfg.timeout
+    if snippet:
+        request_timeout = max(request_timeout, SNIPPET_CALL_BUDGET + 5)
     url = f"http://{cfg.host}:{cfg.port}/api/command"
 
     payload = {
@@ -119,7 +123,7 @@ async def send_command(
                 url,
                 json=payload,
                 headers=_auth_headers(),
-                timeout=timeout or cfg.timeout,
+                timeout=request_timeout,
             )
             response.raise_for_status()
             return response.json()
@@ -130,8 +134,8 @@ async def send_command(
             f"Error: {e}"
         )
     except httpx.TimeoutException:
-        detail = SNIPPET_CHECK if runs_snippet(command_type, params) else "Unity may be busy or unresponsive."
-        raise UnityConnectionError(f"Connection to Unity timed out after {timeout or cfg.timeout}s. {detail}")
+        detail = SNIPPET_CHECK if snippet else "Unity may be busy or unresponsive."
+        raise UnityConnectionError(f"Connection to Unity timed out after {request_timeout}s. {detail}")
     except httpx.HTTPStatusError as e:
         raise UnityConnectionError(
             f"HTTP error from server: {e.response.status_code} - {e.response.text}"

@@ -1539,18 +1539,28 @@ if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 
 
-@pytest.mark.parametrize("action, argument", [("execute", "return 1;"), ("replay", "0")])
-def test_cli_snippet_http_timeout_budget_and_guidance(runner, action, argument):
+@pytest.mark.parametrize(
+    "args, timeout_option",
+    [
+        (["code", "execute", "return 1;"], []),
+        (["code", "replay", "0"], []),
+        (["raw", "execute_code", '{"code":"return 1;"}'], []),
+        (["batch", "inline", '[{"tool":"execute_code","params":{"action":"replay","index":0}}]'], []),
+        (["raw", "execute_code", '{"action":"execute","code":"return 1;"}'], ["--timeout", "300"]),
+    ],
+)
+def test_cli_snippet_http_timeout_budget_and_guidance(runner, args, timeout_option):
     import httpx
-    from unittest.mock import AsyncMock
     from transport.plugin_hub import SNIPPET_CALL_BUDGET
 
     post = AsyncMock(side_effect=httpx.ReadTimeout("slow editor"))
     with patch.object(httpx.AsyncClient, "post", post):
-        result = runner.invoke(cli, ["code", action, argument])
+        result = runner.invoke(cli, timeout_option + args)
 
     assert result.exit_code == 1
-    assert post.await_args.kwargs["timeout"] > SNIPPET_CALL_BUDGET
+    expected_timeout = int(timeout_option[-1]) if timeout_option else SNIPPET_CALL_BUDGET + 5
+    assert post.await_args.kwargs["timeout"] == expected_timeout
+    assert f"timed out after {expected_timeout}s" in result.output
     assert "may still be running in Unity" in result.output
     assert "get_history" in result.output
     assert "Do not resend" in result.output
@@ -1565,3 +1575,38 @@ async def test_cli_snippet_timeout_guidance_with_explicit_short_timeout():
     with patch.object(httpx.AsyncClient, "post", AsyncMock(side_effect=httpx.ReadTimeout("slow editor"))):
         with pytest.raises(UnityConnectionError, match="may still be running in Unity"):
             await send_command("execute_code", {"action": "execute"}, timeout=1)
+
+
+def test_cli_batch_file_uses_snippet_timeout(runner, tmp_path):
+    import httpx
+    from transport.plugin_hub import SNIPPET_CALL_BUDGET
+
+    commands = tmp_path / "commands.json"
+    commands.write_text(json.dumps([{"tool": "execute_code", "params": {"code": "return 1;"}}]),
+                        encoding="utf-8")
+    post = AsyncMock(side_effect=httpx.ReadTimeout("slow editor"))
+    with patch.object(httpx.AsyncClient, "post", post):
+        result = runner.invoke(cli, ["batch", "run", str(commands)])
+
+    assert result.exit_code == 1
+    assert post.await_args.kwargs["timeout"] == SNIPPET_CALL_BUDGET + 5
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["code", "history"],
+        ["batch", "inline", '[{"tool":"execute_code","params":{"action":"get_history"}}]'],
+    ],
+)
+def test_cli_snippet_history_keeps_configured_timeout(runner, args):
+    import httpx
+
+    post = AsyncMock(side_effect=httpx.ReadTimeout("slow editor"))
+    with patch.object(httpx.AsyncClient, "post", post):
+        result = runner.invoke(cli, ["--timeout", "12"] + args)
+
+    assert result.exit_code == 1
+    assert post.await_args.kwargs["timeout"] == 12
+    assert "timed out after 12s" in result.output
+    assert "Unity may be busy or unresponsive" in result.output
