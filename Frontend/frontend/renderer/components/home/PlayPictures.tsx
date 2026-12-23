@@ -62,6 +62,8 @@ export function useShots(paths: string[], workspacePath?: string | null, { first
     if (!near) {
       const far = [...urls.current.keys()];
       far.forEach(drop);
+      // Reads still on their way are given up too: they would come in, stay, and keep the near ones waiting.
+      [...asked.current.keys()].filter(path => !shots.has(path)).forEach(drop);
       if (far.length) setShots(was => new Map([...was].map(([path, url]) => [path, far.includes(path) ? '' : url])));
       return;
     }
@@ -86,7 +88,7 @@ export function useShot(path: string | undefined, workspacePath?: string | null,
   const waiting = !!path && !shots.has(path);
   const url = (waiting ? last.current && shots.get(last.current) : path && shots.get(path)) ?? null;
   useEffect(() => { if (path && !waiting) last.current = path; }, [path, waiting]);
-  return { url: url === undefined ? null : url as string | null, waiting };
+  return { url, waiting };
 }
 
 export interface OpenPicture { paths: string[]; at: number; url: string }

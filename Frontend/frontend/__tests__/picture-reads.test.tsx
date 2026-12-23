@@ -120,6 +120,21 @@ describe('what is given back', () => {
     expect(made.size).toBe(8)
   })
 
+  it('the reads still on their way when their card turns out to be far', async () => {
+    let tell = (_: boolean) => {}
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(on: (e: any[]) => void) { tell = near => act(() => on([{ isIntersecting: near }])) }
+      observe() {}
+      disconnect() {}
+    })
+    const { container } = render(<div className="thread"><ToolGroup tools={[film(6)]} workspacePath={WS} /></div>)
+    tell(false)
+    await new Promise(r => setTimeout(r, 60))
+    expect([asked.length, made.size]).toEqual([1, 0])
+    tell(true)
+    await waitFor(() => expect(container.querySelectorAll('.film img')).toHaveLength(6))
+  })
+
   it('a read that was given up and asked for again', async () => {
     const run = (names: number[]) => <HelperWatch helpers={[{ agent_id: '1', chat_id: 2, name: 'a', status: 'running', pictures: names.map(n => ({ path: shot(n) })) }]} workspacePath={WS} />
     const { rerender, unmount } = render(run([1]))
