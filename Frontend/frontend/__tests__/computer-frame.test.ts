@@ -51,8 +51,13 @@ describe('the drawing', () => {
       const [x, y] = key.split(',').map(Number)
       expect(grid.get(`${w - 1 - x},${y}`)).toBe(color)
       expect(grid.get(`${x},${h - 1 - y}`)).toBe(color)
-      expect(Math.min(x, y, w - 1 - x, h - 1 - y)).toBeLessThan(9)
-      expect([LIGHT, INK]).toContain(color)
+      const depth = Math.min(x, y, w - 1 - x, h - 1 - y)
+      if (depth < 9 && [LIGHT, INK].includes(color)) continue
+      // Around the whole screen the light falls inwards too: the same teal, weaker with every step.
+      expect(kind).toBe('screen')
+      expect(color.slice(3)).toBe(LIGHT.slice(1))
+      expect(depth).toBeLessThan(STRIP)
+      if (depth > 12) expect(parseInt(color.slice(1, 3), 16)).toBeLessThan(parseInt(grid.get(`${x < w / 2 ? 9 : w - 10},${h / 2}`)!.slice(1, 3), 16))
     }
   })
   it('keeps every strip inside the rectangle, its empty part inwards', () => {
@@ -84,6 +89,17 @@ describe('coming and going', () => {
     for (let i = 0; i < 20; i++) { f.frame.set({ ...WINDOW, rect: { ...WINDOW.rect } }); vi.advanceTimersByTime(500); expect(f.strips[0].alpha).toBeGreaterThan(0.5) }
     expect(f.strips).toHaveLength(4)
     expect(f.strips[0].hide).not.toHaveBeenCalled()
+    f.frame.dispose()
+  })
+  it('tells once, after its strips are up, that it covers the screen; never for a window', () => {
+    const f = fixture()
+    f.frame.onCover = vi.fn(() => { expect(f.strips.every(s => s.layer.mock.calls.at(-1)?.[0] === null)).toBe(true) })
+    f.frame.set(WINDOW)
+    vi.advanceTimersByTime(300)
+    expect(f.frame.onCover).not.toHaveBeenCalled()
+    f.frame.set(SCREEN)
+    vi.advanceTimersByTime(1000)
+    expect(f.frame.onCover).toHaveBeenCalledTimes(1)
     f.frame.dispose()
   })
   it('fades out before it appears elsewhere, with the same four strips', () => {

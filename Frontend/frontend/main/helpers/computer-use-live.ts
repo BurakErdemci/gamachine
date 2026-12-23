@@ -64,6 +64,7 @@ export interface LiveWindow {
 export interface IndicatorWindow extends LiveWindow {
   close(): void
   showInactive(): void
+  moveTop?(): void
   hide?(): void
   getPosition(): number[]
   setBounds?(bounds: Rect): void
@@ -302,6 +303,8 @@ export class ComputerLive {
     this.clear = deps.clearTimeout ?? clearTimeout
     this.log = deps.log ?? (() => {})
     this.prefs = this.readPrefs()
+    // Stop is never under the light.
+    if (deps.frame) deps.frame.onCover = () => { try { this.indicator?.moveTop?.() } catch { /* closing */ } }
   }
 
   /** True for the indicator window, so the caller can tell it from the main window. */

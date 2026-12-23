@@ -43,6 +43,8 @@ const SHAPES: Record<FramePlace['kind'], Shape> = {
   window: { line: 2, bracket: 5, reach: 30, cut: 4, rest: 0.72, swing: 0.1 },
 }
 const INK_WIDTH = 2
+/** Around the whole screen the light also falls inwards, fading out before the strip ends. Two rows a step: no bands seen. */
+const GLOW = { step: 2, alpha: 0.42, fade: 2.2 }
 /** An offset of the ink's width across a 45 degree end. */
 const INK_SLANT = 3
 
@@ -90,6 +92,17 @@ export function stripCells(kind: FramePlace['kind'], edge: Edge, size: { width: 
     if (last && JSON.stringify(last.spans) === JSON.stringify(all)) last.n++
     else rows.push({ d, n: 1, spans: all })
   }
+  if (kind === 'screen') {
+    // Between the brackets it starts at the thin line, under them where they end.
+    for (let d = shape.line + INK_WIDTH; d < STRIP; d += GLOW.step) {
+      const alpha = Math.round(255 * GLOW.alpha * (1 - d / STRIP) ** GLOW.fade)
+      if (alpha < 1) break
+      const n = Math.min(GLOW.step, STRIP - d)
+      // The corner is cut like a picture frame's: no pixel lies under two strips.
+      const from = d < depth ? reach + INK_SLANT : flat ? d : d + n
+      if (length > 2 * from) rows.push({ d, n, spans: [[from, length - from, `#${alpha.toString(16).padStart(2, '0')}${LIGHT.slice(1)}`]] })
+    }
+  }
   return rows.flatMap(({ d, n, spans: list }) => list.map(([from, to, color]): Cell => {
     const across = edge === 'top' || edge === 'left' ? d : STRIP - d - n
     return flat ? { x: from, y: across, width: to - from, height: n, color } : { x: across, y: from, width: n, height: to - from, color }
@@ -121,6 +134,8 @@ export interface FrameDeps {
 export class ComputerFrame {
   /** The app asks for less motion: like the system's wish, the frame then stands still. */
   still = false
+  /** The strips just went over everything: what must stay over them (the plate with Stop) goes up again. */
+  onCover: (() => void) | null = null
   private strips: FrameStrip[] = []
   private wanted: FramePlace | null = null
   private drawn: FramePlace | null = null
@@ -236,7 +251,7 @@ export class ComputerFrame {
     if (!this.strips.every(strip => strip.layer(place.above))) {
       this.strips.forEach(strip => strip.hide())
       this.wanted = this.drawn = null
-    }
+    } else if (place.above === null) this.onCover?.()
   }
 
   private paint(place: FramePlace, now: number) {
