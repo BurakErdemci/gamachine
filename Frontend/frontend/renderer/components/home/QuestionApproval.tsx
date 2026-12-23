@@ -3,6 +3,7 @@ import { Check } from 'lucide-react';
 import { ApprovalCard, CheckIcon } from './ApprovalCard';
 import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
+import { GateCardState, useGateCardState } from '../../lib/gateCardState';
 
 interface QuestionOption { label: string; description?: string; }
 export interface QuestionItem {
@@ -14,6 +15,7 @@ export interface QuestionItem {
 
 interface QuestionApprovalProps {
   questions: QuestionItem[];
+  state?: GateCardState;
   // answers: { "<question text>": "<answer string>" } — see WIRE SHAPE below.
   onSubmit: (answers: Record<string, string>) => void;
   /** A phone is paired. It can answer only one single-select question (backend
@@ -54,11 +56,11 @@ export const phoneCanAnswer = (questions: { multiSelect?: boolean; options?: unk
  * still had no selection on screen. Only the payload keys stay textual, because
  * the SDK matches them against the text it sent (see WIRE SHAPE above).
  */
-const QuestionGateCard: React.FC<QuestionApprovalProps> = ({ questions, onSubmit, phonePaired }) => {
+const QuestionGateCard: React.FC<QuestionApprovalProps> = ({ questions, onSubmit, phonePaired, state }) => {
   const { t } = useLang();
-  const [picks, setPicks] = useState<Record<number, string[]>>({});
-  const [custom, setCustom] = useState<Record<number, string>>({});
-  const [skipped, setSkipped] = useState<Record<number, boolean>>({});
+  const [localState] = useState(() => state ?? new GateCardState());
+  const draftState = state ?? localState;
+  const { draft: { picks, custom, skipped } } = useGateCardState(draftState);
 
   const answerFor = (qi: number): string => {
     const parts = [...(picks[qi] || [])];
@@ -79,31 +81,28 @@ const QuestionGateCard: React.FC<QuestionApprovalProps> = ({ questions, onSubmit
   // rather than something a stray click can silently reverse. Anyone removing
   // the `disabled` props has to add the un-skip side effect back here.
   const togglePick = (qi: number, q: QuestionItem, label: string) => {
-    if (!q.multiSelect) {
-      // Single select: a pick and typed text would contradict each other, so
-      // each clears the other. Re-clicking the pick clears it — the only way
-      // back out of a misclick when there is no radio group to reset.
-      setCustom((c) => ({ ...c, [qi]: '' }));
-    }
-    setPicks((p) => {
-      const cur = p[qi] || [];
-      if (q.multiSelect) {
-        return {
-          ...p,
-          [qi]: cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label],
-        };
-      }
-      return { ...p, [qi]: cur[0] === label ? [] : [label] };
+    draftState.editDraft(draft => {
+      const current = draft.picks[qi] || [];
+      const picks = current.includes(label) ? current.filter(x => x !== label) : q.multiSelect ? [...current, label] : [label];
+      // Single-select text and picks are mutually exclusive. Pressing the selected option clears it.
+      return {
+        ...draft,
+        picks: { ...draft.picks, [qi]: picks },
+        custom: q.multiSelect ? draft.custom : { ...draft.custom, [qi]: '' },
+      };
     });
   };
 
   const typeCustom = (qi: number, q: QuestionItem, value: string) => {
-    if (!q.multiSelect && value.trim()) setPicks((p) => ({ ...p, [qi]: [] }));
-    setCustom((c) => ({ ...c, [qi]: value }));
+    draftState.editDraft(draft => ({
+      ...draft,
+      picks: !q.multiSelect && value.trim() ? { ...draft.picks, [qi]: [] } : draft.picks,
+      custom: { ...draft.custom, [qi]: value },
+    }));
   };
 
   const toggleSkip = (qi: number) =>
-    setSkipped((s) => ({ ...s, [qi]: !s[qi] }));
+    draftState.editDraft(draft => ({ ...draft, skipped: { ...draft.skipped, [qi]: !draft.skipped[qi] } }));
 
   const submit = () => {
     const answers: Record<string, string> = {};
@@ -239,7 +238,7 @@ const QuestionGateCard: React.FC<QuestionApprovalProps> = ({ questions, onSubmit
  * change discards whatever state the card holds, including state that does not
  * exist yet.
  */
-export const QuestionApproval: React.FC<QuestionApprovalProps> = ({ questions, onSubmit, phonePaired }) => {
+export const QuestionApproval: React.FC<QuestionApprovalProps> = ({ questions, onSubmit, phonePaired, state }) => {
   // Array references cannot be React keys, so map each one to a number the
   // first time it is seen. Compared by reference, so a re-render with the same
   // gate keeps the same key and the user's half-filled answers survive.
@@ -248,5 +247,5 @@ export const QuestionApproval: React.FC<QuestionApprovalProps> = ({ questions, o
     gate.current = { questions, key: (gate.current?.key ?? 0) + 1 };
   }
 
-  return <QuestionGateCard key={gate.current.key} questions={questions} onSubmit={onSubmit} phonePaired={phonePaired} />;
+  return <QuestionGateCard key={gate.current.key} questions={questions} state={state} onSubmit={onSubmit} phonePaired={phonePaired} />;
 };

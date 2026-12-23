@@ -35,6 +35,7 @@ import { TEAM_CHATS_TOOL, TEAM_SEND_TOOL } from '../../components/home/CommandAp
 import { cevir } from '../../lib/i18n';
 import { backendWorkspacePath } from '../../lib/backendWorkspacePath';
 import { onCardClosed } from '../../lib/remoteControl';
+import { bindPendingGateCard, prunePendingGateCards, retirePendingGate, stateForGate } from '../../lib/gateCardState';
 import type { QuestionItem } from '../../components/home/QuestionApproval';
 
 /**
@@ -430,6 +431,7 @@ export const useMCPApproval = ({
   // within a second too (the answer takes it out of `/mcp-pending`), but
   // silently; this closes it at once and lets the caller say who answered.
   useEffect(() => onCardClosed(gateId => {
+    retirePendingGate(gateId);
     let held = false;
     if (activeGateRef.current?.gateId === gateId) {
       appliedPoll.current = pollSequence.current;
@@ -471,6 +473,8 @@ export const useMCPApproval = ({
       }
       return;
     }
+
+    prunePendingGateCards(pending);
 
     // Every entry goes to exactly one place, decided by its owner alone: a
     // chat (card slot, only while that chat is on screen) or the tray. That is
@@ -523,6 +527,7 @@ export const useMCPApproval = ({
         const risk = gateRisk(pending[open.gateId]);
         if (risk.riskReason !== open.riskReason || risk.riskDetail !== open.riskDetail) {
           const refreshed: McpActiveGate = { ...open, riskReason: risk.riskReason, riskDetail: risk.riskDetail };
+          bindPendingGateCard(refreshed, stateForGate(open));
           activeGateRef.current = refreshed;
           setActiveGate(refreshed);
         }
@@ -555,6 +560,7 @@ export const useMCPApproval = ({
       } else if (req?.kind === 'question') {
         gate.helperCard = { kind: 'question', questions: Array.isArray(req.questions) ? req.questions : [] };
       }
+      const cardState = bindPendingGateCard(gate);
       activeGateRef.current = gate;
       setActiveGate(gate);
       if (gate.helperCard) return;
@@ -607,16 +613,19 @@ export const useMCPApproval = ({
       } else if (typeof tool === 'string' && tool.startsWith('computer_')) {
         // Drawn from `activeGate.computer` by McpApprovalCards; no shared slot to clear.
         const withComputer: McpActiveGate = { ...gate, computer: computerCardInfo(tool, params, req) };
+        bindPendingGateCard(withComputer, cardState);
         activeGateRef.current = withComputer;
         setActiveGate(withComputer);
         clearActiveCardRef.current = null;
       } else if (typeof tool === 'string' && tool.startsWith('browser_')) {
         const withBrowser: McpActiveGate = { ...gate, browser: browserCardInfo(tool, params) };
+        bindPendingGateCard(withBrowser, cardState);
         activeGateRef.current = withBrowser;
         setActiveGate(withBrowser);
         clearActiveCardRef.current = null;
       } else if (tool === BLENDER_CARD_TOOL) {
         const withBlender: McpActiveGate = { ...gate, blender: blenderCardInfo(params) };
+        bindPendingGateCard(withBlender, cardState);
         activeGateRef.current = withBlender;
         setActiveGate(withBlender);
         clearActiveCardRef.current = null;
@@ -692,8 +701,11 @@ export const useMCPApproval = ({
     pollingRef.current = setInterval(tick, POLL_INTERVAL_MS);
     return () => {
       if (pollingRef.current) { clearInterval(pollingRef.current); pollingRef.current = null; }
+      appliedPoll.current = pollSequence.current;
+      prunePendingGateCards({});
+      dismissActive();
     };
-  }, [API, enabled]);
+  }, [API, enabled, dismissActive]);
 
   // Switching chats hands the slot to the new chat at once instead of on the
   // next tick. Skipped on mount: the effect above already polls then, and a
@@ -718,11 +730,17 @@ export const useMCPApproval = ({
    * ve sıradaki isteğin gösterilmesine izin verir. Kararı GÖNDERMEZ — gönderme
    * kartın kendi handler'ında, çünkü her kartın toast metni farklı.
    */
+  const activeCardState = stateForGate(activeGate);
   const resolveActiveGate = useCallback(() => {
-    if (activeGateRef.current?.gateId !== activeGate?.gateId) return;
+    const open = activeGateRef.current;
+    if (!open || stateForGate(open) !== activeCardState) return;
+    const status = activeCardState.read().status;
+    // A completed presentation keeps its lock through its own state object.
+    // The same id in the next poll can already belong to a fresh backend run.
+    if (status === 'decided' || status === 'failed') retirePendingGate(open.gateId);
     appliedPoll.current = pollSequence.current;
     dismissActive();
-  }, [activeGate?.gateId, dismissActive]);
+  }, [activeCardState, dismissActive]);
 
   /*
    * ⚠️ BURADA ESKİDEN DÖRT RESPONDER + `respond` VARDI, SİLİNDİLER (2026-07-29).

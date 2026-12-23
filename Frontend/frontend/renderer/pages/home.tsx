@@ -883,12 +883,12 @@ export default function Home() {
     if (hedef) openInPanel(hedef);
   };
 
-  const handleSendMessage = async (msg?: string, images?: string[], videos?: any[], files?: UserFileAttachment[]) => {
+  const handleSendMessage = async (msg?: string, images?: string[], videos?: any[], files?: UserFileAttachment[], source?: 'crew') => {
     // `??`, not `||`: an image-only send passes '' and must not pick up the parent's copy, which
     // typing never updates (a card's deleted prompt went out with the image).
-    const draft = msg ?? chat.chatInput;
+    const draft = msg ?? (source === 'crew' ? '' : chat.chatInput);
     let input = draft.trim();
-    if (!input && (!images || images.length === 0) && (!videos || videos.length === 0) && (!files || files.length === 0) && !hasBrowserChips(chat.activeConvId)) return false;
+    if (!input && (!images || images.length === 0) && (!videos || videos.length === 0) && (!files || files.length === 0) && (source === 'crew' || !hasBrowserChips(chat.activeConvId))) return false;
 
     // Send-gate: aktif bulut sağlayıcının API key'i yoksa göndermeyi engelle (net uyarı +
     // Ayarlar). Optimistic model seçimiyle beraber → keyless modele geçilse bile sessizce
@@ -927,10 +927,11 @@ export default function Home() {
     // dosyayı kendisi okuyabilir; yalnız kaydedilmemiş buffer ayrıca gönderilir.
     const unsavedEditorContext = getUnsavedEditorContext(fs.code, fs.isDirty);
     const dispatch = (onDispatch?: (sizeError?: PhoneChatSizeError) => void) =>
-      chat.sendMessage(input, unsavedEditorContext, lang, chat.generationMode, thinkingLevel, fs.setPendingGenFiles, fs.setPendingDelete, images, ultracode, videos, 'user', undefined, draft, undefined, undefined, files, onDispatch);
-    if (isRemotePage()) {
+      chat.sendMessage(input, unsavedEditorContext, lang, chat.generationMode, thinkingLevel, fs.setPendingGenFiles, fs.setPendingDelete, images, ultracode, videos, 'user', undefined, draft, undefined, undefined, files, onDispatch, undefined, source);
+    if (source === 'crew' || isRemotePage()) {
       return new Promise<void | false | PhoneChatSizeError>(resolve => {
-        void dispatch(resolve).then(() => resolve(false), () => resolve(false));
+        void dispatch(error => resolve(source === 'crew' && error ? false : error))
+          .then(() => resolve(false), () => resolve(false));
       });
     }
     void dispatch();
