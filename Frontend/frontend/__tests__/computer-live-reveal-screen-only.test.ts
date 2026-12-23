@@ -20,11 +20,11 @@ function fixture(tool: string | null) {
     } })) },
     baseUrl: () => 'http://localhost:9', appToken: 'test-token', platform: 'darwin',
     userData: 'user', spawn: vi.fn(), windows: () => [],
-    newIndicator: vi.fn(), loadIndicator: vi.fn(), preload: 'preload.js',
-    workAreas: () => ({ primary: { x: 0, y: 0, width: 1440, height: 900 }, all: [] }),
+    newIndicator: vi.fn(() => { throw new Error('no windows here') }), loadIndicator: vi.fn(), preload: 'preload.js',
+    screens: () => { const primary = { id: 1, bounds: { x: 0, y: 0, width: 1440, height: 900 }, workArea: { x: 0, y: 0, width: 1440, height: 900 } }; return { primary, all: [primary] } },
     shortcut: { register: vi.fn(() => true), unregister: vi.fn() },
     fs: { readFileSync: vi.fn(() => { throw new Error('ENOENT') }), writeFileSync: vi.fn() },
-    focusMain: vi.fn(), now: () => state.now, mainVisible: () => true,
+    focusMain: vi.fn(), now: () => state.now,
   }
   return { live: new ComputerLive(deps), deps }
 }

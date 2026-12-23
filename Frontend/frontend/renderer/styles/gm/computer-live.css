@@ -1,4 +1,4 @@
-/* Computer use, live presence: the right panel's "Bilgisayar" tab and the floating tag
+/* Computer use, live presence: the right panel's "Bilgisayar" tab and the plate at the top of the screen
    (pages/computer-live.tsx). Built from the toast plate's tokens (--toast-*), so every theme,
    Özel included, paints it with values it already defines. Calm by design: one slow dot,
    no blur, nothing that moves except the mirrored window itself. */
@@ -37,32 +37,37 @@
 .cul-stop:disabled { opacity: .6; cursor: default; }
 .cul-stop-ic { width: 10px; height: 10px; fill: currentColor; }
 
-/* ---------- the floating tag (its own transparent window) ---------- */
+/* ---------- the plate (its own transparent window) ---------- */
 
 /* By class only: pages/computer-live.tsx sets it before the tag is drawn. `html:has(.cul-tag)` here
    made every element added in the main window restyle more of the page (22 Dec 2026). */
 :root.cul-window, :root.cul-window body { background: transparent !important; overflow: hidden; }
 :root.cul-window body { margin: 0; user-select: none; }
 
-/* The plate follows the window so app text-size zoom cannot push it past the window edge. */
+/* The window is the plate (PLATE_SIZE in main/helpers/computer-use-live.ts), less the 4 px its hard shadow needs:
+   nothing of it lies over the user's app without being a control. Shares of the window, not pixels, so
+   that no text-size zoom can push it past the edge. Nothing here runs by itself. */
 .cul-ind {
-  position: fixed; left: 2px; top: 2px;
-  width: calc(100vw - 12px); height: calc(100vh - 12px);
-  display: flex; flex-direction: column; gap: calc((100vh - 12px) * 8 / 308);
+  position: fixed; left: 1px; top: 1px;
+  width: calc(100vw - 6px); height: calc(100vh - 6px);
+  display: flex; flex-direction: column; gap: 8px;
+  animation: cul-in .2s var(--g-ease-exit, ease-out);
 }
+@keyframes cul-in { from { opacity: 0; transform: translateY(-8px); } }
+.cul-ind[data-leaving] { opacity: 0; transform: translateY(-8px); transition: opacity .2s ease-in, transform .2s ease-in; pointer-events: none; }
 
 .cul-tag {
-  position: relative; flex: 0 0 calc((100vh - 12px) * 52 / 308); width: 100%; box-sizing: border-box;
-  display: flex; align-items: center; gap: 8px; padding: 0 8px 0 0;
+  position: relative; flex: 0 0 58px; width: 100%; box-sizing: border-box;
+  display: flex; align-items: center; gap: 10px; padding: 0 9px 0 0;
   background: var(--toast-bg); color: var(--toast-text);
   border: var(--line-w, 1px) solid var(--toast-line); border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-card);
+  box-shadow: 3px 3px 0 #12151F;
   font-family: var(--font-body);
 }
 .cul-ind-preview {
   position: relative; flex: 1 1 auto; min-height: 0; width: 100%; box-sizing: border-box;
   border: var(--line-w, 1px) solid var(--toast-line); border-radius: var(--radius-lg);
-  background: var(--toast-bg); color: var(--toast-text); box-shadow: var(--shadow-card);
+  background: var(--toast-bg); color: var(--toast-text); box-shadow: 3px 3px 0 #12151F;
   overflow: hidden; padding: 0; cursor: pointer;
   display: flex; align-items: center; justify-content: center;
   font-family: var(--font-body); -webkit-app-region: no-drag;
@@ -74,26 +79,41 @@
 .cul-grip {
   -webkit-app-region: drag; align-self: stretch; flex: none; width: 14px; cursor: grab;
   background: radial-gradient(circle, var(--toast-line) 1.2px, transparent 1.6px) center / 6px 6px;
-  background-clip: content-box; padding: 10px 0 10px 5px;
+  background-clip: content-box; padding: 11px 0 11px 6px;
 }
-.cul-tag-body, .cul-stop { -webkit-app-region: no-drag; }
+.cul-tag-body, .cul-stop, .cul-eye { -webkit-app-region: no-drag; }
 .cul-tag-body {
-  flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; height: 100%;
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 11px; height: 100%;
   padding: 0; background: none; border: 0; color: inherit; text-align: left; cursor: pointer;
 }
 .cul-tag-body:focus-visible { outline: 2px solid var(--toast-ok); outline-offset: -2px; }
-.cul-tag-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; container-type: inline-size; }
-/* Title size follows the text column so a wide theme font still fits whole (no ellipsis) */
-.cul-tag-title { font-size: clamp(11px, 4.6cqi, 12.5px); font-weight: 600; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cul-face { --rb: 46px; }
+.cul-tag-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; container-type: inline-size; }
+/* Title size follows the text column so a wide theme font still fits whole; only a long helper name is cut. */
+.cul-tag-title { font-size: clamp(12px, 5.6cqi, 14.5px); font-weight: 600; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cul-tag-meta {
   display: flex; align-items: baseline; gap: 5px; min-width: 0;
-  font-size: 11px; color: var(--toast-info); white-space: nowrap;
+  font-size: 12px; line-height: 1.25; color: var(--toast-info); white-space: nowrap;
 }
-.cul-tag-meta .cul-app {
-  overflow: hidden; text-overflow: ellipsis;
-  font-family: var(--font-label); text-transform: var(--label-case); letter-spacing: var(--label-track);
+.cul-tag-meta > * { flex: none; }
+/* The app's name gives way first: what it does and whose the mouse is are always whole. */
+.cul-tag-meta .cul-app { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--toast-text); }
+.cul-hands[data-its] { color: var(--toast-ok); font-weight: 600; }
+.cul-tag > .cul-time { flex: none; font-size: 11.5px; color: var(--toast-info); }
+.cul-eye {
+  flex: none; width: 30px; height: 30px; padding: 0; display: grid; place-items: center;
+  background: none; border: 0; border-radius: var(--radius-md); color: var(--toast-info); cursor: pointer;
 }
-.cul-tag .cul-stop { height: 30px; }
+.cul-eye svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.4; }
+.cul-eye:hover, .cul-eye[aria-pressed="true"] { color: var(--toast-ok); }
+.cul-eye:focus-visible { outline: 2px solid var(--toast-ok); outline-offset: -2px; }
+.cul-tag .cul-stop { height: 34px; padding: 0 11px; gap: 7px; }
+.cul-tag .cul-stop:active:not(:disabled) { transform: translateY(1px); }
+.cul-keys { font: 500 10.5px/1 var(--font-mono); letter-spacing: 0; text-transform: none; opacity: .72; padding-left: 7px; border-left: 1px solid currentColor; }
+
+.cul-ind[data-form="small"] .cul-tag { flex-basis: 100%; gap: 6px; padding: 0 6px 0 8px; }
+.cul-ind[data-form="small"] .cul-face { --rb: 32px; }
+.cul-ind[data-form="small"] .cul-stop { width: 28px; height: 26px; padding: 0; justify-content: center; }
 
 /* ---------- the right-panel tab ---------- */
 
@@ -140,6 +160,7 @@
   background: transparent; border: 0; border-radius: 0; box-shadow: none; isolation: isolate;
   filter: drop-shadow(3px 3px 0 #12151F);
 }
+[data-theme="arena"] .cul-ind[data-form="small"] .cul-tag { --c: 7px; }
 [data-theme="arena"] .cul-tag::before,
 [data-theme="arena"] .cul-tag::after,
 [data-theme="arena"] .cul-ind-preview::before,
@@ -148,6 +169,9 @@
 [data-theme="arena"] .cul-tag::after, [data-theme="arena"] .cul-ind-preview::after { z-index: -1; inset: 1px; background: linear-gradient(to right, var(--toast-ok) 3px, var(--toast-bg) 3px); }
 [data-theme="arena"] .cul-ind-preview { clip-path: var(--chamfer); }
 [data-theme="arena"] .cul-stop { clip-path: var(--clip-sm); border-radius: 0; }
+/* On the plate it is a filled piece: a thin line would be cut away at the corners. */
+[data-theme="arena"] .cul-tag .cul-stop { border: 0; background: color-mix(in srgb, var(--toast-err) 20%, var(--toast-bg)); color: var(--toast-err); }
+[data-theme="arena"] .cul-tag .cul-stop:hover:not(:disabled) { background: var(--toast-err); color: var(--toast-bg); }
 [data-theme="arena"] .cul-screen { clip-path: var(--clip-md); border-radius: 0; }
 [data-theme="arena"] .cul-dot, [data-theme="arena"] .cul-dot::after { border-radius: 0; transform: rotate(45deg); }
 [data-theme="arena"] .cul-dot::after { animation-name: cul-breath-diamond; }
@@ -168,8 +192,12 @@
 
 /* Reduced motion: the ring stands still; the dot alone says "live". */
 @media (prefers-reduced-motion: reduce) {
+  .cul-ind { animation: none; }
+  .cul-ind[data-leaving] { transform: none; }
   .cul-dot::after { animation: none; opacity: .35; transform: scale(1); }
   [data-theme="arena"] .cul-dot::after { transform: rotate(45deg); }
 }
+:root[data-motion="reduced"] .cul-ind { animation: none; }
+:root[data-motion="reduced"] .cul-ind[data-leaving] { transform: none; }
 :root[data-motion="reduced"] .cul-dot::after { animation: none; opacity: .35; transform: scale(1); }
 :root[data-motion="reduced"][data-theme="arena"] .cul-dot::after { transform: rotate(45deg); }

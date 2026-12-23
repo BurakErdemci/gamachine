@@ -118,7 +118,7 @@ def test_allowed_call_is_active_for_fifteen_seconds():
     assert snap["active"] is True and snap["conversation_id"] == 5
     assert snap["started_at"] == 100_000
     assert snap["last"] == {"tool": "computer_click", "bundle_id": "com.apple.TextEdit", "app_name": "TextEdit",
-                            "pid": 4242, "window_id": 77, "at": 100_000, "decision": "allow"}
+                            "pid": 4242, "window_id": 77, "at": 100_000, "decision": "allow", "foreground": False}
     assert snap["target"] == {"bundle_id": "com.apple.TextEdit", "app_name": "TextEdit", "pid": 4242, "window_id": 77}
     assert activity.snapshot(now=115.0)["active"] is True
     assert activity.snapshot(now=115.1)["active"] is False
@@ -186,7 +186,7 @@ def test_granted_call_through_the_gate_becomes_active(env):
     snap = env.client.get("/computer-use/activity").json()
     assert snap["active"] is True and snap["conversation_id"] == 1
     assert snap["last"]["decision"] == "allow" and snap["last"]["window_id"] == 77
-    assert set(snap) == {"active", "conversation_id", "started_at", "last", "target", "ended"}
+    assert set(snap) == {"active", "conversation_id", "started_at", "last", "target", "ended", "who"}
     assert "secret" not in json.dumps(snap).lower()
 
 
@@ -209,3 +209,32 @@ def test_denied_and_unowned_calls_never_become_active(env):
     grant(env)
     assert request(env, "unowned", conversation_id=3)["approved"] is True
     assert env.client.get("/computer-use/activity").json()["active"] is False
+
+
+def test_only_a_call_that_takes_the_mouse_is_foreground():
+    for value, expected in ((True, True), (False, False), ("yes", False), (None, False)):
+        activity.record(5, "computer_click", {**PARAMS, "foreground": value}, "allow", now=100.0)
+        assert activity.snapshot(now=101.0)["last"]["foreground"] is expected
+
+
+@pytest.mark.parametrize("helper,model,who", [
+    ({"name": "Kapı ressamı", "provider_type": "subscription", "model_name": "gpt-6.2-sol"}, None,
+     {"provider": "subscription", "model": "gpt-6.2-sol", "helper": "Kapı ressamı"}),
+    (None, ("subscription", "claude-opus-5-6"), {"provider": "subscription", "model": "claude-opus-5-6", "helper": None}),
+    (None, None, {"provider": None, "model": None, "helper": None}),
+])
+def test_the_live_answer_names_who_is_at_the_computer(env, helper, model, who):
+    env.db.get_subagent_by_child.return_value = helper
+    env.db.get_conversation_model.return_value = model
+    assert env.client.get("/computer-use/activity").json()["who"] is None
+    grant(env)
+    request(env)
+    assert env.client.get("/computer-use/activity").json()["who"] == who
+
+
+def test_an_unreadable_name_never_hides_the_live_run(env):
+    env.db.get_subagent_by_child.side_effect = RuntimeError("locked")
+    grant(env)
+    request(env)
+    snap = env.client.get("/computer-use/activity").json()
+    assert snap["active"] is True and snap["who"] is None

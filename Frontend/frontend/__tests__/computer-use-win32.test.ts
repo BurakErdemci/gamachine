@@ -216,7 +216,7 @@ describe('halt shortcut', () => {
         windows: () => [], newIndicator: indicator as any, loadIndicator: vi.fn(async () => {}), preload: '/p.js',
         workAreas: () => ({ primary: area, all: [area] }), shortcut,
         fs: { readFileSync: vi.fn(() => { throw new Error('ENOENT') }), writeFileSync: vi.fn() },
-        focusMain: vi.fn(), mainVisible: () => false, now: () => Date.now(), setTimeout, clearTimeout, log: vi.fn(),
+        focusMain: vi.fn(), now: () => Date.now(), setTimeout, clearTimeout, log: vi.fn(),
       } as unknown as ComputerLiveDeps
       const live = new ComputerLive(deps)
       live.beginPolling()

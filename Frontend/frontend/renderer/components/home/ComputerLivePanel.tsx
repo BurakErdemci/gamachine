@@ -25,9 +25,15 @@ export interface LiveState {
   appName: string | null;
   /** Main's Stop did not reach the backend (indicator button or shortcut); the run is still live. */
   haltError: boolean;
+  /** The agent behind the run, as the backend names it. */
+  who: { provider: string | null; model: string | null; helper: string | null } | null;
+  /** The agent has the mouse or the keyboard now, not only a window in the background. */
+  front: boolean;
+  /** The floating plate's shape (ComputerLiveIndicator.tsx). */
+  plate: { form: 'full' | 'small'; preview: boolean };
 }
 
-const EMPTY: LiveState = { active: false, running: false, conversationId: null, startedAt: null, last: null, target: null, appName: null, haltError: false };
+const EMPTY: LiveState = { active: false, running: false, conversationId: null, startedAt: null, last: null, target: null, appName: null, haltError: false, who: null, front: false, plate: { form: 'full', preview: false } };
 
 
 const isMac = () => typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent || '');
@@ -48,6 +54,9 @@ function toState(raw: any): LiveState {
     last,
     target,
     haltError: raw.haltError === true,
+    who: raw.who && typeof raw.who === 'object' ? { provider: name(raw.who.provider), model: name(raw.who.model), helper: name(raw.who.helper) } : null,
+    front: raw.front === true,
+    plate: { form: raw.plate?.form === 'small' ? 'small' : 'full', preview: raw.plate?.preview === true },
     appName: name(target?.app_name) ?? name(last?.app_name) ?? name(target?.bundle_id) ?? name(last?.bundle_id),
   };
 }

@@ -67,6 +67,13 @@ def test_verified_owner_refreshes_activity_without_journal_or_pending_changes(en
     assert env.client.get("/mcp-pending", headers=TOKEN).json()["pending"] == {}
 
 
+def test_a_step_that_takes_the_mouse_is_told_apart(env):
+    heartbeat(env, {"conversation_id": 1, "params": {**PARAMS, "foreground": True}})
+    assert activity.snapshot()["last"]["foreground"] is True
+    heartbeat(env)
+    assert activity.snapshot()["last"]["foreground"] is False
+
+
 @pytest.mark.parametrize("cid", [1, 7])
 def test_halted_owner_or_unverified_claim_cannot_refresh(env, cid):
     halt(env, cid)

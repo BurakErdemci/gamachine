@@ -243,6 +243,8 @@ async def _merge_panel_windows(result, pid):
 async def _batch_stop(params, check_only=False) -> str | None:
     try:
         body = {"params": {key: params.get(key) for key in ("bundle_id", "app_name", "pid", "window_id")}}
+        if params.get("foreground") is True:
+            body["params"]["foreground"] = True
         if check_only:
             body["check"] = True
         conversation_id = approval_bridge._conversation_id_from_env()
@@ -754,7 +756,11 @@ class ComputerServer:
                         await asyncio.sleep(delay_ms / 1000)
                 # The step's one recorded backend question; steps after the first and foreground steps ask once more, check-only,
                 # after the front guard.
-                stop_reason = await self.approvals.batch_stop(params)
+                asked = {key: value for key, value in params.items() if key != "foreground"}
+                if _foreground({**base, **step}):
+                    # Of this step, not of the whole batch: the desktop shows who has the mouse now.
+                    asked["foreground"] = True
+                stop_reason = await self.approvals.batch_stop(asked)
                 if stop_reason is not None:
                     break
                 if i > 0 and "pid" in base:
