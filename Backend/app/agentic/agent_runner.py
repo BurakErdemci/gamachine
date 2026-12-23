@@ -3329,6 +3329,9 @@ class AgentRunner:
                             yield AgentEvent("text", {"content": event.get("text", "")})
                         elif etype == "thinking":
                             yield AgentEvent("thinking", {"text": event.get("text", "")})
+                        elif etype in ("tool_call", "tool_result"):
+                            yield AgentEvent(etype, {key: value for key, value in event.items()
+                                                     if key != "type"})
                         elif etype == "warning":
                             yield AgentEvent("warning", {k: event[k] for k in ("message", "code", "detail")
                                                          if k in event})

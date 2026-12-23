@@ -593,7 +593,7 @@ class KimiProvider(BaseCLIProvider):
     # result; meta retry lines; a meta resume hint carrying the session id last.
     # Failures are stderr text plus exit 1, except "session occupied", which is
     # a role-less {"type": "error"} line and exit 4.
-    def _stream_json_events(self, ev, text_so_far: str):
+    def _stream_json_events(self, ev, text_so_far: str, tools):
         if not isinstance(ev, dict):
             return []
         role = ev.get("role")
@@ -608,19 +608,10 @@ class KimiProvider(BaseCLIProvider):
                 if text_so_far and not text_so_far.endswith("\n"):
                     text = "\n\n" + text
                 out.append({"type": "delta", "text": text})
-            for call in ev.get("tool_calls") or []:
-                fn = call.get("function") if isinstance(call, dict) else None
-                name = fn.get("name") if isinstance(fn, dict) else None
-                if name:
-                    out.append({"type": "thinking",
-                                "text": self._kimi_tool_hint(name, fn.get("arguments"))})
+            out.extend(tools.parse(ev) or [])
             return out
         if role == "tool":
-            result = ev.get("content")
-            if not isinstance(result, str):
-                result = json.dumps(result, ensure_ascii=False) if result is not None else ""
-            result = result[:200].strip()
-            return [{"type": "thinking", "text": f"↩ {result}"}] if result else []
+            return tools.parse(ev)
         if role == "meta":
             kind = ev.get("type")
             if kind == "session.resume_hint" and ev.get("session_id"):
@@ -639,19 +630,6 @@ class KimiProvider(BaseCLIProvider):
             return [{"type": "error", "content": f"❌ Kimi Code: {message or _say(self.language, 'bilinmeyen hata', 'unknown error')}",
                      "code": str(ev.get("code") or "kimi_error")}]
         return []  # goal.summary and lines this version does not write
-
-    @staticmethod
-    def _kimi_tool_hint(name: str, arguments) -> str:
-        hint = f"🔧 `{name}`"
-        try:
-            args = json.loads(arguments) if isinstance(arguments, str) else arguments
-        except ValueError:
-            return hint
-        if isinstance(args, dict):
-            for key in ("path", "file_path", "command", "action"):
-                if args.get(key):
-                    return hint + f" → `{str(args[key])[:80]}`"
-        return hint
 
     # ── failures ───────────────────────────────────────────────────────────
     # STATUS_STACK_BUFFER_OVERRUN: measured on Windows (kimi 2.5.3, 14 Nov 2026)

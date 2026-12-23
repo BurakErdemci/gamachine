@@ -275,10 +275,14 @@ def test_a_turn_streams_text_tools_and_session_and_ignores_unknown_lines(run_kim
     assert deltas == "Sahneye bakıyorum.\n\nPlayer sınıfı boş."
     assert events[-1] == {"type": "final", "text": "Sahneye bakıyorum.\n\nPlayer sınıfı boş."}
     thinking = [e["text"] for e in events if e["type"] == "thinking"]
-    assert thinking[0] == "🔧 `mcp__unityai__read_file` → `Assets/Player.cs`"
-    assert thinking[1] == "↩ public class Player {}"
-    assert thinking[2].startswith("↻") and "2/3" in thinking[2] and "overloaded" in thinking[2]
-    assert len(thinking) == 3
+    assert [e["type"] for e in events] == [
+        "delta", "tool_call", "tool_result", "thinking", "delta", "session_meta", "final"]
+    assert events[1] == {"type": "tool_call", "tool": "Read", "tool_id": "call_1",
+                         "arguments": {"file_path": "Assets/Player.cs"}, "summary": "Assets/Player.cs"}
+    assert events[2] == {"type": "tool_result", "tool": "Read", "tool_id": "call_1", "success": True,
+                         "summary": "public class Player {}", "output": "public class Player {}"}
+    assert thinking[0].startswith("↻") and "2/3" in thinking[0] and "overloaded" in thinking[0]
+    assert len(thinking) == 1
     assert [e for e in events if e["type"] == "session_meta"] == [
         {"type": "session_meta", "session_id": "sess-42"}]
     # The meta version line, the goal summary and the non-object lines left no text.
