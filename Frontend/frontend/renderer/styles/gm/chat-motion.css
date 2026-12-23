@@ -200,6 +200,9 @@ code.decided-what { font-size: 13px; color: var(--ink); }
 .watch-shot + .crew-bot { padding-top: 8px; }
 .crew-words { display: flex; flex-direction: column; min-width: 0; padding-bottom: 1px; font-size: 14px; line-height: 20px; color: var(--ink-dim); transition: opacity 160ms ease-out; }
 .crew-words .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--ink); }
+/* the press is answered at once; the crew's screen comes a moment later */
+.crew-bot .rb { transition: scale 90ms ease-out; transform-origin: 50% 100%; }
+.crew-bot:active .rb { scale: .92; }
 .crew-bot:hover .nm { text-decoration: underline; text-underline-offset: 3px; }
 .crew-bot:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 .crew-does { display: block; min-width: 0; font-size: 13px; }
