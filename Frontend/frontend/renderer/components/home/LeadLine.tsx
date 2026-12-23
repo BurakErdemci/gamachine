@@ -69,7 +69,7 @@ export const LeadLine: React.FC<{
       const trip = seat && inView(seat) ? rig.fly({ to: seat.getBoundingClientRect(), bow: -22 })
         : Promise.resolve(el.animate([{ transform: 'none', opacity: 1 }, { transform: 'translateY(40%)', opacity: 0 }], { duration: 160, easing: 'ease-in', fill: 'forwards' }).finished).then(() => {});
       void trip.then(() => { if (!gone) onHome(); }, () => {});
-    }, BYE_MS[truth.phase] ?? (worked.current ? 260 : 900));
+    }, BYE_MS[truth.phase] ?? (worked.current ? 260 : 600));
     return () => { gone = true; clearTimeout(id); };
   }, [stand]); // eslint-disable-line react-hooks/exhaustive-deps
 

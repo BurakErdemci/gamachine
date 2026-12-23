@@ -12,6 +12,7 @@ import { HABITS, POSES, reach } from '../renderer/components/robot/poses'
 import type { Helper } from '../renderer/hooks/home/useHelpers'
 import type { Cast } from '../renderer/lib/robotPhase'
 import { cevir } from '../renderer/lib/i18n'
+import { playsByHand } from '../renderer/lib/playtest'
 
 const CASTS = Object.keys(COLOURS) as Cast[]
 const helper = (n: number, over: Partial<Helper> = {}): Helper => ({
@@ -212,6 +213,16 @@ it('the words and the pose of the last line come from the same facts', () => {
   expect(at({ waiting: true, steps: [read] })).toEqual(['ask', cevir('now.yours')])
   expect(at({ steps: [{ tool: 'mcp__unityMCP__play_step', args: {} }] })).toEqual(['play', cevir('now.play')])
   expect(at({ activity: { detail: 'Bağlantı yenileniyor…' } })).toEqual(['idle', 'Bağlantı yenileniyor'])
+})
+
+it('the agent plays while its own hand steps the game, and waits while a run plays by itself', () => {
+  const script = { tool: 'mcp__gamachineScript__run_script', args: { code: 'await tools.play_step({frames:5})' } }
+  const progress = (frames: number) => ({ calls: 1, frames, errors: 0, shots: [] })
+  expect(playsByHand([{ tool: 'mcp__unityMCP__play_step', args: {} }])).toBe(true)
+  expect(playsByHand([{ ...script, progress: progress(217) }])).toBe(true)
+  expect(playsByHand([{ ...script, progress: progress(0) }])).toBe(false)
+  expect(playsByHand([{ ...script, progress: progress(217), success: true }])).toBe(false)
+  expect(playsByHand([{ tool: 'mcp__unityMCP__play_run', args: { action: 'wait' } }])).toBe(false)
 })
 
 it('a result is handed over by the one who made it, with the face of how it went', () => {

@@ -27,7 +27,7 @@ import { useSendMotion } from '../../lib/sendMotion';
 import { foldClick } from '../../lib/foldMotion';
 import { addDecision, decisionsOf, deliveryVerdict, onDecisions, verdictKey, type Verdict } from '../../lib/decisions';
 import { stripBidi } from '../../lib/modelText';
-import { playGoing } from '../../lib/playtest';
+import { playGoing, playsByHand } from '../../lib/playtest';
 import { parseBrowserContext } from '../../lib/browserNotes';
 import { SlashCommandCard } from './SlashCommandCard';
 import { ThinkingBlock } from './ThinkingBlock';
@@ -469,8 +469,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const newestAnswer = messages.findLast(m => m.role === 'assistant');
   const leadCast: Cast = loading && !newestAnswer?.provider ? castOf(pick?.provider, pick?.model) : castOf(newestAnswer?.provider, newestAnswer?.model);
   const decidedLast = !!lastAnswer && decisionsOf(lastAnswer.id).some(d => d.at === lastAnswer.content.length && d.verdict !== 'undelivered' && d.verdict !== 'unsure');
-  // Frame by frame it plays the game itself; a run it only started plays without it.
-  const nowFacts = { waiting: cardWaits, playing: !!game && !(game.scripted?.stepped && lastAnswer?.tool_calls?.at(-1)?.success === undefined), decided: decidedLast, activity, steps: lastAnswer?.tool_calls, text: lastAnswer?.content };
+  const nowFacts = { waiting: cardWaits, playing: !!game && !playsByHand(lastAnswer?.tool_calls), decided: decidedLast, activity, steps: lastAnswer?.tool_calls, text: lastAnswer?.content };
   const target = fixTarget.current;
   const prevRows = rowsRef.current;
   const rows: typeof prevRows = new Map();
