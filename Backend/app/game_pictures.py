@@ -1,7 +1,8 @@
 """The pictures of the game that play tools leave on disk, found in what the tools returned or in its text.
 
 Only paths are read here, never files: the window opens a picture through its own guarded channel, so a
-path is untrusted text on the way there. The renderer finds them the same way (lib/playtest-script.ts).
+path is untrusted text on the way there. The renderer finds them the same way (lib/playtest-script.ts);
+both are held to Frontend/frontend/__tests__/fixtures/capture-paths.json.
 """
 import json
 import re
@@ -31,7 +32,7 @@ def captures_in(value: Any, most: int = 40) -> list[dict]:
 
     def walk(node: Any, depth: int, frame: Optional[int]) -> Iterator[tuple]:
         left[0] -= 1
-        if left[0] < 0 or depth > _MAX_DEPTH:
+        if depth > _MAX_DEPTH:
             return
         if isinstance(node, str):
             if is_capture(node):
@@ -42,9 +43,13 @@ def captures_in(value: Any, most: int = 40) -> list[dict]:
             own = node.get("frame")
             own = own if type(own) is int else None
             for item in node.values():
+                if left[0] <= 0:
+                    return
                 yield from walk(item, depth + 1, own if isinstance(item, str) else None)
         elif isinstance(node, (list, tuple)):
             for item in node:
+                if left[0] <= 0:
+                    return
                 yield from walk(item, depth + 1, None)
 
     for path, frame in walk(value, 0, None):
@@ -52,7 +57,8 @@ def captures_in(value: Any, most: int = 40) -> list[dict]:
     return list(found.values())[-most:]
 
 
-_QUOTED_RE = re.compile(r'"((?:[^"\\]|\\.){1,1200}?\.(?:png|jpe?g))"', re.I)
+# Only from a quote that is not escaped: tried from each of many escaped ones it took 3 s for 200 000 characters.
+_QUOTED_RE = re.compile(r'(?<!\\)"((?:[^"\\]|\\.){1,1200}?\.(?:png|jpe?g))"', re.I)
 _SCAN_CHARS = 200_000
 
 

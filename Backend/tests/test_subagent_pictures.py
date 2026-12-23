@@ -1,5 +1,7 @@
 """The pictures a helper is remembered by (agentic/subagents.py note_event / row_pictures, game_pictures.py)."""
 import json
+import time
+from pathlib import Path
 
 import pytest
 
@@ -87,3 +89,46 @@ def test_paths_are_plain_text_of_a_bounded_length():
     for _ in range(30):
         deep = [deep]
     assert game_pictures.captures_in(deep) == []
+
+
+_SHARED = Path(__file__).resolve().parents[2] / "Frontend/frontend/__tests__/fixtures/capture-paths.json"
+
+
+@pytest.mark.parametrize("case", json.loads(_SHARED.read_text(encoding="utf-8")), ids=lambda c: c["name"])
+def test_the_list_shared_with_the_window(case):
+    assert game_pictures.captures_in(case["value"]) == case["shots"]
+
+
+def test_a_wide_reply_is_read_only_as_far_as_the_budget():
+    class Counted(list):
+        read = 0
+
+        def __iter__(self):
+            for item in super().__iter__():
+                Counted.read += 1
+                yield item
+
+    path = f"{SHOTS}a.png"
+    assert game_pictures.captures_in(Counted([path] + [0] * 50_000)) == [{"path": path}]
+    assert Counted.read <= 4001
+    assert game_pictures.captures_in({"a": path, **{str(i): 0 for i in range(50_000)}}) == [{"path": path}]
+    started = time.monotonic()
+    assert game_pictures.captures_in_text('\\"' * 100_000) == []
+    assert time.monotonic() - started < 1
+
+
+@pytest.mark.parametrize("tool, args", [
+    ("call_mcp_tool", {"ServerName": "s", "ToolName": "view_image", "Arguments": {"file_path": "C:\\Game\\a.png"}}),
+    ("mcpToolCall", {"server": "s", "tool": "read_file", "arguments": '{"path": "C:\\\\Game\\\\a.png"}'}),
+])
+def test_a_look_inside_a_wrapper_call(helper, tool, args):
+    _step(helper["child_conv"], tool, **args)
+    assert seen(helper) == [("a.png", "look")]
+
+
+def test_a_new_turn_on_its_way_does_not_show_the_last_ones_pictures(helper):
+    conv = helper["child_conv"]
+    _step(conv, "mcp__unityMCP__play_step", _reply("a"))
+    subagents.note_turn_end(conv)
+    assert subagents.row_pictures({**helper, "status": "running"}) == []
+    assert len(subagents.row_pictures({**helper, "status": "done"})) == 1

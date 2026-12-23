@@ -56,7 +56,7 @@ import unity_lanes
 from agentic import scene_ownership
 from game_pictures import captures_in_text, is_capture, is_picture
 from providers.workspace_config import is_provider_local_path
-from agy_step_gate import (MCP_CALL_TOOL, _AMBIGUOUS, _MCP_SERVER_KEYS, _MCP_TOOL_KEYS,
+from agy_step_gate import (MCP_CALL_TOOL, _AMBIGUOUS, _MCP_ARGS_KEYS, _MCP_SERVER_KEYS, _MCP_TOOL_KEYS,
                            _one_arg)
 
 logger = logging.getLogger(__name__)
@@ -1552,6 +1552,9 @@ def row_pictures(row: dict) -> list:
     first: `{path, kind}`, kind `game` or `look`. Also for a finished helper, while this process lives."""
     with _LOCK:
         rec = _PROGRESS.get(row.get("child_conv"))
+        # A new turn is on its way (its lane may take minutes to open): these are the last one's.
+        if rec is not None and rec["ended"] is not None and row.get("status") == RUNNING:
+            return []
         return [dict(p) for p in rec["pictures"]] if rec is not None else []
 
 
@@ -1754,9 +1757,11 @@ def _see(rec: dict, paths: list, kind: str) -> None:
 
 def _look_target(tool: str, data: dict) -> Optional[str]:
     """The picture a step opens, when its path is whole: a lane helper's relative path means its lane."""
-    if not _LOOK_STEP.search(tool):
-        return None
     args = _fold_args(data.get("arguments")) or _fold_args(data.get("input")) or {}
+    if tool.lower() in _MCP_WRAPPERS or tool == "mcpToolCall":
+        tool, args = _one_arg(args, _MCP_TOOL_KEYS), _fold_args(_one_arg(args, _MCP_ARGS_KEYS)) or {}
+    if not isinstance(tool, str) or not _LOOK_STEP.search(tool):
+        return None
     path = next((args[k] for k in ("file_path", "path") if isinstance(args.get(k), str)), "")
     return path if is_picture(path) and re.match(r"[A-Za-z]:[\\/]|/", path) else None
 
