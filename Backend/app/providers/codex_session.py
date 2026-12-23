@@ -655,10 +655,13 @@ def _read_only_verdict(command, cwd, workspace: str) -> bool:
 
 
 def _format_codex_error(error: dict, fallback: Optional[str] = None) -> str:
-    message = str(error.get("message") or fallback or json.dumps(error, ensure_ascii=False)[:300])
+    # Redacted before any cut: half a secret no longer matches its pattern.
+    message = redact_secrets(str(error.get("message") or fallback or ""))
+    if not message:
+        message = redact_secrets(json.dumps(error, ensure_ascii=False))[:300]
     info = error.get("codexErrorInfo")
     legacy_details = info.get("additionalDetails") if isinstance(info, dict) else None
-    details = str(legacy_details or error.get("additionalDetails") or "")
+    details = redact_secrets(str(legacy_details or error.get("additionalDetails") or ""))
     if details and details not in message:
         message = f"{message} — {details}"[:400]
     if (info == "serverOverloaded"
@@ -1826,7 +1829,7 @@ class CodexSession:
             error = nested if isinstance(nested, dict) else params
             # willRetry: Codex is still retrying (seen live: "Reconnecting... 2/5"), so the turn stays open.
             if params.get("willRetry"):
-                note = error.get("message", "yeniden bağlanılıyor…")
+                note = redact_secrets(str(error.get("message") or "yeniden bağlanılıyor…"))
                 await out_q.put({"type": "thinking", "text": f"🔁 Codex: {note}"})
                 return
             fallback = "Codex bir hata bildirdi." if error is nested else None

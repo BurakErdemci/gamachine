@@ -1,4 +1,5 @@
 """Codex app-server oturumu ve onay protokolü regresyon testleri."""
+import json
 import os
 import sys
 import unittest
@@ -1132,3 +1133,20 @@ async def test_runner_rewrites_quota_and_plan_errors_from_nested_messages(
     assert error.type == "error"
     assert error.data["message"].startswith(chat_prefix)
     assert error.data["message"].endswith("\n\n" + server_message)
+
+
+@pytest.mark.parametrize("params", [
+    {"error": {"message": "Bad key KEY", "additionalDetails": "x" * 360 + " KEY"}},
+    {"codexErrorInfo": {"other": "KEY"}, "padding": "x" * 200, "tail": "KEY"},
+    {"error": {"message": "Retry with KEY"}, "willRetry": True},
+    {"turn": {"status": "failed", "error": {"message": "Bad key KEY"}}},
+])
+async def test_codex_error_texts_never_show_a_secret(ws, params):
+    secret = "sk-canary012345678901234567890123456789"
+    filled = json.loads(json.dumps(params).replace("KEY", secret))
+    session = _session(ws)
+    await _notify_codex(session, "turn/completed" if "turn" in filled else "error", **filled)
+
+    shown = json.dumps([event for event in _turn_events(session) if event])
+    assert "sk-canary" not in shown
+    assert "REDACTED" in shown
