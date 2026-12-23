@@ -98,19 +98,19 @@ namespace MCPForUnity.Editor.Tools
                 return new ErrorResponse(MaterialOps.MissingPropertyMessage(mat, requested));
 
             Undo.RecordObject(mat, "Set Material Property");
+            void Persist() => MaterialOps.Save(mat);
 
             JObject rejection;
             bool applied;
             if (value is JObject instruction && (instruction.ContainsKey("find") || instruction.ContainsKey("method"))
                 && ObjectResolver.Resolve(instruction, typeof(Texture)) is Texture texture)
-                applied = MaterialOps.TrySetTexture(mat, property, texture, out rejection);
+                applied = MaterialOps.TrySetTexture(mat, property, texture, out rejection, Persist);
             else
-                applied = MaterialOps.TrySetShaderProperty(mat, property, value, UnityJsonSerializer.Instance, out rejection);
+                applied = MaterialOps.TrySetShaderProperty(mat, property, value, UnityJsonSerializer.Instance, out rejection, Persist);
 
             if (!applied)
                 return PropertyDidNotApply(property, rejection);
 
-            EditorUtility.SetDirty(mat);
             return new SuccessResponse($"Set property {property} on {mat.name}");
         }
 
@@ -145,12 +145,16 @@ namespace MCPForUnity.Editor.Tools
 
             int queue = material.renderQueue;
             Undo.RecordObject(material, "Set Material Color");
-            if (!MaterialOps.TrySetShaderProperty(material, property, color, UnityJsonSerializer.Instance, out var rejection))
+            if (!MaterialOps.TrySetShaderProperty(material, property, color, UnityJsonSerializer.Instance, out var rejection, Persist))
                 return PropertyDidNotApply(property, rejection);
 
-            if (material.renderQueue != queue) material.renderQueue = queue;
-            EditorUtility.SetDirty(material);
             return new SuccessResponse($"Set color on {property}");
+
+            void Persist()
+            {
+                if (material.renderQueue != queue) material.renderQueue = queue;
+                MaterialOps.Save(material);
+            }
         }
 
         private static object AssignMaterialToRenderer(JObject @params)
@@ -275,7 +279,7 @@ namespace MCPForUnity.Editor.Tools
                 if (instance) material = renderer.materials[slot];
                 Undo.RecordObject(material, "Set Material Color");
                 SetColorProperties(material, color);
-                EditorUtility.SetDirty(material);
+                MaterialOps.Save(material);
                 return instance
                     ? new SuccessResponse("Set instance material color", new { warning = "Material instance created; Undo cannot fully revert instantiation." })
                     : new SuccessResponse("Set shared material color");
@@ -353,7 +357,6 @@ namespace MCPForUnity.Editor.Tools
                 Undo.RecordObject(existing, "Update unique material color");
                 if (!SetColorProperties(existing, color))
                     return new ErrorResponse(MaterialOps.MissingPropertyMessage(existing, "_BaseColor"));
-                EditorUtility.SetDirty(existing);
             }
             else
             {
@@ -373,7 +376,7 @@ namespace MCPForUnity.Editor.Tools
                 AssetDatabase.CreateAsset(existing, matPath);
             }
 
-            AssetDatabase.SaveAssets();
+            MaterialOps.Save(existing);
 
             // Assign to renderer
             Undo.RecordObject(renderer, "Assign unique material");

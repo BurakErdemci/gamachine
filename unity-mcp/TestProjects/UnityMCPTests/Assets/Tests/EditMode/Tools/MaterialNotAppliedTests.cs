@@ -1,5 +1,6 @@
 using System;
 using System.Reflection;
+using System.IO;
 using System.Linq;
 using MCPForUnity.Editor.Helpers;
 using MCPForUnity.Editor.Tools;
@@ -22,6 +23,7 @@ namespace MCPForUnityTests.Editor.Tools
         public void TearDown()
         {
             if (AssetDatabase.LoadMainAssetAtPath(path) != null) AssetDatabase.DeleteAsset(path);
+            if (AssetDatabase.LoadMainAssetAtPath(SavedCopyPath) != null) AssetDatabase.DeleteAsset(SavedCopyPath);
         }
 
         [TestCase(true)]
@@ -139,6 +141,7 @@ namespace MCPForUnityTests.Editor.Tools
                 ["action"] = "create", ["materialPath"] = path, ["shader"] = shader,
                 ["properties"] = new JObject { ["_SrcBlend"] = 5, ["_DstBlend"] = 10, ["_ZWrite"] = 0 },
             }));
+            AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
             var material = AssetDatabase.LoadAssetAtPath<Material>(path);
             Assert.That(material, Is.Not.Null, response.ToString());
             foreach (var property in new[] { ("_SrcBlend", 5f), ("_DstBlend", 10f), ("_ZWrite", 0f) })
@@ -150,6 +153,101 @@ namespace MCPForUnityTests.Editor.Tools
             }
             // The material exists, so a failure here would make the caller create it again.
             Assert.That(response.Value<bool>("success"), Is.True, response.ToString());
+        }
+
+        [Test]
+        public void SaveTimeRewriteIsRestoredInTheReimportedFile()
+        {
+            var material = new Material(MaterialOps.FindRequestedShader(shader));
+            const float requested = 0.75f;
+            bool success = MaterialOps.ApplyProperties(material, new JObject { ["_Metallic"] = requested },
+                UnityJsonSerializer.Instance, out var notApplied, persist: () =>
+                {
+                    AssetDatabase.CreateAsset(material, path);
+                    // Simulate a save-time shader validation that rewrites the requested value.
+                    material.SetFloat("_Metallic", 0.25f);
+                    MaterialOps.Save(material);
+                });
+
+            Assert.That(success, Is.True, notApplied.ToString());
+            Assert.That(notApplied, Is.Empty);
+            var saved = ImportSavedCopy();
+            Assert.That(saved.GetFloat("_Metallic"), Is.EqualTo(requested));
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void CreateReportsUnknownShaderAndUsesTheReportedFallback(bool viaMaterialTool)
+        {
+            const string missing = "Tests/ThisShaderIsMissing";
+            var args = new JObject
+            {
+                ["action"] = "create", ["path"] = path, ["materialPath"] = path, ["assetType"] = "material",
+                ["shader"] = missing,
+                ["properties"] = viaMaterialTool ? new JObject() : new JObject { ["shader"] = missing },
+            };
+            var response = Reply(viaMaterialTool ? ManageMaterial.HandleCommand(args) : ManageAsset.HandleCommand(args));
+            Assert.That(response.Value<bool>("success"), Is.True, response.ToString());
+            var entry = response["data"]?["not_applied"]?.Single();
+            Assert.That(entry?.Value<string>("reason"), Is.EqualTo("missing_shader"), response.ToString());
+            Assert.That(entry?.Value<string>("requested"), Is.EqualTo(missing));
+            AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
+            var saved = AssetDatabase.LoadAssetAtPath<Material>(path);
+            Assert.That(response.Value<string>("message"), Does.Contain($"shader {saved.shader.name}"));
+        }
+
+        [TestCase("set_material_shader_property")]
+        [TestCase("set_material_color")]
+        [TestCase("set_renderer_color")]
+        public void SingleSettersSaveOnlyTheTargetAndSupportUndo(string action)
+        {
+            Create();
+            var material = AssetDatabase.LoadAssetAtPath<Material>(path);
+            var unrelated = new Material(material);
+            string unrelatedPath = path.Replace(".mat", "-other.mat");
+            var wall = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            wall.name = "PersistentMaterialTarget";
+            wall.GetComponent<Renderer>().sharedMaterial = material;
+            try
+            {
+                AssetDatabase.CreateAsset(unrelated, unrelatedPath);
+                var cleanFile = File.ReadAllBytes(unrelatedPath);
+                unrelated.SetFloat("_Metallic", 0.95f);
+                EditorUtility.SetDirty(unrelated);
+
+                var originalColor = material.color;
+                var originalMetallic = material.GetFloat("_Metallic");
+                var bytes = File.ReadAllBytes(path);
+                var request = new JObject
+                {
+                    ["action"] = action, ["materialPath"] = path, ["property"] = "_Metallic", ["value"] = 0.37f,
+                    ["target"] = wall.name, ["mode"] = "shared", ["color"] = new JArray(1, 0, 0, 1),
+                };
+                if (action == "set_material_color") request.Remove("property");
+                Undo.IncrementCurrentGroup();
+                var response = Reply(ManageMaterial.HandleCommand(request));
+                Assert.That(response.Value<bool>("success"), Is.True, response.ToString());
+                Assert.That(File.ReadAllBytes(path), Is.Not.EqualTo(bytes));
+                Assert.That(File.ReadAllBytes(unrelatedPath), Is.EqualTo(cleanFile));
+                Assert.That(EditorUtility.IsDirty(material), Is.False);
+                Assert.That(EditorUtility.IsDirty(unrelated), Is.True);
+
+                Undo.FlushUndoRecordObjects();
+                Undo.PerformUndo();
+                Assert.That(material.color, Is.EqualTo(originalColor));
+                Assert.That(material.GetFloat("_Metallic"), Is.EqualTo(originalMetallic));
+
+                var saved = ImportSavedCopy();
+                if (action == "set_material_shader_property")
+                    Assert.That(saved.GetFloat("_Metallic"), Is.EqualTo(0.37f));
+                else
+                    Assert.That(saved.color, Is.EqualTo(Color.red));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(wall);
+                AssetDatabase.DeleteAsset(unrelatedPath);
+            }
         }
 
         [Test]
@@ -200,6 +298,16 @@ namespace MCPForUnityTests.Editor.Tools
                 UnityEngine.Object.DestroyImmediate(wall);
                 foreach (var file in new[] { first, made }) if (file != null) AssetDatabase.DeleteAsset(file);
             }
+        }
+
+        private string SavedCopyPath => path.Replace(".mat", "-saved.mat");
+
+        private Material ImportSavedCopy()
+        {
+            // A new asset identity forces Unity to read the file even when the original is dirty in memory.
+            File.Copy(path, SavedCopyPath);
+            AssetDatabase.ImportAsset(SavedCopyPath, ImportAssetOptions.ForceSynchronousImport);
+            return AssetDatabase.LoadAssetAtPath<Material>(SavedCopyPath);
         }
 
         private void Create()

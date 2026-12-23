@@ -142,6 +142,9 @@ namespace MCPForUnity.Editor.Helpers
         internal static void Save(Material material)
         {
             EditorUtility.SetDirty(material);
+            if (!EditorUtility.IsPersistent(material)) return;
+            AssetDatabase.SaveAssetIfDirty(material);
+            // URP copies _BaseColor into the legacy _Color while importing the save, which leaves the file behind.
             AssetDatabase.SaveAssetIfDirty(material);
         }
 
@@ -245,17 +248,17 @@ namespace MCPForUnity.Editor.Helpers
             TrySetShaderProperty(material, propertyName, value, serializer, out _);
 
         internal static bool TrySetShaderProperty(Material material, string property, JToken value, JsonSerializer serializer,
-            out JObject rejection)
+            out JObject rejection, Action persist = null)
         {
             if (!TrySetValue(material, property, value, serializer, out var expected))
             {
                 rejection = BadValue(property);
                 return false;
             }
-            return FinishProperty(material, property, expected, out rejection);
+            return FinishProperty(material, property, expected, out rejection, persist);
         }
 
-        internal static bool TrySetTexture(Material material, string property, Texture texture, out JObject rejection)
+        internal static bool TrySetTexture(Material material, string property, Texture texture, out JObject rejection, Action persist)
         {
             if (!AcceptsTexture(material, property, texture))
             {
@@ -263,13 +266,21 @@ namespace MCPForUnity.Editor.Helpers
                 return false;
             }
             material.SetTexture(property, texture);
-            return FinishProperty(material, property, texture, out rejection);
+            return FinishProperty(material, property, texture, out rejection, persist);
         }
 
-        private static bool FinishProperty(Material material, string property, object expected, out JObject rejection)
+        private static bool FinishProperty(Material material, string property, object expected, out JObject rejection, Action persist)
         {
             ValidateKeywords(material, new[] { property });
-            rejection = KeepValue(material, property, expected) ? null : ValueDidNotStick(property);
+            bool kept = KeepValue(material, property, expected);
+            if (kept && persist != null)
+            {
+                persist();
+                if (material.HasProperty(property) && !ValueMatches(material, property, expected)
+                    && KeepValue(material, property, expected)) Save(material);
+                kept = material.HasProperty(property) && ValueMatches(material, property, expected);
+            }
+            rejection = kept ? null : ValueDidNotStick(property);
             return rejection == null;
         }
 
@@ -422,7 +433,8 @@ namespace MCPForUnity.Editor.Helpers
         {
             issues.Clear();
             var shader = material.shader;
-            if (material.HasColor("_EmissionColor") && KeywordOff(material, "_EMISSION"))
+            if (material.HasColor("_EmissionColor") && KeywordOff(material, "_EMISSION")
+                && (material.globalIlluminationFlags & MaterialGlobalIlluminationFlags.EmissiveIsBlack) == 0)
             {
                 var emission = material.GetColor("_EmissionColor");
                 if (emission.maxColorComponent > 0f)
