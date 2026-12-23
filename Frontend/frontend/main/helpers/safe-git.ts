@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
 import type { RunGit } from './git-original'
 
 /**
@@ -54,4 +56,28 @@ export async function ownFiltersOff(run: RunGit): Promise<[key: string, value: s
     if (key.startsWith('filter.')) names.add(key.slice('filter.'.length, key.lastIndexOf('.')))
   }
   return [...names].flatMap((name): [string, string][] => [[`filter.${name}.clean`, ''], [`filter.${name}.process`, ''], [`filter.${name}.required`, 'false']])
+}
+
+const real = (p: string) => { const r = fs.realpathSync.native(p); return process.platform === 'win32' ? r.toLowerCase() : r }
+const within = (child: string, parent: string) => child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep)
+
+/**
+ * Whether the repository git found for `top` is that folder's own. `.git` may be a file or a link, and `commondir`
+ * inside it a path: each can point at a repository the user never opened, whose text would then be shown as this
+ * project's. One that lies elsewhere counts only when it names `top` in return, as git writes it for a linked
+ * worktree and for a submodule.
+ */
+export async function ownRepository(run: RunGit, top: string, trusted: (root: string) => boolean): Promise<boolean> {
+  try {
+    const [gitDir, common] = (await run(['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'])).split(/\r?\n/).filter(Boolean).map(real)
+    const home = real(top)
+    const known = (dir: string) => within(dir, home) || trusted(dir)
+    if (known(gitDir) && known(common)) return true
+    if (gitDir !== common) {
+      if (path.dirname(gitDir) !== path.join(common, 'worktrees')) return false
+      return real(path.resolve(gitDir, fs.readFileSync(path.join(gitDir, 'gitdir'), 'utf8').trim())) === real(path.join(top, '.git'))
+    }
+    const tree = (await run(['config', '--file', path.join(gitDir, 'config'), 'core.worktree'])).trim()
+    return !!tree && real(path.resolve(gitDir, tree)) === home
+  } catch { return false }
 }

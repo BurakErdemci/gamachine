@@ -15,23 +15,25 @@ const run = (answers: Record<string, string | Error>) => vi.fn(async (args: stri
   return a
 })
 
+const own = async () => true
+
 describe('the text of the last commit', () => {
   it('asks for the stored bytes, by a path from the project folder', async () => {
     const git = run({ 'rev-parse': '/games\n', 'ls-tree': 'Assets/A [1].cs\0', 'cat-file': 'class A {}\n' })
-    expect(await gitOriginal(WS, FILE, git, () => true)).toEqual({ content: 'class A {}\n' })
+    expect(await gitOriginal(WS, FILE, git, () => true, own)).toEqual({ content: 'class A {}\n' })
     expect(git.mock.calls.at(-1)![0]).toEqual(['cat-file', 'blob', 'HEAD:./Assets/A [1].cs'])
     expect(git.mock.calls[1][0][0]).toBe('--literal-pathspecs')
   })
   it('says that the commit does not hold the file', async () => {
-    expect(await gitOriginal(WS, FILE, run({ 'rev-parse': '/games', 'ls-tree': '' }), () => true)).toEqual({ missing: true })
+    expect(await gitOriginal(WS, FILE, run({ 'rev-parse': '/games', 'ls-tree': '' }), () => true, own)).toEqual({ missing: true })
   })
   it('says nothing without a repository, for one the user never opened, outside the project, and for binary text', async () => {
-    expect(await gitOriginal(WS, FILE, run({ 'rev-parse': new Error('not a repository') }), () => true)).toBeNull()
+    expect(await gitOriginal(WS, FILE, run({ 'rev-parse': new Error('not a repository') }), () => true, own)).toBeNull()
     const git = run({ 'rev-parse': '/elsewhere' })
     expect(await gitOriginal(WS, FILE, git, () => false)).toBeNull()
     expect(git).toHaveBeenCalledTimes(1)
-    expect(await gitOriginal(WS, path.resolve('/games/other/A.cs'), run({}), () => true)).toBeNull()
-    expect(await gitOriginal(WS, FILE, run({ 'rev-parse': '/g', 'ls-tree': 'x', 'cat-file': 'a\0b' }), () => true)).toBeNull()
+    expect(await gitOriginal(WS, path.resolve('/games/other/A.cs'), run({}), () => true, own)).toBeNull()
+    expect(await gitOriginal(WS, FILE, run({ 'rev-parse': '/g', 'ls-tree': 'x', 'cat-file': 'a\0b' }), () => true, own)).toBeNull()
   })
 })
 
@@ -147,6 +149,38 @@ describe('a repository whose settings name programs', () => {
     // What Git LFS itself leaves in a repository is no reason to stop.
     fs.writeFileSync(config, Buffer.concat([plain, Buffer.from('[lfs]\n\trepositoryformatversion = 0\n[lfs "https://example.com"]\n\taccess = basic\n')]))
     expect(await status(repo)).toContain('a.dat')
+  })
+
+  it('reads only the folder\'s own repository: not one a `.git` file or a `commondir` points at', async () => {
+    const other = touchedAlike('never-opened', '')
+    git(other, 'add', '.')
+    git(other, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'x')
+    const only = (root: string) => (p: string) => path.resolve(p).toLowerCase().startsWith(root.toLowerCase())
+    const ask = (root: string) => gitOriginal(root, path.join(root, 'a.dat'), safeGit(root, { maxBuffer: 1e6 }), only(root))
+    expect(await ask(other)).toEqual({ content: 'hello' })
+
+    const filed = path.join(dir, 'filed')
+    fs.mkdirSync(filed)
+    fs.writeFileSync(path.join(filed, '.git'), 'gitdir: ../never-opened/.git\n')
+    expect(git(filed, 'cat-file', 'blob', 'HEAD:a.dat')).toBe('hello')
+    expect(await ask(filed)).toBeNull()
+
+    const shared = path.join(dir, 'shared')
+    fs.mkdirSync(path.join(shared, '.git'), { recursive: true })
+    fs.copyFileSync(path.join(other, '.git', 'HEAD'), path.join(shared, '.git', 'HEAD'))
+    fs.writeFileSync(path.join(shared, '.git', 'commondir'), '../../never-opened/.git\n')
+    expect(git(shared, 'cat-file', 'blob', 'HEAD:a.dat')).toBe('hello')
+    expect(await ask(shared)).toBeNull()
+
+    // A worktree and a submodule keep their repository elsewhere on purpose, and it names them in return.
+    const tree = path.join(dir, 'linked-tree')
+    git(other, 'worktree', 'add', '-q', '--detach', tree)
+    expect(await ask(tree)).toEqual({ content: 'hello' })
+    const parent = path.join(dir, 'parent')
+    fs.mkdirSync(parent)
+    git(parent, 'init', '-q')
+    git(parent, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', `file://${slash(other).replace(/^(?=[A-Za-z]:)/, '/')}`, 'sub')
+    expect(await ask(path.join(parent, 'sub'))).toEqual({ content: 'hello' })
   })
 
   it('lets nobody compare when the list of filters cannot be read; none at all is no failure', async () => {

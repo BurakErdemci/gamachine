@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { ownRepository } from './safe-git'
 
 /** Runs git with these arguments and gives its output; rejects on a non-zero exit. */
 export type RunGit = (args: string[]) => Promise<string>
@@ -9,12 +10,12 @@ export type RunGit = (args: string[]) => Promise<string>
  * The caller has checked that the file may be read; `trusted` keeps a repository around the project, which the
  * user never opened, out of it, as `git-status` does.
  */
-export async function gitOriginal(workspacePath: string, fullPath: string, run: RunGit, trusted: (root: string) => boolean): Promise<{ content: string } | { missing: true } | null> {
+export async function gitOriginal(workspacePath: string, fullPath: string, run: RunGit, trusted: (root: string) => boolean, own = ownRepository): Promise<{ content: string } | { missing: true } | null> {
   const rel = path.relative(workspacePath, fullPath).split(path.sep).join('/')
   if (!rel || rel.startsWith('../') || path.isAbsolute(rel)) return null
   try {
     const top = (await run(['rev-parse', '--show-toplevel'])).trim()
-    if (!top || !trusted(top)) return null
+    if (!top || !trusted(top) || !await own(run, top, trusted)) return null
     // `./` takes the path from the project folder, also when the repository starts above it. Literal: a file
     // name may hold `*` or `[`.
     const listed = await run(['--literal-pathspecs', 'ls-tree', '-z', '--name-only', 'HEAD', '--', `./${rel}`])

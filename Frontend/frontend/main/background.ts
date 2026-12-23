@@ -36,7 +36,7 @@ import {
 import { applyContentSecurityPolicy } from './helpers/csp'
 import { assertRegistrableChannel } from './helpers/ipc-whitelist'
 import { gitOriginal } from './helpers/git-original'
-import { ownFiltersOff, safeGit } from './helpers/safe-git'
+import { ownFiltersOff, ownRepository, safeGit } from './helpers/safe-git'
 import { buildLoginSpawn, readWindowsLoginPath, terminalShell, watchLoginRenderer } from './helpers/cli-login'
 import { mt, setUiLanguage } from './helpers/main-i18n'
 import { inspectProject, isUnityProjectDir } from './helpers/unity-project'
@@ -702,6 +702,7 @@ handleSecure('git-status', async (_event, workspacePath?: string) => {
       console.warn('[git-status] repo kökü yetkili alan dışında, atlanıyor:', toplevel)
       return empty
     }
+    if (!await ownRepository(run, toplevel, isTrustedRoot)) return empty
     // -z: NUL ayraçlı (boşluklu/unicode yollar güvenli); untracked dosyalar tek tek
     const status = safeGit(workspacePath, { maxBuffer: 8 * 1024 * 1024, settings: await ownFiltersOff(run) })
     // Whether a submodule has local edits would be asked inside it, with its own settings.
