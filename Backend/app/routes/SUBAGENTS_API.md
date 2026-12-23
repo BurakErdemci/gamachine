@@ -69,6 +69,13 @@ values (one database read per helper, no provider call).
 message) reached `limit`; `paused` after the user's Stop in this chat; `held` = results waiting. Show
 the Continue button while `held > 0`.
 
+## GET /subagents/overview
+
+The helpers of every chat of the user in one read, for the branches in the chat list:
+`{"agents": [...]}`, ordered by `parent_conv` and `id`. A row is a `/subagents/list` row without
+`last_result`, `pictures` and `dismissed`; helpers the user cleared away are left out. `progress` is
+`null` unless `status` is `running`, and then holds only `phase`, `step`, `steps_done` and `idle_s`.
+
 ## GET /subagents/fuse?conversation_id=N
 
 The `fuse` object above on its own.

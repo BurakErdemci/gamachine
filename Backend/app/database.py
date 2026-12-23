@@ -1137,6 +1137,19 @@ class DatabaseManager:
                                 'WHERE parent_conv = ? ORDER BY id ASC', (parent_conv,)).fetchall()
         return [self._subagent_row(r) for r in rows]
 
+    def list_subagents_of_user(self, user_id: int) -> List[Dict[str, Any]]:
+        """The helpers shown under every chat of the user, by chat and age: without the ones the
+        user cleared away and without `last_result`, which can be long."""
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            rows = conn.execute(
+                'SELECT s.id, s.parent_conv, s.child_conv, s.name, s.provider_type, s.model_name, '
+                's.effort, s.status, s.created_at, s.updated_at '
+                'FROM subagents s JOIN conversations c ON c.id = s.parent_conv '
+                'WHERE c.user_id = ? AND s.dismissed = 0 ORDER BY s.parent_conv, s.id', (user_id,)).fetchall()
+        keys = ("id", "parent_conv", "child_conv", "name", "provider_type", "model_name",
+                "effort", "status", "created_at", "updated_at")
+        return [dict(zip(keys, r)) for r in rows]
+
     def get_agent_of(self, conv_id: int) -> Optional[int]:
         """The chat that started this sub-agent chat; None for any other chat."""
         with closing(sqlite3.connect(self.db_path)) as conn, conn:

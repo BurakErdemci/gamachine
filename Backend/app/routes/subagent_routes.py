@@ -7,7 +7,7 @@ sub-agent's own chat (depth 1); a sub-agent is only reachable from the chat
 that started it. Calls that change something also need a turn of the caller
 in flight: a tool call only comes out of a running turn.
 
-The desktop UI calls list, fuse and continue with the same app token; continue
+The desktop UI calls list, overview, fuse and continue with the same app token; continue
 is the user's own click, so it needs no running turn. The JSON contract is in
 SUBAGENTS_API.md next to this file.
 """
@@ -23,6 +23,8 @@ from auth_utils import _check_token, get_current_user
 
 logger = logging.getLogger(__name__)
 
+# What a row of the chat list needs of a running helper's progress.
+_ROW_PROGRESS = ("phase", "step", "steps_done", "idle_s")
 _NOT_FOUND = "Sohbet bulunamadı."
 _DEPTH = "A sub-agent cannot start or manage sub-agents (depth 1). / Alt ajan alt ajan yönetemez."
 
@@ -173,6 +175,17 @@ def create_subagent_router(db: Any,
             row["pictures"] = subagents.row_pictures(row)
         return {"agents": rows, "fuse": subagents.fuse_state(conversation_id),
                 "text": subagents.list_text(conversation_id)}
+
+    @router.get("/subagents/overview")
+    async def subagent_overview(x_session_token: str = Header(alias="X-Session-Token", default="")):
+        """The helpers of every chat in one read, for the chat list. One query whatever the number
+        of chats; `progress` carries only what a row of the list says."""
+        user_id, _ = get_current_user(db, x_session_token)
+        rows = db.list_subagents_of_user(user_id)
+        for row in rows:
+            full = subagents.row_progress(row)
+            row["progress"] = full and {k: full.get(k) for k in _ROW_PROGRESS}
+        return {"agents": rows}
 
     @router.post("/subagents/dismiss")
     async def subagent_dismiss(body: dict,
