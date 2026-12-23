@@ -9,7 +9,6 @@ import { LEAD, bodyAround } from '../renderer/components/crew/places'
 import { HelperRoom } from '../renderer/components/home/HelperRoom'
 import { HelperWatch } from '../renderer/components/home/HelperWatch'
 import { liveWork } from '../renderer/lib/liveWork'
-import { helperRef } from '../renderer/lib/helperRef'
 import { ADDED, resetCrewLogsForTests } from '../renderer/lib/crewLog'
 import type { Helper } from '../renderer/hooks/home/useHelpers'
 import { cevir } from '../renderer/lib/i18n'
@@ -84,6 +83,38 @@ describe('its work', () => {
     fireEvent.click(screen.getByText(cevir('crewView.clear')))
     expect([p.onStopAll, p.onClear].map(f => (f as any).mock.calls.length)).toEqual([1, 1])
   })
+  it('submits Stop all once for the same running helpers', () => {
+    const onStopAll = vi.fn()
+    const p = props({ onStopAll })
+    const view = render(<CrewScreen {...p} />)
+    const stopAll = () => screen.getByText(cevir('crewView.stopAll'))
+    fireEvent.click(stopAll())
+    fireEvent.click(stopAll())
+    expect(onStopAll).toHaveBeenCalledTimes(1)
+    view.rerender(<CrewScreen {...p} helpers={[helper(1), helper(3)]} />)
+    fireEvent.click(stopAll())
+    expect(onStopAll).toHaveBeenCalledTimes(2)
+  })
+  it('allows another Stop all after an error', async () => {
+    const onStopAll = vi.fn().mockRejectedValueOnce(new Error('Offline')).mockResolvedValue(true)
+    render(<CrewScreen {...props({ onStopAll })} />)
+    const button = screen.getByRole('button', { name: cevir('crewView.stopAll') }) as HTMLButtonElement
+    fireEvent.click(button)
+    expect(button.disabled).toBe(true)
+    await waitFor(() => expect(button.disabled).toBe(false))
+    fireEvent.click(button)
+    expect(onStopAll).toHaveBeenCalledTimes(2)
+  })
+  it('reveals stale crew state and shows the new activity on recovery', () => {
+    const p = props()
+    const view = render(<CrewScreen {...p} />)
+    const stale = cevir('helper.st.stale')
+    view.rerender(<CrewScreen {...p} stale helpers={p.helpers.map(h => ({ ...h, stale: true }))} />)
+    expect(document.querySelector('.cs-sum')?.textContent).toBe(stale)
+    expect(within(place('1')).getByText(stale)).toBeTruthy()
+    view.rerender(<CrewScreen {...p} />)
+    expect(document.querySelector('.cs-sum')?.textContent).not.toBe(stale)
+  })
   it('one that is over shows what came of it, and a failed one why', () => {
     render(<CrewScreen {...props({ helpers: [helper(1, { status: 'done', progress: null, last_result: '**Çan** parlıyor.' }), helper(2, { status: 'error', progress: null, last_result: 'Kota doldu.' })] })} />)
     expect(screen.getByTestId('crew-result').querySelector('strong')?.textContent).toBe('Çan')
@@ -110,19 +141,30 @@ describe('its work', () => {
     fireEvent.keyDown(screen.getByTestId('helper-room'), { key: 'Escape' })
     expect(calls.onBack).toHaveBeenCalledTimes(1)
   })
-  it('words for a helper go to the main agent and name the helper; a refused message comes back', async () => {
+  it('writes directly to the helper and preserves a refused draft across views', async () => {
     const onSend = vi.fn(async () => false)
-    render(<CrewScreen {...props({ onSend })} />)
+    const onSay = vi.fn(async () => { throw new Error('Helper is unavailable') })
+    const view = render(<CrewScreen {...props({ onSend, onSay })} />)
     const field = screen.getByLabelText(cevir('crewView.write', { ad: 'h1' })) as HTMLTextAreaElement
     fireEvent.change(field, { target: { value: ' Daha yavaş. ' } })
     fireEvent.keyDown(field, { key: 'Enter' })
-    expect(onSend).toHaveBeenCalledWith(cevir('crewView.relay', { ref: helperRef(helper(1), cevir), text: 'Daha yavaş.' }))
-    await waitFor(() => expect(field.value).toBe('Daha yavaş.'))
+    expect(onSay).toHaveBeenCalledWith('1', 'Daha yavaş.')
+    expect(onSend).not.toHaveBeenCalled()
+    await screen.findByRole('alert')
+    expect(field.value).toBe(' Daha yavaş. ')
     fireEvent.click(place(LEAD).querySelector('button')!)
     const own = screen.getByLabelText(cevir('crewView.writeLead'))
     fireEvent.change(own, { target: { value: 'Dur.' } })
     fireEvent.submit(own.closest('form')!)
     expect(onSend).toHaveBeenLastCalledWith('Dur.')
+    await act(async () => {})
+    view.unmount()
+    render(<HelperRoom helper={helper(1)} parentId={7} parentTitle="Main" parentWaits={false}
+      onAskApproval={vi.fn()} onBack={vi.fn()} onWrite={vi.fn()} onStop={vi.fn()} onSay={onSay} />)
+    const shared = screen.getByRole('textbox') as HTMLTextAreaElement
+    expect(shared.value).toBe(' Daha yavaş. ')
+    expect(screen.getByRole('alert').textContent).toBe('Helper is unavailable')
+    fireEvent.change(shared, { target: { value: '' } })
   })
 })
 
@@ -191,9 +233,15 @@ describe('coming and going', () => {
     const Page = () => { const [on, setOn] = React.useState(true); return on ? <CrewScreen {...p} onClose={() => setOn(false)} /> : null }
     render(<Page />)
     expect(document.activeElement).toBe(screen.getByRole('dialog'))
-    fireEvent.keyDown(document, { key: 'Escape' })
+    const field = screen.getByRole('textbox')
+    field.focus()
+    fireEvent.change(field, { target: { value: 'Draft through Escape' } })
+    fireEvent.keyDown(field, { key: 'Escape' })
     expect(screen.queryByRole('dialog')).toBeNull()
     await waitFor(() => expect(document.activeElement).toBe(opener))
+    render(<CrewScreen {...p} />)
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Draft through Escape')
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '' } })
   })
   it('Tab stays inside, and the arrows go along the crew but not out of a text', () => {
     render(<CrewScreen {...props()} />)

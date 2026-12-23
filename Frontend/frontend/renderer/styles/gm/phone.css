@@ -229,6 +229,10 @@
 
 /* ======================= per theme ======================= */
 
+/* A helper's own conversation: its message box takes the place of the chat's. */
+.app[data-phone] .hroom-told { --h: 44px; --f: 16px; }
+.app[data-phone] .phone-chat:has(.hroom) > .phone-composer > * { display: none; }
+
 /* Arena: chamfered pieces like its cards; the FAB and the waiting bar read as game buttons. */
 [data-theme="arena"] .app[data-phone] .phone-fab { border-radius: 0; clip-path: var(--clip-sm); }
 [data-theme="arena"] .app[data-phone] .phone-sheet { border-radius: 0; clip-path: var(--clip-md); }

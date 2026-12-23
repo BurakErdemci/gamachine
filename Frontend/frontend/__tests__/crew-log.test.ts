@@ -1,6 +1,6 @@
 /** What the crew screen knows beyond a helper's last record: its steps, its words, its job. */
 import { describe, expect, it } from 'vitest'
-import { ADDED, briefOf, didOf, followSteps, jobOf } from '../renderer/lib/crewLog'
+import { ADDED, briefOf, didOf, followCrew, followSteps, jobOf, resetCrewLogsForTests } from '../renderer/lib/crewLog'
 import { helperRef, plainName } from '../renderer/lib/helperRef'
 import { MENTION_PATTERN } from '../renderer/lib/chatMentions'
 import { cevir } from '../renderer/lib/i18n'
@@ -89,4 +89,20 @@ describe('a helper’s name inside the user’s own message', () => {
     const ref = helperRef({ agent_id: '3', name: '{text}' }, cevir)
     expect(cevir('crewView.relay', { ref, text: '@12 ye {ref} bak' })).toBe('#3 numaralı yardımcı (text) için: @12 ye {ref} bak')
   })
+})
+
+it('drops departed helpers and limits the number of retained logs in a large list', () => {
+  resetCrewLogsForTests()
+  const helpers = Array.from({ length: 501 }, (_, i) => ({
+    agent_id: String(i), chat_id: i, name: String(i), status: 'running' as const,
+    progress: rec(1, [step('Read', String(i))]),
+  }))
+  expect(followCrew(helpers).size).toBeLessThanOrEqual(500)
+  expect(followCrew([helpers[500]]).size).toBe(1)
+  expect(followCrew([]).size).toBe(0)
+})
+
+it('offers the full brief when its one-line summary hides a link', () => {
+  const brief = 'Use the [camera guide](https://example.test/guide).'
+  expect(jobOf(brief)).toMatchObject({ line: 'Use the camera guide.', whole: brief, more: true })
 })

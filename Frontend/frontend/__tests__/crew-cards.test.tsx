@@ -99,6 +99,8 @@ const mountChat = async () => {
 }
 const crewSend = async (text: string) => {
   if (!screen.queryByTestId('crew-screen')) openCrew()
+  // Words written while a helper stands in front go to that helper.
+  fireEvent.click(document.querySelector('.cs-place[data-id="lead"] button')!)
   const field = within(screen.getByTestId('crew-screen')).getByRole('textbox')
   await act(async () => {
     fireEvent.change(field, { target: { value: text } })

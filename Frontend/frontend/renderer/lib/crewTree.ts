@@ -33,6 +33,7 @@ export class CrewStore {
   private atWork: ReadonlySet<number> = new Set();
   /** The chat whose own, faster read (`useHelpers`) is the one to believe. */
   private owned: number | null = null;
+  private overviewStale = false;
   /** Groups that opened by themselves, and the ones the user pressed in this session. Kept here: a row is
    *  drawn anew when its chat moves between the two lists. */
   readonly autoOpen = new Set<number>();
@@ -104,6 +105,15 @@ export class CrewStore {
 
   own(chat: number | null) { this.owned = chat; }
 
+  setOverviewStale() {
+    this.overviewStale = true;
+    let news = false;
+    for (const chat of this.of.keys()) {
+      if (chat !== this.owned) news = this.write(chat) || news;
+    }
+    if (news) this.tell();
+  }
+
   /** The whole list of one chat. */
   put(chat: number, helpers: readonly Helper[]) {
     this.recent.set(chat, helpers.filter(h => !h.older && !h.dismissed));
@@ -125,6 +135,7 @@ export class CrewStore {
   /** Every chat's helpers in one read; a chat that is not in it has none. */
   putAll(rows: readonly Helper[], counts?: Record<string, number>) {
     let news = false;
+    this.overviewStale = false;
     if (counts) {
       const older = new Map(Object.entries(counts).filter(([, count]) => count > 0).map(([id, count]) => [Number(id), count]));
       news = older.size !== this.older.size || [...older].some(([id, count]) => this.older.get(id) !== count);
@@ -136,7 +147,7 @@ export class CrewStore {
       const list = by.get(h.parent_conv);
       if (list) list.push(h); else by.set(h.parent_conv, [h]);
     }
-    for (const chat of new Set([...this.recent.keys(), ...by.keys()])) {
+    for (const chat of new Set([...this.of.keys(), ...this.recent.keys(), ...by.keys()])) {
       if (chat === this.owned) continue;
       const helpers = by.get(chat);
       if (helpers?.length) this.recent.set(chat, helpers);
@@ -155,7 +166,11 @@ export class CrewStore {
     const listed = [...recent, ...older.filter(h => !ids.has(h.agent_id))]
       .filter(h => !h.dismissed && (!pending?.has(h.agent_id) || isWorking(h)));
     const before = new Map(was.map(h => [h.agent_id, h]));
-    const next = listed.map(h => { const old = before.get(h.agent_id); return old && look(old) === look(h) ? old : h; });
+    const next = listed.map(h => {
+      const row = this.overviewStale && chat !== this.owned ? { ...h, stale: true } : h;
+      const old = before.get(row.agent_id);
+      return old && look(old) === look(row) ? old : row;
+    });
     if (next.length === was.length && next.every((h, i) => h === was[i])) return false;
     if (next.length) this.of.set(chat, next); else this.of.delete(chat);
     return true;

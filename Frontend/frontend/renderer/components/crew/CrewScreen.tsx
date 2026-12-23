@@ -5,9 +5,10 @@ import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { calm } from '../../lib/motion';
 import { followCrew } from '../../lib/crewLog';
-import { helperRef } from '../../lib/helperRef';
+import { useHelperDraft } from '../../lib/helperDrafts';
+import { HelperWrite } from '../home/HelperRoom';
 import { castOf, helperDoing, numbersOf, type Cast, type Doing, type RobotPhase } from '../../lib/robotPhase';
-import type { Helper } from '../../hooks/home/useHelpers';
+import { runningIds, type Helper, type SayHelper } from '../../hooks/home/useHelpers';
 import type { ToolCallEntry } from '../home/types';
 import { CLI_GROUPS } from '../home/providerGroups';
 import { messageAgent, type MessageModelCatalog } from '../home/messageAgent';
@@ -56,9 +57,11 @@ export interface CrewScreenProps {
   cardInChat?: boolean;
   onBringCard?: (chatId: number) => void;
   onStop: (agentId: string) => void;
-  onStopAll: () => void;
+  onStopAll: () => void | boolean | Promise<void | boolean>;
   onClear: () => void;
   onSend: (text: string) => unknown;
+  onSay?: SayHelper;
+  stale?: boolean;
   onOpenFile?: (path: string) => void;
   /** Shows a helper's whole conversation in the middle of the window, in place of the chat and of this screen. */
   onTalk: (agentId: string) => void;
@@ -115,20 +118,19 @@ const Place: React.FC<{
 
 const HelperPlace: React.FC<{ helper: Helper; who: string; no?: number; asking?: ReadonlySet<number>; chosen: boolean; onPick: (id: string) => void; onDoing: (id: string, doing: Doing) => void }> = ({ helper, who, no, asking, chosen, onPick, onDoing }) => {
   const { t } = useLang();
-  const doing = useDoing(helper, asking);
-  useLayoutEffect(() => { onDoing(helper.agent_id, doing); }, [doing]); // eslint-disable-line react-hooks/exhaustive-deps
+  const paced = useDoing(helper, asking);
+  const doing = helper.stale ? helperDoing(helper, asking) : paced;
+  useLayoutEffect(() => { onDoing(helper.agent_id, paced); }, [paced]); // eslint-disable-line react-hooks/exhaustive-deps
   return <Place id={helper.agent_id} name={stripBidi(helper.name)} who={who} cast={castOf(helper.provider_type, helper.model_name)} no={no} doing={doing} words={t(doing.key, doing.values)} chosen={chosen} done={over(helper)} onPick={onPick} />;
 };
 
 const StopIc = () => <svg className="ic ic-sm" viewBox="0 0 20 20" aria-hidden="true"><rect className="fill" x="5" y="5" width="10" height="10" rx="1" /></svg>;
 const SendIc = () => <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 10h12M10.5 4.5L16 10l-5.500 5.500" /></svg>;
 
-/** Words for the main agent. About a helper they name it: the main agent is the one who tells it. */
-const Write: React.FC<{ to: Helper | null; draft: { current: Map<string | null, string> }; busy: boolean; onSend: (text: string) => unknown; onSent: (from: HTMLElement) => void }> = ({ to, draft, busy, onSend, onSent }) => {
+/** The main chat composer still owns how these messages are sent. */
+const Write: React.FC<{ chat: number | null; busy: boolean; onSend: (text: string) => unknown; onSent: (from: HTMLElement) => void }> = ({ chat, busy, onSend, onSent }) => {
   const { t } = useLang();
-  // Half a sentence waits here while somebody else is looked at.
-  const [text, setText] = useState(() => draft.current.get(to?.agent_id ?? null) ?? '');
-  useEffect(() => { draft.current.set(to?.agent_id ?? null, text); }, [draft, to?.agent_id, text]);
+  const { text, setText, restoreText } = useHelperDraft(chat, 'lead');
   const [note, setNote] = useState<string | null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
   useEffect(() => { if (!note) return; const id = setTimeout(() => setNote(null), 6000); return () => clearTimeout(id); }, [note]);
@@ -138,10 +140,11 @@ const Write: React.FC<{ to: Helper | null; draft: { current: Map<string | null, 
     setText('');
     setNote(t(busy ? 'crewView.queued' : 'crewView.sent'));
     onSent(field.current!);
-    void Promise.resolve(onSend(to ? t('crewView.relay', { ref: helperRef(to, t), text: words }) : words))
-      .then(ok => { if (ok === false) { setNote(null); setText(was => was || words); } });
+    void Promise.resolve(onSend(words))
+      .then(ok => { if (ok === false) { setNote(null); restoreText(words); } })
+      .catch(() => { setNote(null); restoreText(words); });
   };
-  const label = to ? t('crewView.write', { ad: stripBidi(to.name) }) : t('crewView.writeLead');
+  const label = t('crewView.writeLead');
   return (
     <form className="cs-write" onSubmit={e => { e.preventDefault(); send(); }}>
       <textarea ref={field} rows={1} value={text} placeholder={label} aria-label={label} onChange={e => { setText(e.target.value); setNote(null); }}
@@ -182,7 +185,7 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
   const [doings, setDoings] = useState<ReadonlyMap<string, Doing>>(new Map());
   /** Somebody else was called to the front since the screen opened. */
   const [moved, setMoved] = useState(false);
-  const drafts = useRef(new Map<string | null, string>());
+  const stopBatch = useRef<{ key: string } | null>(null);
   const life = useRef<'coming' | 'here' | 'leaving'>('coming');
 
   const logs = followCrew(helpers);
@@ -192,13 +195,39 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
   const front = helper ? helper.agent_id : LEAD;
   const leadNow = usePaced({ phase: lead.phase, text: lead.text }, `${lead.phase}\n${lead.text}`);
   const onDoing = useCallback((id: string, doing: Doing) => setDoings(was => (was.get(id) === doing ? was : new Map(was).set(id, doing))), []);
-  const doing: Doing | undefined = helper ? doings.get(helper.agent_id) ?? helperDoing(helper, asking) : undefined;
+  const doing: Doing | undefined = helper
+    ? (helper.stale ? undefined : doings.get(helper.agent_id)) ?? helperDoing(helper, asking)
+    : undefined;
   const phase = helper ? doing?.phase ?? 'idle' : leadNow.phase;
   const cast = helper ? castOf(helper.provider_type, helper.model_name) : lead.cast;
   const agent = helper ? helperAgent(helper, modelCatalog) : null;
   const name = helper ? stripBidi(helper.name) : lead.name;
-  const stored = useStored(API, helper, http);
+  const { outgoing, confirm } = useHelperDraft(chat, helper?.chat_id ?? 'lead');
+  const echo = outgoing.at(-1);
+  const stored = useStored(API, helper, http, echo?.id);
+  useEffect(() => { if (echo && stored.ids.has(echo.id)) confirm(stored.ids); }, [echo, stored.ids, confirm]);
+  const waiting = (echo && !stored.ids.has(echo.id)) || stored.pending;
+  const brief = echo && !stored.ids.has(echo.id) ? echo.content : stored.brief;
+  const jobFrom = t(!helper || echo || stored.fromUser ? 'crewView.youAsked' : 'crewView.leadAsked');
   const running = crew.filter(h => h.status === 'running').length;
+  const stopKey = runningIds(crew);
+  useEffect(() => {
+    if (stopBatch.current && stopBatch.current.key !== stopKey) stopBatch.current = null;
+  }, [stopKey]);
+  const stopAll = async () => {
+    if (stopBatch.current?.key === stopKey) return;
+    const request = { key: stopKey };
+    stopBatch.current = request;
+    const ids = crew.filter(h => h.status === 'running').map(h => h.agent_id);
+    setStopping(new Set(ids));
+    try {
+      if (await props.onStopAll() !== false) return;
+    } catch { /* An unsuccessful batch can be retried. */ }
+    if (stopBatch.current === request) {
+      stopBatch.current = null;
+      setStopping(was => new Set([...was].filter(id => !ids.includes(id))));
+    }
+  };
   const asks = phase === 'ask';
 
   // ---- the bodies: one each, always somewhere ----
@@ -428,7 +457,9 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
   useEffect(() => { setStopping(was => { const left = [...was].filter(id => helpers.some(h => h.agent_id === id && h.status === 'running')); return left.length === was.size ? was : new Set(left); }); }, [helpers]);
 
   const seconds = helper ? logs.get(helper.chat_id)?.seconds ?? helper.progress?.elapsed_s ?? null : null;
-  const summary = running ? t('crewView.count', { n: running }) : crew.length ? t('crewView.allDone') : '';
+  const stale = props.stale || crew.some(h => h.stale);
+  const summary = stale ? t('helper.st.stale')
+    : running ? t('crewView.count', { n: running }) : crew.length ? t('crewView.allDone') : '';
   const busyLead = lead.since !== null;
 
   return createPortal(
@@ -446,17 +477,17 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
       <div ref={big} className="cs-big"><Body key={front} id={front} cast={cast} phase={phase} /></div>
 
       <header className="cs-top">
-        <span className="cs-sum">{summary}</span>
-        {running > 1 && <button type="button" className="cs-quiet" onClick={() => { setStopping(new Set(crew.filter(h => h.status === 'running').map(h => h.agent_id))); props.onStopAll(); }}>{t('crewView.stopAll')}</button>}
+        <span className="cs-sum" data-stale={stale || undefined}>{summary}</span>
+        {running > 1 && <button type="button" className="cs-quiet" disabled={stopBatch.current?.key === stopKey} onClick={() => { void stopAll(); }}>{t('crewView.stopAll')}</button>}
         {crew.some(over) && <button type="button" className="cs-quiet" onClick={props.onClear}>{t('crewView.clear')}</button>}
         <button type="button" className="cs-back" onClick={() => leave()}><span>{t('crewView.back')}</span><kbd aria-hidden="true">Esc</kbd></button>
       </header>
 
       <section className="cs-sheet" aria-label={name} data-card={cardHere || undefined}>
         <div className="cs-in" key={front} data-fresh={moved || undefined}>
-            <Job from={t(helper ? 'crewView.leadAsked' : 'crewView.youAsked')} text={helper ? stored.brief : lead.asked} />
+            <Job from={waiting ? jobFrom + ' · ' + t('helper.messageWaiting') : jobFrom} text={helper ? brief : lead.asked} />
             <Now text={helper ? doing ? t(doing.key, doing.values) : '' : leadNow.text} asks={asks}>
-              {helper ? !!seconds && <Clock seconds={seconds} since={helper.status === 'running' && helper.progress ? fetchedAt ?? null : null} />
+              {helper ? !!seconds && <Clock seconds={seconds} since={!helper.stale && helper.status === 'running' && helper.progress ? fetchedAt ?? null : null} />
                 : busyLead && <Clock seconds={0} since={lead.since} />}
             </Now>
             {cardHere && <div className="cs-paper cs-card custom-scrollbar" data-testid="crew-card">{card!.node}</div>}
@@ -468,12 +499,12 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
                 {crew.length > 0 ? (
                   <ul className="cs-crew">
                     {crew.map(h => {
-                      const d = doings.get(h.agent_id);
+                      const d = h.stale ? helperDoing(h) : doings.get(h.agent_id);
                       return (
                         <li key={h.agent_id} data-asks={d?.phase === 'ask' || undefined}>
                           <button type="button" onClick={() => pick(h.agent_id)} style={{ '--c': COLOURS[castOf(h.provider_type, h.model_name)][0] } as React.CSSProperties}>
                             <b>{stripBidi(h.name)}</b><span>{d && t(d.key, d.values)}</span>
-                            {!!logs.get(h.chat_id)?.seconds && <Clock seconds={logs.get(h.chat_id)!.seconds} since={h.status === 'running' && h.progress ? fetchedAt ?? null : null} />}
+                            {!!logs.get(h.chat_id)?.seconds && <Clock seconds={logs.get(h.chat_id)!.seconds} since={!h.stale && h.status === 'running' && h.progress ? fetchedAt ?? null : null} />}
                           </button>
                         </li>
                       );
@@ -483,7 +514,8 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
               </>)}
         </div>
         <footer className="cs-foot">
-          <Write key={front} to={helper} draft={drafts} busy={busyLead} onSend={props.onSend} onSent={from => hand(from.getBoundingClientRect(), LEAD, '#F1EEE6')} />
+          {helper ? <HelperWrite key={front} helper={helper} parentId={chat} onSay={props.onSay} />
+            : <Write key={LEAD} chat={chat} busy={busyLead} onSend={props.onSend} onSent={from => hand(from.getBoundingClientRect(), LEAD, '#F1EEE6')} />}
           {helper && <button type="button" className="cs-act" onClick={() => leave(() => props.onTalk(helper.agent_id), true)}>{t('crewView.talk')}</button>}
           {helper?.status === 'running' && (
             <button type="button" className="cs-act" data-testid="crew-stop" disabled={stopping.has(helper.agent_id)} onClick={() => { setStopping(new Set(stopping).add(helper.agent_id)); props.onStop(helper.agent_id); }}>

@@ -38,16 +38,32 @@ export function useCrewTree({ API, token, chat, status, chats, onDismissed, onDi
   const elsewhere = [...working, ...running.split(',').filter(Boolean).map(Number)].some(id => id !== chat);
 
   const seq = useRef(0);
+  const applied = useRef(0);
+  const failures = useRef(0);
+  const [stale, setStale] = useState(false);
+  useEffect(() => {
+    applied.current = seq.current;
+    failures.current = 0;
+  }, [API, token]);
   const read = useRef(async () => {});
   read.current = async () => {
     if (!API || token == null) return;
     const mine = ++seq.current;
     try {
       const res = await http.get(`${API}/subagents/overview`, token ? { headers: { 'X-Session-Token': token } } : undefined);
-      if (mine === seq.current) crew.putAll(parseHelperList(res?.data).helpers, res?.data?.older);
+      if (mine <= applied.current) return;
+      applied.current = mine;
+      failures.current = 0;
+      setStale(false);
+      crew.putAll(parseHelperList(res?.data).helpers, res?.data?.older);
     } catch (err: any) {
+      if (mine <= applied.current) return;
+      applied.current = mine;
       if (err?.response?.status === 404) setMissing(true);
-      // Anything else is a blip: the rows stay as they were and the next read tells.
+      else if (++failures.current === 3) {
+        setStale(true);
+        crew.setOverviewStale();
+      }
     }
   };
 
@@ -107,8 +123,8 @@ export function useCrewTree({ API, token, chat, status, chats, onDismissed, onDi
   useEffect(() => { if (!missing) void read.current(); }, [API, token, chat, running, chats, missing]);
   useEffect(() => {
     if (missing || !chats) return;
-    const id = setInterval(() => { void read.current(); }, elsewhere ? pollMs : 60_000);
+    const id = setInterval(() => { void read.current(); }, elsewhere || stale ? pollMs : 60_000);
     return () => clearInterval(id);
-  }, [elsewhere, missing, pollMs, chats]);
+  }, [elsewhere, stale, missing, pollMs, chats]);
   return { store: crew, working };
 }

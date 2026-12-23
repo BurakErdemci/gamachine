@@ -19,6 +19,7 @@ export interface CrewLog {
 }
 
 const MOST_STEPS = 200;
+const MOST_HELPERS = 500;
 const EMPTY: CrewLog = { steps: [], done: 0, failed: 0, said: '', seconds: 0 };
 
 /** The log after one more record of the same helper. The same record twice changes nothing. */
@@ -40,7 +41,10 @@ export function followSteps(log: CrewLog | undefined, p: HelperProgress | null |
 const logs = new Map<number, CrewLog>();
 /** Reads the newest list into the logs; called wherever the list is drawn, however often. */
 export function followCrew(helpers: Helper[]): ReadonlyMap<number, CrewLog> {
-  for (const h of helpers) logs.set(h.chat_id, followSteps(logs.get(h.chat_id), h.progress));
+  const retained = helpers.slice(-MOST_HELPERS);
+  const present = new Set(retained.map(h => h.chat_id));
+  for (const id of logs.keys()) if (!present.has(id)) logs.delete(id);
+  for (const h of retained) logs.set(h.chat_id, followSteps(logs.get(h.chat_id), h.progress));
   return logs;
 }
 export const resetCrewLogsForTests = () => logs.clear();
@@ -93,5 +97,6 @@ export function jobOf(brief: string | null | undefined): { line: string; whole: 
   const end = /[.!?…](?=\s|$)/.exec(first.slice(8));
   let line = end ? first.slice(0, 8 + end.index + 1) : first;
   if (line.length > JOB_CHARS) line = `${line.slice(0, JOB_CHARS).replace(/\s+\S*$/, '')}…`;
-  return { line, whole, added, more: !!added || plain(whole) !== line };
+  const hasLink = /\[[^\]]*\]\([^)]*\)|\[[^\]]+\]\[[^\]]*\]|<https?:\/\/[^>]+>/i.test(whole);
+  return { line, whole, added, more: !!added || hasLink || plain(whole) !== line };
 }

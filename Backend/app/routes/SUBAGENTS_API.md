@@ -1,14 +1,14 @@
 # Sub-agents, fuse, Script tool and queue: the desktop UI contract
 
-Every route takes the app token in `X-Session-Token`, the same token the CLI tools use; nothing else
-is needed for the desktop UI. `conversation_id` is always the main (parent) chat. A chat id that is not
+Every route takes the app token in `X-Session-Token`, the same token the CLI tools use. Sending as the user via /subagents/say
+also requires the UI secret. `conversation_id` is always the main (parent) chat. A chat id that is not
 the local user's answers 404; a side chat 403 (sub-agent routes) or 400 (queue routes); a sub-agent's own
 chat 403 on the sub-agent routes (depth 1). Errors are FastAPI `{"detail": ...}`; `detail` is a string,
 or `{"message", "code", ...}` where a code is listed below. Ids in a JSON body may be numbers or strings
 of digits.
 
 The phone's web remote can list, clear and restore helpers, read the retention setting, stop a
-helper and continue held results through the UI dispatcher (remote/ui_dispatch.py), with the same
+helper, write to a helper and continue held results through the UI dispatcher (remote/ui_dispatch.py), with the same
 ownership checks. It cannot change retention.
 
 ## GET /subagents/list?conversation_id=N
@@ -135,6 +135,21 @@ and wait for its first import. Messaging a helper resumes its mode across restar
 - 400 (`bad_lane`): invalid `lane` name (must be 1–32 chars of lowercase letters, digits and hyphens, starting with a letter or digit).
 - 400 (`no_project`): no workspace/Unity project is open for the user.
 - 409 (`lane_busy`): another sub-agent is currently starting or running in that lane.
+
+## POST /subagents/say
+
+Body `{"conversation_id": N, "agent_id": A, "text": "..."}`. Sends the user's words directly
+to the helper. The desktop main process and paired phone dispatcher add `X-Gamachine-UI-Secret`.
+The app token on its own cannot send as the user. The request works when the main chat is idle.
+Ownership, the 8,000-character limit, lane reopening and compacted-helper refusal match
+`/subagents/message`.
+
+Returns `{"status": "queued" | "started", "agent_id": A, "message_id": M, "text": "..."}`.
+The child history stores the words as role `user` with `helper_user: true` and indicates whether
+the turn has claimed them with `helper_user_pending`. The helper gets the user's message with a
+source note in its ordinary background turn. The parent's next ordinary result from this helper
+includes bounded excerpts of the direct messages. Sending does not on its own wake the parent
+or spend its fuse.
 
 ## POST /subagents/stop
 
