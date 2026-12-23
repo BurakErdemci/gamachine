@@ -424,6 +424,8 @@ class UnityMCPManager:
         self.active_workspace: Optional[str] = None
         self.active_press: Optional[str] = None
         self.press_owner: Optional[str] = None
+        self.active_press_generation: Optional[int] = None
+        self.press_origin: Optional[tuple[bool, Optional[str]]] = None
         # None until a toggle sets it: an off-write then keeps the language already on disk.
         self.language: Optional[str] = None
         self.enabled = False  # MCP is intended on (true while the server is still starting)
@@ -815,14 +817,9 @@ class UnityMCPManager:
         # başına kullanıcıya eyleme dönüştürülebilir bir ad veremiyor.
         reason = self._reason(reason)
         occupant = self.port_occupant()
-        if occupant.identity == ServerIdentity.FOREIGN:
-            self.last_error = self._blocked_reason(self.port_occupant())
-            logger.error(f"[UnityMCP] {self.last_error}")
-            unity_diag("server_start_refused", reason=reason, why="foreign_port_occupant",
-                       occupant=str(occupant.identity), detail=occupant.detail)
-            return False
-
-        from .mcp_port_guard import foreign_port_owner_infos, port_busy_message, process_creation_time
+        from .mcp_port_guard import (
+            foreign_port_owner_infos, port_busy_message, process_creation_time, terminate_port_listeners,
+        )
         try:
             foreign = foreign_port_owner_infos(self.mcp_port)
         except Exception as e:
@@ -836,6 +833,23 @@ class UnityMCPManager:
             unity_diag("server_start_refused", reason=reason, why="port_owner_found",
                        occupant=str(occupant.identity), detail=occupant.detail)
             return False
+
+        if occupant.identity == ServerIdentity.FOREIGN:
+            # A stale server can keep its port without answering HTTP. The sweep
+            # requires the installation command and a creation stamp for every kill.
+            try:
+                cleanup = terminate_port_listeners(self.mcp_port)
+                if cleanup.killed and not cleanup.refused:
+                    self.invalidate_identity_cache()
+                    occupant = self.port_occupant()
+            except OSError as error:
+                logger.debug("[UnityMCP] Stale listener cleanup failed: %s", error)
+            if occupant.identity != ServerIdentity.NONE:
+                self.last_error = self._blocked_reason(occupant)
+                logger.error(f"[UnityMCP] {self.last_error}")
+                unity_diag("server_start_refused", reason=reason, why="foreign_port_occupant",
+                           occupant=str(occupant.identity), detail=occupant.detail)
+                return False
 
         self._starting = True
 
@@ -988,7 +1002,9 @@ class UnityMCPManager:
 
             if descendants is not None:
                 owned_pids.update(descendants)
-            can_clean_listeners = not reused_root and (root_exited or descendants is not None)
+            # Even an incomplete tree leaves the port guard's independent
+            # installation check available when the original root was verified.
+            can_clean_listeners = not reused_root and (root_exited or current_created is not None)
             self.process = None
             self._started_process = None
 

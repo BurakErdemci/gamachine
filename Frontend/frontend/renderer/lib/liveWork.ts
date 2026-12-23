@@ -138,9 +138,12 @@ export function createLiveWork(now: () => number = Date.now) {
   const newest = (surface: WorkSurface, source: number): Work | null =>
     [...all.values()].reverse().find(w => w.surface === surface && w.source === source) ?? null;
 
-  const drop = (gone: (w: Work) => boolean) => {
+  const drop = (gone: (w: Work) => boolean, signalChanged = false) => {
     const left = [...all].filter(([, w]) => !gone(w));
-    if (left.length === all.size) return;
+    if (left.length === all.size) {
+      if (signalChanged) tell();
+      return;
+    }
     all = new Map(left);
     shape++;
     tell();
@@ -163,6 +166,9 @@ export function createLiveWork(now: () => number = Date.now) {
       if (!next && was!.busy === busy) return;
       signals.set(key, { surface, source, op: op ?? was?.op ?? '', busy, n: (was?.n ?? 0) + (next ? 1 : 0), at: step ?? now() });
       tell();
+    },
+    clearSignal: (surface: WorkSurface, source: number) => {
+      if (signals.delete(`${surface}:${source}`)) tell();
     },
     signalOf: (surface: WorkSurface, source: number | null): Signal | undefined => (source === null ? undefined : signals.get(`${surface}:${source}`)),
     begin: (work: Pick<Work, 'id' | 'surface' | 'source' | 'helper' | 'anchor'> & { answer?: Work['answer'] }) => {
@@ -197,7 +203,11 @@ export function createLiveWork(now: () => number = Date.now) {
       if (raw.forget) {
         const what = raw.forget;
         if (what === 'all') all.forEach(w => { if (w.surface === 'browser') change(w.id, { frame: null }); });
-        else if (typeof what.conversationId === 'number') drop(w => w.source === what.conversationId);
+        else if (typeof what.conversationId === 'number') {
+          const browser = signals.delete(`browser:${what.conversationId}`);
+          const computer = signals.delete(`computer:${what.conversationId}`);
+          drop(w => w.source === what.conversationId, browser || computer);
+        }
         else if (typeof what.site === 'string') all.forEach(w => {
           const host = hostOf(w.url);
           if (host === what.site || host.endsWith(`.${what.site}`)) change(w.id, { frame: null });

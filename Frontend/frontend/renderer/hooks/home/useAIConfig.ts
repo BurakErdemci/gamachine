@@ -1,11 +1,11 @@
 import { useState, useCallback, useEffect, useMemo, useRef, type MutableRefObject, type SetStateAction } from 'react';
 import axios from 'axios';
 import { AIConfig, AvailableModels, ProviderReady, UserData } from '../../components/home/types';
-import { apiHataMesaji } from '../../lib/apiError';
+import { apiHataDetayMetni, apiHataMesaji } from '../../lib/apiError';
 import { aktifDil, cevir, kayitliDil } from '../../lib/i18n';
 import { backendWorkspacePath } from '../../lib/backendWorkspacePath';
 import { shortModelId } from '../../lib/modelText';
-import { unityRefusalText, type UnityAttempt } from '../../lib/unityJourney';
+import { EDITOR_GONE_MS, unityRefusalText, type UnityAttempt } from '../../lib/unityJourney';
 
 /**
  * Backend'in `GET /mcp/unity/status` sözleşmesi (`unity_mcp_manager.get_status`).
@@ -311,8 +311,7 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
       const running = attemptRef.current;
       if (status === 'off' && running?.sent) {
         patchAttempt(running.id, { sent: false, problem: { kind: 'stopped' } });
-      } else if ((status === 'starting' || status === 'running' || status === 'connected') && running &&
-          (running.problem?.kind === 'stopped' || running.problem?.kind === 'refused')) {
+      } else if ((status === 'starting' || status === 'running' || status === 'connected') && running?.problem?.kind === 'stopped') {
         pressRef.current = null;
         setUnityAttempt(null);
       }
@@ -374,11 +373,12 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
   }, [API, stopPolling, updateConnectionWait, setEditorLoading, patchAttempt, setUnityAttempt]);
 
   /** Opens the project in Unity for the press that is running; the outcome lands on its card. */
-  const launchForAttempt = useCallback(async (id: number) => {
+  const launchForAttempt = useCallback(async (id: number, manual = false) => {
     const launch = unityLauncherRef?.current;
     const attempt = attemptRef.current;
-    if (!launch || attempt?.id !== id || attempt.launchedAt !== null ||
+    if (!launch || attempt?.id !== id || !attempt.sent ||
         pressRef.current?.workspace !== workspacePathRef.current) return;
+    if (attempt.launchedAt !== null && (!manual || Date.now() - attempt.seenAt < EDITOR_GONE_MS)) return;
     patchAttempt(id, { launchedAt: Date.now(), seenAt: Date.now(), problem: null });
     let answer: Awaited<ReturnType<UnityLauncher>>;
     try { answer = await launch(); } catch (e) { answer = { opened: false, message: e instanceof Error ? e.message : '' }; }
@@ -396,16 +396,19 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
       await launchForAttempt(existingAttempt.id);
       return true;
     }
+    const rescan = options?.retry === true && existingAttempt?.sent && unityEditorOpen === null;
     const measured = workspaceStatusRef.current;
     const unassigned = !!workspacePath && !!measured && (measured.workspace !== workspacePath || !measured.active);
-    if (unityMcpStatus === 'starting' && !unassigned) return false;
+    if (unityMcpStatus === 'starting' && !unassigned && !options?.retry) return false;
     const turningOn = options?.retry === true || unityConnectable(unityMcpStatus) || unassigned;
     const facts = unityFactsRef.current;
     const canLaunch = !!unityLauncherRef?.current;
+    const refusedStatus = existingAttempt?.problem?.kind === 'refused' ? existingAttempt.statusBefore : undefined;
     const attempt: UnityAttempt | null = turningOn && workspacePath ? {
       id: ++attemptIdRef.current, firstTime: facts.package === false, firstOpen: facts.opened === false,
       sent: false, wasOpen: unityEditorOpen === true, launchedAt: null, seenAt: Date.now(),
       openSince: null, focusedAt: null, canLaunch, problem: null,
+      statusBefore: refusedStatus ?? (unassigned && !unityConnectable(unityMcpStatus) ? 'off' : unityMcpStatus),
     } : null;
     pressRef.current = null;
     setUnityAttempt(attempt);
@@ -462,7 +465,7 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
           patchAttempt(attempt.id, { sent: true, seenAt: now, wasOpen: editor === 'open',
             openSince: editor === 'open' ? now : null, packageAdded: data?.package_added === true,
             problem: needsConsent ? { kind: 'otherProject', other } : null });
-          if (editor === 'closed' && !needsConsent) void launchForAttempt(attempt.id);
+          if (editor === 'closed' && !needsConsent && !rescan) void launchForAttempt(attempt.id);
         }
         setUnityMcpReasonCode(null);
         setUnityMcpReasonLines([]);
@@ -487,9 +490,9 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
       return true;
     } catch (err: any) {
       if (!current()) return false;
-      const detail = err?.response?.data?.detail;
-      const reasonCode = detail?.reason_code;
-      const legacyRefusal = !unityLauncherRef && err?.response?.status === 409 && typeof detail === 'string';
+      const reasonCode = err?.response?.data?.detail?.reason_code;
+      const legacyRefusal = !unityLauncherRef && err?.response?.status === 409 && apiHataDetayMetni(err) !== undefined;
+      startingUntilRef.current = 0;
       if (legacyRefusal && workspacePath) {
         await fetchUnityMcpStatus();
         if (!current()) return false;
@@ -536,10 +539,8 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
 
   const openUnityForAttempt = useCallback(() => {
     const attempt = attemptRef.current;
-    if (!attempt) return;
-    if (attempt.problem?.kind === 'launch') void launchForAttempt(attempt.id);
-    else void toggleUnityMcp({ retry: true });
-  }, [launchForAttempt, toggleUnityMcp]);
+    if (attempt?.sent) void launchForAttempt(attempt.id, true);
+  }, [launchForAttempt]);
   const focusUnity = useCallback(async () => {
     if (!API || !workspacePath) return;
     const id = attemptRef.current?.id;

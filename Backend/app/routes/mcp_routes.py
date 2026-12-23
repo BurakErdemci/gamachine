@@ -68,7 +68,9 @@ def _read_unity_editors(deadline: Optional[float] = None) -> list:
         for line in (out.stdout or "").splitlines():
             head, _, command = line.partition("\t")
             rows.append((command.strip(), int(head) if head.strip().isdigit() else None))
-        return rows
+        # tasklist saw Unity, but CIM can omit its details. Require a fresh
+        # measurement or the user's own launch decision.
+        return rows or [("", None)]
     # One `ps` for every process: the full command line comes with the table, so the
     # count does not grow with the editor's import workers.
     out = _query(["ps", "-axo", "pid=,etime=,command="], deadline)
@@ -222,7 +224,7 @@ async def toggle_unity_mcp(req: MCPToggleRequest, background_tasks: BackgroundTa
 
     async with unity_mcp_manager.mcp_lock:
         if not req.enabled and (req.press_id is not None or req.generation is not None):
-            return _stop_press(req)
+            return await _stop_press(req)
         unity_mcp_manager.reset_supervision()
         if req.enabled:
             return await start_mcp_for(req.workspace_path, background_tasks, language)
@@ -252,7 +254,15 @@ _cancelled_presses = OrderedDict()
 _install_lock = asyncio.Lock()
 
 
-def _stop_press(req):
+async def _resume_workspace(manager):
+    workspace = manager.active_workspace
+    if manager.enabled and workspace and project_facts(workspace)["package_present"]:
+        # A refused request has no response background jobs to run this.
+        await _schedule_readiness(manager, workspace, generation=manager.generation,
+                                  timeout=_SERVER_READY_TIMEOUT_S, bring_forward=False)
+
+
+async def _stop_press(req):
     manager = unity_mcp_manager
     if req.press_id is not None:
         _cancelled_presses[(req.workspace_path, req.press_id)] = None
@@ -260,12 +270,22 @@ def _stop_press(req):
             _cancelled_presses.popitem(last=False)
         if manager.active_press != req.press_id:
             return {"status": "ignored"}
-    if (req.generation is not None and manager.generation != req.generation
+    generation = manager.active_press_generation if req.press_id is not None else manager.generation
+    if (req.generation is not None and generation != req.generation
             or manager.active_workspace != req.workspace_path):
         return {"status": "ignored"}
     if req.press_id is not None and manager.press_owner != req.press_id:
+        manager.enabled, manager.active_workspace = manager.press_origin
         manager.generation += 1
         manager.active_press = None
+        manager.active_press_generation = None
+        manager.press_origin = None
+        if req.workspace_path in manager._autoconnect_workspaces and (
+            manager.active_workspace is None
+            or not unity_project_presence._same_dir(req.workspace_path, manager.active_workspace)
+        ):
+            manager.reset_autoconnect_off(req.workspace_path)
+        await _resume_workspace(manager)
         return {"status": "cancelled"}
     manager.reset_supervision()
     return stop_mcp(req.workspace_path)
@@ -288,15 +308,22 @@ async def _prepare_press(workspace_path, background_tasks, language, press_id):
         manager.reset_supervision()
         if language in ("tr", "en"):
             manager.language = language
+        was_enabled = manager.enabled
+        previous = (was_enabled, manager.active_workspace, manager.active_press,
+                    manager.press_owner, manager.active_press_generation, manager.press_origin)
         started = not manager.is_running()
         if started and not manager.start_server(reason="toggle_on"):
             raise _refused(500, "server_start_failed")
+        owns_server = manager.press_owner is not None or (started and not manager.enabled)
+        if manager.press_origin is None:
+            manager.press_origin = (manager.enabled, manager.active_workspace)
         manager.enabled = True
         manager.generation += 1
         generation = manager.generation
         manager.active_workspace = workspace_path
         manager.active_press = press_id
-        manager.press_owner = press_id if started else None
+        manager.active_press_generation = generation
+        manager.press_owner = press_id if owns_server else None
 
     # Copy operations are serialized, but do not hold the switch lock: a stop
     # or a new workspace can supersede this preparation while the disk is busy.
@@ -310,8 +337,17 @@ async def _prepare_press(workspace_path, background_tasks, language, press_id):
         return {"status": "cancelled"}
     if not installed:
         async with manager.mcp_lock:
-            if generation == manager.generation and started:
+            if generation != manager.generation:
+                return {"status": "cancelled"}
+            if started and not was_enabled:
                 stop_mcp()
+            else:
+                # Restore the earlier press token. The status/readiness epoch must keep
+                # moving forward so work superseded by either press cannot become current.
+                (manager.enabled, manager.active_workspace, manager.active_press,
+                 manager.press_owner, manager.active_press_generation, manager.press_origin) = previous
+                manager.generation += 1
+                await _resume_workspace(manager)
         raise _refused(409, "package_install_failed")
 
     facts = await asyncio.to_thread(editor_state, workspace_path)
@@ -325,24 +361,21 @@ async def _prepare_press(workspace_path, background_tasks, language, press_id):
             "package_added": package_added, **facts}
 
 
-async def start_mcp_for(workspace_path, background_tasks, language=None, wait_for_editor=False):
+async def start_mcp_for(workspace_path, background_tasks, language=None):
     if unity_mcp_disabled():
         # start_server refuses under the switch with no last_error, which surfaced as a bare 500.
         raise HTTPException(status_code=409,
                             detail="Unity MCP is disabled for this backend (GAMACHINE_NO_UNITY_MCP).")
     if language in ("tr", "en"):
         unity_mcp_manager.language = language
-    wait_for_editor = wait_for_editor and bool(workspace_path)
-    if wait_for_editor:
-        return await _prepare_press(workspace_path, background_tasks, language, None)
     # Unity açık değilse hemen hata dön
-    if not wait_for_editor and not unity_mcp_manager.is_unity_running():
+    if not unity_mcp_manager.is_unity_running():
         raise HTTPException(
             status_code=409,
             detail="Unity Editor açık değil. Lütfen önce Unity'yi açın."
         )
 
-    if workspace_path and not wait_for_editor:
+    if workspace_path:
         detail = await asyncio.to_thread(project_mismatch_detail, workspace_path)
         if detail is not None:
             raise HTTPException(status_code=409, detail=detail)
@@ -369,6 +402,8 @@ async def start_mcp_for(workspace_path, background_tasks, language=None, wait_fo
     unity_mcp_manager.active_workspace = workspace_path
     unity_mcp_manager.active_press = None
     unity_mcp_manager.press_owner = None
+    unity_mcp_manager.active_press_generation = None
+    unity_mcp_manager.press_origin = None
     package_installed = False
     if workspace_path:
         # Copy the package now, but turn autoconnect on only once the server is ready.
@@ -401,6 +436,8 @@ def stop_mcp(workspace_path=None):
     unity_mcp_manager.active_workspace = None
     unity_mcp_manager.active_press = None
     unity_mcp_manager.press_owner = None
+    unity_mcp_manager.active_press_generation = None
+    unity_mcp_manager.press_origin = None
     from tools.unity_mcp_tools import unload_unity_tools
     unload_unity_tools()
     # An isolated backend (GAMACHINE_NO_UNITY_MCP) must leave the project's autoconnect file alone.
@@ -417,36 +454,39 @@ async def get_unity_mcp_status(workspace: Optional[str] = None, x_session_token:
         require_saved_workspace_when_remote(workspace, x_session_token)
     from tools.unity_mcp_tools import get_unity_tool_definitions, load_unity_tools_async
     generation = unity_mcp_manager.generation
-    status = await unity_mcp_manager.get_status()
-    if generation != unity_mcp_manager.generation:
-        status = {"status": "unknown", "instances": [], "generation": None}
-    else:
-        status["generation"] = generation
-
-    # Unity bağlandıysa ve tool listesi boşsa yükle
-    if status["status"] == "connected" and not get_unity_tool_definitions():
-        asyncio.create_task(load_unity_tools_async())
-
+    active = unity_mcp_manager.active_workspace
+    status = dict(await unity_mcp_manager.get_status())
+    facts = {}
     if workspace:
-        status.update(await asyncio.to_thread(project_facts, workspace))
-        active = unity_mcp_manager.active_workspace
+        facts.update(await asyncio.to_thread(project_facts, workspace))
+        facts["editor_open"] = await asyncio.to_thread(unity_project_presence.editor_pid, workspace) is not None
+        # An open editor answers the question; reading the process table costs a PowerShell call.
+        loading, others, known = (None, [], True) if facts["editor_open"] else _editor_projects(workspace, _unity_editors())
+        facts["editor_state_known"] = known or loading is not None
+        if not facts["editor_open"] and others:
+            facts["other_projects"] = others
+        if not facts["editor_open"] and loading is not None:
+            facts["editor_loading"] = True
+            if loading["seconds"] is not None:
+                facts["editor_loading_s"] = loading["seconds"]
+
+    if generation != unity_mcp_manager.generation or active != unity_mcp_manager.active_workspace:
+        return {"status": "unknown", "instances": [], "generation": None, **facts}
+
+    status["generation"] = generation
+    status.update(facts)
+    if workspace:
         status["workspace_active"] = isinstance(active, str) and unity_project_presence._same_dir(active, workspace)
         if not status["workspace_active"]:
             if status.get("reason_code") in ("bridge_compile_failed", "project_compile_failed"):
                 status.pop("reason_code", None)
                 status.pop("reason_lines", None)
             status.pop("dialog", None)
-        status["editor_open"] = await asyncio.to_thread(unity_project_presence.editor_pid, workspace) is not None
-        loading, others, known = _editor_projects(workspace, _unity_editors())
         if status["status"] == "connected":
             status["workspace_connected"] = _workspace_connected(workspace, status.get("instances"))
-        status["editor_state_known"] = status["editor_open"] or known or loading is not None
-        if not status["editor_open"] and others:
-            status["other_projects"] = others
-        if not status["editor_open"] and loading is not None:
-            status["editor_loading"] = True
-            if loading["seconds"] is not None:
-                status["editor_loading_s"] = loading["seconds"]
+
+    if status["status"] == "connected" and not get_unity_tool_definitions():
+        asyncio.create_task(load_unity_tools_async())
     return status
 
 

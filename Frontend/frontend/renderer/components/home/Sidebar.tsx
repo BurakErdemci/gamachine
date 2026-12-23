@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import { useLang } from '../../lib/i18n';
 import { Edit3, Trash2 } from 'lucide-react';
@@ -6,7 +6,11 @@ import { Conversation, UserData } from './types';
 import { platformKeys } from '../../lib/platformKeys';
 import type { ConvStatus } from '../../hooks/home/useChat';
 import type { UnityMCPStatus } from '../../hooks/home/useAIConfig';
-import { STATUS_DOT, familyRootId, familyStatusesOf, rootsOf } from '../../lib/convFamily';
+import { STATUS_DOT, familyRootId, familyStatusesOf, rootIdOf, rootsOf } from '../../lib/convFamily';
+import { withCrew, type CrewStore } from '../../lib/crewTree';
+import { treeKeys, useSmoothOrder } from '../../lib/chatTree';
+import type { Helper } from '../../hooks/home/useHelpers';
+import { CrewBranches, useCrewGroup, useLineText } from './CrewBranches';
 import { AwaitingChip, ChatStatusLamp } from '../phone/ChatRow';
 import { BrandLogo } from './BrandLogo';
 import { useShownUnityStatus, useUnityLinkPulse } from './UnityMcpToggle';
@@ -56,12 +60,20 @@ interface SidebarProps {
   /** The guide (Rehber) is on screen: its `?` button in the foot is marked active. */
   guideOpen?: boolean;
   onOpenGuide?: () => void;
-  /**
-   * Helpers per chat, where known (the chat on screen): the row's second line says how many
-   * ("Running · 3 helpers"), and a chat the fuse held reads "Paused" with the waiting mark.
-   */
-  helperInfo?: Record<number, { count: number; paused?: boolean }>;
+  /** The chat whose helpers' results the fuse (or a Stop) holds back: it reads "Paused" with the waiting mark. */
+  pausedChat?: number | null;
+  /** The helpers of every chat: they hang under it as branches. */
+  crew?: CrewStore;
+  /** Chats with a helper at work (`useCrewTree`). */
+  crewWorking?: ReadonlySet<number>;
+  /** Chat ids of helpers whose request waits for the user. */
+  crewAsking?: ReadonlySet<number>;
+  /** The helper whose conversation is in the middle, by its `agent_id`. */
+  openHelperId?: string | null;
+  onOpenBranch?: (helper: Helper) => void;
 }
+
+const NONE: ReadonlySet<number> = new Set();
 
 /** Sidebar width from the mockup (base.css `.app` first track). */
 export const SIDEBAR_WIDTH = 240;
@@ -69,23 +81,36 @@ export const SIDEBAR_WIDTH = 240;
 const baseName = (p: string | null | undefined) => (p ? p.split(/[\\/]/).filter(Boolean).pop() : undefined);
 
 type RowActions = Pick<SidebarProps,
-  'selectConversation' | 'deleteConversation' | 'setEditingId' | 'setTempTitle' | 'saveRename'>;
+  'selectConversation' | 'deleteConversation' | 'setEditingId' | 'setTempTitle' | 'saveRename' | 'onOpenBranch'>;
 
 /**
  * One chat in the list. Memoised, with the page's callbacks read through a ref: the page redraws many
  * times a second while an answer streams, and hundreds of unchanged rows were redrawn with it.
  */
 const ConversationRow = React.memo(({
-  conv, quest, isActive, status, paused, helperCount, editing, draft, actions,
+  conv, quest, isActive, status, paused, waits, editing, draft, actions, chats, crew, asking, helperId, tabStop,
 }: {
   conv: Conversation; quest: boolean; isActive: boolean; status: ConvStatus | undefined;
-  paused: boolean; helperCount: number; editing: boolean;
+  paused: boolean; editing: boolean;
+  /** Its own turn is over, its helpers still work. */
+  waits: boolean;
   /** The rename input's text; empty while this row is not being renamed. */
   draft: string;
   actions: React.MutableRefObject<RowActions>;
+  /** Its own id and those of its branches, joined: whose helpers hang here. */
+  chats: string;
+  crew?: CrewStore; asking?: ReadonlySet<number>; helperId: string | null; tabStop: boolean;
 }) => {
   const { t } = useLang();
-  const cls = ['chat', quest ? 'chat-quest' : '', isActive ? 'is-active' : ''].filter(Boolean).join(' ');
+  const group = useCrewGroup({ store: crew, chats, root: conv.id, here: isActive, held: helperId !== null, asking });
+  const lineText = useLineText();
+  const treeId = `crew-${conv.id}`;
+  const has = group.helpers.length > 0;
+  const open = group.shape === 'open';
+  // While a helper's conversation is in the middle its row is the marked one, and this is where it belongs.
+  const isParent = isActive && helperId !== null;
+  const cls = ['chat', quest ? 'chat-quest' : '', isParent ? 'is-parent' : isActive ? 'is-active' : ''].filter(Boolean).join(' ');
+  const state = paused ? t('sidebar.paused') : waits ? t('now.crew') : status ? t(STATUS_DOT[status].label) : '';
   const title = editing ? (
     <input
       autoFocus
@@ -99,12 +124,16 @@ const ConversationRow = React.memo(({
   ) : (
     <span className="chat-title">{conv.title}</span>
   );
+  const onOpen = useCallback((h: Helper) => actions.current.onOpenBranch?.(h), [actions]);
   return (
-    <li>
+    <li role="none" data-place={conv.id} data-list={quest ? 'tasks' : 'chats'}>
       <div
+        role="treeitem" aria-level={1} tabIndex={tabStop ? 0 : -1}
+        aria-expanded={has ? open : undefined} aria-owns={open ? treeId : undefined}
+        aria-label={[conv.title, state, has && !open ? lineText(group.line) : ''].filter(Boolean).join(', ')}
         data-testid={`conv-row-${conv.id}`}
         data-active={isActive || undefined}
-        aria-current={isActive ? 'page' : undefined}
+        aria-current={isActive && !isParent ? 'page' : undefined}
         onClick={() => actions.current.selectConversation(conv)}
         className={cls}
         data-guide={status === 'running' ? 'chat-running' : undefined}
@@ -115,11 +144,7 @@ const ConversationRow = React.memo(({
             {title}
             {status && (
               <span className="chat-sub" data-testid={`conv-sub-${conv.id}`}>
-                {paused ? t('sidebar.paused') : t(STATUS_DOT[status].label)}
-                {helperCount > 0 && <>
-                  {' · '}
-                  {helperCount === 1 ? t('sidebar.helpersOne') : t('sidebar.helpers', { n: helperCount })}
-                </>}
+                {state}
               </span>
             )}
           </span>
@@ -130,6 +155,13 @@ const ConversationRow = React.memo(({
             title={t('mention.chatNumber', { no: conv.id })}
             className="chat-meta chat-no"
           >#{conv.id}</span>
+        )}
+        {/* An old chat with helpers keeps one line in the list: how many hang here, and a press shows them. */}
+        {!editing && has && group.shape === 'none' && (
+          <button type="button" tabIndex={-1} className="br-chip" title={lineText(group.line)} aria-label={`${lineText(group.line)}. ${t('tree.unfold')}`}
+            onClick={e => { e.stopPropagation(); group.toggle(); }}>
+            <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1V6L6 9H11" /></svg>{group.helpers.length}
+          </button>
         )}
         {status === 'awaiting' && <AwaitingChip />}
         {!editing && (
@@ -151,6 +183,7 @@ const ConversationRow = React.memo(({
           </span>
         )}
       </div>
+      <CrewBranches id={treeId} group={group} asking={asking} active={helperId} onOpen={onOpen} />
     </li>
   );
 });
@@ -162,14 +195,23 @@ export const Sidebar: React.FC<SidebarProps> = (props) => {
     createNewConversation, editingId, tempTitle, workspacePath,
     closeWorkspace, user, userName, setShowSettings,
     convStatus, unityStatus, isDirty, remoteStatus, onOpenRemote,
-    profileLevel, profileOpen, onOpenProfile, guideOpen, onOpenGuide, helperInfo,
+    profileLevel, profileOpen, onOpenProfile, guideOpen, onOpenGuide, pausedChat,
+    crew, crewWorking = NONE, crewAsking, openHelperId = null,
   } = props;
 
   const { t, lang } = useLang();
   const actions = useRef<RowActions>(props);
   actions.current = props;
   const roots = useMemo(() => rootsOf(conversations), [conversations]);
-  const familyStatuses = useMemo(() => familyStatusesOf(conversations, convStatus), [conversations, convStatus]);
+  const familyStatuses = useMemo(() => familyStatusesOf(conversations, withCrew(convStatus ?? {}, crewWorking)), [conversations, convStatus, crewWorking]);
+  // Without the helpers: a chat that is only here because of them says that it waits for them.
+  const ownStatuses = useMemo(() => familyStatusesOf(conversations, convStatus), [conversations, convStatus]);
+  const families = useMemo(() => {
+    const of = new Map<number, number[]>();
+    for (const c of conversations) { const root = rootIdOf(conversations, c); if (root !== c.id) of.set(root, [...(of.get(root) ?? []), c.id]); }
+    return new Map(rootsOf(conversations).map(c => [c.id, [c.id, ...(of.get(c.id) ?? []).sort((a, b) => a - b)].join()]));
+  }, [conversations]);
+  const list = useRef<HTMLDivElement>(null);
   const linked = useUnityLinkPulse(useShownUnityStatus(unityStatus));
   const [sceneEditorSetting] = useSceneEditorSetting();
   const editorOn = sceneEditorSetting && unityStatus !== 'off';
@@ -182,8 +224,7 @@ export const Sidebar: React.FC<SidebarProps> = (props) => {
   // Which list the row being renamed sat in when its input opened (see `inTasks` below).
   const renameListRef = useRef<{ id: number; task: boolean } | null>(null);
 
-  if (!user) return null;
-  const name = displayName(userName ?? user.name);
+  const name = displayName(userName ?? user?.name);
 
   // Closing the workspace drops the editor buffer; a dirty file must not vanish on one click.
   const switchProject = async () => {
@@ -194,7 +235,7 @@ export const Sidebar: React.FC<SidebarProps> = (props) => {
   // Branches live in the chat column's tabs; a row stands for its whole family.
   const activeRootId = familyRootId(conversations, activeConvId);
   // A chat the fuse held waits on the user exactly like an approval does (4.1.0 C3).
-  const pausedOf = (id: number) => !!helperInfo?.[id]?.paused;
+  const pausedOf = (id: number) => pausedChat === id;
   const statusOf = (id: number): ConvStatus | undefined =>
     pausedOf(id) ? 'awaiting' : familyStatuses.get(id);
   // Mockup: work that is running or waiting on the user is an "active task" with a second line;
@@ -212,6 +253,10 @@ export const Sidebar: React.FC<SidebarProps> = (props) => {
   const tasks = roots.filter(inTasks);
   const chats = roots.filter(c => !inTasks(c));
 
+  useSmoothOrder(list, `${tasks.map(c => c.id)}|${chats.map(c => c.id)}`);
+  if (!user) return null;
+  const tabStop = roots.some(c => c.id === activeRootId) ? activeRootId : (tasks[0] ?? chats[0])?.id;
+
   const row = (conv: Conversation, quest: boolean) => (
     <ConversationRow
       key={conv.id}
@@ -220,7 +265,12 @@ export const Sidebar: React.FC<SidebarProps> = (props) => {
       isActive={activeRootId === conv.id}
       status={statusOf(conv.id)}
       paused={pausedOf(conv.id)}
-      helperCount={helperInfo?.[conv.id]?.count ?? 0}
+      waits={!pausedOf(conv.id) && familyStatuses.get(conv.id) === 'running' && ownStatuses.get(conv.id) !== 'running'}
+      chats={families.get(conv.id) ?? String(conv.id)}
+      crew={crew}
+      asking={crewAsking}
+      helperId={activeRootId === conv.id ? openHelperId : null}
+      tabStop={conv.id === tabStop}
       editing={editingId === conv.id}
       draft={editingId === conv.id ? tempTitle : ''}
       actions={actions}
@@ -272,21 +322,23 @@ export const Sidebar: React.FC<SidebarProps> = (props) => {
             <kbd>{platformKeys(t('sidebar.newChatKey'))}</kbd>
           </button>
 
+          <div ref={list} role="tree" aria-label={t('sidebar.chats')} onKeyDown={treeKeys}>
           {tasks.length > 0 && (
             <>
-              <div className="side-label">
+              <div className="side-label" data-place="tasks">
                 <span className="lex">
                   <span className="lex-d">{t('sidebar.now')}</span>
                   <span className="lex-q">{t('sidebar.activeTasks')}</span>
                 </span>
                 <span className="side-count">{tasks.length}</span>
               </div>
-              <ul className="chat-list" data-guide="chat-list-active">{tasks.map(c => row(c, true))}</ul>
+              <ul role="group" aria-label={t('sidebar.activeTasks')} className="chat-list" data-guide="chat-list-active">{tasks.map(c => row(c, true))}</ul>
             </>
           )}
 
-          <div className="side-label"><span>{t('sidebar.chats')}</span><span className="side-count">{chats.length}</span></div>
-          <ul className="chat-list" data-guide={tasks.length ? undefined : 'chat-list-active'}>{chats.map(c => row(c, false))}</ul>
+          <div className="side-label" data-place="chats"><span>{t('sidebar.chats')}</span><span className="side-count">{chats.length}</span></div>
+          <ul role="group" aria-label={t('sidebar.chats')} className="chat-list" data-guide={tasks.length ? undefined : 'chat-list-active'}>{chats.map(c => row(c, false))}</ul>
+          </div>
         </div>
 
         {/* Level and XP are the profile's own numbers (GET /profile/stats); before the first answer

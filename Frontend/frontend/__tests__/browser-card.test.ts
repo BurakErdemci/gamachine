@@ -15,13 +15,15 @@ function setup() {
     capturePage: vi.fn(async () => image('one')), mainFrame: null,
   }
   const state = { guarded: false as unknown, held: false, shown: false, visible: true, generation: 1, spot: { x: 0.1, y: 0.2, w: 0.3, h: 0.1, name: 'Go' } as any }
+  const ask = vi.fn(async (_id: number, fn: string) => (fn === 'guarded' ? { guarded: state.guarded } : state.spot))
+  const page = vi.fn((id: number) => (id === 7 ? { wc, shown: state.shown, held: state.held, generation: state.generation } : null))
   const card = new BrowserCard({
-    page: id => (id === 7 ? { wc, shown: state.shown, held: state.held, generation: state.generation } : null),
-    ask: async (_id, fn) => (fn === 'guarded' ? { guarded: state.guarded } : state.spot),
+    page,
+    ask,
     send: (channel, payload) => { sent.push([channel, payload]) },
     windowVisible: () => state.visible, later: setTimeout, clear: clearTimeout,
   })
-  return { card, wc, state, sent, frames: () => sent.map(([, p]) => p).filter(p => p.frame) }
+  return { card, wc, state, sent, ask, page, frames: () => sent.map(([, p]) => p).filter(p => p.frame) }
 }
 
 describe('pictures for the live card', () => {
@@ -89,6 +91,29 @@ describe('pictures for the live card', () => {
     const main = {}
     f.wc.mainFrame = Object.assign(main, { framesInSubtree: [main, { executeJavaScript: async () => true }] })
     expect((await f.card.still(7))?.private).toBe(true)
+    expect(f.wc.capturePage).not.toHaveBeenCalled()
+  })
+
+  it('does not ask the page for a final picture while the window is hidden', async () => {
+    const f = setup()
+    f.state.visible = false
+    expect(await f.card.still(7)).toBeNull()
+    expect(f.page).not.toHaveBeenCalled()
+    expect(f.ask).not.toHaveBeenCalled()
+    expect(f.wc.capturePage).not.toHaveBeenCalled()
+  })
+
+  it('drops a picture if a frame becomes private during capture', async () => {
+    const f = setup()
+    const main = {}
+    const frame = { executeJavaScript: vi.fn(async () => false) }
+    f.wc.mainFrame = Object.assign(main, { framesInSubtree: [main, frame] })
+    f.wc.capturePage.mockImplementation(async () => {
+      frame.executeJavaScript.mockResolvedValue(true)
+      return image('private')
+    })
+    expect(await f.card.still(7)).toMatchObject({ private: true, frame: null })
+    expect(f.wc.capturePage).toHaveBeenCalledTimes(1)
   })
 
   it('says where the agent acts only for the watched chat, and forgets on request', async () => {
@@ -111,6 +136,7 @@ describe('pictures for the live card', () => {
     f.card.watch(7)
     await vi.advanceTimersByTimeAsync(1000)
     expect(f.frames()).toHaveLength(0)
+    expect(f.wc.capturePage).not.toHaveBeenCalled()
     frame.detached = true
     await vi.advanceTimersByTimeAsync(5000)
     expect(f.frames()).toHaveLength(1)

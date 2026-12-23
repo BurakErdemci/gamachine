@@ -31,7 +31,7 @@ const withName = (sentence: string, name: string) => {
  * reach it, its state and Stop. No composer: the helper is steered through the main agent.
  * Re-read every 2 s while the helper works, so the two conversations can be watched side by side.
  */
-export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unknown as Http, asking, fetchedAt, onShowApproval, workspacePath }: {
+export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unknown as Http, asking, fetchedAt, onShowApproval, workspacePath, room }: {
   API?: string;
   helper: Helper;
   parentId: number | null;
@@ -41,6 +41,8 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
   fetchedAt?: number;
   onShowApproval?: () => void;
   workspacePath?: string | null;
+  /** In the middle of the window (HelperRoom): the room has its own header, and this follows the last message. */
+  room?: React.ReactNode;
 }) => {
   const { t } = useLang();
   const [messages, setMessages] = useState<Message[] | null>(null);
@@ -72,8 +74,20 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
   // One more read when it stops, so the final answer shows.
   useEffect(() => { if (!running) void load(); }, [running, load]);
   const count = messages?.length ?? 0;
-  // Follow the newest message (the pane's own scroller; the chat's scroll hook is the chat's).
-  useEffect(() => { const el = threadRef.current; if (el) el.scrollTop = el.scrollHeight; }, [count]);
+  // Follow the newest message (the pane's own scroller; the chat's scroll hook is the chat's), unless
+  // somebody reads further up. Pictures arrive late, so it is the height that is followed.
+  const pinned = useRef(true);
+  useEffect(() => { pinned.current = true; }, [helper.chat_id]);
+  useEffect(() => {
+    const el = threadRef.current;
+    if (!el) return;
+    const follow = () => { if (pinned.current) el.scrollTop = el.scrollHeight; };
+    follow();
+    if (typeof ResizeObserver === 'undefined' || !el.firstElementChild) return;
+    const grown = new ResizeObserver(follow);
+    grown.observe(el.firstElementChild);
+    return () => grown.disconnect();
+  }, [count]);
 
   const status = shownStatus(helper, asking);
   const line = running ? doingLine(helper, t, fetchedAt ? Math.max(0, (Date.now() - fetchedAt) / 1000) : 0, asking) : null;
@@ -84,7 +98,7 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
 
   return (
     <div className="helper-pane" data-testid="helper-pane" data-agent={helper.agent_id}>
-      <div className="ro-bar">
+      {room === undefined && <div className="ro-bar">
         <EyeIc />
         <span className="grow">
           {withName(t('helper.readOnly', { name: '\u0000', n: parentId ?? '' }), stripBidi(helper.name))}
@@ -98,8 +112,9 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
             {t('helper.stop')}
           </button>
         )}
-      </div>
-      <div className="helper-thread custom-scrollbar" ref={threadRef}>
+      </div>}
+      <div className="helper-thread custom-scrollbar" ref={threadRef}
+        onScroll={e => { const el = e.currentTarget; pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40; }}>
         <div className="thread-col">
           {messages === null && !failed && <p className="helper-note" role="status">{t('helper.loading')}</p>}
           {failed && messages === null && <p className="helper-note">{t('helper.loadError')}</p>}
@@ -124,7 +139,8 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
             </article>
           ) : null)}
           {saw.length > 0 && <Looks key={helper.agent_id} paths={saw} line={t('helper.saw')} workspacePath={workspacePath} />}
-          {line && (
+          {room}
+          {room === undefined && line && (
             <div className="working is-on" aria-live="polite">
               <span className="dots" aria-hidden="true"><i /><i /><i /></span>
               <span className="step"><span className="step-text">{line.text}</span></span>

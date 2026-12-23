@@ -239,13 +239,15 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
     }
   });
   const fold = (open: boolean) => { setWide(open); setFoldedNeed(!open && journey?.tone === 'need' ? journey.title : null); };
-  const live = !!attempt && (attempt.sent || toggling);
+  const live = !!attempt && (attempt.sent || (toggling && !attempt.problem));
+  const refusedStatus = attempt?.problem?.kind === 'refused' ? attempt.statusBefore : undefined;
+  const switchStatus = refusedStatus ?? status;
   const showLaunch = (status === 'starting' || status === 'running') && !attempt && !toggling
     && !!onLaunchUnity && editorOpen === false && shown !== 'connected' && !launched && loadingSince === null;
   // The press answers at once: the knob goes over while the request is still on its way.
-  const state = STATE[live && (status === 'off' || status === 'blocked') ? 'starting' : shown];
+  const state = STATE[live && (status === 'off' || status === 'blocked') ? 'starting' : refusedStatus ?? shown];
   // The supervisor gave up restarting our own server: the port is free, so "Blocked" (port taken) is the wrong word.
-  const gaveUp = status === 'blocked' && reasonCode === 'supervisor_gave_up';
+  const gaveUp = switchStatus === 'blocked' && reasonCode === 'supervisor_gave_up';
   const waiting = shown === 'starting' || shown === 'running';
   const hint = loadingSince !== null ? 'unity.hintLoading' : state.hint ?? (state.visual === 'on' && projectMismatch ? 'unity.hintProjectMismatch'
     : waiting && dialog ? 'unity.dialogBlocking'
@@ -309,7 +311,7 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
     .filter(Boolean).join(' ');
 
   return (
-    <div ref={bayRef} onFocusCapture={e => { lastFocused.current = e.target as HTMLElement; }} className={cls} data-unity={state.visual} data-status={shown} data-steps={journey && journey.tone !== 'done' ? journey.step : undefined} data-testid="unity-bay" data-guide="unity-switch">
+    <div ref={bayRef} onFocusCapture={e => { lastFocused.current = e.target as HTMLElement; }} className={cls} data-unity={state.visual} data-status={refusedStatus ?? shown} data-steps={journey && journey.tone !== 'done' ? journey.step : undefined} data-testid="unity-bay" data-guide="unity-switch">
       <button
         ref={switchRef}
         className="unity-switch"
@@ -318,10 +320,11 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
         role="switch"
         // Checked = clicking turns it off. `blocked` is not: a click there retries the start
         // (useAIConfig treats off and blocked alike), so it reads as off to assistive tech.
-        aria-checked={live || (status !== 'off' && status !== 'blocked')}
+        aria-checked={live || (switchStatus !== 'off' && switchStatus !== 'blocked')}
         aria-describedby={showReason ? `${stateId} ${whyId}` : stateId}
         title={live && !workspaceConnected ? t('uj.cancelHint') : t(title)}
-        onClick={live && !workspaceConnected && onCancel ? onCancel : () => onToggle()}
+        onClick={live && !workspaceConnected && onCancel ? onCancel
+          : refusedStatus === 'off' || refusedStatus === 'blocked' ? onRetry : () => onToggle()}
         // `blocked` stays PRESSABLE: after the user closes the conflicting server, this button
         // is their only way to retry.
         disabled={!attempt && (toggling || status === 'starting')}

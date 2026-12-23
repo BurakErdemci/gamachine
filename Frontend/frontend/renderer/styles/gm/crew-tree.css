@@ -1,0 +1,106 @@
+/* The helpers of a chat as its branches in the chat list (CrewBranches), and a helper's conversation in the
+   middle of the window (HelperRoom). One thin line leaves the chat's lamp; at every helper it turns off with
+   the app's cut corner, in that helper's own colour while it works. */
+
+/* ---------- the list ---------- */
+.chat-list { --br-x: 17px; --br-text: 32px; --br-line: color-mix(in srgb, var(--shell-text-dim) 42%, transparent); }
+:root[data-theme="arena"] .chat-list { --br-x: 21px; --br-text: 40px; }
+.br { position: relative; }
+.br.is-moving { overflow: hidden; }
+
+/* the first line: opens and folds, and stays where it is while it does */
+.br-line { position: relative; display: flex; align-items: center; gap: 8px; width: 100%; height: 26px; padding: 0 12px 0 var(--br-text); color: var(--shell-text-dim); font-size: var(--fs-meta); text-align: left; border-radius: var(--radius-sm); }
+.br-line:hover { background: var(--shell-bg-2); color: var(--shell-text); }
+.br-line-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.br-line-text.is-named { display: flex; white-space: pre; }
+.br-line-text.is-named > span { flex: none; }
+.br-line-text.is-named > .br-line-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.br-chev { position: absolute; left: calc(var(--br-x) - 6px); top: 7px; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: miter; transition: transform 200ms cubic-bezier(.2, .7, .2, 1); }
+.br[data-shape="open"] .br-chev { transform: rotate(90deg); }
+.br[data-asks]:not([data-shape="open"]) .br-line { color: var(--accent); font-weight: 600; }
+.br-line.is-holding { background: var(--shell-bg-active); color: var(--shell-text); }
+.br-faces { --rb: 19px; display: inline-flex; flex: none; padding-left: 5px; opacity: .9; }
+.br-faces .rb-still { margin-left: -5px; }
+
+/* one helper */
+.br-rows { position: relative; padding-bottom: 6px; }
+.br-row { position: relative; display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 10px 0 calc(var(--br-x) + 17px); cursor: pointer; border-radius: var(--radius-md); color: var(--shell-text-dim); transition: height 240ms cubic-bezier(.2, .7, .2, 1); }
+.br-row:hover { background: var(--shell-bg-2); }
+.br-row.is-active { background: var(--shell-bg-active); box-shadow: inset 2px 0 0 var(--row-mark); }
+.br-row.is-done { height: 28px; }
+.br-row .rb-still { --rb: 24px; }
+.br-row.is-ended .rb-still { opacity: .55; }
+.br-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.br-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; line-height: 18px; color: var(--shell-text); }
+.br-does { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-meta); line-height: 16px; animation: br-words 180ms ease-out; }
+@keyframes br-words { from { opacity: .2; } }
+.br-row.is-ended .br-name { color: var(--shell-text-dim); }
+.br-check { flex: none; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.6; }
+.br-row.is-active .br-name { color: var(--shell-text); font-weight: 500; }
+.br-row[data-phase="ask"] .br-does { color: var(--accent); font-weight: 600; }
+
+/* the line: one quiet trunk down to the last face, and at each one a twig that leaves it with the cut corner */
+.br-rows > li { position: relative; }
+.br-rows > li::before { content: ""; position: absolute; z-index: 1; left: calc(var(--br-x) - .5px); width: 1px; top: 0; bottom: 0; background: var(--br-line); pointer-events: none; }
+.br-rows > li:first-child::before { top: -6px; }
+.br-rows > li:last-child::before { bottom: calc(50% + 4px); }
+.br-twig { position: absolute; z-index: 1; left: calc(var(--br-x) - .7px); top: calc(50% - 5px); width: 16px; height: 8px; fill: none; stroke: var(--cli); stroke-width: 1.5; overflow: visible; pointer-events: none; }
+.br-row.is-ended .br-twig { stroke: var(--br-line); stroke-width: 1; }
+.br-more { display: block; width: 100%; height: 26px; padding-left: calc(var(--br-x) + 17px); text-align: left; font-size: var(--fs-meta); color: var(--shell-text-dim); border-radius: var(--radius-sm); }
+.br-more:hover { background: var(--shell-bg-2); color: var(--shell-text); }
+
+/* An old chat keeps one line: how many hang here. It stands before the number, clear of the buttons that lie
+   over the end of the row under the pointer. */
+.br-chip { position: relative; z-index: 1; order: 1; display: inline-flex; align-items: center; gap: 3px; flex: none; height: 22px; margin: 0 -4px 0 -4px; padding: 0 5px; color: var(--shell-text-dim); font-size: var(--fs-meta); font-variant-numeric: tabular-nums; border-radius: var(--radius-sm); }
+.br-chip svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 1.4; }
+.br-chip:hover { background: var(--shell-bg-active); color: var(--shell-text); }
+.chat:has(> .br-chip) > .chat-no { order: 2; min-width: 42px; text-align: right; }
+.chat:has(> .br-chip) > .badge { order: 3; }
+
+/* the chat a shown helper belongs to */
+.chat.is-parent { --chat-over: var(--shell-bg-2); background: color-mix(in srgb, var(--shell-bg-active) 45%, transparent); color: var(--shell-text); }
+
+/* rows can take the focus now: pressing one must not leave its buttons out (they are for the pointer and for Tab) */
+.chat:focus:not(:focus-visible):not(:hover) .chat-actions { display: none; }
+.chat:focus:not(:focus-visible):not(:hover) .chat-meta { visibility: visible; display: inline; }
+.side-scroll :is(.chat, .br-row):focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+
+/* its words change while it works; the row keeps its height */
+.chat-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- the room ---------- */
+/* Arena leaves the user's own name out of a chat; here the one who writes is the main agent, so it is said. */
+:root[data-theme="arena"] .helper-thread .msg-user .msg-who { font-size: 12px; gap: 8px; }
+.hroom { position: relative; z-index: 1; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.hroom-head { flex: none; width: 100%; max-width: 800px; margin: 0 auto; padding: 18px 40px 12px; position: relative; }
+.hroom-head::after { content: ""; position: absolute; left: 40px; right: 40px; bottom: 0; height: 1px; background: var(--paper-line); }
+.hroom-path { display: flex; align-items: center; min-width: 0; height: 32px; }
+.hroom-back { display: inline-flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 72px; max-width: 46%; height: 32px; margin-left: -8px; padding: 0 8px 0 4px; font-size: 15px; color: var(--ink-dim); border-radius: var(--radius-sm); }
+.hroom-back > span:not(.badge) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hroom-back .ic { flex: none; width: 18px; height: 18px; }
+.hroom-back:hover { background: var(--paper-sunk); color: var(--ink); }
+.hroom-cut { flex: none; width: 2px; height: 22px; margin: 0 14px 0 6px; background: var(--paper-line-strong); transform: skewX(-12deg); }
+.hroom-name { display: flex; align-items: center; gap: 10px; min-width: 0; margin: 0; font-family: var(--font-label); font-size: 22px; line-height: 32px; font-weight: 600; color: var(--ink); }
+.hroom-name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hroom-meta { display: flex; align-items: center; gap: 12px; min-height: 28px; margin-top: 4px; font-size: 13px; color: var(--ink-faint); }
+.hroom-meta .st { font-size: 13px; }
+.hroom-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-main .hroom .hroom-meta .tb-actions { margin: 0 0 0 auto; padding: 0; border: 0; }
+.hroom-newest { margin: 0 0 -6px; font-size: var(--fs-small); color: var(--ink-faint); }
+.hroom .helper-thread .thread-col { width: min(800px, 100cqi); max-width: none; margin-inline: calc((100% - min(800px, 100cqi)) / 2); padding: 18px 40px 64px; }
+.hroom .helper-thread { scrollbar-width: thin; }
+.hroom-foot { flex: none; width: 100%; max-width: 800px; margin: 0 auto; padding: 4px 40px 14px; }
+.hroom-card { max-height: 46vh; overflow-y: auto; margin-bottom: 10px; }
+.hroom-told { display: flex; align-items: center; gap: 16px; padding: 12px 14px 12px 16px; background: var(--paper-raised); border-radius: var(--radius-md); clip-path: var(--clip-sm); font-size: 14px; line-height: 20px; color: var(--ink-dim); }
+.hroom-told p { flex: 1; min-width: 0; margin: 0; }
+.hroom-told .btn { flex: none; white-space: nowrap; }
+.app-main > [hidden] { display: none; }
+@container stage (max-width: 520px) {
+  .hroom-head { padding: 14px 20px 10px; }
+  .hroom-foot { padding: 2px 18px 12px; }
+  .hroom .helper-thread .thread-col { padding: 14px 18px 48px; }
+  .hroom-told { flex-direction: column; align-items: stretch; gap: 10px; }
+}
+
+:root[data-motion="reduced"] :is(.br-row, .br-chev, .br-does) { transition: none; animation: none; }
+@media (prefers-reduced-motion: reduce) { :is(.br-row, .br-chev, .br-does) { transition: none; animation: none; } }

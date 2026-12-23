@@ -36,10 +36,14 @@ export interface UnityAttempt {
   /** This page can start Unity itself (the desktop app). */
   canLaunch: boolean;
   problem: UnityProblem | null;
+  /** The switch position before the request, shown again if the press is refused. */
+  statusBefore?: UnityMCPStatus;
 }
 
 /** The process table is cached for 15 s and polled every 3 s; a shorter silence proves nothing. */
 export const EDITOR_GONE_MS = 45_000;
+/** A press whose first status answer is still on its way. */
+export const FIRST_ANSWER_MS = 5_000;
 /** An open editor that has not answered for this long is most likely in the background. */
 export const NO_ANSWER_MS = 30_000;
 
@@ -58,6 +62,7 @@ export interface UnityJourney {
   /** The step's real start, for the clock. */
   since: number | null;
   action: JourneyAction | null;
+  secondaryAction?: JourneyAction;
 }
 
 export interface JourneyFacts {
@@ -91,9 +96,9 @@ export function unityJourney(attempt: UnityAttempt, facts: JourneyFacts): UnityJ
   });
   const problem = attempt.problem;
   const focus = facts.canFocus === false ? null : 'focus';
+  if (problem?.kind === 'refused') return make(0, 'need', 'uj.refused', unityRefusalText(problem.reasonCode), { action: 'retry' });
   if (facts.status === 'connected' && facts.workspaceConnected === true) return make(3, 'done', 'uj.done', 'uj.doneBody');
   if (problem?.kind === 'notProject') return make(0, 'need', 'uj.notProject', 'uj.notProjectBody', { action: 'project' });
-  if (problem?.kind === 'refused') return make(0, 'need', 'uj.refused', unityRefusalText(problem.reasonCode), { action: 'retry' });
   if (problem?.kind === 'stopped') return make(0, 'need', 'uj.stopped', 'uj.stoppedBody', { action: 'retry' });
   if (problem?.kind === 'otherProject') {
     return make(1, 'need', 'uj.other', 'uj.otherBody', { values: { name, other: problem.other }, action: 'beside' });
@@ -101,16 +106,17 @@ export function unityJourney(attempt: UnityAttempt, facts: JourneyFacts): UnityJ
   if (!attempt.sent) {
     return attempt.firstTime ? make(0, 'go', 'uj.adding', 'uj.addingBody') : make(0, 'go', 'uj.preparing', null);
   }
-  if (facts.status === 'unknown') return make(1, 'go', 'uj.statusUnknown', null);
+  const editorOpen = facts.status === 'unknown' ? null : facts.editorOpen;
+  const loadingSince = facts.status === 'unknown' ? null : facts.loadingSince;
   // An answer Unity itself is waiting for comes before every guess about time.
-  if (facts.dialog) {
-    return make(facts.editorOpen ? 2 : 1, 'need', 'uj.dialog', 'uj.dialogBody',
-      { values: { name, title: facts.dialog.title }, action: facts.editorOpen ? focus : null });
+  if (facts.status !== 'unknown' && facts.dialog) {
+    return make(editorOpen ? 2 : 1, 'need', 'uj.dialog', 'uj.dialogBody',
+      { values: { name, title: facts.dialog.title }, action: editorOpen ? focus : null });
   }
-  if (facts.editorOpen !== true) {
-    const opening = facts.loadingSince !== null || (attempt.launchedAt !== null && facts.now - attempt.seenAt < EDITOR_GONE_MS);
+  if (editorOpen !== true) {
+    const opening = loadingSince !== null || (attempt.launchedAt !== null && facts.now - attempt.seenAt < EDITOR_GONE_MS);
     if (opening) {
-      const since = Number.isFinite(facts.loadingSince) ? facts.loadingSince : attempt.launchedAt;
+      const since = Number.isFinite(loadingSince) ? loadingSince : attempt.launchedAt;
       return make(1, 'go', 'uj.opening', attempt.firstOpen ? 'uj.openingFirstBody' : 'uj.openingBody', { since });
     }
     if (problem?.kind === 'launch') {
@@ -118,7 +124,12 @@ export function unityJourney(attempt: UnityAttempt, facts: JourneyFacts): UnityJ
         ? make(1, 'need', 'uj.missing', 'uj.missingBody', { values: { name, version: problem.installVersion }, action: 'install' })
         : make(1, 'need', 'uj.launchFailed', 'uj.launchFailedBody', { lines: problem.message ? [problem.message] : [], action: 'launch' });
     }
-    if (facts.editorOpen === null) return make(1, 'go', 'uj.statusUnknown', null);
+    // The first status answer comes about a second after the press; until then nothing is wrong yet.
+    if (editorOpen === null && facts.now - attempt.seenAt < FIRST_ANSWER_MS) return make(1, 'go', 'uj.preparing', null);
+    if (editorOpen === null) {
+      return make(1, 'need', 'uj.statusUnknown', null,
+        { action: 'retry', secondaryAction: attempt.canLaunch ? 'launch' : undefined });
+    }
     return make(1, 'need', 'uj.closed', attempt.canLaunch ? 'uj.closedBody' : 'uj.closedRemoteBody',
       { action: attempt.canLaunch ? 'launch' : null });
   }

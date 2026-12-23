@@ -67,7 +67,7 @@ interface UnityJourneyCardProps {
 
 export const UnityJourneyCard: React.FC<UnityJourneyCardProps> = ({ id, journey, packageAdded, onAction, onCancel, onFold }) => {
   const { t } = useLang();
-  const { step, tone, title, body, values, lines, since, action } = journey;
+  const { step, tone, title, body, values, lines, since, action, secondaryAction } = journey;
   return (
     <section className="uj" id={id} tabIndex={-1} data-tone={tone} data-testid="unity-journey" aria-label={t('uj.region')}>
       <JourneyRail step={step} tone={tone} />
@@ -92,6 +92,11 @@ export const UnityJourneyCard: React.FC<UnityJourneyCardProps> = ({ id, journey,
           {action && (
             <button type="button" className="btn btn-primary uj-act" data-testid="unity-journey-action" onClick={() => onAction(action)}>
               {t(ACTIONS[action], values)}
+            </button>
+          )}
+          {secondaryAction && (
+            <button type="button" className="btn uj-act" onClick={() => onAction(secondaryAction)}>
+              {t(ACTIONS[secondaryAction], values)}
             </button>
           )}
           <button type="button" className="uj-fold" aria-label={t('uj.fold')} title={t('uj.fold')} onClick={onFold}>

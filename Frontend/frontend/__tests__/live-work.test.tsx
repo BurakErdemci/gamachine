@@ -172,6 +172,23 @@ describe('live work in the chat', () => {
     expect(cards()).toHaveLength(1)
   })
 
+  it.each([[false, false], [false, true], [true, false], [true, true]])(
+    'ends browser work when its tab disappears (named step: %s, user tab remains: %s)',
+    (named, remaining) => {
+      const steps = named ? [nav('step', { success: undefined })] : []
+      const view = render(<Chat m={msg(steps)} />)
+      live(4, { agentOp: 'click' })
+      expect(liveWork.signalOf('browser', 4)?.busy).toBe(true)
+      const tabs = remaining ? [{ id: 9, agent: false, url: 'https://mail.example/inbox', title: 'Mail' }] : []
+      live(4, { active: remaining, activeTabId: remaining ? 9 : null, tabs })
+      expect(liveWork.signalOf('browser', 4)?.busy ?? false).toBe(false)
+      expect(liveWork.newest('browser', 4)?.going).toBe(false)
+      view.rerender(<Chat m={{ ...msg([], 'A plain answer'), id: 6 }} />)
+      expect([...liveWork.all().values()].some(work => work.answer === 6)).toBe(false)
+      expect(cards().some(card => card.textContent?.includes('Mail'))).toBe(false)
+    },
+  )
+
   it('has a card with no step at all, at the end of the answer, and keeps it when the stored answer takes over', () => {
     const streamed = { ...msg([], 'Looking.'), id: 1.7e12 }
     const view = render(<Chat m={streamed} />)
@@ -250,6 +267,21 @@ describe('the record behind the cards', () => {
     expect(work.all().size).toBe(MOST_RECORDS)
     expect([work.get('b0'), work.get('b1')].every(Boolean)).toBe(true)
     expect(work.get('b2')).toBeUndefined()
+  })
+
+  it('forgets both activity signals when a chat is deleted, even without a card', () => {
+    const store = createLiveWork()
+    const changed = vi.fn()
+    store.subscribe(changed)
+    store.signal('browser', 4, 'click', true)
+    store.signal('computer', 4, 'press', true)
+    store.signal('browser', 7, 'scroll', true)
+    changed.mockClear()
+    store.picture({ forget: { conversationId: 4 } })
+    expect(store.signalOf('browser', 4)).toBeUndefined()
+    expect(store.signalOf('computer', 4)).toBeUndefined()
+    expect(store.signalOf('browser', 7)?.busy).toBe(true)
+    expect(changed).toHaveBeenCalled()
   })
 
   it('drops the pictures of a removed site, and those of the desktop when they are no longer kept', () => {

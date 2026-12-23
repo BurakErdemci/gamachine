@@ -309,8 +309,8 @@ def test_save_while_server_is_still_starting_retargets_mcp(switch):
 
     stale_generation, result = asyncio.run(run())
     assert result == {"status": "success", "mcp": {"state": "switched"}}
-    assert switch.os.kinds() == ["spawn", "terminate", "spawn"]
-    assert switch.os.events[1][1] is switch.os.events[0][1]  # the toggled server is the one stopped
+    # The toggled server is already gone, so nothing is signalled: its id may belong to another program by now.
+    assert switch.os.kinds() == ["spawn", "spawn"]
     assert switch.manager.active_workspace == str(switch.new)
     assert switch.manager.generation > stale_generation
     assert switch.manager.enabled

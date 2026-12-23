@@ -16,7 +16,7 @@ function setup() {
       navigationHistory: { canGoBack: () => false, canGoForward: () => false },
       capturePage: vi.fn(async () => image(wc.url)), executeJavaScript: vi.fn(async () => {}),
       executeJavaScriptInIsolatedWorld: async (_w: number, s: { code: string }[]) => (0, eval)(s[0].code),
-      debugger: Object.assign(new EventEmitter(), { attach: () => { attached = true }, detach: () => { attached = false }, isAttached: () => attached, sendCommand: vi.fn(async () => ({})) }),
+      debugger: Object.assign(new EventEmitter(), { attach: vi.fn(() => { attached = true }), detach: () => { attached = false }, isAttached: () => attached, sendCommand: vi.fn(async () => ({})) }),
       mainFrame: null,
     })
     const view = { webContents: wc, setBounds: vi.fn(), setVisible: vi.fn(), setBackgroundColor: () => {} }
@@ -119,6 +119,76 @@ it('says what the agent is doing while it does it', async () => {
   const ops = f.sent.filter(([c]) => c === 'browser-live').map(([, p]) => p.agentOp)
   expect(ops).toContain('scroll')
   expect(ops.at(-1)).toBeUndefined()
+})
+
+it.each(['navigation', 'resize', 'command'])('restores the desktop layout after detach on the next %s', async (trigger) => {
+  const f = setup()
+  await f.agent('press', { key: 'Enter' })
+  const [view] = f.views
+  f.arrive(view, 'https://docs.example/')
+  await f.panel(512, 600); await f.show(true)
+  const client = view.webContents.debugger
+  client.detach()
+  client.emit('detach', {}, 'canceled_by_user')
+  const count = f.layouts(view).length
+  if (trigger === 'navigation') f.arrive(view, 'https://docs.example/next')
+  else if (trigger === 'resize') await f.panel(768, 600)
+  else await f.agent('press', { key: 'Enter' })
+  expect(f.layouts(view).slice(count)).toEqual(trigger === 'resize' ? [[1024, 800, 0.75]] : [[1024, 1200, 0.5]])
+  expect(client.attach).toHaveBeenCalledTimes(2)
+})
+
+it('waits for a new layout trigger when DevTools refuses debugger attachment', async () => {
+  const f = setup()
+  await f.agent('press', { key: 'Enter' })
+  const [view] = f.views
+  f.arrive(view, 'https://docs.example/')
+  const client = view.webContents.debugger
+  client.detach()
+  client.emit('detach', {}, 'replaced_with_devtools')
+  client.attach.mockImplementationOnce(() => { throw new Error('Another debugger is already attached') })
+  await f.panel(512, 600)
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(client.attach).toHaveBeenCalledTimes(2)
+  expect(f.layouts(view)).toHaveLength(1)
+  await f.agent('press', { key: 'Enter' })
+  expect(client.attach).toHaveBeenCalledTimes(3)
+  expect(f.layouts(view)).toHaveLength(2)
+})
+
+it('emits no busy activity for invalid, user-controlled or halted commands', async () => {
+  const f = setup()
+  await f.agent('press', { key: 'Enter' })
+  f.arrive(f.views[0], 'https://docs.example/')
+  f.sent.length = 0
+  expect(await f.agent('click')).toMatchObject({ ok: false, error: 'bad_args' })
+  await f.host.invoke({ op: 'take-over', conversationId: 4 })
+  expect(await f.agent('press', { key: 'Enter' })).toMatchObject({ ok: false, error: 'user_control' })
+  await f.host.invoke({ op: 'release', conversationId: 4 })
+  const navigation = f.agent('navigate', { url: 'https://docs.example/next' })
+  await f.agent('halt')
+  expect(await navigation).toMatchObject({ ok: false, error: 'halted' })
+  expect(f.sent.filter(([channel, payload]) => channel === 'browser-live' && payload.agentOp)).toEqual([])
+})
+
+it('picks the element under the scaled annotate overlay', async () => {
+  const f = setup()
+  await f.agent('press', { key: 'Enter' })
+  const [view] = f.views
+  f.arrive(view, 'https://docs.example/')
+  await f.panel(512, 600); await f.show(true)
+  expect(f.layouts(view).at(-1)).toEqual([1024, 1200, 0.5])
+  const place = { docId: 'd1', scroll: [0, 0], viewport: { width: 1024, height: 1200 } }
+  const element = { id: 'd1-el1', kind: 'element', tag: 'button', role: 'button', path: 'button', name: 'Open', text: 'Open',
+    box: { x: 110, y: 55, width: 30, height: 20 } }
+  view.webContents.executeJavaScriptInIsolatedWorld = async (_world: number, [{ code }]: { code: string }[]) =>
+    code.includes('.frame(') ? { ...place, elements: [element] } : place
+  expect(await f.host.invoke({ op: 'annotate', conversationId: 4, on: true })).not.toHaveProperty('error')
+  const overlay = f.views[1]
+  overlay.webContents.emit('page-title-updated', {}, JSON.stringify({ q: 1, t: 'pick', x: 60, y: 30 }))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(f.views).toHaveLength(3)
+  expect(f.views[2].webContents.loadURL).toHaveBeenCalled()
 })
 
 it('tells the chat to drop its pictures when the chat, the browsing data or a site is deleted', async () => {
