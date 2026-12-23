@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { ipcOf } from './ipc';
 
 /** Main-process event carrying the notes saved in annotate mode (docs/agent-browser.md). */
 export const BROWSER_NOTES_CHANNEL = 'browser-notes';
@@ -186,7 +187,6 @@ export function useBrowserChips(conversationId: number | null | undefined): read
 
 // ---- page side effects of chips ----
 
-const ipcOf = (): any => (typeof window !== 'undefined' ? (window as any).ipc : null);
 const invoke = (payload: Record<string, unknown>) => {
   try { return Promise.resolve(ipcOf()?.invoke?.('browser-live', payload)).catch(() => undefined); } catch { return Promise.resolve(undefined); }
 };

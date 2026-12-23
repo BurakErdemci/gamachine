@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useLang, type TKey } from '../../lib/i18n';
+import { ipcOf } from '../../lib/ipc';
 
 /** Main-process event and invoke channel (main/helpers/computer-use-live.ts). */
 export const LIVE_CHANNEL = 'computer-use-live';
@@ -28,7 +29,6 @@ export interface LiveState {
 
 const EMPTY: LiveState = { active: false, running: false, conversationId: null, startedAt: null, last: null, target: null, appName: null, haltError: false };
 
-const ipcOf = (): any => (typeof window !== 'undefined' ? (window as any).ipc : null);
 
 const isMac = () => typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent || '');
 const isWindows = () => typeof navigator !== 'undefined' && /Win/i.test(navigator.platform || navigator.userAgent || '');
