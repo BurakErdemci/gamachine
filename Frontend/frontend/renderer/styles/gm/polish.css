@@ -448,6 +448,8 @@
   & .wl-open kbd { font-family: var(--font-body); font-weight: 500; letter-spacing: 0; text-transform: none; opacity: .65; }
   /* the tag lay over the project's name; it now stands at the foot of the card, where the hand goes */
   & .wl-proj-tag { top: auto; bottom: 16px; right: 20px; line-height: 24px; padding: 0 12px; letter-spacing: .1em; }
+  /* the launch button already stands in that corner */
+  & .wl-proj:has(.wl-proj-launch) .wl-proj-tag { right: 140px; }
   & .wl-proj.is-last .wl-proj-name { padding-right: 28px; }
   & .wl-proj { padding: 18px 20px 16px; }
   & .ar-engine::before, & .ar-engine.is-top::before { background: var(--paper-raised); }
