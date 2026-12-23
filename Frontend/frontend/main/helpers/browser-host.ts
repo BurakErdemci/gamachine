@@ -1133,6 +1133,7 @@ interface Tab {
   dialogs?: {
     pending: PageMessage[]
     registration?: Promise<void>
+    connect: () => boolean
     promptUnavailable?: boolean
     notice?: PageMessage
     hide?: ReturnType<typeof setTimeout>
@@ -1288,6 +1289,8 @@ export class BrowserHost {
   private readonly reservedPaths = new Set<string>()
   /** Per chat: the agent downloads its next agent reply reports, oldest first. */
   private readonly downloadNotices = new Map<number, string[]>()
+  /** Popup refusals still owed to the agent after its page closed itself. */
+  private readonly closedPopupNotices = new Map<number, string[]>()
   private clock = 0
   private bounds: Rectangle = { x: 0, y: 0, width: 0, height: 0 }
   private readonly hostCache = new Map<string, { blocked: true; at: number }>()
@@ -1831,8 +1834,8 @@ export class BrowserHost {
     if (!literal && !localName) this.denyHost(host)
     if (popup) return popup.finish()
     // A request with no page behind it (a worker) cannot be pinned to one tab, so every tab is stopped.
-    const hit = [...this.tabs.values()].filter((tab) => details.webContentsId === undefined ||
-      (!tab.view.webContents.isDestroyed() && tab.view.webContents.id === details.webContentsId))
+    const hit = [...this.tabs.values()].filter((tab) => this.isLive(tab) &&
+      (details.webContentsId === undefined || tab.view.webContents.id === details.webContentsId))
     for (const tab of hit) {
       const wc = tab.view.webContents
       this.settleLoad(tab, { ok: false, error: 'private_address' })
@@ -1916,7 +1919,7 @@ export class BrowserHost {
   }
 
   private isLive(tab: Tab): boolean {
-    return !tab.view.webContents.isDestroyed()
+    return tab.view.webContents?.isDestroyed() === false
   }
 
   /** The chat's live tabs in opening order. */
@@ -2071,10 +2074,11 @@ export class BrowserHost {
       for (const listener of native) events.on('-run-dialog', listener as typeof answer)
       wc.off('will-prevent-unload', leave)
       client?.off?.('message', onMessage)
-      client?.off?.('detach', unavailable)
+      client?.off?.('detach', detached)
       tab.fit = null
       if (!attached) return
       attached = false
+      if (!this.isLive(tab)) return
       // If detach fails, explicitly remove the hooks before this becomes a user tab.
       try {
         if (client.isAttached()) client.detach()
@@ -2093,32 +2097,56 @@ export class BrowserHost {
         }
       } catch { /* renderer exited during handoff */ }
     }
-    const dialogs: NonNullable<Tab['dialogs']> = { pending, restore }
-    tab.dialogs = dialogs
     const unavailable = () => {
-      if (tab.dialogs !== dialogs || !this.isLive(tab)) return
-      if (!client?.isAttached?.()) tab.fit = null
+      if (tab.dialogs !== dialogs || !this.isLive(tab) || dialogs.promptUnavailable) return
       dialogs.promptUnavailable = true
       this.emitLive(tab.conversationId)
     }
-    if (!client) return
-    dialogs.registration = (async () => {
-      if (client.isAttached()) return unavailable()
-      client.attach()
+    const detached = () => {
+      attached = false
+      scriptId = undefined
+      frames.clear()
+      client.off('message', onMessage)
+      client.off('detach', detached)
+      delete dialogs.registration
+      tab.fit = null
+      unavailable()
+    }
+    const connect = () => {
+      if (!client || tab.dialogs !== dialogs) return false
+      if (attached) return true
+      if (dialogs.registration || client.isAttached() || wc.isDevToolsOpened?.()) {
+        unavailable()
+        return false
+      }
+      try {
+        client.attach()
+      } catch {
+        unavailable()
+        return false
+      }
       attached = true
       client.on('message', onMessage)
-      client.on('detach', unavailable)
-      const [, , , script] = await Promise.all([
-        client.sendCommand('Runtime.enable'),
-        client.sendCommand('Runtime.addBinding', { name: binding }),
-        client.sendCommand('Page.enable'),
-        client.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: promptScript(binding), runImmediately: true }),
-      ])
-      scriptId = script?.identifier
-    })().catch(() => {
-      this.log('[browser] prompt override failed')
-      unavailable()
-    }).finally(() => { delete dialogs.registration })
+      client.on('detach', detached)
+      const registration = (async () => {
+        const [, , , script] = await Promise.all([
+          client.sendCommand('Runtime.enable'),
+          client.sendCommand('Runtime.addBinding', { name: binding }),
+          client.sendCommand('Page.enable'),
+          client.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: promptScript(binding), runImmediately: true }),
+        ])
+        if (dialogs.registration === registration) scriptId = script?.identifier
+      })().catch(() => {
+        if (dialogs.registration !== registration) return
+        this.log('[browser] prompt override failed')
+        unavailable()
+      }).finally(() => { if (dialogs.registration === registration) delete dialogs.registration })
+      dialogs.registration = registration
+      return true
+    }
+    const dialogs: NonNullable<Tab['dialogs']> = { pending, restore, connect }
+    tab.dialogs = dialogs
+    connect()
   }
 
   private wire(tab: Tab): void {
@@ -2179,7 +2207,7 @@ export class BrowserHost {
         else { tab.hostNav.started = true; clearTimeout(tab.hostNav.timer) }
       }
       if (!dropped) return
-      if (!wc.isDestroyed()) wc.stop()
+      if (this.isLive(tab)) wc.stop()
       this.settleLoad(tab, { ok: false, error: 'clearing' })
     })
     wc.on('did-finish-load', () => {
@@ -2203,14 +2231,18 @@ export class BrowserHost {
       }
       this.emitLive(tab.conversationId)
     })
-    wc.on('destroyed', () => this.retireOpener(tab))
+    wc.once('destroyed', () => this.closeTab(tab, 'destroyed'))
     wc.on('render-process-gone', () => {
       tab.alive = false
       tab.fit = null
       this.retireOpener(tab)
       this.settleLoad(tab, { ok: false, error: 'page_crashed' })
     })
-    for (const name of ['did-start-loading', 'page-title-updated', 'did-navigate-in-page'] as const) {
+    wc.on('did-navigate-in-page', (_event, _url, isMainFrame) => {
+      if (isMainFrame && this.tabs.get(tab.id) === tab) this.fit(tab)
+      this.emitLive(tab.conversationId)
+    })
+    for (const name of ['did-start-loading', 'page-title-updated'] as const) {
       wc.on(name as 'did-start-loading', () => this.emitLive(tab.conversationId))
     }
     // Annotate mode outlives a navigation: frames read before it are dropped, and the loaded page is read at once.
@@ -2219,7 +2251,8 @@ export class BrowserHost {
     wc.on('did-navigate', (_event, url) => {
       tab.target = null
       if (this.tabs.get(tab.id) !== tab) return
-      if (!tab.alive) { tab.alive = true; this.fit(tab) }
+      tab.alive = true
+      this.fit(tab)
       // Only a committed document replaces the old one. Hash changes and cancelled loads keep its notice.
       tab.fileBlock = undefined
       // Carry unread refusals forward for this agent, leaving late callbacks on the old document's queue.
@@ -2411,30 +2444,40 @@ export class BrowserHost {
     }
   }
 
-  private closeTab(tab: Tab): void {
-    if (tab.dialogs?.hide) this.clear(tab.dialogs.hide)
+  private closeTab(tab: Tab, reason?: 'user' | 'destroyed'): void {
+    if (this.tabs.get(tab.id) !== tab) return
+    this.tabs.delete(tab.id)
+    if (this.selected.get(tab.conversationId) === tab.id) this.reselect(tab)
+    if (reason && tab.agent) this.stopLocal(tab.conversationId)
+    tab.dialogs?.restore()
+    tab.alive = false
+    tab.fit = null
+    tab.doing = null
     this.retireOpener(tab)
+    if (reason === 'destroyed' && tab.agent && tab.popupBlocked.length) {
+      const id = tab.conversationId
+      const earlier = this.closedPopupNotices.get(id) ?? []
+      this.closedPopupNotices.delete(id)
+      this.closedPopupNotices.set(id, [...earlier, ...tab.popupBlocked].slice(-8))
+      if (this.closedPopupNotices.size > MAX_TABS) this.closedPopupNotices.delete(this.closedPopupNotices.keys().next().value!)
+    }
     // The mode, the pick and the overlay go without a live event of their own (the close sends one); so do the notes.
     tab.annotating = false
     this.endAnnotate(tab)
     tab.notes = []
-    if (this.tabs.get(tab.id) === tab) {
-      this.tabs.delete(tab.id)
-      if (this.selected.get(tab.conversationId) === tab.id) this.reselect(tab)
-    }
     this.settleLoad(tab, { ok: false, error: 'halted' })
     this.endHostNav(tab)
     tab.markGone()
     const win = this.deps.window()
     try { if (win && !win.isDestroyed()) win.contentView.removeChildView(tab.view) } catch { /* window closing */ }
-    try { if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close() } catch { /* already closed */ }
+    try { if (this.isLive(tab)) tab.view.webContents.close() } catch { /* already closed */ }
     this.layout()
     this.emitLive(tab.conversationId)
   }
 
   /** The closed tab's neighbour on the left, else on the right, takes over the selection. */
   private reselect(gone: Tab): void {
-    const rest = [...this.tabs.values()].filter((tab) => tab.conversationId === gone.conversationId).sort((a, b) => a.id - b.id)
+    const rest = this.tabsOf(gone.conversationId)
     const next = [...rest].reverse().find((tab) => tab.id < gone.id) ?? rest.find((tab) => tab.id > gone.id)
     if (next) this.selected.set(gone.conversationId, next.id)
     else this.selected.delete(gone.conversationId)
@@ -2443,21 +2486,21 @@ export class BrowserHost {
   /** A close the user asked for: the page can be reopened. */
   private closeByUser(tab: Tab): void {
     const wc = tab.view.webContents
-    const url = wc.isDestroyed() ? '' : wc.getURL()
+    const url = this.isLive(tab) ? wc.getURL() : ''
     if (/^https?:\/\//i.test(url)) {
       const stack = this.closed.get(tab.conversationId) ?? []
       stack.push({ url, title: wc.getTitle(), closedAt: this.now() })
       this.closed.set(tab.conversationId, stack.slice(-MAX_CLOSED_TABS))
     }
     // Work running or queued for the agent's tab ends with it instead of recreating the tab.
-    if (tab.agent) this.stopLocal(tab.conversationId)
-    this.closeTab(tab)
+    this.closeTab(tab, 'user')
   }
 
   /** Closes every tab; the next command opens fresh ones. Called when the main window goes away. */
   destroyView(): void {
     for (const tab of [...this.tabs.values()]) this.closeTab(tab)
     this.selected.clear()
+    this.closedPopupNotices.clear()
     this.destroyBox()
     // The window's renderer went with it; the next one reports its own state.
     this.full = false
@@ -2480,6 +2523,7 @@ export class BrowserHost {
   private layout(): void {
     const shown = this.visibleId === null ? undefined : this.selected.get(this.visibleId)
     for (const tab of this.tabs.values()) {
+      if (!this.isLive(tab)) continue
       const visible = tab.id === shown
       if (visible || this.isOpen(tab)) tab.view.setBounds(this.bounds)
       this.fit(tab)
@@ -2502,10 +2546,13 @@ export class BrowserHost {
    * has no living page takes the whole app down (a null view in Chromium, measured): hence `alive`.
    */
   private fit(tab: Tab): void {
-    const client = tab.view.webContents.debugger
-    if (!this.keepsWidth(tab) || !tab.alive || tab.view.webContents.isCrashed?.()) return
+    if (!tab.agent || !tab.agentUsed || !tab.alive || !this.isLive(tab)) return
+    const wc = tab.view.webContents
+    if (wc.isCrashed?.()) return
     const open = this.isOpen(tab)
     if (open && this.bounds.width < LEAST_PANE_WIDTH) return
+    if (!tab.dialogs?.connect()) return
+    const client = wc.debugger
     const next = fitPage(open ? this.bounds : null)
     const was = tab.fit
     if (was && was.width === next.width && was.height === next.height && was.scale === next.scale) return
@@ -3737,6 +3784,7 @@ export class BrowserHost {
         this.stopLocal(conversationId)
         for (const tab of [...this.tabs.values()]) if (tab.conversationId === conversationId) this.closeTab(tab)
         this.downloadNotices.delete(conversationId)
+        this.closedPopupNotices.delete(conversationId)
         for (const entry of this.chatDownloads(conversationId)) {
           this.downloads.delete(entry.id)
           if (entry.state === 'awaiting_approval') this.cancelDownload(entry, 'chat deleted')
@@ -3849,7 +3897,7 @@ export class BrowserHost {
       this.downloadPopups.get(tab)?.finish()
       this.settleLoad(tab, { ok: false, error: 'halted' })
       const wc = tab.view.webContents
-      if (!wc.isDestroyed()) wc.stop()
+      if (this.isLive(tab)) wc.stop()
       this.emitLive(tab.conversationId)
     }
   }
@@ -3935,7 +3983,9 @@ export class BrowserHost {
       const tab = this.agentTab(id)
       if (tab?.dialogs?.promptUnavailable) reply.prompt_unavailable = true
       if (cmd.op !== 'downloads' && tab?.dialogs?.pending.length) reply.page_messages = tab.dialogs.pending.splice(0)
-      const blocked = tab?.popupBlocked.shift()
+      const closed = this.closedPopupNotices.get(id)
+      const blocked = closed?.shift() ?? tab?.popupBlocked.shift()
+      if (closed?.length === 0) this.closedPopupNotices.delete(id)
       if (blocked) reply.popup_blocked = blocked
       const [first, ...rest] = this.takeDownloadNotices(id)
       if (first) reply.download = first
@@ -3978,15 +4028,19 @@ export class BrowserHost {
     const epoch = this.haltEpoch(id)
     let reply: Reply
     const halted = () => this.haltEpoch(id) !== epoch
+    let started = false
     tab.busy++
-    // `describe` is the gateway's own look, not a step of the agent.
-    if (cmd.op !== 'describe') {
+    // A refusal during validation never reaches this boundary. Describe is the gateway's own look.
+    const start = () => {
+      started = true
+      if (cmd.op === 'describe') return
       tab.doing = cmd.op
-      if (!tab.agentUsed) { tab.agentUsed = true; this.fit(tab) }
+      tab.agentUsed = true
+      this.fit(tab)
+      this.emitLive(id)
     }
-    this.emitLive(id)
     try {
-      const result = await this.run(tab, cmd.op, cmd.args && typeof cmd.args === 'object' ? cmd.args : {}, halted)
+      const result = await this.run(tab, cmd.op, cmd.args && typeof cmd.args === 'object' ? cmd.args : {}, halted, start)
       // Give an immediate attachment a chance to use the initiating click's approval. A slow one
       // is still reported on the next command, without holding up this one for a navigation timeout.
       const popup = this.downloadPopups.get(tab)
@@ -4005,8 +4059,10 @@ export class BrowserHost {
       reply = { ok: false, error: halted() ? 'halted' : error instanceof Error ? error.message : String(error), ...this.base(wc) }
     } finally {
       tab.busy--
-      tab.doing = null
-      tab.lastAgentCommandAt = this.now()
+      if (started) {
+        if (cmd.op !== 'describe') tab.doing = null
+        tab.lastAgentCommandAt = this.now()
+      }
     }
     if (reply.ok && cmd.op !== 'describe' && tab.agent) tab.agentActed = true
     const block = tab.fileBlock
@@ -4059,7 +4115,7 @@ export class BrowserHost {
   }
 
   /** `halted` tells whether a Stop arrived since the command began; checked after every await that precedes an action. */
-  private async run(tab: Tab, op: string, args: Record<string, unknown>, halted: () => boolean): Promise<Record<string, unknown>> {
+  private async run(tab: Tab, op: string, args: Record<string, unknown>, halted: () => boolean, start: () => void): Promise<Record<string, unknown>> {
     const wc = tab.view.webContents
     const ref = { snapshotId: args.snapshot_id, ref: args.ref }
     const needsRef = () => str(args.snapshot_id) && str(args.ref)
@@ -4088,12 +4144,14 @@ export class BrowserHost {
         if (tab.userControl) return { error: 'user_control' }
         if (this.clearing) return { error: 'clearing' }
         if (!this.isLive(tab)) return { error: 'tab_closed' }
+        start()
         return this.loadResult(await this.waitForLoad(tab, () => this.load(tab, url as string, fileRoots)))
       }
       case 'back':
       case 'forward': {
         const history = wc.navigationHistory
         if (op === 'back' ? !history.canGoBack() : !history.canGoForward()) return { error: 'no_history' }
+        start()
         return this.loadResult(await this.waitForLoad(tab, () => {
           this.markHistoryNav(tab, op === 'back' ? -1 : 1)
           if (op === 'back') history.goBack()
@@ -4101,6 +4159,7 @@ export class BrowserHost {
         }))
       }
       case 'reload':
+        start()
         return this.loadResult(await this.waitForLoad(tab, () => wc.reload()))
       case 'snapshot': {
         const requested = Number(args.max_chars)
@@ -4109,6 +4168,7 @@ export class BrowserHost {
         const asked = typeof args.max_elements === 'number' || (typeof args.max_elements === 'string' && args.max_elements.trim() !== '') ? Number(args.max_elements) : NaN
         const maxElements = Number.isFinite(asked) ? Math.max(1, Math.min(Math.floor(asked), FRAME_MAX_ELEMENTS))
           : full ? FRAME_MAX_ELEMENTS : SNAPSHOT_PREVIEW_ELEMENTS
+        start()
         const snapshotId = `s${++this.snapshotSeq}`
         tab.snapshotId = snapshotId
         const result = await this.page(tab, 'snapshot', { snapshotId, maxChars, maxElements })
@@ -4116,6 +4176,7 @@ export class BrowserHost {
       }
       case 'click':
         if (!needsRef()) return { error: 'bad_args' }
+        start()
         void this.card.aim(tab.conversationId, ref)
         return this.page(tab, 'click', ref, true)
       case 'fill':
@@ -4134,6 +4195,7 @@ export class BrowserHost {
           if (halted()) return 'halted'
           return wc.isLoadingMainFrame() || tab.navGen !== navGen || wc.getURL() !== url ? 'page_changed' : null
         }
+        start()
         void this.card.aim(tab.conversationId, ref)
         const filled = await this.page(tab, 'fill', { ...ref, value: args.value }, true)
         if (!filled.rich) return filled
@@ -4154,21 +4216,24 @@ export class BrowserHost {
       }
       case 'select':
         if (!needsRef() || typeof args.option !== 'string') return { error: 'bad_args' }
+        start()
         void this.card.aim(tab.conversationId, ref)
         return this.page(tab, 'select', { ...ref, option: args.option }, true)
       case 'describe':
-        if (args.focused === true) return this.page(tab, 'describe', { focused: true })
-        if (!needsRef()) return { error: 'bad_args' }
-        return this.page(tab, 'describe', ref)
+        if (args.focused !== true && !needsRef()) return { error: 'bad_args' }
+        start()
+        return this.page(tab, 'describe', args.focused === true ? { focused: true } : ref)
       case 'scroll': {
         if (args.direction !== 'up' && args.direction !== 'down') return { error: 'bad_args' }
         const amount = finiteNonNegative(args.amount) ? Math.min(args.amount, 100_000) : 0
+        start()
         return this.page(tab, 'scroll', { direction: args.direction, amount })
       }
       case 'press': {
         const keyCode = typeof args.key === 'string' ? KEYS[args.key] : undefined
         if (!keyCode) return { error: 'key_not_allowed' }
         if (tab.userControl) return { error: 'user_control' }
+        start()
         // The host's own events come back through both channels; only these are not the user's.
         const until = this.now() + SYNTHETIC_INPUT_MS
         const keys = [args.key as string, keyCode]
@@ -4181,6 +4246,7 @@ export class BrowserHost {
         return {}
       }
       case 'screenshot': {
+        start()
         let image: NativeImage = await wc.capturePage(this.crop(tab), { stayHidden: true })
         if (image.isEmpty()) return { error: 'empty_capture' }
         const { width, height } = image.getSize()

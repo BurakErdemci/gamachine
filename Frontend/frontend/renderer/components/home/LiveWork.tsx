@@ -42,6 +42,8 @@ export interface LiveWorkApi {
   watching: string | null;
   /** Its agent tab is the one the panel has in front (the user may look at a tab of their own). */
   agentInFront: boolean;
+  /** Whether the panel has reported an agent tab for this chat. */
+  hasAgentTab: boolean | undefined;
   open: (work: Work) => void;
   leave: () => void;
   stop: (work: Work) => Promise<void>;
@@ -119,7 +121,13 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
         const next = { chat: open!, agent: agent?.id ?? null, front: raw.activeTabId ?? null };
         setInFront(was => (was && was.chat === next.chat && was.agent === next.agent && was.front === next.front ? was : next));
       }
-      if (!agent) return;
+      if (!agent) {
+        liveWork.clearSignal('browser', raw.conversationId);
+        heard.current.delete(raw.conversationId);
+        const work = liveWork.newest('browser', raw.conversationId);
+        if (work?.helper) liveWork.change(work.id, { going: false });
+        return;
+      }
       liveWork.signal('browser', raw.conversationId, raw.agentOp ?? null, typeof raw.agentOp === 'string');
       const helper = list.find(h => h.chat_id === raw.conversationId);
       if (helper && agent.url && agent.url !== 'about:blank') { heard.current.set(helper.chat_id, Date.now()); helperAt('browser', helper); }
@@ -152,7 +160,11 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
       img.onload = () => { if (liveWork.get(w.id)?.going) liveWork.change(w.id, { frame: { src: raw.frame, w: img.naturalWidth, h: img.naturalHeight, at: Date.now() } }); };
       img.src = raw.frame;
     };
-    const offs = [ipc.on(BROWSER, page), ipc.on(BROWSER_FRAME, (raw: any) => liveWork.picture(raw)), ipc.on(COMPUTER, computer)];
+    const picture = (raw: any) => {
+      if (typeof raw?.forget?.conversationId === 'number') heard.current.delete(raw.forget.conversationId);
+      liveWork.picture(raw);
+    };
+    const offs = [ipc.on(BROWSER, page), ipc.on(BROWSER_FRAME, picture), ipc.on(COMPUTER, computer)];
     return () => offs.forEach(off => { if (typeof off === 'function') off(); });
   }, []);
 
@@ -212,6 +224,7 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
 
   const api = useMemo<LiveWorkApi>(() => ({
     chat, side, watching,
+    hasAgentTab: inFront?.chat === chat ? inFront.agent !== null : undefined,
     agentInFront: inFront !== null && inFront.chat === chat && inFront.agent !== null && inFront.agent === inFront.front,
     open: w => {
       if (w.surface === 'browser' && w.helper) setWatching(w.id);
@@ -281,12 +294,14 @@ export const OwnWork: React.FC<{ msg: Message; flow: FlowPiece[]; live: boolean 
       // That an agent is at a page or a window is known from main, which carries its steps out: some agents name a step
       // only after their own way, or not at all. The names tell more where they are there: which step, and when it moved on.
       const signal = signals[surface];
+      if (!signal) delete heard.current.at[surface];
       const was = heard.current.at[surface] ??= { n: (signal?.n ?? 0) - (signal?.busy ? 1 : 0), own: false, steps: 0, text: 0 };
       if (live && signal && signal.n > was.n) Object.assign(was, { n: signal.n, own: true, steps: steps.length, text });
       const isMine = (s: (typeof steps)[number]) => !!s.id && surfaceOf(s) === surface;
       const mine = steps.filter(isMine);
       const atIt = was.own && text - was.text < MOVED_ON_CHARS && steps.slice(was.steps).every(s => !saysWhat(s) || surfaceOf(s) === surface);
-      const going = live && (goingOn(steps, text, surface) || atIt);
+      const available = surface === 'computer' || api?.hasAgentTab !== false;
+      const going = live && available && (goingOn(steps, text, surface) || atIt);
       const known = [...liveWork.all().values()].find(w => w.surface === surface && !w.helper && w.source === chat && (w.answer === msg.id || mine.some(s => w.id === `${surface}:${s.id}`)));
       const id = known?.id ?? `${surface}:${mine[0]?.id ?? `m${msg.id}`}`;
       const unnamed = [...steps].reverse().find(s => s.id && !saysWhat(s))?.id;
