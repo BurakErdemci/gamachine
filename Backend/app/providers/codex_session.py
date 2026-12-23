@@ -43,6 +43,7 @@ from browser_use import registration as browser_registration
 from connectors import registration as connectors_registration
 from providers.text_blocks import block_break
 from providers.cli_base import QueueReceipt, accept_queued_turn
+from secret_redaction import redact_secrets
 from agentic.command_gates import APPROVAL_GATES, APPROVAL_RESULTS, APPROVAL_TIMEOUT_S
 from agentic.command_gates import cancel_gate, mark_timed_out, register_gate, release_gate
 
@@ -653,6 +654,23 @@ def _read_only_verdict(command, cwd, workspace: str) -> bool:
     return command_safety.is_auto_safe(" ".join([_READ_VERBS[verb], *tokens[1:]]), root)
 
 
+def _format_codex_error(error: dict, fallback: Optional[str] = None) -> str:
+    message = str(error.get("message") or fallback or json.dumps(error, ensure_ascii=False)[:300])
+    info = error.get("codexErrorInfo")
+    legacy_details = info.get("additionalDetails") if isinstance(info, dict) else None
+    details = str(legacy_details or error.get("additionalDetails") or "")
+    if details and details not in message:
+        message = f"{message} — {details}"[:400]
+    if (info == "serverOverloaded"
+            or (isinstance(info, dict) and "serverOverloaded" in info)
+            or "at capacity" in message.lower()):
+        return (
+            "Seçilen Codex modeli şu an yoğun (OpenAI tarafında kapasite dolu). "
+            "Biraz sonra tekrar dene ya da başka bir modele geç (örneğin GPT-6 Sol)."
+        )
+    return message
+
+
 def _notification_turn_id(params: dict) -> Optional[str]:
     """Turn id an app-server notification declares, or ``None`` when it declares none.
 
@@ -980,6 +998,7 @@ class CodexSession:
         self._pending: Dict[int, asyncio.Future] = {}   # bizim istek id → Future
         self._out_q: Optional[asyncio.Queue] = None      # aktif tur event kuyruğu
         self._final_text = ""
+        self._blocked_hook_reason: Optional[str] = None
         self._text_item_id = None  # agentMessage item the streamed text belongs to
         self.thread_id: Optional[str] = None
         self.context_reading: Optional[dict] = None
@@ -1599,6 +1618,8 @@ class CodexSession:
         # gate every ending goes through, which is why no ending can forget to.
         if self._current_turn_id:
             self._retired_turn_ids.append(self._current_turn_id)
+        if event["type"] == "error" and self._final_text:
+            await q.put({"type": "response", "content": self._final_text})
         await q.put(event)
         await q.put(None)  # sentinel → stream biter
         return True
@@ -1607,6 +1628,8 @@ class CodexSession:
     async def _handle_notification(self, msg: dict):
         method = msg.get("method", "")
         params = msg.get("params", {}) or {}
+        if not isinstance(params, dict):
+            return
         # Live codex 0.164 measurement (8 Nov 2026): a subagent runs in its own
         # thread and its events share this connection. They are not this
         # session's turn, so they never reach the main turn's queue.
@@ -1753,36 +1776,61 @@ class CodexSession:
                              "summary": self._item_summary(item),
                              "output": self._item_output(item)})
 
+        elif method == "hook/completed":
+            run = params.get("run")
+            if not isinstance(run, dict) or run.get("eventName") != "userPromptSubmit":
+                return
+            if run.get("status") not in ("blocked", "stopped"):
+                return
+            entries = run.get("entries", [])
+            if not isinstance(entries, list):
+                return
+            text = "\n".join(entry["text"] for entry in entries
+                             if isinstance(entry, dict) and isinstance(entry.get("text"), str))
+            self._blocked_hook_reason = " ".join(redact_secrets(text).split())[:300]
+
         elif method == "turn/completed":
             # Tur zaten sonlandıysa (iptal) `response` de basma: sentinel'den
             # sonrası tüketilmiyor, ama turun cevabını ikinci kez kuyruğa koymak
             # kaydı bozacak bir yarış bırakır.
             if self._terminal_sent:
                 return
+            turn = params.get("turn")
+            turn = turn if isinstance(turn, dict) else {}
+            status = turn.get("status")
+            message = None
+            if status == "failed":
+                error = turn.get("error")
+                message = _format_codex_error(
+                    error if isinstance(error, dict) else {}, "Codex turu başarısız oldu."
+                )
+            elif not self._final_text:
+                if self._blocked_hook_reason is not None:
+                    reason = self._blocked_hook_reason
+                    message = f"Bir Codex hook'u mesajı engelledi: {reason}" if reason else (
+                        "Bir Codex hook'u mesajı engelledi."
+                    )
+                    message += " ~/.codex/hooks.json dosyasını veya ilgili Codex eklentisini kontrol et."
+                elif status == "interrupted" and not (
+                    self._cancel_event is not None and self._cancel_event.is_set()
+                ):
+                    message = "Codex turu yarıda kesti."
+            if message:
+                await self._emit_terminal({"type": "error", "message": message})
+                return
             await out_q.put({"type": "response", "content": self._final_text})
             await self._emit_terminal({"type": "done", "session_id": self.thread_id})
 
         elif method == "error":
-            # willRetry=true → GEÇİCİ hata (codex kendi yeniden deniyor): turu
-            # ÖLDÜRME, ham JSON'u kullanıcıya basma; kısa bir durum notu göster.
-            # (Canlı yakalandı: "Reconnecting... 2/5" + willRetry:true ham error
-            # olarak yüzeye vuruyor ve turu bitiriyordu.)
+            nested = params.get("error")
+            error = nested if isinstance(nested, dict) else params
+            # willRetry: Codex is still retrying (seen live: "Reconnecting... 2/5"), so the turn stays open.
             if params.get("willRetry"):
-                _note = params.get("message", "yeniden bağlanılıyor…")
-                await out_q.put({"type": "thinking", "text": f"🔁 Codex: {_note}"})
+                note = error.get("message", "yeniden bağlanılıyor…")
+                await out_q.put({"type": "thinking", "text": f"🔁 Codex: {note}"})
                 return
-            _err = str(params.get("message") or json.dumps(params, ensure_ascii=False)[:300])
-            _info = params.get("codexErrorInfo")
-            _details = ((_info.get("additionalDetails") if isinstance(_info, dict) else "")
-                        or params.get("additionalDetails") or "")
-            if _details and _details not in _err:
-                _err = f"{_err} — {_details}"[:400]
-            if _info == "serverOverloaded" or "at capacity" in _err.lower():
-                _err = (
-                    "Seçilen Codex modeli şu an yoğun (OpenAI tarafında kapasite dolu). "
-                    "Biraz sonra tekrar dene ya da başka bir modele geç (örneğin GPT-6 Sol)."
-                )
-            await self._emit_terminal({"type": "error", "message": _err})
+            fallback = "Codex bir hata bildirdi." if error is nested else None
+            await self._emit_terminal({"type": "error", "message": _format_codex_error(error, fallback)})
 
     async def _emit_user_injected(self, client_id) -> None:
         """Emit `user_injected` for a steered message, once: whichever of the
@@ -1849,6 +1897,10 @@ class CodexSession:
     # ── İptal (Durdur) ───────────────────────────────────────────────────
     async def cancel_turn(self):
         """Bekleyen onayları reddet + turn/interrupt. _turn_lock ALMAZ (deadlock önlemi)."""
+        out_q = self._out_q
+        # The completion notification can arrive before the interrupt response.
+        if self._cancel_event is not None:
+            self._cancel_event.set()
         for gid in list(self._active_gate_ids):
             cancel_gate(gid)
         try:
@@ -1858,8 +1910,8 @@ class CodexSession:
                 }, timeout=10)
         except Exception as e:
             logger.warning(f"[CodexSession:{self.conversation_id}] interrupt hatası: {e}")
-        if self._cancel_event is not None:
-            self._cancel_event.set()
+        if out_q is not self._out_q:
+            return
         # A cancelled turn is a turn that ENDED, so it owes the caller a
         # terminal event — whether or not the interrupt was accepted. Emitted
         # unconditionally rather than only on the rejected path: `_emit_terminal`
@@ -2038,6 +2090,7 @@ class CodexSession:
             self._terminal_sent = False
             self._active_gate_ids.clear()
             self._final_text = ""
+            self._blocked_hook_reason = None
             self._current_turn_id = None
 
             # Görseller app-server'a native 'localImage' input item'ı olarak gider
@@ -2060,14 +2113,21 @@ class CodexSession:
 
             try:
                 resp = await self._request("turn/start", turn_params, timeout=60)
-                if (resp or {}).get("error"):
-                    raise RuntimeError("turn/start refused")
+                error = (resp or {}).get("error")
+                if error:
+                    reason = error.get("message") if isinstance(error, dict) else error
+                    detail = f": {redact_secrets(str(reason))}" if reason else ""
+                    raise RuntimeError(f"turn/start isteği reddedildi{detail}")
                 self._current_turn_id = (((resp or {}).get("result") or {}).get("turn") or {}).get("id")
                 if self._current_turn_id:
+                    # A fast completion can reach the reader before stream() learns the turn id.
+                    if self._terminal_sent:
+                        self._retired_turn_ids.append(self._current_turn_id)
                     accept_queued_turn(self.conversation_id)
             except Exception as e:
                 logger.exception(f"[CodexSession:{self.conversation_id}] turn/start hatası")
                 self._out_q = None
+                self._cancel_event = None
                 yield {"type": "error", "message": f"Codex turu başlatılamadı: {e}"}
                 return
 

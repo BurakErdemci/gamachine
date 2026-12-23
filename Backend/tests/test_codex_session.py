@@ -888,3 +888,247 @@ async def test_side_chat_still_declines_a_read_only_command(ws):
     approval_mode.set_mode("auto", source="test")
     params = {"command": _PS + "'Get-ChildItem'", "cwd": ws}
     assert await _drive(_session(ws, read_only=True), _CMD, params) == ("decline", None)
+
+
+
+async def _notify_codex(session, method, **params):
+    await session._handle_notification({"method": method, "params": params})
+
+
+def _turn_events(session):
+    return [session._out_q.get_nowait() for _ in range(session._out_q.qsize())]
+
+
+@pytest.mark.parametrize("status", ["blocked", "stopped"])
+async def test_a_prompt_hook_becomes_a_terminal_error(ws, status):
+    session = _session(ws)
+    secret = "sk-canary012345678901234567890123456789"
+    expected_reason = ("Hook failed. <REDACTED> Script missing. " + "x" * 350)[:300]
+    await _notify_codex(session, "hook/completed", run={
+        "eventName": "userPromptSubmit",
+        "status": status,
+        "entries": [{"text": f"Hook failed.\r\n{secret}"}, None, {"text": 9},
+                    {"text": "Script missing. " + "x" * 350}],
+    })
+    assert session._out_q.empty()
+
+    await _notify_codex(session, "turn/completed", turn={"status": "completed", "error": None})
+
+    assert _turn_events(session) == [
+        {"type": "error", "message": (
+            f"Bir Codex hook'u mesajı engelledi: {expected_reason}"
+            " ~/.codex/hooks.json dosyasını veya ilgili Codex eklentisini kontrol et."
+        )},
+        None,
+    ]
+
+
+async def test_a_blocked_prompt_without_hook_feedback_still_reports_the_block(ws):
+    session = _session(ws)
+    await _notify_codex(session, "hook/completed", run={
+        "eventName": "userPromptSubmit", "status": "blocked", "entries": [],
+    })
+    await _notify_codex(session, "turn/completed", turn={"status": "completed"})
+
+    error, sentinel = _turn_events(session)
+    assert error["type"] == "error"
+    assert "mesajı engelledi" in error["message"]
+    assert sentinel is None
+
+
+async def test_nonblocking_and_malformed_hooks_keep_the_empty_completion(ws):
+    session = _session(ws)
+    for run in (
+        {"eventName": "sessionStart", "status": "failed", "entries": [{"text": "Startup failed"}]},
+        {"eventName": "sessionStart", "status": "blocked", "entries": [{"text": "Wrong hook"}]},
+        {"eventName": "userPromptSubmit", "status": "completed"},
+        {"eventName": "userPromptSubmit", "status": "failed"},
+        {"eventName": "userPromptSubmit", "status": ["blocked"]},
+        {"eventName": "userPromptSubmit", "status": "blocked", "entries": {"text": "Invalid"}},
+        "bad payload",
+        None,
+    ):
+        await _notify_codex(session, "hook/completed", run=run)
+    await session._handle_notification({"method": "hook/completed", "params": ["bad payload"]})
+    await _notify_codex(session, "turn/completed", turn={"status": "completed"})
+
+    assert _turn_events(session) == [
+        {"type": "response", "content": ""},
+        {"type": "done", "session_id": None},
+        None,
+    ]
+
+
+@pytest.mark.parametrize(("turn_error", "message"), [
+    ({"message": "Provider rejected the request", "additionalDetails": "Extra context"},
+     "Provider rejected the request — Extra context"),
+    ({"message": "Rejected", "codexErrorInfo": "serverOverloaded"},
+     "Seçilen Codex modeli şu an yoğun (OpenAI tarafında kapasite dolu). "
+     "Biraz sonra tekrar dene ya da başka bir modele geç (örneğin GPT-6 Sol)."),
+    (None, "Codex turu başarısız oldu."),
+])
+async def test_failed_turn_reports_an_error(ws, turn_error, message):
+    session = _session(ws)
+    await _notify_codex(session, "turn/completed", turn={"status": "failed", "error": turn_error})
+
+    assert _turn_events(session) == [{"type": "error", "message": message}, None]
+
+
+@pytest.mark.parametrize("first_terminal", ["error", "turn/completed"])
+async def test_partial_answer_reaches_the_chat_before_the_failure(ws, first_terminal):
+    session = _session(ws)
+    await _notify_codex(session, "item/completed", item={"type": "agentMessage", "text": "Partial answer"})
+    error = {"message": "Connection lost"}
+    turn = {"status": "failed", "error": error}
+    if first_terminal == "error":
+        await _notify_codex(session, "error", error=error)
+    await _notify_codex(session, "turn/completed", turn=turn)
+    await _notify_codex(session, "error", error=error)
+
+    assert _turn_events(session) == [
+        {"type": "response", "content": "Partial answer"},
+        {"type": "error", "message": "Connection lost"},
+        None,
+    ]
+
+
+@pytest.mark.parametrize("partial", ["", "Partial answer"])
+async def test_server_interrupt_reports_an_error_only_without_an_answer(ws, partial):
+    session = _session(ws)
+    if partial:
+        await _notify_codex(session, "item/completed", item={"type": "agentMessage", "text": partial})
+    await _notify_codex(session, "turn/completed", turn={"status": "interrupted"})
+
+    if partial:
+        assert _turn_events(session) == [
+            {"type": "response", "content": partial}, {"type": "done", "session_id": None}, None,
+        ]
+    else:
+        assert _turn_events(session) == [{"type": "error", "message": "Codex turu yarıda kesti."}, None]
+
+
+async def test_our_interrupt_can_complete_before_the_rpc_response(ws):
+    session = _session(ws)
+    session._started = True
+    session.thread_id = "thread"
+    session._current_turn_id = "turn"
+    session._cancel_event = asyncio.Event()
+
+    async def interrupt(method, params, timeout):
+        assert method == "turn/interrupt"
+        assert params == {"threadId": "thread", "turnId": "turn"}
+        await _notify_codex(session, "turn/completed", turn={"id": "turn", "status": "interrupted"})
+        return {"result": {}}
+
+    session._request = AsyncMock(side_effect=interrupt)
+    await session.cancel_turn()
+
+    assert _turn_events(session) == [
+        {"type": "response", "content": ""}, {"type": "done", "session_id": "thread"}, None,
+    ]
+
+
+@pytest.mark.parametrize(("error", "message"), [
+    ({"message": "Gateway unavailable", "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 503}},
+      "additionalDetails": "Connection closed"}, "Gateway unavailable — Connection closed"),
+    ({"message": "Gateway unavailable", "codexErrorInfo": "serverOverloaded"},
+     "Seçilen Codex modeli şu an yoğun (OpenAI tarafında kapasite dolu). "
+     "Biraz sonra tekrar dene ya da başka bir modele geç (örneğin GPT-6 Sol)."),
+    ({"message": "Gateway unavailable", "codexErrorInfo": {"serverOverloaded": {}}},
+     "Seçilen Codex modeli şu an yoğun (OpenAI tarafında kapasite dolu). "
+     "Biraz sonra tekrar dene ya da başka bir modele geç (örneğin GPT-6 Sol)."),
+])
+async def test_nested_error_uses_the_server_message_and_error_info(ws, error, message):
+    session = _session(ws)
+    await _notify_codex(session, "error", error=error, message="Outer message")
+    assert _turn_events(session) == [{"type": "error", "message": message}, None]
+
+
+async def test_nested_retry_reports_status_and_keeps_the_turn_open(ws):
+    session = _session(ws)
+    await _notify_codex(session, "error", error={"message": "Reconnecting... 2/5"},
+                        message="Outer message", willRetry=True)
+    assert _turn_events(session) == [{"type": "thinking", "text": "🔁 Codex: Reconnecting... 2/5"}]
+
+    await _notify_codex(session, "turn/completed", turn={"status": "completed"})
+    assert _turn_events(session) == [
+        {"type": "response", "content": ""}, {"type": "done", "session_id": None}, None,
+    ]
+
+
+async def test_hook_state_does_not_leak_between_turns(ws):
+    session = _session(ws)
+    session._started = True
+    blocked_hook = {
+        "eventName": "userPromptSubmit", "status": "blocked", "entries": [{"text": "Blocked first turn"}],
+    }
+
+    async def start_turn(method, params, timeout):
+        assert method == "turn/start"
+        turn_id = params["input"][0]["text"]
+        if turn_id == "first":
+            await _notify_codex(session, "hook/completed", turnId=turn_id, run=blocked_hook)
+        else:
+            await _notify_codex(session, "hook/completed", turnId="first", run=blocked_hook)
+        await _notify_codex(session, "turn/completed", turn={"id": turn_id, "status": "completed"})
+        return {"result": {"turn": {"id": turn_id}}}
+
+    session._request = AsyncMock(side_effect=start_turn)
+    async with asyncio.timeout(2):
+        first = [event async for event in session.stream("first")]
+        second = [event async for event in session.stream("second")]
+
+    assert len(first) == 1 and first[0]["type"] == "error"
+    assert "Blocked first turn" in first[0]["message"]
+    assert second == [{"type": "response", "content": ""}, {"type": "done", "session_id": None}]
+
+
+async def test_turn_start_refusal_includes_the_server_message(ws):
+    session = _session(ws)
+    session._started = True
+    session._request = AsyncMock(return_value={"error": {"code": -32602, "message": "Thread not found"}})
+
+    events = [event async for event in session.stream("hello")]
+
+    assert events == [
+        {"type": "error", "message": "Codex turu başlatılamadı: turn/start isteği reddedildi: Thread not found"},
+    ]
+
+
+@pytest.mark.parametrize(("server_message", "chat_prefix"), [
+    ("Usage limit reached", "⏳ Codex kullanım hakkın dolmuş görünüyor (plan kotası)."),
+    ("The model is not supported when using Codex with a ChatGPT account.",
+     "Codex bu turda **gpt-6-sol** modelini hesabın için kabul etmedi."),
+])
+async def test_runner_rewrites_quota_and_plan_errors_from_nested_messages(
+    ws, monkeypatch, server_message, chat_prefix
+):
+    from agentic.agent_runner import AgentRunner
+    from providers import codex_session
+    from providers.codex_provider import CodexProvider
+
+    session = _session(ws)
+    session._started = True
+
+    async def start_turn(method, params, timeout):
+        assert method == "turn/start"
+        await _notify_codex(session, "error", turnId="turn", error={"message": server_message})
+        return {"result": {"turn": {"id": "turn"}}}
+
+    session._request = AsyncMock(side_effect=start_turn)
+    manager = MagicMock()
+    manager.unity_mcp_manager.is_running.return_value = False
+    monkeypatch.setitem(sys.modules, "unity_ai_mcp.unity_mcp_manager", manager)
+    monkeypatch.setattr(codex_session, "_SESSIONS", {})
+    monkeypatch.setattr(codex_session, "get_session", lambda *args, **kwargs: session)
+    monkeypatch.setattr(CodexProvider, "_write_mcp_config", lambda *args, **kwargs: None)
+    runner = AgentRunner(provider_type="subscription", api_key="", model_name="gpt-6-sol",
+                         workspace_path=ws, conversation_id=session.conversation_id, read_only=True)
+
+    async with asyncio.timeout(2):
+        events = [event async for event in runner._run_codex_session("hello")]
+
+    error, = events
+    assert error.type == "error"
+    assert error.data["message"].startswith(chat_prefix)
+    assert error.data["message"].endswith("\n\n" + server_message)
