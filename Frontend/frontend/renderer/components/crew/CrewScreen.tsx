@@ -78,6 +78,14 @@ const helperAgent = (h: Helper, catalog?: MessageModelCatalog) => {
   return messageAgent(group?.availKey ?? h.provider_type, h.model_name, catalog);
 };
 
+/** Where a body belongs, read from the layout: hovering, stepping forward or being on its way does not change it. */
+function placeOf(rig: Rig, root: HTMLElement) {
+  let x = 0;
+  let y = 0;
+  for (let el: HTMLElement | null = rig.el; el && el !== root; el = el.offsetParent as HTMLElement | null) { x += el.offsetLeft; y += el.offsetTop; }
+  return { place: `${x} ${y} ${rig.el.offsetWidth}`, wide: rig.el.offsetWidth, seen: rig.seenAt() };
+}
+
 const COME_MS = 560;
 const GO_MS = 420;
 
@@ -199,15 +207,16 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
     const rig = stage.rigOf(el.querySelector('.rb'));
     return rig ? [[el.dataset.body!, rig] as [string, Rig]] : [];
   }));
-  /** Where each stood after the last drawing; `air`: where one was on its way when it was sent somewhere else. */
-  const stood = useRef(new Map<string, DOMRect>());
+  /** Whose place is where in the layout, apart from every move over it, and where each was seen after the last drawing. */
+  const stood = useRef(new Map<string, { place: string; wide: number; seen: DOMRect }>());
+  /** Where one was on its way when it was sent somewhere else. */
   const air = useRef(new Map<string, DOMRect>());
   useLayoutEffect(() => {
     const now = rigs();
     for (const id of [...stood.current.keys()]) if (!now.has(id)) stood.current.delete(id);
     now.forEach((rig, id) => {
-      const at = rig.el.getBoundingClientRect();
-      const was = air.current.get(id) ?? stood.current.get(id);
+      const was = stood.current.get(id);
+      const at = placeOf(rig, root.current!);
       stood.current.set(id, at);
       if (life.current === 'leaving' || (life.current === 'coming' && !was)) return;
       if (!was) {
@@ -216,15 +225,15 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
         if (!from) return;
         from.play(SEND);
         void rig.leap({ from: from.seenAt(), ms: 520, arc: 46 });
-      } else if (Math.abs(was.left - at.left) > 1.5 || Math.abs(was.bottom - at.bottom) > 1.5 || Math.abs(was.width - at.width) > 1.5) {
-        const far = Math.abs(was.width - at.width) > 20;
-        void rig.leap({ from: was, ms: far ? 480 : 320, arc: far ? 34 : 0 });
+      } else if (was.place !== at.place) {
+        const far = Math.abs(was.wide - at.wide) > 20;
+        void rig.leap({ from: air.current.get(id) ?? was.seen, ms: far ? 480 : 320, arc: far ? 34 : 0 });
       }
     });
     air.current.clear();
   });
   useEffect(() => {
-    const still = () => { rigs().forEach((rig, id) => stood.current.set(id, rig.el.getBoundingClientRect())); };
+    const still = () => { rigs().forEach((rig, id) => stood.current.set(id, placeOf(rig, root.current!))); };
     window.addEventListener('resize', still);
     return () => window.removeEventListener('resize', still);
   }, []);
@@ -337,8 +346,12 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
     life.current = 'leaving';
     const back = () => {
       then?.();
-      const to = toTalk ? document.querySelector<HTMLElement>('.hroom button') : opener?.isConnected ? opener : document.querySelector<HTMLElement>('.composer textarea');
-      requestAnimationFrame(() => { if (document.activeElement === document.body || !document.activeElement) to?.focus({ preventScroll: true }); });
+      // Looked up once what comes next is drawn.
+      requestAnimationFrame(() => {
+        if (document.activeElement && document.activeElement !== document.body) return;
+        const to = toTalk ? document.querySelector<HTMLElement>('.hroom button') : opener?.isConnected ? opener : document.querySelector<HTMLElement>('.composer textarea');
+        to?.focus({ preventScroll: true });
+      });
     };
     const el = root.current;
     if (!el || calm()) { finish(back); return; }

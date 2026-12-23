@@ -45,7 +45,7 @@ export class Rig {
     this.phase = phase;
     this.stop();
     clearTimeout(this.swap);
-    const still = quiet || calm();
+    const still = quiet || calm() || stage.covers(this.el);
     this.el.classList.toggle('is-set', still);
     this.el.dataset.phase = phase;
     this.at.forEach((el, part) => {
@@ -80,7 +80,7 @@ export class Rig {
   carry() { this.pose('done', false, CARRYING); this.ready = Infinity; }
 
   play(gesture: Gesture) {
-    if (calm()) return;
+    if (calm() || stage.covers(this.el)) return;
     this.busy = performance.now() + gesture.ms;
     for (const [part, steps] of gesture.moves) this.run(part, frames(steps, this.full), gesture.ms, EASE);
   }
@@ -149,7 +149,9 @@ export class Rig {
     const body = this.el.querySelector<HTMLElement>('.rb-y');
     const here = this.el.getBoundingClientRect();
     if (!across || !body || calm() || !here.width || typeof body.animate !== 'function') return Promise.resolve();
-    const way = (r: DOMRect) => ({ x: r.left + r.width / 2 - here.left - here.width / 2, y: r.bottom - here.bottom, s: r.width / here.width });
+    // Its place may be drawn smaller or larger than it is laid out: a step of the body is a step in there.
+    const k = here.width / (this.el.offsetWidth || here.width);
+    const way = (r: DOMRect) => ({ x: (r.left + r.width / 2 - here.left - here.width / 2) / k, y: (r.bottom - here.bottom) / k, s: r.width / here.width });
     const a = way(from ?? this.seenAt());
     const b = to ? way(to) : { x: 0, y: 0, s: 1 };
     this.way.forEach(w => w.cancel());
@@ -214,6 +216,9 @@ class Stage {
 
   /** A full-screen scene stands over the page: only who is in it moves, and whoever is inside `front` never waits for the others. */
   scene(set: Element | null, front: Element | null = null) { this.set = set; this.front = front; this.wake(); }
+
+  /** It stands behind the scene that is open: it takes its poses, and nobody sees it move. */
+  covers(el: Element): boolean { return !!this.set && !this.set.contains(el); }
 
   /** Two robots never change what they do in the same moment: the second one follows a little later, the last of a crowd within a second. */
   inTurn(change: () => void): () => void {
