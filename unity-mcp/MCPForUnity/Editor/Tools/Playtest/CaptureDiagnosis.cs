@@ -78,6 +78,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 var shaderMessages = new Dictionary<Shader, string>();
                 var brokenMaterials = new HashSet<Material>();
                 var errors = new JArray();
+                var brokenInView = new HashSet<Material>();
+                var errorsInView = new List<string>();
                 int enabled = 0, inFrustum = 0, visible = 0, forcedOff = 0;
                 int cullingMask = camera.cullingMask;
                 string containingBounds = null;
@@ -86,12 +88,14 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 {
                     if (!renderer.enabled || !renderer.gameObject.activeInHierarchy) continue;
                     enabled++;
+                    bool inView = false;
                     if (blank)
                     {
                         var bounds = renderer.bounds;
                         if (GeometryUtility.TestPlanesAABB(planes, bounds))
                         {
                             inFrustum++;
+                            inView = true;
                             if (renderer.forceRenderingOff)
                                 forcedOff++;
                             else if ((cullingMask & (1 << renderer.gameObject.layer)) != 0)
@@ -114,8 +118,11 @@ namespace MCPForUnity.Editor.Tools.Playtest
                             message = ShaderError(shader);
                             shaderMessages.Add(shader, message);
                         }
-                        if (message != null && brokenMaterials.Add(material) && errors.Count < MaxShaderErrors)
-                            errors.Add($"Material '{material.name}' on '{renderer.name}' uses shader '{shader.name}', which has a compile error on line {message}.");
+                        if (message == null) continue;
+                        string error = $"Material '{material.name}' on '{renderer.name}' uses shader '{shader.name}', which has a compile error on line {message}.";
+                        if (brokenMaterials.Add(material) && errors.Count < MaxShaderErrors) errors.Add(error);
+                        // Only what this camera looks at can explain its flat picture.
+                        if (inView && brokenInView.Add(material) && errorsInView.Count < MaxShaderErrors) errorsInView.Add(error);
                     }
                 }
 
@@ -133,7 +140,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                         reasons.Add($"Camera '{camera.name}' has {forcedOff} forced off by forceRenderingOff in its frustum.");
                     if (containingBounds != null)
                         reasons.Add($"Camera '{camera.name}' is inside the render bounds of '{containingBounds}'.");
-                    foreach (var error in errors) reasons.Add(error.DeepClone());
+                    foreach (var error in errorsInView) reasons.Add(error);
                 }
             }
             catch (Exception ex)

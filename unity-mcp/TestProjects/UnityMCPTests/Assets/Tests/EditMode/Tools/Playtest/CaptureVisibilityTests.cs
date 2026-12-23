@@ -427,6 +427,9 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
             Assert.That(flat["shader_errors"].ToString(), Does.Contain("CaptureCube").And.Contains("McpBrokenCaptureShader"));
 
             cube.transform.position = new Vector3(200, 0, 0);
+            var elsewhere = PlayCapture();
+            Assert.That(elsewhere["blank_reason"].ToString(), Does.Not.Contain("CaptureBrokenMaterial"));
+            Assert.That(elsewhere["shader_errors"].ToString(), Does.Contain("CaptureBrokenMaterial"));
             AddCube(Color.blue);
             _camera.cullingMask = 1 << 30;
             var scene = PlayCapture();
