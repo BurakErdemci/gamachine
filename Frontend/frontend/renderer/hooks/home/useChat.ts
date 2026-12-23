@@ -1530,7 +1530,7 @@ export const useChat = (
                   }
                   else if (data.type === 'tool_call') {
                     const args = typeof data.arguments === 'string' ? JSON.parse(data.arguments) : data.arguments;
-                    (updated.tool_calls ||= []).push({ tool: data.tool, args: args, summary: data.summary || undefined, id: data.tool_id || undefined, at: updated.content.length });
+                    (updated.tool_calls ||= []).push({ tool: data.tool, args: args, summary: data.summary || undefined, id: data.tool_id || `c${nextClientMsgId()}`, at: updated.content.length });
                   }
                   else if (data.type === 'script_progress') {
                     // Cumulative, so one that was missed changes nothing.
@@ -1895,7 +1895,7 @@ export const useChat = (
         for (const e of live) {
           if (e.kind === 'tool_call') {
             const name = String(e.name ?? '');
-            calls.push({ tool: name, args: undefined, summary: e.summary || undefined });
+            calls.push({ tool: name, args: undefined, summary: e.summary || undefined, id: `c${nextClientMsgId()}` });
             if (name !== 'TodoWrite') {
               const s = e.summary ? ` — ${String(e.summary).slice(0, 60)}` : '';
               activity = { detail: `🔧 ${name}${s}`, tokens: activity?.tokens };

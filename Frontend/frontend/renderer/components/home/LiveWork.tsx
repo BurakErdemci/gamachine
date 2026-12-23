@@ -7,13 +7,14 @@ import { isRemotePage } from '../../lib/remote/transport';
 import type { FlowPiece } from '../../lib/answerFlow';
 import type { LiveSide } from '../../lib/workspacePanel';
 import type { Helper } from '../../hooks/home/useHelpers';
-import { goingOn, hostOf, keepsComputerPicture, liveWork, surfaceOf, useAllWork, useSeenWork, useWork, type Work, type WorkFrame, type WorkSurface } from '../../lib/liveWork';
+import { actOf, goingOn, hostOf, keepsComputerPicture, liveWork, MOVED_ON_CHARS, saysWhat, surfaceOf, useAllWork, useSeenWork, useSignal, useWork, type Work, type WorkFrame, type WorkSurface } from '../../lib/liveWork';
 import { actionKey, haltKeys } from './ComputerLivePanel';
 import { HelperLogo } from './HelperStrip';
 import { spokenTime } from './PlaytestCard';
 import { ZoomableImage } from './ZoomableImage';
 import { toolKind } from './ToolBlock';
 import type { Message } from './types';
+import { ipcOf } from '../../lib/ipc';
 
 /**
  * The agent in the browser or at the computer, live in the chat at the point of the answer where it went
@@ -24,7 +25,6 @@ const BROWSER = 'browser-live';
 const BROWSER_FRAME = 'browser-card-frame';
 const COMPUTER = 'computer-use-live';
 
-const ipcOf = (): any => (typeof window !== 'undefined' ? (window as any).ipc : null);
 /** Pictures exist only in the desktop app's own window; anywhere else the chat keeps its text rows. */
 const onDesktop = () => !!ipcOf()?.on && !isRemotePage();
 const ask = (channel: string, req: Record<string, unknown>): Promise<any> => {
@@ -83,7 +83,24 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
   const heard = useRef(new Map<number, number>());
 
   useEffect(() => { liveWork.clear(); setWatching(null); }, [user]);
-  useEffect(() => { setWatching(null); }, [chat]);
+  useEffect(() => {
+    setWatching(null);
+    // Only the chat on screen says when its agent leaves the page or the desktop. Once it is left, its stretch is over
+    // here: no time is counted that nobody watched, and no picture of the desktop is kept because of it.
+    return () => liveWork.all().forEach(w => { if (w.source === chat && !w.helper) liveWork.change(w.id, { going: false }); });
+  }, [chat]);
+  // The stored answer takes the place of the streamed one under another id: the cards go with it.
+  const newest = useRef<{ chat: number | null; id: Message['id'] | undefined }>({ chat, id: answer?.id });
+  useEffect(() => {
+    const was = newest.current;
+    newest.current = { chat, id: answer?.id };
+    if (!answer || was.chat !== chat || was.id === answer.id || !(Number(was.id) >= 1e12) || Number(answer.id) >= 1e12) return;
+    liveWork.all().forEach(w => {
+      if (w.answer !== was.id && w.anchor !== `m${was.id}`) return;
+      const kept = answer.tool_calls?.some(s => s.id === w.anchor);
+      liveWork.change(w.id, { ...(w.answer === was.id ? { answer: answer.id } : {}), ...(kept ? {} : { anchor: `m${answer.id}` }) });
+    });
+  }, [chat, answer]);
   useEffect(() => {
     const read = () => setPageShown(document.visibilityState !== 'hidden');
     read();
@@ -98,14 +115,31 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
       if (!raw || typeof raw.conversationId !== 'number' || !Array.isArray(raw.tabs)) return;
       const agent = raw.tabs.find((tab: any) => tab?.agent);
       const { chat: open, helpers: list } = now.current;
-      if (raw.conversationId === open) setInFront({ chat: open!, agent: agent?.id ?? null, front: raw.activeTabId ?? null });
+      if (raw.conversationId === open) {
+        const next = { chat: open!, agent: agent?.id ?? null, front: raw.activeTabId ?? null };
+        setInFront(was => (was && was.chat === next.chat && was.agent === next.agent && was.front === next.front ? was : next));
+      }
       if (!agent) return;
+      liveWork.signal('browser', raw.conversationId, raw.agentOp ?? null, typeof raw.agentOp === 'string');
       const helper = list.find(h => h.chat_id === raw.conversationId);
       if (helper && agent.url && agent.url !== 'about:blank') { heard.current.set(helper.chat_id, Date.now()); helperAt('browser', helper); }
+      const work = helper && liveWork.newest('browser', helper.chat_id);
+      if (work && typeof raw.agentOp === 'string') liveWork.change(work.id, { act: raw.agentOp });
       liveWork.page(raw.conversationId, agent.url, agent.title);
     };
+    let desktopOf: number | null = null;
     const computer = (raw: any) => {
+      if (raw?.active === false) {
+        if (desktopOf !== null) liveWork.signal('computer', desktopOf, null, false);
+        desktopOf = null;
+        // The chat on screen ends its own with its answer; nobody else would end these.
+        liveWork.all().forEach(w => { if (w.surface === 'computer' && (w.helper || w.source !== now.current.chat)) liveWork.change(w.id, { going: false }); });
+        return;
+      }
       if (raw?.active !== true || typeof raw.conversationId !== 'number') return;
+      if (desktopOf !== null && desktopOf !== raw.conversationId) liveWork.signal('computer', desktopOf, null, false);
+      desktopOf = raw.conversationId;
+      liveWork.signal('computer', raw.conversationId, raw.last?.tool ?? null, true, raw.last?.at);
       const helper = now.current.helpers.find(h => h.chat_id === raw.conversationId);
       if (helper) helperAt('computer', helper);
       const w = liveWork.newest('computer', raw.conversationId);
@@ -114,7 +148,8 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
       liveWork.change(w.id, { shown: true, title: String(name), act: raw.last?.tool ?? w.act });
       if (typeof raw.frame !== 'string' || !raw.frame.startsWith('data:image/')) return;
       const img = new Image();
-      img.onload = () => liveWork.change(w.id, { frame: { src: raw.frame, w: img.naturalWidth, h: img.naturalHeight, at: Date.now() } });
+      // By the time it is decoded the work may be over, and with it the reason to show the desktop.
+      img.onload = () => { if (liveWork.get(w.id)?.going) liveWork.change(w.id, { frame: { src: raw.frame, w: img.naturalWidth, h: img.naturalHeight, at: Date.now() } }); };
       img.src = raw.frame;
     };
     const offs = [ipc.on(BROWSER, page), ipc.on(BROWSER_FRAME, (raw: any) => liveWork.picture(raw)), ipc.on(COMPUTER, computer)];
@@ -155,10 +190,10 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
       const h = helpers.find(x => x.agent_id === w.helper!.agent_id);
       if (!h) return;
       const step = h.progress?.phase === 'running_tool' ? h.progress.step?.tool : undefined;
-      const at = !!step && surfaceOf(step) === w.surface;
+      const at = (!!step && surfaceOf({ tool: step }) === w.surface) || !!liveWork.signalOf(w.surface, h.chat_id)?.busy;
       const since = Date.now() - (heard.current.get(h.chat_id) ?? w.since);
       const going = h.status === 'running' && (at || since < IDLE_HELPER_MS);
-      liveWork.change(w.id, { helper: h, going, ...(at ? { act: step! } : {}) });
+      liveWork.change(w.id, { helper: h, going, ...(step && surfaceOf({ tool: step }) === w.surface ? { act: actOf({ tool: step }) } : {}) });
     });
   }, [helpers]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -189,12 +224,13 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
     leave: () => setWatching(null),
     stop: async w => {
       if (w.surface === 'computer') {
-        const r = await ask(COMPUTER, { op: 'halt' });
+        const r = await ask(COMPUTER, { op: 'halt', conversationId: w.source });
         if (r?.halted !== true) throw new Error('halt failed');
         return;
       }
       // As the panel's own Stop: the page stops at once, then the turn that drives it.
-      await Promise.all([ask(BROWSER, { op: 'halt', conversationId: w.source }), w.helper ? onStopHelper(w.helper.agent_id) : onStop()]);
+      const [r] = await Promise.all([ask(BROWSER, { op: 'halt', conversationId: w.source }), w.helper ? onStopHelper(w.helper.agent_id) : onStop()]);
+      if (r?.halted !== true) throw new Error('halt failed');
     },
     openHelper: onOpenHelper,
   }), [chat, side, watching, inFront, reveal, onStop, onStopHelper, onOpenHelper]);
@@ -231,29 +267,47 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
  */
 export const OwnWork: React.FC<{ msg: Message; flow: FlowPiece[]; live: boolean }> = ({ msg, flow, live }) => {
   const api = useContext(LiveWorkContext);
+  const all = useAllWork();
   const chat = api?.chat ?? null;
+  const signals = { browser: useSignal('browser', chat), computer: useSignal('computer', chat) };
+  // Main's last word on each surface, and where the answer stood when it came.
+  const heard = useRef<{ chat: number | null; at: Partial<Record<WorkSurface, { n: number; own: boolean; steps: number; text: number }>> }>({ chat, at: {} });
   useEffect(() => {
     if (chat === null || !onDesktop()) return;
+    if (heard.current.chat !== chat) heard.current = { chat, at: {} };
     const steps = msg.tool_calls ?? [];
+    const text = msg.content.length;
     for (const surface of ['browser', 'computer'] as const) {
-      const mine = steps.filter(s => s.id && surfaceOf(s.tool) === surface);
-      if (!mine.length) continue;
-      const id = `${surface}:${mine[0].id}`;
-      const going = live && goingOn(steps, msg.content.length, surface);
-      if (!liveWork.get(id)) {
+      // That an agent is at a page or a window is known from main, which carries its steps out: some agents name a step
+      // only after their own way, or not at all. The names tell more where they are there: which step, and when it moved on.
+      const signal = signals[surface];
+      const was = heard.current.at[surface] ??= { n: (signal?.n ?? 0) - (signal?.busy ? 1 : 0), own: false, steps: 0, text: 0 };
+      if (live && signal && signal.n > was.n) Object.assign(was, { n: signal.n, own: true, steps: steps.length, text });
+      const isMine = (s: (typeof steps)[number]) => !!s.id && surfaceOf(s) === surface;
+      const mine = steps.filter(isMine);
+      const atIt = was.own && text - was.text < MOVED_ON_CHARS && steps.slice(was.steps).every(s => !saysWhat(s) || surfaceOf(s) === surface);
+      const going = live && (goingOn(steps, text, surface) || atIt);
+      const known = [...liveWork.all().values()].find(w => w.surface === surface && !w.helper && w.source === chat && (w.answer === msg.id || mine.some(s => w.id === `${surface}:${s.id}`)));
+      const id = known?.id ?? `${surface}:${mine[0]?.id ?? `m${msg.id}`}`;
+      const unnamed = [...steps].reverse().find(s => s.id && !saysWhat(s))?.id;
+      if (!known) {
         if (!going) continue;
-        liveWork.begin({ id, surface, source: chat, helper: null, anchor: mine[0].id! });
+        liveWork.begin({ id, surface, source: chat, helper: null, answer: msg.id, anchor: mine[0]?.id ?? unnamed ?? `m${msg.id}` });
         if (surface === 'browser') void ask(BROWSER, { op: 'status', conversationId: chat }).then(raw => { if (raw?.active) liveWork.page(chat, raw.url, raw.title); });
       }
-      const act = mine[mine.length - 1].tool;
-      if (surface === 'browser') liveWork.change(id, { act });
+      const act = was.own && signal ? signal.op : mine.length ? actOf(mine[mine.length - 1]) : null;
+      if (surface === 'browser' && act) liveWork.change(id, { act });
       liveWork.change(id, { going });
-      const stretch = [...flow].reverse().find(p => p.kind === 'steps' && p.steps.some(s => s.id && surfaceOf(s.tool) === surface));
-      const first = stretch?.kind === 'steps' ? stretch.steps.find(s => s.id && surfaceOf(s.tool) === surface)?.id : undefined;
-      if (going && first && !liveWork.isSeen(id)) liveWork.change(id, { anchor: first });
+      const stretch = [...flow].reverse().find(p => p.kind === 'steps' && p.steps.some(isMine));
+      const first = stretch?.kind === 'steps' ? stretch.steps.find(isMine)?.id : undefined;
+      const anchor = liveWork.get(id)!.anchor;
+      const lost = !mine.length ? anchor === `m${msg.id}` && unnamed : !steps.some(s => s.id === anchor && surfaceOf(s) === surface) && first;
+      if (lost) liveWork.change(id, { anchor: lost });
+      else if (going && first && !liveWork.isSeen(id)) liveWork.change(id, { anchor: first });
     }
   });
-  return null;
+  // No step to stand at: the end of the answer.
+  return <>{[...all.values()].filter(w => w.shown && !w.helper && w.source === chat && w.anchor === `m${msg.id}`).map(w => <WorkCard key={w.id} id={w.id} />)}</>;
 };
 
 /** The cards that stand at these steps, around the row that lists them. */
@@ -284,7 +338,7 @@ const ACT: Record<string, TKey> = {
   search: 'work.act.search', snapshot: 'work.act.read', screenshot: 'work.act.look', click: 'work.act.click',
   fill: 'work.act.fill', select: 'work.act.fill', press: 'work.act.key', scroll: 'work.act.scroll',
 };
-const HAS_TARGET = /_(?:click|fill|select)$/;
+const HAS_TARGET = /(?:^|_)(?:click|fill|select)$/;
 const TARGET_MS = 2600;
 const DWELL_MS = 700;
 
@@ -440,7 +494,7 @@ const WorkCard: React.FC<{ id: string; asLine?: boolean }> = ({ id, asLine }) =>
     glideHeight(el, before, now);
   }, [line]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const verb = work?.act ? (work.surface === 'computer' ? actionKey(work.act.slice(work.act.lastIndexOf('__') + 1).replace(/^_/, '')) : ACT[work.act.replace(/^.*browser_/, '')]) : undefined;
+  const verb = work?.act ? (work.surface === 'computer' ? actionKey(work.act.replace(/^.*__/, '')) : ACT[work.act.replace(/^.*browser_/, '')]) : undefined;
   const aimedAt = work?.act && HAS_TARGET.test(work.act) ? stripBidi(work.target?.name ?? '') : '';
   const does = useDwell(!work?.going ? '' : work.held ? t('bp.userControlShort') : [verb ? t(verb) : '', aimedAt].filter(Boolean).join(' · '));
   if (!work || !api) return null;

@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import React from 'react'
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AnswerBody } from '../renderer/components/home/AnswerBody'
 import { LiveWorkContext, useLiveWork, WorkPane } from '../renderer/components/home/LiveWork'
-import { createLiveWork, goingOn, hostOf, liveWork, MOST_PICTURES } from '../renderer/lib/liveWork'
+import { createLiveWork, goingOn, hostOf, liveWork, MOST_PICTURES, MOST_RECORDS, useKeepComputerPicture } from '../renderer/lib/liveWork'
 
 const PIC = 'data:image/jpeg;base64,AAAA'
 const nav = (id: string, more = {}) => ({ id, tool: 'mcp__gamachineBrowser__browser_navigate', success: true, at: 0, ...more })
@@ -137,9 +137,138 @@ describe('live work in the chat', () => {
     expect(cards()[0].textContent).toContain('Unity')
     expect(calls.at(-1)).toEqual(['computer-use-live', { op: 'card-visible', visible: false }])
   })
+
+  // The shapes as the providers send them on: codex_session.py (item/started of an mcpToolCall) and agy_session.py
+  // (step_update of a tool; useChat gives it an id), and a turn followed from outside, which brings only the summary.
+  const doing = (conversationId: number, agentOp?: string) => live(conversationId, agentOp ? { agentOp } : {})
+  it.each([
+    ['Codex', { id: 'item_1', tool: 'mcpToolCall', args: { server: 'unityai', tool: 'browser_navigate', arguments: '{"url": "https://www.docs.example/a"}' }, summary: 'unityai · browser_navigate', at: 0 }],
+    ['agy', { id: 'c1', tool: 'call_mcp_tool', args: { ServerName: 'gamachineBrowser', ToolName: 'browser_navigate', Arguments: { url: 'https://www.docs.example/a' } }, at: 0 }],
+    ['a followed Codex turn', { id: 'c2', tool: 'mcpToolCall', summary: 'unityai · browser_navigate' }],
+  ])('%s has a card at its own step', (_who, step) => {
+    render(<Chat m={msg([step])} />)
+    live(4); picture(4)
+    expect(cards()).toHaveLength(1)
+    expect(cards()[0].querySelector('img')).not.toBeNull()
+    expect([...liveWork.all().values()][0].anchor).toBe(step.id)
+  })
+
+  it('has a card from what main reports alone, when no step says it is the browser', () => {
+    const nameless = { id: 'x', tool: 'call_mcp_tool', at: 0 }
+    const view = render(<Chat m={msg([nameless])} />)
+    // The page is there from an earlier turn: that alone is no work.
+    doing(4)
+    expect(cards()).toHaveLength(0)
+    doing(4, 'click'); picture(4)
+    expect(cards()).toHaveLength(1)
+    expect(cards()[0].textContent).toContain('Tıklıyor')
+    doing(4)
+    expect(cards()[0].dataset.going).toBeDefined()
+    view.rerender(<Chat m={msg([nameless, { id: 'r', tool: 'Read', at: 0 }])} />)
+    expect(cards()[0].dataset.going).toBeUndefined()
+    // One card, also when the name comes after all.
+    view.rerender(<Chat m={msg([nameless, nav('late')])} />)
+    doing(4, 'scroll')
+    expect(cards()).toHaveLength(1)
+  })
+
+  it('has a card with no step at all, at the end of the answer, and keeps it when the stored answer takes over', () => {
+    const streamed = { ...msg([], 'Looking.'), id: 1.7e12 }
+    const view = render(<Chat m={streamed} />)
+    for (let i = 0; i < 2; i++) send('computer-use-live', { active: true, conversationId: 4, target: { app_name: 'Unity' }, last: { tool: 'computer_click', at: 1 }, frame: null })
+    expect(cards()[0].textContent).toContain('Unity')
+    view.rerender(<Chat m={{ ...streamed, id: 31 }} live={false} />)
+    expect(cards()).toHaveLength(1)
+  })
+
+  it('shows the work of a helper whose steps are not named', () => {
+    const helper = { agent_id: '3', chat_id: 70, name: 'belgeci', status: 'running', progress: { phase: 'running_tool', step: { tool: 'mcpToolCall' } } }
+    render(<Chat m={msg([{ id: 'g', tool: 'agent_start', success: true, at: 0 }])} helpers={[helper]} />)
+    doing(70, 'navigate'); picture(70)
+    expect(cards()[0].textContent).toContain('belgeci')
+    expect(cards()[0].dataset.going).toBeDefined()
+  })
+
+  it('ends the stretch of a chat that is left: no time runs on, and no picture of the desktop stays', () => {
+    const m = msg([{ id: 'c', tool: 'mcp__gamachineComputer__computer_click', at: 0 }])
+    const view = render(<Chat m={m} />)
+    send('computer-use-live', { active: true, conversationId: 4, target: { app_name: 'Unity' }, last: { tool: 'computer_click', at: 1 }, frame: null })
+    const id = [...liveWork.all().keys()][0]
+    act(() => liveWork.change(id, { frame: { src: PIC, w: 480, h: 300, at: 1 } }))
+    view.rerender(<Chat m={{ ...msg([]), id: 6 }} chat={5} live={false} />)
+    expect(liveWork.get(id)).toMatchObject({ going: false, frame: null })
+  })
+
+  it('a desktop picture that is decoded after the end does not come back', () => {
+    const made: any[] = []
+    vi.stubGlobal('Image', class { onload: any; naturalWidth = 480; naturalHeight = 300; src = ''; constructor() { made.push(this) } })
+    const m = msg([{ id: 'c', tool: 'mcp__gamachineComputer__computer_click', at: 0 }])
+    const view = render(<Chat m={m} />)
+    send('computer-use-live', { active: true, conversationId: 4, target: { app_name: 'Unity' }, last: { tool: 'computer_click', at: 1 }, frame: PIC })
+    view.rerender(<Chat m={m} live={false} />)
+    act(() => { made.forEach(i => i.onload?.()) })
+    expect(liveWork.get('computer:c')!.frame).toBeNull()
+    vi.unstubAllGlobals()
+  })
+
+  it('Stop names the chat of its card, and says when main refused', async () => {
+    (window as any).ipc.invoke = vi.fn(async (channel: string, req: any) => { calls.push([channel, req]); return req.op === 'halt' ? { halted: false, error: 'no' } : null })
+    render(<Chat m={msg([{ id: 'c', tool: 'mcp__gamachineComputer__computer_click', at: 0 }])} />)
+    send('computer-use-live', { active: true, conversationId: 4, target: { app_name: 'Unity' }, last: { tool: 'computer_click', at: 1 }, frame: null })
+    await act(async () => { fireEvent.click(screen.getByText('Durdur')) })
+    expect(calls).toContainEqual(['computer-use-live', { op: 'halt', conversationId: 4 }])
+    cleanup(); liveWork.clear()
+    render(<Chat m={msg([nav('a')])} />)
+    live(4); picture(4)
+    await act(async () => { fireEvent.click(screen.getByText('Durdur')) })
+    expect(screen.queryByText('Durmadı, yeniden dene')).not.toBeNull()
+  })
+
+  it('a new picture does not draw the page that holds the chat again', () => {
+    let drawn = 0
+    const still = msg([nav('a')])
+    const Page = () => { drawn++; const api = useLiveWork({ chat: 4, user: 1, answer: still, helpers: none, side: null, ...props }); return <LiveWorkContext.Provider value={api}><p>chat</p></LiveWorkContext.Provider> }
+    const none: any[] = []
+    render(<Page />)
+    act(() => liveWork.begin({ id: 'browser:a', surface: 'browser', source: 4, helper: null, anchor: 'a' }))
+    live(4); picture(4)
+    const before = drawn
+    for (let i = 0; i < 10; i++) picture(4, { frame: PIC + i })
+    expect(liveWork.get('browser:a')!.frame!.src).toBe(PIC + 9)
+    expect(drawn).toBe(before)
+  })
 })
 
 describe('the record behind the cards', () => {
+  it('keeps a bounded number of records, and never drops one that is seen or at work', () => {
+    const work = createLiveWork(() => 0)
+    for (let i = 0; i < MOST_RECORDS + 60; i++) {
+      work.begin({ id: `b${i}`, surface: 'browser', source: i, helper: null, anchor: 'x' })
+      if (i === 0) work.see('b0', true)
+      if (i !== 1) work.change(`b${i}`, { going: false })
+    }
+    expect(work.all().size).toBe(MOST_RECORDS)
+    expect([work.get('b0'), work.get('b1')].every(Boolean)).toBe(true)
+    expect(work.get('b2')).toBeUndefined()
+  })
+
+  it('drops the pictures of a removed site, and those of the desktop when they are no longer kept', () => {
+    liveWork.clear()
+    for (const [id, surface] of [['b', 'browser'], ['c', 'computer']] as const) {
+      liveWork.begin({ id, surface, source: 4, helper: null, anchor: 'x' })
+      liveWork.change(id, { going: false, url: surface === 'browser' ? 'https://sub.docs.example/a' : '', frame: { src: PIC, w: 1, h: 1, at: 1 } })
+    }
+    liveWork.picture({ forget: { site: 'other.example' } })
+    expect(liveWork.get('b')!.frame).not.toBeNull()
+    liveWork.picture({ forget: { site: 'docs.example' } })
+    expect(liveWork.get('b')!.frame).toBeNull()
+    const { result } = renderHook(() => useKeepComputerPicture())
+    act(() => result.current[1](true))
+    expect(liveWork.get('c')!.frame).not.toBeNull()
+    act(() => result.current[1](false))
+    expect(liveWork.get('c')!.frame).toBeNull()
+  })
+
   it('keeps a bounded number of pictures and adds up the time worked', () => {
     let now = 0
     const work = createLiveWork(() => now)

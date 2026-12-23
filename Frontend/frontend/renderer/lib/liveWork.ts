@@ -22,6 +22,8 @@ export interface Work {
   helper: Helper | null;
   /** The step the card stands at; for a helper, a step (or the id) of the answer it stands under. */
   anchor: string;
+  /** The answer it belongs to, when the work is this chat's own. */
+  answer: number | string | null;
   /** There is a real page or window: until then nothing is drawn. */
   shown: boolean;
   /** The agent is at it right now. */
@@ -44,6 +46,11 @@ export interface Work {
 
 /** Pictures kept at most; the oldest finished ones go first and leave their line. */
 export const MOST_PICTURES = 40;
+/** Records kept at most in one window that stays open: the oldest finished ones that cannot be seen go, line and all. */
+export const MOST_RECORDS = 200;
+
+/** What main last said about an agent's page or window. It is the same for every agent, whatever its steps are called. */
+export interface Signal { surface: WorkSurface; source: number; op: string; busy: boolean; /** Counts its steps. */ n: number; at: number }
 
 export const hostOf = (url: string): string => {
   try {
@@ -54,23 +61,40 @@ export const hostOf = (url: string): string => {
 const pageKey = (url: string) => url.replace(/#.*$/, '');
 const realPage = (url: unknown): url is string => typeof url === 'string' && url !== '' && url !== 'about:blank';
 
-const bare = (tool: string) => tool.slice(tool.lastIndexOf('__') < 0 ? 0 : tool.lastIndexOf('__') + 2);
+/** Codex and agy send every call to a server under one name of their own; the tool itself is inside. */
+const WRAPPER = /^(?:mcpToolCall|call_mcp_tool|mcp_tool)$/i;
+type Step = Pick<ToolCallEntry, 'tool' | 'args' | 'summary'>;
+function toolOf({ tool, args, summary }: Step): string {
+  if (!WRAPPER.test(tool)) return tool;
+  const named = args && typeof args === 'object'
+    ? Object.entries(args).find(([key, value]) => /^(?:tool|toolname|mcptoolname)$/.test(key.toLowerCase().replace(/_/g, '')) && typeof value === 'string')?.[1] as string | undefined : undefined;
+  // A turn followed from outside brings no arguments, only "server · tool".
+  return named ?? /^[\w.-]+ · ([\w.-]+)$/.exec(summary ?? '')?.[1] ?? tool;
+}
+const bare = (tool: string) => tool.replace(/^.*(?:__|\.)/, '');
 /** Listing tabs or files opens no page: such a step alone makes no card. */
 const NO_PAGE = /^browser_(?:tabs|downloads?\w*)$/;
 
-export function surfaceOf(tool: string): WorkSurface | null {
-  const kind = toolKind(tool);
+const kindOf = (tool: string): string => /^(?:browser|computer)_/.exec(bare(tool))?.[0].slice(0, -1) ?? toolKind(tool);
+
+export function surfaceOf(step: Step): WorkSurface | null {
+  const tool = toolOf(step);
+  const kind = kindOf(tool);
   if (kind === 'browser') return NO_PAGE.test(bare(tool)) ? null : 'browser';
   return kind === 'computer' ? 'computer' : null;
 }
+/** The step's name says what it is; an unnamed call to some server does not. */
+export const saysWhat = (step: Step): boolean => !WRAPPER.test(toolOf(step));
+/** The verb a step stands for, without the server in front of it. */
+export const actOf = (step: Step): string => bare(toolOf(step));
 
 /** Words after the last look at the page: this many mean the agent has moved on to writing. */
-const MOVED_ON_CHARS = 240;
+export const MOVED_ON_CHARS = 240;
 
 /** Whether the answer is at this work right now: its newest step belongs to it and no long text has followed. */
 export function goingOn(steps: ToolCallEntry[], textLength: number, surface: WorkSurface): boolean {
   const last = steps[steps.length - 1];
-  if (!last || toolKind(last.tool) !== surface) return false;
+  if (!last || kindOf(toolOf(last)) !== surface) return false;
   return last.success === undefined || textLength - (last.at ?? 0) < MOVED_ON_CHARS;
 }
 
@@ -82,8 +106,16 @@ export function createLiveWork(now: () => number = Date.now) {
   /** The chat whose pictures are coming in: they bring their own address and title. */
   let watched: number | null = null;
   const listeners = new Set<() => void>();
+  const signals = new Map<string, Signal>();
+  /** Moves when a card comes, goes, changes its place or its state; not with every picture. */
+  let shape = 0;
+  const SHAPE: (keyof Work)[] = ['anchor', 'shown', 'going', 'private', 'held', 'helper'];
   const tell = () => listeners.forEach(l => l());
-  const put = (work: Work) => { all = new Map(all).set(work.id, work); };
+  const put = (work: Work) => {
+    const was = all.get(work.id);
+    if (!was || SHAPE.some(k => was[k] !== work[k])) shape++;
+    all = new Map(all).set(work.id, work);
+  };
 
   const trim = () => {
     const pictures = [...all.values()].filter(w => w.frame && !w.going);
@@ -110,6 +142,7 @@ export function createLiveWork(now: () => number = Date.now) {
     const left = [...all].filter(([, w]) => !gone(w));
     if (left.length === all.size) return;
     all = new Map(left);
+    shape++;
     tell();
   };
 
@@ -119,9 +152,26 @@ export function createLiveWork(now: () => number = Date.now) {
     get: (id: string) => all.get(id),
     newest,
     change,
-    begin: (work: Pick<Work, 'id' | 'surface' | 'source' | 'helper' | 'anchor'>) => {
+    /** Cards standing, and in what state: the same number means nothing but pictures and words changed. */
+    shape: () => shape,
+    /** Main reports a step of an agent on its page or window, or (`busy` false) that it is between steps. */
+    signal: (surface: WorkSurface, source: number, op: string | null, busy: boolean, step?: number) => {
+      const key = `${surface}:${source}`;
+      const was = signals.get(key);
+      if (!was && !busy) return;
+      const next = !was || (busy && (step !== undefined ? step !== was.at : !was.busy || op !== was.op));
+      if (!next && was!.busy === busy) return;
+      signals.set(key, { surface, source, op: op ?? was?.op ?? '', busy, n: (was?.n ?? 0) + (next ? 1 : 0), at: step ?? now() });
+      tell();
+    },
+    signalOf: (surface: WorkSurface, source: number | null): Signal | undefined => (source === null ? undefined : signals.get(`${surface}:${source}`)),
+    begin: (work: Pick<Work, 'id' | 'surface' | 'source' | 'helper' | 'anchor'> & { answer?: Work['answer'] }) => {
       if (all.has(work.id)) return;
-      put({ shown: false, going: true, since: now(), workedMs: 0, url: '', title: '', pages: [], frame: null, target: null, private: false, held: false, act: null, ...work });
+      if (all.size >= MOST_RECORDS) {
+        const old = [...all.values()].filter(w => !w.going && !seen.has(w.id)).slice(0, all.size - MOST_RECORDS + 1).map(w => w.id);
+        drop(w => old.includes(w.id));
+      }
+      put({ answer: null, shown: false, going: true, since: now(), workedMs: 0, url: '', title: '', pages: [], frame: null, target: null, private: false, held: false, act: null, ...work });
       tell();
     },
     watch: (source: number | null) => { watched = source; },
@@ -165,9 +215,7 @@ export function createLiveWork(now: () => number = Date.now) {
         change(w.id, { shown: true, private: false, held: false, url: raw.url, title: raw.title, ...(w.target && pageKey(raw.url) !== pageKey(w.target.url ?? '') ? { target: null } : {}), frame: { src: raw.frame, w: raw.width, h: raw.height, at: now() } });
       }
     },
-    /** The chat was deleted: nothing of it stays. */
-    forget: (source: number) => drop(w => w.source === source),
-    clear: () => drop(() => true),
+    clear: () => { signals.clear(); drop(() => true); },
   };
 }
 export type LiveWorkStore = ReturnType<typeof createLiveWork>;
@@ -180,7 +228,12 @@ export const useWork = (id: string | null): Work | undefined => {
   return useSyncExternalStore(liveWork.subscribe, read, read);
 };
 export const useSeenWork = () => useSyncExternalStore(liveWork.subscribe, liveWork.looks, liveWork.looks);
-export const useAllWork = () => useSyncExternalStore(liveWork.subscribe, liveWork.all, liveWork.all);
+/** Every card, read again when one comes, goes or changes state. A new picture is no reason to draw the chat again. */
+export const useAllWork = () => { useSyncExternalStore(liveWork.subscribe, liveWork.shape, liveWork.shape); return liveWork.all(); };
+export const useSignal = (surface: WorkSurface, source: number | null): Signal | undefined => {
+  const read = () => liveWork.signalOf(surface, source);
+  return useSyncExternalStore(liveWork.subscribe, read, read);
+};
 
 // ---- "keep the last picture of computer work" (Settings > Computer) ----
 
