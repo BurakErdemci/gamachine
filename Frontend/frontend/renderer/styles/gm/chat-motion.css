@@ -263,10 +263,16 @@ code.decided-what { font-size: 13px; color: var(--ink); }
   .play[data-full] .play-text { flex: none; }
 }
 
-/* a name without a margin beside it: the panel of a helper, a phone, a very narrow chat */
-.helper-thread .who-dot, .app[data-phone] .who-dot { width: 32px; height: 20px; border-radius: 0; background: none; }
-.helper-thread .who-seat, .app[data-phone] .who-seat { right: 0; }
-@container stage (max-width: 520px) { .who-dot.model-dot { width: 32px; height: 20px; border-radius: 0; background: none; } .who-seat { right: 0; } }
+/* a name without a margin beside it: the panel of a helper, a very narrow chat (a phone: phone.css) */
+.helper-thread .msg .who-dot.model-dot { width: 32px; height: 20px; border-radius: 0; background: none; }
+.helper-thread .who-seat { right: 0; }
+.helper-thread .who-dot:not(.is-taken)::before { content: ""; position: absolute; left: 0; top: 6px; width: 9px; height: 9px; border-radius: 50%; background: var(--m); }
+@container stage (max-width: 520px) {
+  /* Arena keeps its margin at this width too */
+  :root:not([data-theme="arena"]) .msg .who-dot.model-dot { width: 32px; height: 20px; border-radius: 0; background: none; }
+  :root:not([data-theme="arena"]) .who-seat { right: 0; }
+  :root:not([data-theme="arena"]) .who-dot:not(.is-taken)::before { content: ""; position: absolute; left: 0; top: 6px; width: 9px; height: 9px; border-radius: 50%; background: var(--m); }
+}
 
 /* ---------- calm ---------- */
 :root[data-motion="reduced"] :is(.now-line, .now-line *, .is-opening, .msg.is-sent, .play-pips li, .approval.is-arriving, .approval.is-arriving > .approval-line, .approval.is-nudging *, .lamp) { animation: none; transition: none; }

@@ -106,8 +106,8 @@ export class Rig {
 
   /**
    * Goes from one place to another in an arc: sideways and up have their own pace. `from`: it comes from there
-   * and lands where it belongs. `to`: it goes there and is gone afterwards, down first and then across, so it
-   * does not pass over the words of the others.
+   * and lands where it belongs. `to`: it goes there and is gone afterwards. Both ways it crosses near the
+   * lower place, so it does not pass over the words of the others.
    */
   fly({ from, to, bow = 0, ms }: { from?: DOMRect; to?: DOMRect; bow?: number; ms?: number }): Promise<void> {
     const across = this.el.querySelector<HTMLElement>('.rb-x');
@@ -126,8 +126,8 @@ export class Rig {
     lifted?.classList.add('is-lifted');
     const way = (a: Keyframe[]) => (from ? a : [...a].reverse());
     const fill: FillMode = from ? 'backwards' : 'forwards';
-    const side = across.animate(way([{ transform: `translateX(${x}px)` }, ...(bow ? [{ transform: `translateX(${x / 2 + bow}px)` }] : []), { transform: 'none' }]), { duration, easing: from ? 'cubic-bezier(.5,0,.3,1)' : 'cubic-bezier(.65,0,.35,1)', fill });
-    const rise = body.animate(way([{ transform: `translateY(${y}px) scale(${size})` }, { transform: 'none' }]), { duration, easing: from ? 'cubic-bezier(.15,.7,.25,1)' : 'cubic-bezier(.3,.1,.2,1)', fill });
+    const side = across.animate(way([{ transform: `translateX(${x}px)` }, ...(bow ? [{ transform: `translateX(${x / 2 + bow}px)` }] : []), { transform: 'none' }]), { duration, easing: from ? 'cubic-bezier(.25,.6,.3,1)' : 'cubic-bezier(.65,0,.35,1)', fill });
+    const rise = body.animate(way([{ transform: `translateY(${y}px) scale(${size})` }, { transform: 'none' }]), { duration, easing: from ? 'cubic-bezier(.55,0,.25,1)' : 'cubic-bezier(.3,.1,.2,1)', fill });
     return Promise.allSettled([side.finished, rise.finished]).then(() => {
       this.flying = false;
       this.el.classList.remove('is-flying');
@@ -162,10 +162,10 @@ class Stage {
   leave(rig: Rig) { this.rigs.delete(rig.el); this.eye?.unobserve(rig.el); rig.end(); if (!this.rigs.size) this.rest(); }
   rigOf(el: Element | null | undefined): Rig | undefined { return el ? this.rigs.get(el) : undefined; }
 
-  /** Two robots never change what they do in the same moment: the second one follows a little later. */
+  /** Two robots never change what they do in the same moment: the second one follows a little later, the last of a crowd within a second. */
   inTurn(change: () => void): () => void {
     const now = performance.now();
-    const at = Math.max(now, this.lastTurn + 240);
+    const at = Math.min(Math.max(now, this.lastTurn + 240), now + 960);
     this.lastTurn = at;
     if (at === now) { change(); return () => {}; }
     const id = window.setTimeout(change, at - now);

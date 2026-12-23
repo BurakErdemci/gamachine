@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useReducer, useRef } from 'react';
+import { flushSync } from 'react-dom';
 import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { NewsContext, useArrival, useNews } from '../../lib/arrival';
@@ -108,7 +109,8 @@ const Member: React.FC<{
     const id = setTimeout(async () => {
       const mine = rig.current;
       const lead = leadOf(cell.current);
-      const left = () => { if (!gone) onGone(helper.agent_id); };
+      // Asked for while its place is still there: the text above does not slide down into it.
+      const left = () => { if (gone) return; if (cell.current) holdRoom(cell.current); onGone(helper.agent_id); };
       if (!mine || !lead || !mine.seen || over === 'stop') {
         // Nothing to hand over, or nobody to see it.
         const out = mine?.el.animate?.([{ opacity: 1 }, { opacity: 0 }], { duration: 160, fill: 'forwards' });
@@ -146,7 +148,7 @@ const Member: React.FC<{
  * out its real work, what that is in a few words, and over the one that plays the game as it saw it last.
  * One that is done carries its result down to the agent and its place closes.
  */
-export const HelperWatch: React.FC<{ helpers?: Helper[]; lead?: Cast | null; asking?: ReadonlySet<number>; workspacePath?: string | null; onOpen?: (h: Helper) => void }> = ({ helpers = [], lead = null, asking, workspacePath, onOpen }) => {
+export const HelperWatch: React.FC<{ helpers?: Helper[]; lead?: Cast | null; asking?: ReadonlySet<number>; workspacePath?: string | null; onOpen?: (h: Helper) => void; /** Somebody of the crew is still on the page, also after the work is over. */ onHere?: (on: boolean) => void }> = ({ helpers = [], lead = null, asking, workspacePath, onOpen, onHere }) => {
   const [, redraw] = useReducer((n: number) => n + 1, 0);
   // Who is on the page: everybody at work, and those who finished before our eyes until they have left.
   const here = useRef(new Map<string, Helper>()).current;
@@ -156,7 +158,10 @@ export const HelperWatch: React.FC<{ helpers?: Helper[]; lead?: Cast | null; ask
   const crew = [...here.values()].sort((a, b) => Number(a.agent_id) - Number(b.agent_id) || 0);
   const pictured = new Set(crew.filter(h => h.pictures?.length).slice(0, WATCH_MOST).map(h => h.agent_id));
   const numbers = numbersOf(lead, [...listed.values()]);
-  const gone = useRef((id: string) => { here.delete(id); redraw(); }).current;
+  // In the same frame its room is kept in: the thread is never a cell shorter in between.
+  const gone = useRef((id: string) => { here.delete(id); flushSync(redraw); }).current;
+  const anybody = crew.length > 0;
+  useLayoutEffect(() => { onHere?.(anybody); return () => onHere?.(false); }, [anybody, onHere]);
   // Here and not in the cell: a picture somebody is looking at stays when its helper is done.
   const [show, dialog] = useLightbox(workspacePath);
   return <>
@@ -173,7 +178,7 @@ const Crew: React.FC<{ ids: string; fresh: boolean; children: React.ReactNode }>
   const { t } = useLang();
   const row = useRef<HTMLElement>(null);
   const news = useNews(fresh);
-  const places = useRef({ of: new Map<string, [number, number]>(), tall: 0 });
+  const places = useRef(new Map<string, [number, number]>());
   useSteady(row);
   // It leaves when the last one has gone: the text above stays where it is while the result card takes the room.
   useLayoutEffect(() => {
@@ -189,12 +194,11 @@ const Crew: React.FC<{ ids: string; fresh: boolean; children: React.ReactNode }>
     el.querySelectorAll<HTMLElement>('.crew-cell').forEach(cell => {
       const at: [number, number] = [cell.offsetLeft, cell.offsetTop];
       of.set(cell.dataset.id!, at);
-      const before = was.of.get(cell.dataset.id!);
+      const before = was.get(cell.dataset.id!);
       if (!before || !news.current || calm() || (before[0] === at[0] && before[1] === at[1])) return;
       cell.animate([{ transform: `translate(${before[0] - at[0]}px, ${before[1] - at[1]}px)` }, { transform: 'none' }], { duration: 280, easing: 'cubic-bezier(.3,.7,.2,1)' });
     });
-    if (el.offsetHeight < was.tall) holdRoom(el);
-    places.current = { of, tall: el.offsetHeight };
+    places.current = of;
   }, [ids]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <NewsContext.Provider value={news}>

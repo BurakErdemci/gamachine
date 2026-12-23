@@ -399,7 +399,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const working = loading || (writing !== null && writing === messages[messages.length - 1]?.id);
   useEffect(() => { if (!working) setElapsedSec(0); }, [working]);
   // Its turn is over but the results of its helpers will wake it: it waits for them, and says so.
-  const crewWaits = !loading && !(fuse?.held) && !!helpers?.some(h => h.status === 'running' && !h.dismissed);
+  // It stays until the last one has handed over what it brought.
+  const [crewHere, setCrewHere] = useState(false);
+  const crewWaits = !loading && !(fuse?.held) && (crewHere || !!helpers?.some(h => h.status === 'running' && !h.dismissed));
   const { stand: leadStand, came: leadCame, home: leadIsHome } = useLeadStand(activeConvId, working && messages.length > 0, crewWaits && messages.length > 0);
   const fmtElapsed = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 
@@ -467,7 +469,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const newestAnswer = messages.findLast(m => m.role === 'assistant');
   const leadCast: Cast = loading && !newestAnswer?.provider ? castOf(pick?.provider, pick?.model) : castOf(newestAnswer?.provider, newestAnswer?.model);
   const decidedLast = !!lastAnswer && decisionsOf(lastAnswer.id).some(d => d.at === lastAnswer.content.length && d.verdict !== 'undelivered' && d.verdict !== 'unsure');
-  const nowFacts = { waiting: cardWaits, playing: !!game, decided: decidedLast, activity, steps: lastAnswer?.tool_calls, text: lastAnswer?.content };
+  // Frame by frame it plays the game itself; a run it only started plays without it.
+  const nowFacts = { waiting: cardWaits, playing: !!game && !(game.scripted?.stepped && lastAnswer?.tool_calls?.at(-1)?.success === undefined), decided: decidedLast, activity, steps: lastAnswer?.tool_calls, text: lastAnswer?.content };
   const target = fixTarget.current;
   const prevRows = rowsRef.current;
   const rows: typeof prevRows = new Map();
@@ -929,7 +932,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         />
 
         {/* The helpers at work. Pressing one opens its conversation today; the full-screen crew view will open from here. */}
-        <HelperWatch key={`crew${activeConvId}`} helpers={helpers} lead={leadCast} asking={askingHelpers} workspacePath={workspacePath} onOpen={h => onOpenHelper?.({ agentId: h.agent_id })} />
+        <HelperWatch key={`crew${activeConvId}`} helpers={helpers} lead={leadCast} asking={askingHelpers} workspacePath={workspacePath} onHere={setCrewHere} onOpen={h => onOpenHelper?.({ agentId: h.agent_id })} />
 
         {/* One line for the whole turn, always at the end: a counter that moves proves the turn is alive ("is it stuck?"). */}
         {leadStand && (
