@@ -281,7 +281,7 @@ export const BrowserUsePage = ({ saved, showToast }: { saved: () => void; showTo
   const hint = !desktop ? t('bp.set.desktopOnly')
     : readFailed ? t('bp.set.readFailed')
     : enabled === null ? t('bp.set.loading')
-    : enabled ? t('bp.set.masterOn') : t('bp.set.masterOff');
+    : enabled ? t(cardsOff ? 'bp.set.masterOnFree' : 'bp.set.masterOn') : t('bp.set.masterOff');
 
   return (
     <>
