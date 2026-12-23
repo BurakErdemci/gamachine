@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { translations } from '../renderer/lib/i18n'
 import { ComputerLivePanel, actionKey, formatElapsed } from '../renderer/components/home/ComputerLivePanel'
-import { ComputerLiveIndicator } from '../renderer/components/home/ComputerLiveIndicator'
+import { ComputerLiveIndicator, doingKey } from '../renderer/components/home/ComputerLiveIndicator'
 import ComputerLivePage from '../renderer/pages/computer-live'
 import { Workspace } from '../renderer/components/home/Workspace'
 
@@ -221,57 +221,65 @@ describe('ComputerLivePanel', () => {
   })
 })
 
-describe('ComputerLiveIndicator', () => {
-  it('shows waiting text before the first frame and opens the Computer tab from the preview', async () => {
-    status = { ...active(), panelVisible: false }
-    const { container } = render(<ComputerLiveIndicator />)
-    await screen.findByText(tr['cu.live.using'])
-    const preview = container.querySelector<HTMLButtonElement>('button.cul-ind-preview')!
-    expect(preview).toBeTruthy()
-    expect(preview.title).toBe(tr['cu.live.open'])
-    expect(preview.textContent).toBe(tr['cu.live.waiting'])
-    expect(preview.querySelector('img')).toBeNull()
-    fireEvent.click(preview)
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('computer-use-live', { op: 'open-panel' }))
-  })
+describe('ComputerLiveIndicator: the plate', () => {
+  const CODEX = { provider: 'subscription', model: 'gpt-6.2-sol', helper: null }
+  const using = (ad: string) => tr['cu.plate.using'].replace('{ad}', ad)
+  const show = async (over: Record<string, unknown> = {}) => {
+    status = { ...active({ who: CODEX, ...over }), panelVisible: false }
+    const view = render(<ComputerLiveIndicator />)
+    await waitFor(() => expect(view.container.querySelector('.cul-tag')!.getAttribute('data-state')).toBe('active'))
+    return view.container
+  }
 
-  it('renders a frame event in the preview with the target app alt text', async () => {
-    status = { ...active(), panelVisible: false }
-    const { container } = render(<ComputerLiveIndicator />)
-    await screen.findByText(tr['cu.live.using'])
-    push(active({ frame: FRAME }))
-    const img = await screen.findByRole('img', { name: 'TextEdit penceresinin canlı görüntüsü' })
-    expect(img).toBe(container.querySelector('img.cul-ind-frame'))
-    expect(img.getAttribute('src')).toBe(FRAME)
-    expect(img).toHaveProperty('draggable', false)
-    expect(screen.queryByText(tr['cu.live.waiting'])).toBeNull()
-  })
-
-  it('shows the calm tag: who, which app, how long, and Stop', async () => {
-    status = { ...active(), panelVisible: false }
-    const { container } = render(<ComputerLiveIndicator />)
-    expect(await screen.findByText(tr['cu.live.using'])).toBeTruthy()
-    expect(screen.getByText('TextEdit')).toBeTruthy()
+  it('says who, in which app, what, whose the mouse is and how long, with a face that stands still', async () => {
+    const c = await show()
+    expect(screen.getByText(using('Codex'))).toBeTruthy()
+    expect(c.querySelector('.rb-still')!.getAttribute('data-cast')).toBe('codex')
+    expect(c.querySelector('.rb')).toBeNull()
+    expect(c.querySelector('.cul-tag-meta')!.textContent).toBe(`TextEdit·${tr['cu.plate.type']}·${tr['cu.plate.yours']}`)
     expect(screen.getByText('01:23')).toBeTruthy()
-    expect(container.querySelector('.cul-grip')).toBeTruthy()
-    expect(container.querySelector('.cul-dot')).toBeTruthy()
+    expect(c.querySelector('.cul-grip')).toBeTruthy()
   })
+
+  it('names a helper by its own name, and an unknown agent after the app', async () => {
+    const c = await show({ who: { ...CODEX, helper: 'Kapı ressamı' }, target: { app_name: 'mspaint.exe', pid: 1 } })
+    expect(screen.getByText(using('Kapı ressamı'))).toBeTruthy()
+    expect(c.querySelector('.cul-app')!.textContent).toBe('mspaint')
+    push(active({ who: null }))
+    expect(screen.getByText(using('Gamachine'))).toBeTruthy()
+  })
+
+  it('is honest about the mouse and the keyboard', async () => {
+    const c = await show({ front: true, last: { tool: 'computer_click', at: Date.now(), app_name: 'Paint' } })
+    const hands = () => c.querySelector('.cul-hands')!.textContent
+    expect(hands()).toBe(tr['cu.plate.itsMouse'])
+    push(active({ front: true, last: { tool: 'computer_hotkey', at: Date.now() } }))
+    expect(hands()).toBe(tr['cu.plate.itsKeys'])
+    push(active({ front: true, last: { tool: 'computer_bring_to_front', at: Date.now() } }))
+    expect(hands()).toBe(tr['cu.plate.itsWindow'])
+    push(active({ front: false }))
+    expect(hands()).toBe(tr['cu.plate.yours'])
+    // No step for a while: it is not clicking any more.
+    push(active({ last: { tool: 'computer_click', at: Date.now() - 8000 } }))
+    expect(c.querySelector('.cul-doing')!.textContent).toBe(tr['cu.plate.think'])
+  })
+
+  it.each([
+    ['computer_double_click', 'click'], ['mcp__x__computer_set_value', 'type'], ['computer_press_key', 'key'], ['computer_run_steps', 'work'],
+    ['computer_bring_to_front', 'front'], ['computer_launch_app', 'launch'], ['computer_invoke_menu', 'menu'], ['computer_zoom', 'look'], [null, 'work'],
+  ])('%s has words of its own', (tool, key) => { expect(doingKey(tool)).toBe(`cu.plate.${key}`) })
 
   it('Stop asks main to halt (main holds the conversation); the body opens the live tab', async () => {
-    status = { ...active(), panelVisible: false }
-    render(<ComputerLiveIndicator />)
-    await screen.findByText(tr['cu.live.using'])
+    await show()
     fireEvent.click(screen.getByRole('button', { name: new RegExp(tr['cu.live.stop']) }))
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('computer-use-live', { op: 'halt' }))
-    fireEvent.click(screen.getByRole('button', { name: new RegExp(tr['cu.live.using']) }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(using('Codex')) }))
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('computer-use-live', { op: 'open-panel' }))
     expect(invoke).not.toHaveBeenCalledWith('computer-use', expect.anything())
   })
 
   it('a failed halt shows the error line and keeps Stop enabled', async () => {
-    status = { ...active(), panelVisible: false }
-    render(<ComputerLiveIndicator />)
-    await screen.findByText(tr['cu.live.using'])
+    await show()
     push(active({ haltError: true }))
     expect(screen.getByRole('alert')).toHaveProperty('textContent', tr['cu.live.stopFailed'])
     expect(screen.getByText(tr['cu.live.stop']).closest('button')).toHaveProperty('disabled', false)
@@ -279,10 +287,44 @@ describe('ComputerLiveIndicator', () => {
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
-  it('the indicator page renders the tag on a transparent window', async () => {
-    status = { ...active(), panelVisible: false }
+  it('folds the live picture out and shows each frame; a click on it opens the live tab', async () => {
+    const c = await show()
+    expect(c.querySelector('.cul-ind-preview')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: tr['cu.plate.showPicture'] }))
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('computer-use-live', { op: 'plate-preview', visible: true }))
+    const open = { plate: { form: 'full', preview: true } }
+    push(active(open))
+    const preview = c.querySelector<HTMLButtonElement>('button.cul-ind-preview')!
+    expect(preview.textContent).toBe(tr['cu.live.waiting'])
+    push(active({ ...open, frame: FRAME }))
+    const img = await screen.findByRole('img', { name: 'TextEdit penceresinin canlı görüntüsü' })
+    expect(img.getAttribute('src')).toBe(FRAME)
+    fireEvent.click(preview)
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('computer-use-live', { op: 'open-panel' }))
+  })
+
+  it('small, it keeps the face and Stop and says the rest to a screen reader', async () => {
+    const c = await show({ plate: { form: 'small', preview: true } })
+    expect(c.querySelector('.cul-ind')!.getAttribute('data-form')).toBe('small')
+    expect(c.querySelector('.cul-ind-preview')).toBeNull()
+    expect(screen.getAllByRole('button')).toHaveLength(2)
+    expect(screen.getByRole('button', { name: using('Codex') })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(tr['cu.live.stop']) }))
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('computer-use-live', { op: 'halt' }))
+  })
+
+  it('keeps its words while it fades after the end', async () => {
+    const c = await show({ who: CODEX })
+    push({ active: false, running: true, conversationId: null, last: null, target: null, who: null })
+    expect(c.querySelector('.cul-ind')!.hasAttribute('data-leaving')).toBe(true)
+    expect(screen.getByText(using('Codex'))).toBeTruthy()
+    expect(c.querySelector('.cul-app')!.textContent).toBe('TextEdit')
+  })
+
+  it('the indicator page renders the plate on a transparent window', async () => {
+    status = { ...active({ who: CODEX }), panelVisible: false }
     render(<ComputerLivePage />)
-    expect(await screen.findByText(tr['cu.live.using'])).toBeTruthy()
+    expect(await screen.findByText(using('Codex'))).toBeTruthy()
     expect(document.documentElement.classList.contains('cul-window')).toBe(true)
   })
 })

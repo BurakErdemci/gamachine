@@ -311,12 +311,12 @@ describe('main: remote panel visibility', () => {
       host: { running: true, socketPath: '/private/cua/d-1.sock', driverPath: () => '/app/cua/cua-driver', invoke: vi.fn(async () => ({ halted: true })) },
       http: { request: vi.fn(async () => ({ data: activity })) } as any,
       baseUrl: () => 'http://127.0.0.1:9', appToken: 'app-token', platform: 'darwin', userData: '/user', spawn: spawn as any,
-      windows: () => [main], newIndicator: vi.fn() as any, loadIndicator: vi.fn(), preload: '/app/preload.js',
-      workAreas: () => ({ primary: { x: 0, y: 0, width: 1440, height: 900 }, all: [{ x: 0, y: 0, width: 1440, height: 900 }] }),
+      windows: () => [main], newIndicator: vi.fn(() => { throw new Error('no windows here') }), loadIndicator: vi.fn(), preload: '/app/preload.js',
+      screens: () => { const primary = { id: 1, bounds: { x: 0, y: 0, width: 1440, height: 900 }, workArea: { x: 0, y: 0, width: 1440, height: 900 } }; return { primary, all: [primary] } },
       shortcut: { register: vi.fn(() => true), unregister: vi.fn() },
       fs: { readFileSync: vi.fn(() => { throw new Error('ENOENT') }), writeFileSync: vi.fn() },
-      // The main window is on screen, so no floating indicator opens: only the flags drive capture.
-      focusMain: vi.fn(), mainVisible: () => true, now: () => Date.now(), setTimeout, clearTimeout, log: vi.fn(),
+      // The plate's picture stays folded: only the flags drive capture.
+      focusMain: vi.fn(), now: () => Date.now(), setTimeout, clearTimeout, log: vi.fn(),
     }
     const live = new ComputerLive(deps)
     const frames = () => main.webContents.send.mock.calls.filter(([, p]: any) => typeof p?.frame === 'string').length

@@ -61,6 +61,8 @@ import { createRemoteControl } from './helpers/remote-control'
 import { createTeamLink } from './helpers/team-link'
 import { ComputerUseHost } from './helpers/computer-use'
 import { ComputerLive, LIVE_OPEN_EVENT } from './helpers/computer-use-live'
+import { ComputerFrame } from './helpers/computer-frame'
+import { capturesWithout, createFrameStrip, watchScreens } from './helpers/computer-frame-window'
 import { hideOrMinimize } from './helpers/hide-while-live'
 import { reopenMain } from './helpers/reopen-main'
 import { createProfileReset } from './helpers/profile-reset'
@@ -1100,7 +1102,7 @@ const computerUse = new ComputerUseHost({
 })
 handleSecure('computer-use', (_event, req: unknown) => computerUse.invoke(req))
 
-// Live presence: the mirrored window, the floating indicator and the halt
+// Live presence: the mirrored window, the light frame, the plate with Stop and the halt
 // shortcut (helpers/computer-use-live.ts). Stop goes through the host's halt op.
 let mainWindowRef: BrowserWindow | null = null
 const computerLive = new ComputerLive({
@@ -1117,15 +1119,24 @@ const computerLive = new ComputerLive({
     ? (win as BrowserWindow).loadURL('app://./computer-live')
     : (win as BrowserWindow).loadURL(`http://localhost:${process.argv[2]}/computer-live`)),
   preload: path.join(__dirname, 'preload.js'),
-  workAreas: () => ({ primary: screen.getPrimaryDisplay().workArea, all: screen.getAllDisplays().map(d => d.workArea) }),
+  screens: () => ({ primary: screen.getPrimaryDisplay(), all: screen.getAllDisplays() }),
+  // The Windows driver lists windows in real pixels, the macOS one in points.
+  toDip: rect => (process.platform === 'win32' ? screen.screenToDipRect(null, rect) : rect),
+  frame: new ComputerFrame({
+    strip: createFrameStrip,
+    calm: () => systemPreferences.getAnimationSettings().prefersReducedMotion,
+    log: (...args) => console.log(...args),
+  }),
+  cursor: () => screen.getCursorScreenPoint(),
+  hideFromCapture: capturesWithout(process.platform, process.versions.electron),
   shortcut: {
     register: (accelerator, callback) => globalShortcut.register(accelerator, callback),
     unregister: accelerator => globalShortcut.unregister(accelerator),
   },
   fs,
-  mainVisible: () => {
+  mainInFront: () => {
     const w = mainWindowRef
-    return !!w && !w.isDestroyed() && w.isVisible() && !w.isMinimized()
+    return w && !w.isDestroyed() && w.isVisible() && !w.isMinimized() && w.isFocused() ? w.getBounds() : null
   },
   focusMain: () => {
     const win = mainWindowRef
@@ -1728,9 +1739,11 @@ if (!gotTheLock) {
         },
       })
       mainWindowRef = mainWindow
-      for (const ev of ['minimize', 'restore', 'hide', 'show'] as const) {
-        mainWindow.on(ev as any, () => computerLive.mainVisibilityChanged())
+      for (const ev of ['minimize', 'restore', 'hide', 'show', 'focus', 'blur', 'moved', 'resized'] as const) {
+        mainWindow.on(ev as any, () => computerLive.mainWindowChanged())
       }
+      // The frame is a courtesy: the window opens whatever becomes of it.
+      try { watchScreens(computerLive) } catch (error) { console.error('[cua-live] screens not watched', (error as Error)?.message) }
       // The indicator alone must not keep the app alive once the main window is gone.
       mainWindow.on('closed', () => { killLoginPtys(); mainWindowRef = null; computerLive.shutdown(); browserHost.destroyView() })
       void starting.then(startBrowserHost, () => undefined)

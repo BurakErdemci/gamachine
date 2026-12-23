@@ -2,6 +2,9 @@ import path from 'path'
 import type { ChildProcess, SpawnOptions } from 'child_process'
 import type { HttpClient } from './remote-control'
 import { WIN_ENV_KEYS } from './computer-use'
+import type { ComputerFrame } from './computer-frame'
+import { HOVER_MS, PlateHover, type Point } from './computer-plate-hover'
+import { framePlace, frontFirst, look, NOTHING_SEEN, platePlace, plateRect, sameRect, type PlateForm, type PlateOffset, type Screen, type Seen } from './computer-place'
 
 /** One computer call the backend let through (Backend/app/computer_use/activity.py). */
 export interface LiveAction {
@@ -12,7 +15,12 @@ export interface LiveAction {
   window_id: number | null
   at: number
   decision: string
+  /** The agent asked for the real mouse or keyboard, or to bring the window to the front. */
+  foreground: boolean
 }
+
+/** The agent behind the run (Backend/app/routes/conversation_routes.py); the page turns it into a face and a name. */
+export interface LiveWho { provider: string | null; model: string | null; helper: string | null }
 
 export interface LiveTarget {
   bundle_id: string | null
@@ -33,6 +41,10 @@ export interface LivePayload {
   frame: string | null
   /** The last Stop did not reach the backend; the run is still live and Stop can be retried. */
   haltError: boolean
+  who: LiveWho | null
+  /** The agent has the mouse or the keyboard now (or had it a moment ago). */
+  front: boolean
+  plate: { form: PlateForm; preview: boolean }
   at: number
 }
 
@@ -46,13 +58,18 @@ export interface LiveHost {
 
 export interface LiveWindow {
   isDestroyed(): boolean
-  webContents: { send(channel: string, ...args: unknown[]): void }
+  webContents: { send(channel: string, ...args: unknown[]): void; on?(event: string, listener: () => void): unknown }
 }
 
 export interface IndicatorWindow extends LiveWindow {
   close(): void
   showInactive(): void
+  hide?(): void
   getPosition(): number[]
+  setBounds?(bounds: Rect): void
+  setContentProtection?(enable: boolean): void
+  setShape?(rects: Rect[]): void
+  setIgnoreMouseEvents?(ignore: boolean): void
   setAlwaysOnTop(flag: boolean, level?: any): void
   setVisibleOnAllWorkspaces?(visible: boolean, options?: Record<string, boolean>): void
   on(event: string, listener: () => void): unknown
@@ -74,15 +91,25 @@ export interface ComputerLiveDeps {
   newIndicator: (options: Record<string, unknown>) => IndicatorWindow
   loadIndicator: (win: IndicatorWindow) => Promise<unknown> | void
   preload: string
-  workAreas: () => { primary: Rect; all: Rect[] }
+  screens: () => { primary: Screen; all: Screen[] }
+  /** The driver's pixels to the units windows are placed in. */
+  toDip?: (rect: Rect) => Rect
+  /** The light frame (computer-frame.ts); without it only the plate shows. */
+  frame?: ComputerFrame
+  /** Whether a protected window is left out of a screen picture (computer-frame-window.ts). */
+  hideFromCapture?: boolean
+  /** Where the pointer is, in DIP: the plate takes the mouse only under a person's hand (computer-plate-hover.ts). */
+  cursor?: () => Point
+  /** This process, whose own windows never count as the user's full-screen window. */
+  pid?: number
   shortcut: { register(accelerator: string, callback: () => void): boolean; unregister(accelerator: string): void }
   fs: { readFileSync(file: string, encoding: 'utf8'): string; writeFileSync(file: string, data: string, options?: unknown): void }
   /** Called on every halt (shortcut or panel) so the agent browser stops with the computer. */
   onHalt?: () => void
   /** Bring the main window forward on the right-panel computer tab. */
   focusMain: () => void
-  /** True while the main window is shown and not minimized. */
-  mainVisible?: () => boolean
+  /** Where the main window lies while it is the one in front, else null. */
+  mainInFront?: () => Rect | null
   now?: () => number
   setTimeout?: typeof setTimeout
   clearTimeout?: typeof clearTimeout
@@ -94,7 +121,8 @@ export const LIVE_OPEN_EVENT = 'computer-use-live-open'
 export const HALT_SHORTCUT = 'CommandOrControl+Shift+Escape'
 // On Windows Ctrl+Shift+Esc opens Task Manager.
 export const haltShortcut = (platform: string) => platform === 'win32' ? 'Control+Alt+Escape' : HALT_SHORTCUT
-export const POLL_MS = 1000
+// The start of a run is seen within this; a poll is one read of memory in the local backend.
+export const POLL_MS = 500
 // ~8 fps: a 480 px frame took a median 66 ms on the real driver (15 Oct 2026),
 // so 125 ms leaves the driver idle half the time.
 export const FRAME_MS = 125
@@ -103,12 +131,21 @@ export const IDLE_MS = 10_000
 export const MAX_DIMENSION = 480
 const REQUEST_MS = 3000
 const WINDOW_LOOKUP_MS = 5000
-// The Turkish title "Gamachine bilgisayarınızı kullanıyor" needs this width to fit unclipped in every theme.
-export const PREVIEW_SIZE = { width: 440, height: 248 }
-const PREVIEW_GAP = 8
-export const INDICATOR_SIZE = { width: 440, height: 64 + PREVIEW_GAP + PREVIEW_SIZE.height }
-const INDICATOR_MARGIN = 16
-const POSITION_FILE = 'computer-live-indicator.json'
+/** The plate's window in each of its forms; the picture folds out below the full one. */
+export const PLATE_SIZE: Record<PlateForm, { width: number; height: number }> = { full: { width: 620, height: 64 }, small: { width: 92, height: 44 } }
+export const PREVIEW_HEIGHT = 320
+export const PLATE_TOP = 10
+/** The page fades within this before its window closes. */
+export const PLATE_OUT_MS = 260
+const PLATE_FILE = 'computer-live-plate.json'
+
+// A listing takes the driver about 250 ms (23 Dec 2026), so it is asked for once a second and sooner after an action.
+export const LOOK_MS = 1000
+const LOOK_SOON_MS = 200
+/** The agent keeps the mouse for this long after an action with it: steps are mostly under 6 s apart. */
+export const FRONT_MS = 6000
+/** The frame and the plate stay put for at least this long, so two agents at work do not make them jump. */
+export const STAY_MS = 2000
 
 interface Pending { resolve: (value: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
 
@@ -131,7 +168,7 @@ function parseAction(raw: any): LiveAction | null {
   return {
     tool: str(raw.tool), bundle_id: str(raw.bundle_id), app_name: str(raw.app_name),
     pid: int(raw.pid), window_id: int(raw.window_id), at: isInt(raw.at) ? raw.at : 0,
-    decision: str(raw.decision) ?? '',
+    decision: str(raw.decision) ?? '', foreground: raw.foreground === true,
   }
 }
 
@@ -160,6 +197,11 @@ export function touchesScreen(tool: string | null | undefined): boolean {
   return SCREEN_TOOLS.has(cut >= 0 ? tool.slice(cut + 2) : tool)
 }
 
+function parseWho(raw: any): LiveWho | null {
+  if (!raw || typeof raw !== 'object') return null
+  return { provider: str(raw.provider), model: str(raw.model), helper: str(raw.helper) }
+}
+
 function parseTarget(raw: any): LiveTarget | null {
   if (!raw || typeof raw !== 'object' || !isInt(raw.pid) || raw.pid <= 0) return null
   return { bundle_id: str(raw.bundle_id), app_name: str(raw.app_name), pid: raw.pid, window_id: int(raw.window_id) }
@@ -185,8 +227,7 @@ function windowRows(result: any): any[] {
 export function pickWindow(result: unknown, pid: number): number | null {
   const rows = windowRows(result)
     .filter(row => row && isInt(row.window_id) && (row.pid === undefined || row.pid === pid))
-  rows.sort((a, b) => (Number(b.is_on_screen !== false) - Number(a.is_on_screen !== false))
-    || ((isInt(b.z_index) ? b.z_index : -1) - (isInt(a.z_index) ? a.z_index : -1)))
+  rows.sort((a, b) => (Number(b.is_on_screen !== false) - Number(a.is_on_screen !== false)) || frontFirst(a, b))
   return rows.length ? rows[0].window_id : null
 }
 
@@ -204,7 +245,7 @@ function frameOf(result: any): string | null {
 /**
  * Live presence while the agent drives the computer: polls the backend's
  * activity, mirrors the driven window through its own read-only driver proxy,
- * shows a small always-on-top indicator, and holds the halt shortcut.
+ * draws the light frame and the plate with Stop, and holds the halt shortcut.
  *
  * The proxy only ever calls `get_window_state` and `list_windows`; every
  * input tool stays behind the backend's approval gate.
@@ -229,6 +270,22 @@ export class ComputerLive {
   // The live card in the chat is on screen (op 'card-visible', renderer/components/home/LiveWork.tsx).
   private cardVisible = false
   private indicator: IndicatorWindow | null = null
+  /** The plate's page is fading; its window closes when this runs out. */
+  private leaving: ReturnType<typeof setTimeout> | null = null
+  private who: LiveWho | null = null
+  private frontAt = -Infinity
+  private seen: Seen = NOTHING_SEEN
+  private moving = false
+  /** The windows were asked for once in this run: until then nobody knows which screen the work is on. */
+  private looked = false
+  private lookTimer: ReturnType<typeof setTimeout> | null = null
+  private lookToken = 0
+  private framedAt = -Infinity
+  private platedAt = -Infinity
+  private plateScreen: Screen | null = null
+  private plateForm: PlateForm = 'full'
+  private away = false
+  private prefs: { dx: number; dy: number; preview: boolean; frame: boolean }
   private shortcutOn = false
   private proxy: Proxy | null = null
   private captureToken = 0
@@ -238,14 +295,13 @@ export class ComputerLive {
   private readonly later: typeof setTimeout
   private readonly clear: typeof clearTimeout
   private readonly log: (...args: unknown[]) => void
-  private readonly mainVisible: () => boolean
 
   constructor(private readonly deps: ComputerLiveDeps) {
     this.now = deps.now ?? Date.now
     this.later = deps.setTimeout ?? setTimeout
     this.clear = deps.clearTimeout ?? clearTimeout
     this.log = deps.log ?? (() => {})
-    this.mainVisible = deps.mainVisible ?? (() => false)
+    this.prefs = this.readPrefs()
   }
 
   /** True for the indicator window, so the caller can tell it from the main window. */
@@ -257,8 +313,31 @@ export class ComputerLive {
     return this.live && !this.stopped
   }
 
-  mainVisibilityChanged() {
-    if (!this.stopped) this.syncIndicator()
+  /** The main window came to the front, left it, moved or was hidden: the plate may have to make room. */
+  mainWindowChanged() {
+    if (!this.stopped && this.live) this.arrange(true)
+  }
+
+  /** A screen was added, removed or rescaled: what was measured before no longer holds. */
+  screensChanged() {
+    this.seen = NOTHING_SEEN
+    this.plateScreen = null
+    this.deps.frame?.dispose()
+    if (this.stopped || !this.live) return
+    this.arrange(true)
+    this.lookSoon()
+  }
+
+  /** The PC was locked or unlocked. Nothing is drawn for a locked screen. */
+  screenLocked(locked: boolean) {
+    this.away = locked
+    if (locked) {
+      this.deps.frame?.dispose()
+      this.closeIndicator()
+    } else if (!this.stopped && this.live) {
+      this.arrange(true)
+      this.lookSoon()
+    }
   }
 
   beginPolling() {
@@ -295,7 +374,10 @@ export class ComputerLive {
       return
     }
     if (this.live && this.now() - this.lastActiveSeen > IDLE_MS) this.goIdle()
-    else if (this.live) this.emit(null)
+    else if (this.live) {
+      this.arrange()
+      this.emit(null)
+    }
   }
 
   private apply(data: any) {
@@ -317,7 +399,10 @@ export class ComputerLive {
       this.haltError = false
       this.startedAt = isInt(data.started_at) ? data.started_at : this.now()
     }
+    this.who = parseWho(data.who)
+    const acted = last.at !== this.last?.at && touchesScreen(last.tool)
     this.last = last
+    if (acted && last.foreground) this.frontAt = this.now()
     const target = parseTarget(data.target)
     if (target?.pid !== this.target?.pid || target?.window_id !== this.target?.window_id) {
       this.windowCache = null
@@ -331,7 +416,11 @@ export class ComputerLive {
     if (!this.live) {
       this.live = true
       this.registerShortcut()
-      this.syncIndicator()
+      this.arrange(true)
+      this.lookAgain(0)
+    } else if (acted) {
+      this.deps.frame?.beat()
+      this.lookSoon()
     }
     this.updateCapture()
   }
@@ -345,16 +434,22 @@ export class ComputerLive {
     this.target = null
     this.windowCache = null
     this.haltError = false
+    this.who = null
+    this.frontAt = -Infinity
+    this.stopLooking()
     this.unregisterShortcut()
-    this.closeIndicator()
+    this.deps.frame?.end()
     this.stopCapture()
+    this.killProxy()
     if (wasLive) this.emit(null)
+    this.leaveIndicator()
   }
 
   private payload(frame: string | null): LivePayload {
     return {
       active: this.live, running: this.deps.host.running, conversationId: this.conversationId,
-      startedAt: this.startedAt, last: this.last, target: this.target, frame, haltError: this.haltError, at: this.now(),
+      startedAt: this.startedAt, last: this.last, target: this.target, frame, haltError: this.haltError,
+      who: this.who, front: this.inFront(), plate: { form: this.plateForm, preview: this.prefs.preview }, at: this.now(),
     }
   }
 
@@ -368,7 +463,7 @@ export class ComputerLive {
 
   status() {
     const { frame: _frame, ...rest } = this.payload(null)
-    return { ...rest, panelVisible: this.panelVisible }
+    return { ...rest, panelVisible: this.panelVisible, frameOn: this.prefs.frame }
   }
 
   async invoke(req: unknown): Promise<unknown> {
@@ -409,6 +504,23 @@ export class ComputerLive {
       case 'open-panel':
         this.deps.focusMain()
         return { opened: true }
+      case 'frame-on':
+        // Settings > Computer: only the light goes; the plate with Stop stays.
+        if (typeof visible !== 'boolean') break
+        this.savePrefs({ frame: visible })
+        if (this.live) this.arrange(true)
+        return { frameOn: visible }
+      case 'calm':
+        // The plate's page knows the app's own setting for less motion; the system's is read by the frame.
+        if (typeof visible !== 'boolean') break
+        if (this.deps.frame) this.deps.frame.still = visible
+        return { calm: visible }
+      case 'plate-preview':
+        if (typeof visible !== 'boolean') break
+        this.savePrefs({ preview: visible })
+        if (this.live) { this.arrange(true); this.emit(null) }
+        this.updateCapture()
+        return { preview: visible }
       default: break
     }
     return { error: 'Unknown operation or malformed computer-use-live arguments.' }
@@ -480,55 +592,195 @@ export class ComputerLive {
     try { this.deps.shortcut.unregister(haltShortcut(this.deps.platform)) } catch { /* already gone at quit */ }
   }
 
-  // --- indicator --------------------------------------------------------
+  // --- frame and plate ---------------------------------------------------
+
+  private inFront() { return this.live && this.now() - this.frontAt < FRONT_MS }
+
+  /** Puts the frame and the plate where they belong now. `now`: without waiting for the shortest stay. */
+  private arrange(now = false) {
+    if (!this.live || this.away) return
+    const { primary, all } = this.deps.screens()
+    const front = this.inFront()
+    const frame = this.deps.frame
+    if (frame) {
+      const place = this.prefs.frame && this.looked && !this.moving ? framePlace(this.seen, front, all, this.plateScreen ?? primary) : null
+      const taking = front && frame.place?.kind !== 'screen'
+      if (now || taking || !place || !frame.place || this.now() - this.framedAt >= STAY_MS) {
+        if (place && (place.kind !== frame.place?.kind || place.above !== frame.place.above)) this.framedAt = this.now()
+        frame.set(place)
+      }
+    }
+    let own: Rect | null = null
+    try { own = this.deps.mainInFront?.() ?? null } catch { /* a closing window is in front of nobody */ }
+    const { screen, form } = platePlace(this.seen, all, this.plateScreen ?? primary, own, s => plateRect(s, this.offset(), PLATE_SIZE.full))
+    const stays = this.plateScreen && all.some(s => s.id === this.plateScreen!.id)
+    if (now || !stays || screen.id === this.plateScreen!.id || this.now() - this.platedAt >= STAY_MS) {
+      if (screen.id !== this.plateScreen?.id) this.platedAt = this.now()
+      this.plateScreen = screen
+      this.plateForm = form
+    }
+    this.syncIndicator()
+  }
+
+  private offset(): PlateOffset { return { dx: this.prefs.dx, dy: this.prefs.dy } }
+
+  private plateBounds(): Rect {
+    const size = PLATE_SIZE[this.plateForm]
+    return plateRect(this.plateScreen ?? this.deps.screens().primary, this.offset(),
+      this.plateForm === 'full' && this.prefs.preview ? { ...size, height: size.height + PREVIEW_HEIGHT } : size)
+  }
 
   private syncIndicator() {
-    let visible = false
-    if (this.live) {
-      try { visible = this.mainVisible() } catch { /* a closing window counts as hidden */ }
-    }
-    if (this.live && !visible) this.openIndicator()
-    else this.closeIndicator()
+    if (this.leaving) { this.clear(this.leaving); this.leaving = null }
+    if (!this.indicatorOpen()) { this.openIndicator(); return }
+    const bounds = this.plateBounds()
+    if (sameRect(bounds, this.placed)) return
+    const form = bounds.width !== this.placed?.width || bounds.height !== this.placed?.height
+    this.placed = bounds
+    try { this.indicator!.setBounds?.(bounds) } catch { /* closing */ }
+    if (form) this.shapePlate(this.indicator!, bounds)
+    if (form) this.emit(null)
   }
 
-  private positionFile() { return path.join(this.deps.userData, POSITION_FILE) }
+  /**
+   * Windows makes no window lower than 64 px, whatever it is asked for (computer-frame.ts STRIP): what is over
+   * is cut off, or clicks beside the small plate would end in an empty window.
+   */
+  private shapePlate(win: IndicatorWindow, { width, height }: Rect) {
+    if (this.deps.platform !== 'win32') return
+    try { win.setShape?.([{ x: 0, y: 0, width, height }]) } catch { /* closing */ }
+  }
 
-  private indicatorPosition(): { x: number; y: number } {
-    const { primary, all } = this.deps.workAreas()
-    const { width, height } = INDICATOR_SIZE
-    try {
-      const saved = JSON.parse(this.deps.fs.readFileSync(this.positionFile(), 'utf8'))
-      // A saved spot counts only while it still lies fully on some display.
-      if (isInt(saved?.x) && isInt(saved?.y) && all.some(area => saved.x >= area.x && saved.y >= area.y
-        && saved.x + width <= area.x + area.width && saved.y + height <= area.y + area.height)) {
-        return { x: saved.x, y: saved.y }
+  private hover = new PlateHover()
+  private hoverTimer: ReturnType<typeof setTimeout> | null = null
+  private takesMouse = true
+
+  private watchCursor(win: IndicatorWindow) {
+    const { cursor } = this.deps
+    if (!cursor || !win.setIgnoreMouseEvents) return
+    this.hover = new PlateHover()
+    this.takesMouse = false
+    win.setIgnoreMouseEvents(true)
+    const step = () => {
+      this.hoverTimer = null
+      if (this.indicator !== win || win.isDestroyed()) return
+      const takes = this.hover.update(cursor(), this.placed, this.inFront(), this.now())
+      if (takes !== this.takesMouse) {
+        this.takesMouse = takes
+        win.setIgnoreMouseEvents!(!takes)
       }
-    } catch { /* first run or unreadable: fall back to the default spot */ }
-    return { x: primary.x + primary.width - width - INDICATOR_MARGIN, y: primary.y + INDICATOR_MARGIN }
+      this.hoverTimer = this.later(step, HOVER_MS)
+    }
+    if (this.hoverTimer) this.clear(this.hoverTimer)
+    this.hoverTimer = this.later(step, HOVER_MS)
   }
 
-  private savePosition(win: IndicatorWindow) {
+  private placed: Rect | null = null
+
+  private prefsFile() { return path.join(this.deps.userData, PLATE_FILE) }
+
+  private readPrefs() {
+    const prefs = { dx: 0, dy: PLATE_TOP, preview: false, frame: true }
     try {
-      const [x, y] = win.getPosition()
-      if (isInt(x) && isInt(y)) this.deps.fs.writeFileSync(this.positionFile(), JSON.stringify({ x, y }), { mode: 0o600 })
-    } catch (error) {
-      this.log('[cua-live] indicator position not saved', error instanceof Error ? error.message : String(error))
+      const saved = JSON.parse(this.deps.fs.readFileSync(this.prefsFile(), 'utf8'))
+      if (isInt(saved?.dx) && isInt(saved?.dy)) { prefs.dx = saved.dx; prefs.dy = saved.dy }
+      if (typeof saved?.preview === 'boolean') prefs.preview = saved.preview
+      if (typeof saved?.frame === 'boolean') prefs.frame = saved.frame
+    } catch { /* first run or unreadable */ }
+    return prefs
+  }
+
+  private savePrefs(change: Partial<ComputerLive['prefs']>) {
+    this.prefs = { ...this.prefs, ...change }
+    try { this.deps.fs.writeFileSync(this.prefsFile(), JSON.stringify(this.prefs), { mode: 0o600 }) } catch (error) {
+      this.log('[cua-live] plate settings not saved', error instanceof Error ? error.message : String(error))
     }
   }
+
+  /** The user dragged the plate: it keeps that distance from the top centre, on whichever screen it stands. */
+  private plateMoved(win: IndicatorWindow) {
+    const [x, y] = win.getPosition()
+    const at = this.placed
+    if (!isInt(x) || !isInt(y) || !at || (x === at.x && y === at.y)) return
+    const screens = this.deps.screens().all
+    const middle = { x: x + at.width / 2, y: y + at.height / 2 }
+    const screen = screens.find(s => middle.x >= s.bounds.x && middle.x < s.bounds.x + s.bounds.width
+      && middle.y >= s.bounds.y && middle.y < s.bounds.y + s.bounds.height) ?? this.plateScreen
+    if (!screen) return
+    this.placed = { ...at, x, y }
+    this.plateScreen = screen
+    this.platedAt = this.now()
+    const { workArea } = screen
+    this.savePrefs({ dx: Math.round(middle.x - workArea.x - workArea.width / 2), dy: Math.max(0, y - workArea.y) })
+  }
+
+  // --- where the window is ------------------------------------------------
+
+  private lookSoon() { this.lookAgain(LOOK_SOON_MS) }
+
+  private lookAgain(ms: number) {
+    if (!this.deps.frame || this.stopped || !this.live || this.away) return
+    if (this.lookTimer) this.clear(this.lookTimer)
+    const token = ++this.lookToken
+    this.lookTimer = this.later(() => { void this.lookOnce(token) }, ms)
+  }
+
+  private stopLooking() {
+    this.lookToken++
+    if (this.lookTimer) this.clear(this.lookTimer)
+    this.lookTimer = null
+    this.seen = NOTHING_SEEN
+    this.moving = false
+    this.looked = false
+    this.framedAt = -Infinity
+    this.platedAt = -Infinity
+    this.plateScreen = null
+  }
+
+  private async lookOnce(token: number) {
+    let soon = false
+    try {
+      if (this.deps.host.running && this.deps.host.socketPath) {
+        const proxy = await this.ensureProxy()
+        // Every open window, of which only the target's place and whether one fills a screen are kept.
+        const listing = await this.call(proxy, 'list_windows', {})
+        if (token !== this.lookToken) return
+        const seen = look(windowRows(listing), this.target?.pid ? { pid: this.target.pid, window_id: this.target.window_id } : null,
+          this.deps.pid ?? process.pid, this.deps.screens().all, this.deps.toDip ?? (rect => rect))
+        // While the user drags or sizes the window the frame steps aside, and comes back where it rests.
+        soon = !!this.seen.rect && !!seen.rect && seen.windowId === this.seen.windowId && !sameRect(seen.rect, this.seen.rect)
+        this.moving = soon
+        this.seen = seen
+        const first = !this.looked
+        this.looked = true
+        this.arrange(first)
+        this.deps.frame?.raise()
+      }
+    } catch (error) {
+      if (token !== this.lookToken) return
+      this.log('[cua-live] windows not listed', error instanceof Error ? error.message : String(error))
+      this.killProxy()
+      this.looked = true
+    }
+    if (token === this.lookToken) this.lookAgain(soon ? LOOK_SOON_MS : LOOK_MS)
+  }
+
+  // --- indicator --------------------------------------------------------
 
   private openIndicator() {
     if (this.indicatorOpen()) return
-    const { x, y } = this.indicatorPosition()
+    const bounds = this.plateBounds()
     let win: IndicatorWindow
     try {
       win = this.deps.newIndicator({
-        x, y, ...INDICATOR_SIZE,
+        ...bounds,
         frame: false, transparent: true, hasShadow: false, resizable: false, movable: true,
         minimizable: false, maximizable: false, fullscreenable: false, closable: true,
         alwaysOnTop: true, skipTaskbar: true, show: false, acceptFirstMouse: true,
         title: 'Gamachine',
-        // A non-activating panel: clicking Stop or dragging never pulls focus from the user's app.
-        ...(this.deps.platform === 'darwin' ? { type: 'panel' } : {}),
+        // Clicking Stop or dragging never pulls focus from the user's app: a non-activating panel on macOS,
+        // on Windows a tool window that takes none (and so is not in Alt+Tab either).
+        ...(this.deps.platform === 'darwin' ? { type: 'panel' } : this.deps.platform === 'win32' ? { type: 'toolbar', focusable: false } : {}),
         // A window shown without focus counts as hidden to Chromium, which then stops painting it
         // (measured live: the tag stayed grey until clicked).
         webPreferences: { preload: this.deps.preload, backgroundThrottling: false },
@@ -538,17 +790,24 @@ export class ComputerLive {
       return
     }
     this.indicator = win
+    this.placed = bounds
+    this.shapePlate(win, bounds)
+    this.watchCursor(win)
     try {
-      win.setAlwaysOnTop(true, 'floating')
+      if (this.deps.hideFromCapture) win.setContentProtection?.(true)
+      // Above the frame, which lies over everything else.
+      win.setAlwaysOnTop(true, 'screen-saver')
       // skipTransformProcessType keeps the Dock icon; without it macOS hides it.
       win.setVisibleOnAllWorkspaces?.(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
     } catch { /* platform without workspaces */ }
     win.once('ready-to-show', () => { if (!win.isDestroyed() && this.indicator === win) win.showInactive() })
-    win.on('moved', () => this.savePosition(win))
+    win.on('moved', () => this.plateMoved(win))
+    // A page that died would leave an empty plate without a Stop: the next poll opens a new one.
+    win.webContents.on?.('render-process-gone', () => { if (this.indicator === win) this.closeIndicator() })
     win.on('closed', () => {
       if (this.indicator === win) {
         this.indicator = null
-        this.updateCapture()
+        if (!this.stopped) this.updateCapture()
       }
     })
     try {
@@ -562,11 +821,22 @@ export class ComputerLive {
     this.updateCapture()
   }
 
+  /** The page has heard that the run is over and fades; then its window goes. */
+  private leaveIndicator() {
+    if (this.leaving || !this.indicatorOpen()) return
+    this.leaving = this.later(() => { this.leaving = null; this.closeIndicator() }, PLATE_OUT_MS)
+  }
+
   private closeIndicator() {
+    if (this.leaving) this.clear(this.leaving)
+    this.leaving = null
+    if (this.hoverTimer) this.clear(this.hoverTimer)
+    this.hoverTimer = null
     const win = this.indicator
     this.indicator = null
     if (win && !win.isDestroyed()) {
-      try { win.close() } catch { /* already closing */ }
+      // Closing waits for the page, up to a second when it is just opening (measured); the plate must not.
+      try { win.hide?.(); win.close() } catch { /* already closing */ }
     }
     this.updateCapture()
   }
@@ -579,8 +849,8 @@ export class ComputerLive {
 
   private wantsFrames() {
     return this.live && this.deps.host.running && !!this.deps.host.socketPath && !!this.target?.pid
-      // The Computer tab, a paired browser's Screen tab, the card in the chat or the floating preview needs live frames.
-      && (this.panelVisible || this.remoteVisible || this.cardVisible || this.indicatorOpen())
+      // The Computer tab, a paired browser's Screen tab, the card in the chat or the plate's unfolded picture needs live frames.
+      && (this.panelVisible || this.remoteVisible || this.cardVisible || (this.prefs.preview && this.plateForm === 'full' && this.indicatorOpen()))
   }
 
   private updateCapture() {
@@ -598,7 +868,8 @@ export class ComputerLive {
   private stopCapture() {
     this.captureToken++
     this.capturing = false
-    this.killProxy()
+    // Looking for the window goes on through the same proxy.
+    if (!this.live || !this.deps.frame) this.killProxy()
   }
 
   private sleep(ms: number) {
@@ -765,7 +1036,9 @@ export class ComputerLive {
     this.captureToken++
     this.capturing = false
     this.live = false
+    this.stopLooking()
     this.unregisterShortcut()
+    this.deps.frame?.dispose()
     this.killProxy(force)
     this.closeIndicator()
   }
