@@ -3,7 +3,8 @@
  * ChatPanel's `.thread-col`, so it vanished with ChatPanel (which draws nothing for a chat without
  * messages and no running turn, ChatPanel.tsx isChatEmpty) and, once its list was opened, scrolled
  * away with the thread (`.crew.is-expanded` was position: static). It now sits in home.tsx's
- * threadWrap, above the scroller, independent of ChatPanel.
+ * threadWrap, above the scroller, independent of ChatPanel. On the desktop its place is taken by the
+ * pill that leads to the helpers' robots (components/crew/CrewPill.tsx); the phone keeps the strip.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import React from 'react'
@@ -62,7 +63,7 @@ describe('helper strip placement', () => {
   })
 })
 
-// ---- Home level: the strip in an empty chat, rendered. ----
+// ---- Home level: the pill in an empty chat, rendered. ----
 const homeRig = vi.hoisted(() => ({ helpers: [] as any[] }))
 vi.mock('../renderer/hooks/home/useHelpers', async () => {
   const actual: any = await vi.importActual('../renderer/hooks/home/useHelpers')
@@ -81,7 +82,6 @@ vi.mock('axios', () => {
 })
 
 async function mountHome() {
-  localStorage.setItem(STRIP_OPEN_KEY, '1')
   homeRig.helpers = [helper]
   vi.stubGlobal('ipc', {
     invoke: async (c: string) => (c === 'get-backend-base-url' ? 'http://x' : c === 'app-token-get' ? 'tok' : c === 'remote-control' ? { ok: false, code: 'no_desktop' } : undefined),
@@ -89,7 +89,7 @@ async function mountHome() {
   })
   const Home = (await import('../renderer/pages/home')).default
   render(<Home />)
-  return screen.findByTestId('helper-strip')
+  return screen.findByTestId('crew-pill')
 }
 
 /** Why an element cannot be seen, from what jsdom knows: hidden attributes and inline styles up the tree. */
@@ -104,7 +104,7 @@ function hiddenBy(el: Element): string | null {
   return null
 }
 
-describe('helper strip in an empty chat', () => {
+describe('the way to the helpers in an empty chat', () => {
   afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
   it('is drawn in the thread wrap, ahead of the empty-chat stage, with nothing hiding it', async () => {
@@ -118,14 +118,6 @@ describe('helper strip in an empty chat', () => {
     expect(wrap.firstElementChild).toBe(strip)
     expect(wrap.children.length).toBeGreaterThan(1)
     expect(hiddenBy(strip)).toBeNull()
-    expect(screen.getByTestId('helper-chip-hammer-v2')).toBeTruthy()
-  }, 90000)
-
-  it('its own list opens without leaving the wrap', async () => {
-    const strip = await mountHome()
-    fireEvent.click(strip.querySelector('.crew-more')!)
-    expect(screen.getByTestId('helper-list').closest('.thread-wrap')).not.toBeNull()
-    expect(document.querySelector('.thread-wrap')!.firstElementChild).toBe(strip)
   }, 90000)
 })
 

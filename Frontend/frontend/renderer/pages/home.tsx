@@ -1290,7 +1290,12 @@ export default function Home() {
   // Above the scroller, in the thread wrap. On the desktop only the way to the robots, when they are out of sight;
   // the phone has no crew screen and keeps the strip with its list.
   const helperStrip = !phone ? (
-    <CrewPill helpers={helpers.helpers} asking={helperAsking} robots={robots} onOpen={() => setCrewOpen({ first: LEAD })}
+    <CrewPill helpers={helpers.helpers} asking={helperAsking} robots={robots} onOpen={() => {
+        // A chat without a message has no main agent to stand among them: the first helper's conversation, then.
+        const first = helpers.helpers.find(h => !h.dismissed);
+        if (chatEmpty && first && chat.activeConvId != null) setRoom({ chat: chat.activeConvId, agent: first.agent_id });
+        else setCrewOpen({ first: LEAD });
+      }}
       onFind={() => { chatScroll.scrollToBottom(); setHasUnreadBelow(false); }} />
   ) : (
     <HelperStrip
