@@ -14,33 +14,60 @@ using Object = UnityEngine.Object;
 
 public sealed class SceneProgram {
     readonly string path;
-    readonly List<string> meshIds = new();
     readonly Dictionary<string, (Mesh draft, Mesh asset)> meshes = new();
     readonly Dictionary<string, GameObject> requested = new();
     readonly HashSet<Component> needed = new();
     Dictionary<string, GameObject> nodes;
-    GameObject root, instance;
-
+    GameObject root;
+    readonly List<GameObject> instances = new();
+    readonly Dictionary<string, HashSet<string>> edits = new();
+    readonly HashSet<Object> targets = new();
+    readonly List<string> notes = new();
+    string uncertain;
+    string origin;
+    readonly Dictionary<string, string> meshStamps = new();
+    readonly bool overwrite;
 
     string Stamp => "SceneProgram:" + Hash128.Compute(File.ReadAllBytes(path));
+    static IEnumerable<Scene> Scenes => Enumerable.Range(0, SceneManager.sceneCount)
+        .Select(SceneManager.GetSceneAt).Where(scene => scene.isLoaded);
 
     SceneProgram(string path, bool overwrite) {
         if (EditorApplication.isPlayingOrWillChangePlaymode) throw new InvalidOperationException("Edit mode only");
         this.path = path;
-        if (!File.Exists(path)) return;
-        var asset = LoadAssetAtPath<GameObject>(path);
-        instance = SceneManager.GetActiveScene().GetRootGameObjects()
-            .SelectMany(node => node.GetComponentsInChildren<Transform>(true)).Select(child => child.gameObject)
-            .SingleOrDefault(node => GetCorrespondingObjectFromSource(node) == asset);
+        this.overwrite = overwrite;
+        origin = "@" + Hash128.Compute(path);
+        if (!File.Exists(path)) {
+            var moved = FindAssets("t:Prefab", new[] { "Assets" }).Select(GUIDToAssetPath)
+                .FirstOrDefault(file => AssetImporter.GetAtPath(file)?.userData.Contains(origin) == true);
+            if (moved != null) throw new InvalidOperationException("Prefab moved. Use " + moved);
+            return;
+        }
         var data = AssetImporter.GetAtPath(path).userData.Split(' ');
         if (data[0] != "" && !data[0].StartsWith("SceneProgram:")) throw new IOException("Importer data in use: " + path);
         if (!overwrite && data[0] != Stamp) throw new InvalidOperationException("Untracked or edited prefab: " + path);
-        meshIds.AddRange(data.Skip(1));
+        foreach (var entry in data.Skip(1)) {
+            if (entry.StartsWith("@")) { origin = entry; continue; }
+            var fields = entry.Split(':');
+            if (!File.Exists(GUIDToAssetPath(fields[0]))) { notes.Add("Missing mesh " + fields[0]); continue; }
+            meshStamps.Add(fields[0], fields.Length == 2 ? fields[1] : "");
+        }
+        var asset = LoadAssetAtPath<GameObject>(path);
+        foreach (var scene in Scenes)
+        foreach (var top in scene.GetRootGameObjects())
+        foreach (var child in top.GetComponentsInChildren<Transform>(true)) {
+            var node = child.gameObject;
+            if (!IsAnyPrefabInstanceRoot(node) || GetCorrespondingObjectFromSourceAtPath(node, path) != asset) continue;
+            instances.Add(node);
+            if (GetCorrespondingObjectFromSource(node) != asset || GetOutermostPrefabInstanceRoot(node) != node)
+                uncertain = "inherited overrides in " + node.name + " (wrapper or variant)";
+        }
     }
 
     void Remember() {
         var importer = AssetImporter.GetAtPath(path);
-        var data = string.Join(" ", meshIds.Prepend(Stamp));
+        var data = string.Join(" ", meshStamps.Select(pair => pair.Key + ":" + pair.Value)
+            .Prepend(origin).Prepend(Stamp));
         if (data == importer.userData) return;
         importer.userData = data;
         importer.SaveAndReimport();
@@ -56,6 +83,12 @@ public sealed class SceneProgram {
         if (parent && requested.GetValueOrDefault(parent.name) != parent) throw new ArgumentException("Declare parent first: " + parent.name);
         if (!nodes.TryGetValue(name, out var node))
             node = source ? (GameObject)InstantiatePrefab(source, root.scene) : new GameObject(name);
+        else if (GetCorrespondingObjectFromSource(node) != source) {
+            notes.Add("Kept " + name + ": source changed. Use a new name for the new source.");
+            requested.Add(name, node);
+            Protect(name, "source mismatch");
+            return node;
+        }
         requested.Add(name, node);
         node.name = name;
         var transform = node.transform;
@@ -78,37 +111,72 @@ public sealed class SceneProgram {
         if (name != Path.GetFileName(name) || EditorUtility.IsPersistent(draft)) throw new ArgumentException(name);
         string file = Path.ChangeExtension(path, name + ".asset");
         var asset = LoadAssetAtPath<Mesh>(file);
-        if (File.Exists(file) && (!asset || !meshIds.Contains(AssetPathToGUID(file)))) throw new IOException("Unowned mesh: " + file);
+        if (File.Exists(file) && (!asset || !meshStamps.ContainsKey(AssetPathToGUID(file)))) throw new IOException("Unowned mesh: " + file);
         draft.name = Path.GetFileNameWithoutExtension(file);
         meshes.Add(file, (draft, asset));
-        return asset ? asset : draft;
+        return draft;
     }
 
-    IEnumerable<(Object target, string field)> Edits(bool references) {
-        if (!instance) yield break;
-        if (references) foreach (var target in References()) yield return (target, "referenced");
-        if (!HasPrefabInstanceAnyOverrides(instance, false)) yield break;
-        Object Source(GameObject node) => GetCorrespondingObjectFromSource(node);
-        foreach (var edit in GetPropertyModifications(instance).Where(edit => edit.target && !IsDefaultOverride(edit))) {
-            var field = edit.propertyPath.Split('.')[0].Replace("m_", "");
-            yield return (edit.target, edit.target is Transform ? field.Replace("Local", "").ToLowerInvariant()
-                : edit.target.GetType().Name + "." + char.ToLowerInvariant(field[0]) + field.Substring(1));
+    void Protect(string name, string reason) {
+        if (!edits.TryGetValue(name, out var reasons)) edits.Add(name, reasons = new HashSet<string>());
+        reasons.Add(reason);
+    }
+
+    // The entire nested instance belongs to the one Put that placed it.
+    void Protect(Object target, string reason) {
+        if (!target) { uncertain = "unresolved override"; return; }
+        var node = target is Component part ? part.gameObject : target as GameObject;
+        if (!node || GetAssetPath(node) != path) { uncertain = "unresolved source for " + target.name; return; }
+        var owner = GetOutermostPrefabInstanceRoot(node);
+        if (owner) {
+            reason = node.name + "." + reason;
+            node = owner;
+            target = GetPrefabInstanceHandle(owner);
         }
-        foreach (var child in GetAddedGameObjects(instance)) yield return (Source(child.instanceGameObject.transform.parent.gameObject), "+child");
-        foreach (var added in GetAddedComponents(instance)) {
-            var part = added.instanceComponent;
-            var type = part.GetType();
-            var source = Source(part.gameObject);
-            if (type.GetInterface("UnityEngine.Rendering.IAdditionalData") == null) {
-                yield return (source, "+" + type.Name);
-                continue;
+        Protect(node.name, reason);
+        targets.Add(target);
+    }
+
+    void Inspect(bool retiring) {
+        if (!File.Exists(path)) return;
+        if (retiring || instances.Count == 0) {
+            var open = Scenes.Select(scene => scene.path).ToHashSet();
+            var closed = FindAssets("t:Scene", new[] { "Assets" }).Select(GUIDToAssetPath)
+                .FirstOrDefault(file => !open.Contains(file) && GetDependencies(file).Contains(path));
+            if (closed != null) uncertain = "open " + closed + " to inspect its edits";
+            else if (instances.Count == 0) uncertain = "open the scene containing " + path;
+            else if (uncertain == null) {
+                var consumer = FindAssets("t:Prefab", new[] { "Assets" }).Select(GUIDToAssetPath)
+                    .FirstOrDefault(file => file != path && GetDependencies(file).Contains(path));
+                if (consumer != null) uncertain = "cannot verify edits in " + consumer;
             }
-            foreach (var field in ChangedCompanionFields(part)) yield return (source, type.Name + "." + field);
         }
-        foreach (var part in GetRemovedComponents(instance)) yield return (part.assetComponent, "-" + part.assetComponent.GetType().Name);
+        foreach (var instance in instances) {
+            if (GetOutermostPrefabInstanceRoot(instance) != instance || !HasPrefabInstanceAnyOverrides(instance, false)) continue;
+            foreach (var edit in GetPropertyModifications(instance)) {
+                if (IsDefaultOverride(edit)) continue;
+                if (!edit.target) { uncertain = "missing override target"; continue; }
+                var field = edit.propertyPath.Split('.')[0].Replace("m_", "");
+                Protect(edit.target, edit.target is Transform ? field.Replace("Local", "").ToLowerInvariant()
+                    : edit.target.GetType().Name + "." + char.ToLowerInvariant(field[0]) + field.Substring(1));
+                Reference(edit.objectReference);
+            }
+            foreach (var child in GetAddedGameObjects(instance))
+                Protect(GetCorrespondingObjectFromSource(child.instanceGameObject.transform.parent.gameObject), "+child");
+            foreach (var added in GetAddedComponents(instance)) {
+                var part = added.instanceComponent;
+                var type = part.GetType();
+                var source = GetCorrespondingObjectFromSource(part.gameObject);
+                if (type.GetInterface("UnityEngine.Rendering.IAdditionalData") == null) Protect(source, "+" + type.Name);
+                else foreach (var field in ChangedCompanionFields(part)) Protect(source, type.Name + "." + field);
+            }
+            foreach (var part in GetRemovedComponents(instance)) Protect(part.assetComponent, "-component");
 #if UNITY_2022_2_OR_NEWER
-        foreach (var child in GetRemovedGameObjects(instance)) yield return (child.assetGameObject, "deleted");
+            foreach (var child in GetRemovedGameObjects(instance)) Protect(child.assetGameObject, "deleted");
 #endif
+        }
+        if (retiring && uncertain == null) References();
+        if (uncertain != null) notes.Add((instances.Count == 0 ? "Warning: instance absent, " : "No retirement: ") + uncertain);
     }
 
     static List<string> ChangedCompanionFields(Component part) {
@@ -124,16 +192,8 @@ public sealed class SceneProgram {
             using var defaults = new SerializedObject(baseline);
             using var field = actual.GetIterator();
             for (bool enter = true; field.Next(enter); enter = false) {
-                switch (field.name) {
-                    case "m_ObjectHideFlags":
-                    case "m_CorrespondingSourceObject":
-                    case "m_PrefabInstance":
-                    case "m_PrefabAsset":
-                    case "m_GameObject":
-                    case "m_Script":
-                    case "m_Version":
-                        continue;
-                }
+                if (field.name is "m_ObjectHideFlags" or "m_CorrespondingSourceObject" or "m_PrefabInstance" or
+                    "m_PrefabAsset" or "m_GameObject" or "m_Script" or "m_Version") continue;
                 using var value = defaults.FindProperty(field.propertyPath);
                 if (value == null || !SerializedProperty.DataEquals(field, value))
                     fields.Add(field.name.StartsWith("m_") ? field.name.Substring(2) : field.name);
@@ -144,19 +204,41 @@ public sealed class SceneProgram {
         return fields;
     }
 
-    IEnumerable<Object> References() {
-        foreach (var owner in instance.scene.GetRootGameObjects().Where(node => node != instance))
-        foreach (var part in owner.GetComponentsInChildren<Component>(true).Where(item => item && !(item is Transform))) {
+    void Reference(Object target) {
+        if (!(target is Component || target is GameObject) || !target) return;
+        var source = GetAssetPath(target) == path ? target : GetCorrespondingObjectFromSourceAtPath(target, path);
+        if (source) Protect(source, "referenced");
+    }
+
+    // Program-owned links are not hand edits. Their override values were inspected above.
+    void References() {
+        foreach (var scene in Scenes)
+        foreach (var top in scene.GetRootGameObjects())
+        foreach (var part in top.GetComponentsInChildren<Component>(true)) {
+            if (!part) { uncertain = "missing script in " + scene.name; return; }
+            if (part is Transform) continue;
+            bool generated = GetCorrespondingObjectFromSourceAtPath(part, path);
             using var serialized = new SerializedObject(part);
-            var field = serialized.GetIterator();
-            bool descend = true;
-            while (field.Next(descend)) {
-                descend = field.propertyType != SerializedPropertyType.ManagedReference;
-                if (field.propertyType != SerializedPropertyType.ObjectReference) continue;
-                var target = field.objectReferenceValue;
-                var node = target is Component link ? link.gameObject : target as GameObject;
-                if (node && node.transform.IsChildOf(instance.transform)) yield return GetCorrespondingObjectFromSource(target);
-            }
+            foreach (var field in Links(serialized))
+                if (!generated || field.prefabOverride) Reference(field.objectReferenceValue);
+        }
+    }
+
+    IEnumerable<SerializedProperty> Links(SerializedObject serialized) {
+        using var field = serialized.GetIterator();
+        var visited = new HashSet<long>();
+        bool descend = true;
+        while (field.Next(descend)) {
+            descend = true;
+            if (field.propertyType == SerializedPropertyType.ObjectReference && field.propertyPath != "m_GameObject")
+                yield return field;
+            if (field.propertyType != SerializedPropertyType.ManagedReference) continue;
+#if UNITY_2022_2_OR_NEWER
+            descend = visited.Add(field.managedReferenceId);
+#else
+            uncertain = "managed references cannot be verified";
+            yield break;
+#endif
         }
     }
 
@@ -176,74 +258,120 @@ public sealed class SceneProgram {
 
         var liveNodes = OwnedNodes().ToArray();
         var declared = requested.Values.ToHashSet();
-        var undeclaredNodes = liveNodes.Where(node => !objectsBefore.Contains(node) && !declared.Contains(node)).ToArray();
-        var undeclaredParts = liveNodes.Append(root).SelectMany(node => node.GetComponents<Component>())
-            .Where(part => part && !(part is Transform) && !partsBefore.Contains(part) && !needed.Contains(part) &&
-                (!IsPartOfPrefabInstance(part) || IsAddedComponentOverride(part))).ToArray();
-        needed.UnionWith(undeclaredParts);
-
         var removed = nodes.Keys.Except(requested.Keys).ToHashSet();
-        foreach (var node in undeclaredNodes.Concat(undeclaredParts.Select(part => part.gameObject)))
-            for (var parent = node.transform; parent != root.transform; parent = parent.parent)
-                removed.Remove(parent.name);
-        var edits = Edits(removed.Count > 0).Where(edit => edit.target).ToLookup(edit => edit.target.name, edit => edit.field);
+        var retired = new List<Component>();
+        foreach (var node in liveNodes.Append(root)) {
+            if (node != root && !objectsBefore.Contains(node) && !declared.Contains(node))
+                Protect(node.name, "added without Put");
+            foreach (var part in node.GetComponents<Component>()) {
+                if (!part) { uncertain = "missing component on " + node.name; continue; }
+                if (part is Transform || needed.Contains(part)) continue;
+                if (!partsBefore.Contains(part) && (!IsPartOfPrefabInstance(part) || IsAddedComponentOverride(part))) {
+                    Protect(node.name, part.GetType().Name + " added without Need");
+                    if (node.GetComponents(part.GetType()).Any(partsBefore.Contains)) Object.DestroyImmediate(part);
+                } else if (declared.Contains(node) && !IsPartOfPrefabInstance(node)) retired.Add(part);
+            }
+        }
+        BindMeshes();
+        Inspect(removed.Count + retired.Count > 0);
+        bool Protected(string name) => uncertain != null || edits.ContainsKey(name);
         var kept = new List<string>();
-        foreach (var group in edits.Where(group => nodes.ContainsKey(group.Key)))
-            for (var parent = nodes[group.Key].transform; parent != root.transform; parent = parent.parent)
+        var dropped = new List<string>();
+        foreach (var part in retired) {
+            var label = part.name + "/" + part.GetType().Name;
+            if (Protected(part.name)) kept.Add(label);
+            else { Object.DestroyImmediate(part); dropped.Add(label); }
+        }
+        foreach (var node in liveNodes.Where(node => Protected(node.name)))
+            for (var parent = node.transform; parent && parent != root.transform; parent = parent.parent)
                 if (removed.Remove(parent.name)) kept.Add(parent.name);
         foreach (var name in removed) if (nodes[name]) Object.DestroyImmediate(nodes[name]);
-        foreach (var node in requested.Values.Where(node => !IsPartOfPrefabInstance(node)))
-            foreach (var part in node.GetComponents<Component>().Reverse())
-                if (!(part is Transform) && !needed.Contains(part) &&
-                    !edits[node.name].Any(field => field.StartsWith(part.GetType().Name + "."))) Object.DestroyImmediate(part);
         var made = requested.Keys.Except(nodes.Keys).ToList();
         var changed = requested.Keys.Intersect(nodes.Keys).Where(name => before[name] != State(nodes[name])).ToList();
-        Save(made.Count + changed.Count + removed.Count + undeclaredNodes.Length + undeclaredParts.Length > 0
+        Save(made.Count + changed.Count + removed.Count > 0 || liveNodes.Any(node => node && !objectsBefore.Contains(node))
             || !File.Exists(path), changed);
         if (place) {
-            instance = (GameObject)InstantiatePrefab(LoadAssetAtPath<GameObject>(path));
-            Undo.RegisterCreatedObjectUndo(instance, "Place level");
-            EditorSceneManager.MarkSceneDirty(instance.scene);
+            var placed = (GameObject)InstantiatePrefab(LoadAssetAtPath<GameObject>(path));
+            Undo.RegisterCreatedObjectUndo(placed, "Place level");
+            EditorSceneManager.MarkSceneDirty(placed.scene);
         }
-        var report = Report(made, changed, removed, kept, edits);
-        if (undeclaredNodes.Length > 0)
-            report += "\nKept children added without Put; use Put: " + string.Join(", ", undeclaredNodes.Select(node => node.name));
-        if (undeclaredParts.Length > 0)
-            report += "\nKept components added without Need; use Need: " +
-                string.Join(", ", undeclaredParts.Select(part => part.gameObject.name + "/" + part.GetType().Name));
-        return report;
+        dropped.AddRange(removed);
+        if (kept.Count > 0) notes.Add("No longer in the program, kept because " +
+            (uncertain == null ? "of hand edits or references" : "the scene could not be fully checked") + ": " + string.Join(", ", kept));
+        notes.AddRange(edits.Select(pair => pair.Key + ": " + string.Join(", ", pair.Value)));
+        return $"Made {made.Count} {string.Join(", ", made.Take(8))}\nChanged {changed.Count} {string.Join(", ", changed.Take(8))}" +
+            $"\nRemoved {dropped.Count} {string.Join(", ", dropped)}" + string.Concat(notes.Select(line => "\n" + line));
     }
 
-    string Report(List<string> made, List<string> changed, HashSet<string> removed, List<string> kept, ILookup<string, string> edits) {
-        string Names(string label, ICollection<string> names) => $"{label} {names.Count} " + string.Join(", ", names.Take(8));
-        var lines = new List<string> { Names("Made", made), Names("Changed", changed), Names("Removed", removed) };
-        if (kept.Count > 0) lines.Add("No longer in the program, kept because it was changed by hand: " + string.Join(", ", kept));
-        if (!instance) lines.Add("Warning: instance absent");
-        lines.AddRange(edits.Select(group => group.Key + ": " + string.Join(", ", group.Distinct())));
-        return string.Join("\n", lines.Count > 12 ? lines.Take(11).Append($"+{lines.Count - 11} more") : lines);
+    // The builder only sees drafts. Rebind before comparing, so equal meshes retain their IDs without a save.
+    void BindMeshes() {
+        var assets = meshes.Values.Where(pair => pair.asset).ToDictionary(pair => pair.draft, pair => pair.asset);
+        if (assets.Count == 0) return;
+        foreach (var part in root.GetComponentsInChildren<Component>(true)) {
+            if (part is MeshFilter filter) {
+                if (filter.sharedMesh && assets.TryGetValue(filter.sharedMesh, out var asset)) filter.sharedMesh = asset;
+                continue;
+            }
+            if (!part || part is Transform || part is MeshRenderer) continue;
+            using var serialized = new SerializedObject(part);
+            foreach (var field in Links(serialized))
+                if (field.objectReferenceValue is Mesh mesh &&
+                    assets.TryGetValue(mesh, out var stored)) field.objectReferenceValue = stored;
+            serialized.ApplyModifiedPropertiesWithoutUndo();
+        }
     }
 
     void Save(bool savePrefab, List<string> changed) {
         var writes = meshes.Where(pair => !pair.Value.asset ||
             EditorJsonUtility.ToJson(pair.Value.asset) != EditorJsonUtility.ToJson(pair.Value.draft)).ToArray();
-        if (!savePrefab && writes.Length == 0) {
-            Remember();
-            return;
-        }
-        if (File.Exists(path)) History();
-        foreach (var (file, mesh) in writes) {
-            if (!mesh.asset) {
-                CreateAsset(mesh.draft, file);
-                meshIds.Add(AssetPathToGUID(file));
-            } else {
-                ReplaceMesh(mesh.asset, mesh.draft);
-                EditorUtility.SetDirty(mesh.asset);
-                SaveAssetIfDirty(mesh.asset);
+        foreach (var (file, mesh) in writes) if (mesh.asset) CheckMesh(file);
+        if (!savePrefab && writes.Length == 0) { Remember(); return; }
+        Commit(writes.Select(pair => pair.Key), () => {
+            foreach (var (file, mesh) in writes) {
+                if (!mesh.asset) {
+                    CreateAsset(mesh.draft, file);
+                    SaveAssetIfDirty(mesh.draft);
+                } else {
+                    ReplaceMesh(mesh.asset, mesh.draft);
+                    EditorUtility.SetDirty(mesh.asset);
+                    SaveAssetIfDirty(mesh.asset);
+                }
+                changed.Add(Path.GetFileName(file));
             }
-            changed.Add(Path.GetFileName(file));
+            if (savePrefab && !SaveAsPrefabAsset(root, path)) throw new IOException(path);
+        });
+    }
+
+    // Unity can flag freshly created skinned meshes dirty. Compare actual live and saved content.
+    static string Digest(string file) => Hash128.Compute(File.ReadAllBytes(file)) + "/" +
+        Hash128.Compute(EditorJsonUtility.ToJson(LoadAssetAtPath<Mesh>(file)));
+
+    void CheckMesh(string file) {
+        if (!overwrite && (!meshStamps.TryGetValue(AssetPathToGUID(file), out var saved) || saved != Digest(file)))
+            throw new InvalidOperationException("Unverified or edited mesh: " + file);
+    }
+
+    // History covers normal Restore. This preimage also covers a failed first save and a partially written archive.
+    void Commit(IEnumerable<string> files, Action write) {
+        var existing = File.Exists(path);
+        var assets = files.Append(path).Distinct().ToArray();
+        var before = assets.SelectMany(file => new[] { file, file + ".meta" }).Append(Archive)
+            .ToDictionary(file => file, file => File.Exists(file) ? File.ReadAllBytes(file) : null);
+        try {
+            if (existing) History();
+            write();
+            foreach (var file in assets.Where(file => file != path)) meshStamps[AssetPathToGUID(file)] = Digest(file);
+            Remember();
+        } catch {
+            foreach (var file in assets)
+                if (before[file] == null && before[file + ".meta"] == null && File.Exists(file)) DeleteAsset(file);
+            foreach (var (file, data) in before) {
+                if (data != null) File.WriteAllBytes(file, data);
+                else if (File.Exists(file)) File.Delete(file);
+            }
+            foreach (var file in assets.Where(File.Exists)) ImportAsset(file, ImportAssetOptions.ForceUpdate);
+            throw;
         }
-        if (savePrefab && !SaveAsPrefabAsset(root, path)) throw new IOException(path);
-        Remember();
     }
 
     static void ReplaceMesh(Mesh asset, Mesh draft) {
@@ -297,7 +425,7 @@ public sealed class SceneProgram {
         level.root = asset ? LoadPrefabContents(path) : new GameObject(Path.GetFileNameWithoutExtension(path));
         if (!asset) SceneManager.MoveGameObjectToScene(level.root, EditorSceneManager.NewPreviewScene());
         try {
-            return level.Build(build, !asset || (!level.instance && placeMissing));
+            return level.Build(build, !asset || (level.instances.Count == 0 && placeMissing));
         } finally {
             foreach (var mesh in level.meshes.Values)
                 if (!EditorUtility.IsPersistent(mesh.draft)) Object.DestroyImmediate(mesh.draft);
@@ -315,31 +443,35 @@ public sealed class SceneProgram {
         Directory.CreateDirectory("Library/SceneProgram");
         using var archive = ZipFile.Open(Archive, ZipArchiveMode.Update);
         var version = "SP" + DateTime.UtcNow.Ticks + "/";
-        foreach (var guid in meshIds.Prepend(AssetPathToGUID(path)))
+        foreach (var guid in meshStamps.Keys.Prepend(AssetPathToGUID(path)))
             archive.CreateEntryFromFile(GUIDToAssetPath(guid), version + guid, System.IO.Compression.CompressionLevel.Fastest);
         foreach (var entry in Versions(archive).Skip(5).SelectMany(group => group)) entry.Delete();
     }
 
     public static void Restore(string path, int versionsBack = 1, bool overwrite = false) {
         var level = new SceneProgram(path, overwrite);
+        level.Inspect(true);
+        if (level.uncertain != null) throw new InvalidOperationException("Cannot restore: " + level.uncertain);
         var files = new Dictionary<string, byte[]>();
         using (var archive = ZipFile.OpenRead(level.Archive))
             foreach (var entry in Versions(archive).ElementAt(versionsBack - 1)) {
-                if (entry.Name != AssetPathToGUID(path) && !level.meshIds.Contains(entry.Name)) throw new IOException("Unowned backup");
+                if (entry.Name != AssetPathToGUID(path) && !level.meshStamps.ContainsKey(entry.Name)) throw new IOException("Unowned backup");
                 using var reader = new BinaryReader(entry.Open());
                 files.Add(GUIDToAssetPath(entry.Name), reader.ReadBytes((int)entry.Length));
             }
-        // A restore must not strand overrides on IDs absent from the older source.
         var yaml = System.Text.Encoding.UTF8.GetString(files[path]).Replace("\r", "");
-        foreach (var target in level.Edits(true).Select(edit => edit.target).Where(item => item).Distinct())
-            if (TryGetGUIDAndLocalFileIdentifier(target, out string guid, out long id) && !yaml.Contains("&" + id + "\n"))
-                throw new InvalidOperationException("Restore would lose edits: " + target.name);
-        level.History();
-        foreach (var (file, bytes) in files.OrderBy(pair => pair.Key == path))
-            if (!File.ReadAllBytes(file).SequenceEqual(bytes)) {
-                File.WriteAllBytes(file, bytes);
+        foreach (var target in level.targets)
+            if (!target || !TryGetGUIDAndLocalFileIdentifier(target, out string guid, out long id) ||
+                guid != AssetPathToGUID(path) || !yaml.Contains("&" + id + "\n"))
+                throw new InvalidOperationException("Restore would lose edits: " + (target ? target.name : path));
+        var changes = files.Keys.Where(file => !File.ReadAllBytes(file).SequenceEqual(files[file])).OrderBy(file => file == path).ToArray();
+        foreach (var file in changes.Where(file => file != path)) level.CheckMesh(file);
+        if (changes.Length == 0) return;
+        level.Commit(changes, () => {
+            foreach (var file in changes) {
+                File.WriteAllBytes(file, files[file]);
                 ImportAsset(file, ImportAssetOptions.ForceUpdate);
             }
-        level.Remember();
+        });
     }
 }
