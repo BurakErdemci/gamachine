@@ -76,7 +76,9 @@ afterEach(() => { cleanup(); vi.clearAllMocks(); vi.unstubAllGlobals() })
 
 it('T1 sends the Stop POST from the crew view of the open chat', async () => {
   await openHome()
-  fireEvent.click(await screen.findByTestId('crew-pill'))
+  // The robot itself: the pill leads to the robots, not to the crew's screen, once they stand in the chat.
+  await waitFor(() => expect(document.querySelector('.crew-bot')).not.toBeNull())
+  fireEvent.click(document.querySelector('.crew-bot')!)
   const crew = await screen.findByTestId('crew-screen')
   fireEvent.click(crew.querySelector<HTMLButtonElement>('.cs-place[data-id="1"] button')!)
   fireEvent.click(screen.getByTestId('crew-stop'))
