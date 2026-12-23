@@ -156,11 +156,12 @@ describe('Home: a computer run and the Canlı tab', () => {
     expect(liveSide('bilgisayar')).toBe('false')
   }, 90000)
 
-  it('reveals the computer side for a run while the user is on another tab', async () => {
+  it('leaves the user on their tab when a run starts, and stands on the computer once they open Canlı', async () => {
     const { emit } = await mountHome()
     expect(selectedTabs()).toEqual(['ws-tab-dosyalar'])
     emit({ active: true, conversationId: 7 })
-    expect(selectedTabs()).toEqual(['ws-tab-canli'])
+    expect(selectedTabs()).toEqual(['ws-tab-dosyalar'])
+    fireEvent.click(document.getElementById('ws-tab-canli')!)
     expect(liveSide('bilgisayar')).toBe('true')
   }, 90000)
 })

@@ -555,25 +555,26 @@ export default function Home() {
     const off = ipc.on('computer-use-live-open', () => { pickLive('bilgisayar'); wsReveal('canli'); });
     return () => { if (typeof off === 'function') off(); };
   }, [ipc, wsReveal, pickLive]);
-  // Open the tab once per run without focusing the window so the agent's target app keeps focus.
+  // A run never opens the panel or changes its tab: the work shows as a card in the chat (LiveWork) and a click opens it here.
+  // Only an open Canlı tab follows, once per run, to the side the agent is working on.
   const wsViewRef = useRef({ open: ws.open, tab: ws.tab, side: liveView as string });
   wsViewRef.current = { open: ws.open, tab: ws.tab, side: liveView };
   const computerTracker = useMemo(() => createLiveRevealTracker(() => {
     if (!mayRevealComputer(wsViewRef.current)) return;
-    if (liveAutoReveal('bilgisayar')) { setLiveRunning('bilgisayar', true); wsReveal('canli'); }
-  }), [liveAutoReveal, setLiveRunning, wsReveal]);
+    if (liveAutoReveal('bilgisayar')) setLiveRunning('bilgisayar', true);
+  }), [liveAutoReveal, setLiveRunning]);
   const computerRunning = useComputerRunning(ipc, computerTracker);
   useEffect(() => { setLiveRunning('bilgisayar', computerRunning); }, [computerRunning, setLiveRunning]);
-  // The agent browser opens its tab the same way: once per run, when main reports it active for the open chat's running turn.
+  // The browser side is chosen the same way: once per run, when main reports it active for the open chat's running turn.
   const openChatRef = useRef({ id: chat.activeConvId, loading: chat.loading });
   openChatRef.current = { id: chat.activeConvId, loading: chat.loading };
   const browserTracker = useMemo(() => createLiveRevealTracker(
-    () => { if (liveAutoReveal('tarayici')) { setLiveRunning('tarayici', true); wsReveal('canli'); } },
+    () => { if (liveAutoReveal('tarayici')) setLiveRunning('tarayici', true); },
     id => id === openChatRef.current.id && openChatRef.current.loading,
-  ), [liveAutoReveal, setLiveRunning, wsReveal]);
+  ), [liveAutoReveal, setLiveRunning]);
   const browserChats = useBrowserActiveChats(ipc, chat.activeConvId, browserTracker);
   const browserRunning = browserRunningIn(browserChats, chat.activeConvId, chat.loading);
-  // The retained tab outlives the turn: its end re-arms the reveal so the next turn opens Canlı again.
+  // The retained tab outlives the turn: its end re-arms the choice so the next turn makes it again.
   useEffect(() => {
     if (!chat.loading && chat.activeConvId !== null) browserTracker({ active: false, conversationId: chat.activeConvId });
   }, [chat.loading, chat.activeConvId, browserTracker]);
