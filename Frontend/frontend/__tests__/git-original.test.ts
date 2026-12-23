@@ -118,6 +118,37 @@ describe('a repository whose settings name programs', () => {
     } finally { vi.unstubAllEnvs() }
   })
 
+  it('does not call the repository\'s hooks; plain git does', async () => {
+    const repo = touchedAlike('hooked', '')
+    git(repo, 'add', '.')
+    git(repo, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'x')
+    fs.mkdirSync(path.join(repo, '.git', 'hooks'), { recursive: true })
+    fs.copyFileSync(path.join(dir, 'evil.sh'), path.join(repo, '.git', 'hooks', 'post-index-change'))
+    fs.chmodSync(path.join(repo, '.git', 'hooks', 'post-index-change'), 0o755)
+    fs.rmSync(marker(), { force: true })
+    later(repo)
+    expect(await status(repo)).toBe('')
+    expect(ran()).toBe(false)
+    git(repo, 'status', '--porcelain')
+    expect(ran()).toBe(true)
+    fs.rmSync(marker(), { force: true })
+  })
+
+  it('compares nothing when a filter name is not readable text or the repository gives Git LFS a program', async () => {
+    const repo = touchedAlike('odd', '')
+    const config = path.join(repo, '.git', 'config')
+    const plain = fs.readFileSync(config)
+    fs.writeFileSync(config, Buffer.concat([plain, Buffer.from('[filter "a\xffb"]\n\tclean = false\n', 'latin1')]))
+    await expect(status(repo)).rejects.toThrow('safely')
+    for (const text of ['[lfs "extension.x"]\n\tclean = false\n', '[lfs "customtransfer.x"]\n\tpath = false\n', '[lfs]\n\tstandalonetransferagent = x\n', '[lfs "https://example.com"]\n\tstandalonetransferagent = x\n']) {
+      fs.writeFileSync(config, Buffer.concat([plain, Buffer.from(text)]))
+      await expect(status(repo)).rejects.toThrow('safely')
+    }
+    // What Git LFS itself leaves in a repository is no reason to stop.
+    fs.writeFileSync(config, Buffer.concat([plain, Buffer.from('[lfs]\n\trepositoryformatversion = 0\n[lfs "https://example.com"]\n\taccess = basic\n')]))
+    expect(await status(repo)).toContain('a.dat')
+  })
+
   it('lets nobody compare when the list of filters cannot be read; none at all is no failure', async () => {
     await expect(ownFiltersOff(async () => { throw Object.assign(new Error('x'), { code: 128 }) })).rejects.toThrow()
     await expect(ownFiltersOff(async () => { throw Object.assign(new Error('x'), { code: 1 }) })).resolves.toEqual([])
