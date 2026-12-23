@@ -153,7 +153,8 @@ export function leadPhase({ waiting, playing, writing, detail, running }: {
 export const SILENT_S = 90;
 
 /** One helper, from the record the backend keeps of it. */
-export function helperDoing(h: Pick<Helper, 'status' | 'chat_id' | 'progress'>, asking?: ReadonlySet<number>): Doing {
+export function helperDoing(h: Pick<Helper, 'status' | 'chat_id' | 'progress' | 'stale'>, asking?: ReadonlySet<number>): Doing {
+  if (h.stale) return { phase: 'idle', key: 'helper.st.stale' };
   if (h.status === 'done') return { phase: 'done', key: 'crew.done' };
   if (h.status === 'error') return { phase: 'fail', key: 'crew.failed' };
   if (h.status === 'stopped') return { phase: 'stop', key: 'crew.stopped' };
@@ -170,7 +171,7 @@ export function helperDoing(h: Pick<Helper, 'status' | 'chat_id' | 'progress'>, 
     case 'writing':
       if ((p.idle_s ?? 0) >= SILENT_S) return { phase: 'idle', key: 'crew.silent', values: { n: Math.round(p.idle_s! / 60) } };
       return p.phase === 'writing' ? { phase: 'say', key: 'crew.says' } : { phase: 'think', key: 'now.think' };
-    default: return { phase: 'idle', key: 'crew.works' };
+    default: return { phase: 'idle', key: p?.phase ? 'crew.works' : 'crew.started' };
   }
 }
 

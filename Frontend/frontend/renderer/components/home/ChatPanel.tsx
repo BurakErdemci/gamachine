@@ -50,7 +50,7 @@ import { modelFamily } from '../../lib/modelFamily';
 import { invokeVia } from '../../hooks/home/useFileSystem';
 import { useBgTasks, type BgTask } from '../../hooks/home/useChat';
 import type { QueuedView } from '../../hooks/home/useTurnQueue';
-import type { Helper } from '../../hooks/home/useHelpers';
+import type { Helper, SayHelper } from '../../hooks/home/useHelpers';
 import { QueuedMessages } from './QueuedMessages';
 import { HelperResultCard, isHelperFuse, isHelperResult, parseHelperResult } from './HelperResultCard';
 import { FuseNotice, type ContinueAnswer } from './MessageNotices';
@@ -268,7 +268,9 @@ interface ChatPanelProps {
   crew?: {
     fetchedAt: number;
     onStop: (agentId: string) => void;
-    onStopAll: () => void;
+    onStopAll: () => void | Promise<boolean>;
+    onSay?: SayHelper;
+    stale?: boolean;
     onClear: () => void;
     /** Brings the waiting card of this helper's chat to the front of the queue. */
     onBringCard: (chatId: number) => void;
@@ -1011,7 +1013,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             first={crewShown.first} opener={crewShown.opener}
             card={mcpGate && { of: mcpGate.helper ? mcpGate.helper.chatId ?? LEAD : LEAD, node: React.cloneElement(gateCard, { onOpenHelper: undefined }) }} cardInChat={cardWaits && !mcpGate}
             onBringCard={crew.onBringCard} onStop={crew.onStop} onStopAll={crew.onStopAll} onClear={crew.onClear}
-            onSend={sendMessage} onOpenFile={openFile} onTalk={crew.onTalk} fromTalk={'fromTalk' in crewShown && !!crewShown.fromTalk} onClose={closeCrew}
+            onSend={sendMessage} onSay={crew.onSay} stale={crew.stale} onOpenFile={openFile} onTalk={crew.onTalk} fromTalk={'fromTalk' in crewShown && !!crewShown.fromTalk} onClose={closeCrew}
           />
         )}
 

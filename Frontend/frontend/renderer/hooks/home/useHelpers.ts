@@ -7,6 +7,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import axios from 'axios';
+import { isRemotePage } from '../../lib/remote/transport';
 import { picturePath } from '../../lib/playtest-motion';
 
 export type HelperStatus = 'running' | 'done' | 'idle' | 'error' | 'stopped' | 'interrupted';
@@ -41,6 +42,7 @@ export interface Helper {
   provider_type?: string | null;
   effort?: string | null;
   status: HelperStatus;
+  stale?: boolean;
   last_result?: string | null;
   progress?: HelperProgress | null;
   dismissed?: boolean;
@@ -65,7 +67,9 @@ export interface HelpersApi {
   fetchedAt: number;
   refresh: () => Promise<void>;
   stop: (agentId: string) => Promise<void>;
-  stopAll: () => Promise<void>;
+  stopAll: () => Promise<boolean>;
+  say: SayHelper;
+  stale: boolean;
   dismissFinished: () => Promise<void>;
   /** The held-results notice's Continue: releases them (and, after the fuse, allows ten more turns). */
   continueTurns: () => Promise<ContinueResult>;
@@ -73,6 +77,8 @@ export interface HelpersApi {
 
 /** ok: released (or already released); running: a turn still runs, try when it stops; failed. */
 export type ContinueResult = 'ok' | 'running' | 'failed';
+
+export type SayHelper = (agentId: string, text: string) => Promise<{ message_id: number; status: 'queued' | 'started' }>;
 
 type Http = { get: (...a: any[]) => Promise<any>; post: (...a: any[]) => Promise<any> };
 
@@ -114,6 +120,9 @@ export function parseHelperList(data: any): { helpers: Helper[]; fuse: FuseState
 export const helperIdParam = (agentId: string): number | string =>
   /^\d+$/.test(agentId) ? Number(agentId) : agentId;
 
+export const runningIds = (helpers: readonly Helper[]): string =>
+  helpers.filter(h => h.status === 'running').map(h => h.agent_id).sort().join(',');
+
 const STARTS = /(?:^|[_./:])agent_(?:start|send)$/;
 /**
  * Finished calls of the newest answer that set a helper going. The parent may work on for minutes after
@@ -142,6 +151,10 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
 }): HelpersApi {
   const [helpers, setHelpers] = useState<Helper[]>([]);
   const [fuse, setFuse] = useState<FuseState | null>(null);
+  const [stale, setStale] = useState(false);
+  const snapshot = useRef<Helper[]>([]);
+  const failures = useRef(0);
+  const stopBatch = useRef<{ chat: number; ids: string } | null>(null);
   const [fetchedAt, setFetchedAt] = useState(() => Date.now());
   const convRef = useRef(conversationId);
   convRef.current = conversationId;
@@ -161,17 +174,29 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
     const id = convRef.current;
     if (!API || id == null) return;
     const seq = ++seqRef.current;
+    const current = () => convRef.current === id && seq > appliedRef.current && seq >= barrierRef.current;
     try {
       const res = await http.get(`${API}/subagents/list?conversation_id=${id}`, headers);
-      if (convRef.current !== id || seq <= appliedRef.current || seq < barrierRef.current) return;
+      if (!current()) return;
       appliedRef.current = seq;
+      failures.current = 0;
+      setStale(false);
       const parsed = parseHelperList(res?.data);
+      snapshot.current = parsed.helpers;
+      if (stopBatch.current?.ids !== runningIds(parsed.helpers)) stopBatch.current = null;
       setHelpers(parsed.helpers);
       onListRef.current?.(id, parsed.helpers);
       setFuse(parsed.fuse);
       setFetchedAt(Date.now());
     } catch {
-      // A backend without helpers (or a blip) leaves the strip as it was; the next nudge retries.
+      if (!current()) return;
+      appliedRef.current = seq;
+      if (++failures.current === 3) {
+        setStale(true);
+        const list = snapshot.current.map(helper => ({ ...helper, stale: true }));
+        setHelpers(list);
+        onListRef.current?.(id, list);
+      }
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [API, http, token]);
@@ -181,6 +206,10 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
 
   // A different chat: forget the old one's helpers at once, then read the new one's.
   useEffect(() => {
+    snapshot.current = [];
+    failures.current = 0;
+    stopBatch.current = null;
+    setStale(false);
     setHelpers([]);
     setFuse(null);
     fence();
@@ -199,10 +228,10 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
     // The poll is ending: one last read settles what the final tick may have missed.
     if (wasLive.current && !live) void refresh();
     wasLive.current = live;
-    if (!live && !hasHelpers) return;
-    const id = setInterval(() => { void refresh(); }, live ? pollMs : 60_000);
+    if (!live && !hasHelpers && !stale) return;
+    const id = setInterval(() => { void refresh(); }, live || stale ? pollMs : 60_000);
     return () => clearInterval(id);
-  }, [live, hasHelpers, pollMs, refresh]);
+  }, [live, hasHelpers, stale, pollMs, refresh]);
 
   const stop = useCallback(async (agentId: string) => {
     if (!API) return;
@@ -216,15 +245,49 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
   }, [API, http, token, refresh]);
 
   const stopAll = useCallback(async () => {
-    if (!API) return;
-    const running = helpers.filter(h => h.status === 'running');
+    const chat = convRef.current;
+    const running = snapshot.current.filter(h => h.status === 'running');
+    if (!API || chat == null || !running.length) return false;
+    const ids = runningIds(running);
+    if (stopBatch.current?.chat === chat && stopBatch.current.ids === ids) return true;
+    const batch = { chat, ids };
+    stopBatch.current = batch;
     fence();
-    await Promise.all(running.map(h =>
-      http.post(`${API}/subagents/stop`, { conversation_id: convRef.current, agent_id: helperIdParam(h.agent_id) }, headers).catch(() => {})));
-    fence();
-    await refresh();
+    const results = await Promise.allSettled(running.map(async h =>
+      http.post(API + '/subagents/stop', { conversation_id: chat, agent_id: helperIdParam(h.agent_id) }, headers)));
+    const ok = results.every(result => result.status === 'fulfilled');
+    if (!ok && stopBatch.current === batch) stopBatch.current = null;
+    if (convRef.current === chat) {
+      fence();
+      await refresh();
+    }
+    return ok;
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [API, http, token, helpers, refresh]);
+  }, [API, http, token, refresh]);
+
+  const say: SayHelper = useCallback(async (agentId, text) => {
+    if (!API || conversationId == null) throw new Error();
+    const id = helperIdParam(agentId);
+    let data;
+    try {
+      if (isRemotePage()) {
+        const response = await http.post(API + '/subagents/say', { conversation_id: conversationId, agent_id: id, text }, headers);
+        data = response.data;
+      } else {
+        const ipc = (window as any).ipc;
+        data = await ipc?.invoke('subagent-say', conversationId, id, text);
+      }
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail;
+      throw new Error(typeof detail === 'string' ? detail : detail?.message);
+    } finally {
+      if (convRef.current === conversationId) void refresh();
+    }
+    if (typeof data?.error === 'string') throw new Error(data.error);
+    if (!Number.isSafeInteger(data?.message_id) || !['queued', 'started'].includes(data.status)) throw new Error();
+    return data;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [API, conversationId, http, token, refresh]);
 
   const dismissFinished = useCallback(async () => {
     const id = convRef.current;
@@ -257,5 +320,5 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [API, http, token, refresh]);
 
-  return { helpers, fuse, fetchedAt, refresh, stop, stopAll, dismissFinished, continueTurns };
+  return { helpers, fuse, fetchedAt, refresh, stop, stopAll, say, stale, dismissFinished, continueTurns };
 }

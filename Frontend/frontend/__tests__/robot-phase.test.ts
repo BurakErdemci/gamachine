@@ -95,12 +95,15 @@ describe('a helper', () => {
     expect(at({ phase: 'lane_failed' }).phase).toBe('fail')
     expect((['done', 'error', 'stopped', 'interrupted'] as const).map(status => helperDoing(helper({ status })).phase)).toEqual(['done', 'fail', 'stop', 'stop'])
   })
-  it('invents nothing: without a record it only works, after a long silence it is only silent', () => {
-    expect(helperDoing(helper())).toEqual({ phase: 'idle', key: 'crew.works' })
+  it('uses a neutral status for unreported progress and shows a long silence', () => {
     expect(at({ phase: 'from_a_newer_backend' as any })).toEqual({ phase: 'idle', key: 'crew.works' })
     expect(at({ phase: 'thinking', idle_s: 190 })).toEqual({ phase: 'idle', key: 'crew.silent', values: { n: 3 } })
     // A long step is not silence.
     expect(at({ ...step('Bash', 'npm test'), idle_s: 190 }).phase).toBe('run')
+  })
+  it('has a neutral status until a phase is reported', () => {
+    expect(helperDoing(helper({ progress: null }))).toEqual({ phase: 'idle', key: 'crew.started' })
+    expect(at({ steps_done: 0 })).toEqual({ phase: 'idle', key: 'crew.started' })
   })
   it('tells the steps that began and ended between two reads', () => {
     const list = [{ tool: 'Read', target: 'a/A.cs' }, { tool: 'Bash', target: 'npm test' }, { tool: 'Write', target: 'a/B.cs' }]

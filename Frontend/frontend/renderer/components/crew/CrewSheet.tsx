@@ -120,22 +120,40 @@ export const Sight: React.FC<{ name: string; chat: number | null; pictures: stri
   );
 };
 
+const EMPTY_HISTORY = { chat: null, brief: null, fromUser: false, pending: false, ids: new Set<number>(), steps: [] };
+const READ_PENDING_MS = 2000;
+
 /** What it was told last, and the steps of its finished turns: the stored conversation, read when somebody looks at it. */
-export function useStored(API: string | undefined, helper: Helper | null, http: Http): { brief: string | null; steps: ToolCallEntry[] } {
-  const chat = helper?.chat_id ?? null;
-  const [stored, setStored] = useState<{ chat: number | null; brief: string | null; steps: ToolCallEntry[] }>({ chat: null, brief: null, steps: [] });
+export function useStored(API: string | undefined, helper: Helper | null, http: Http, sent?: number) {
+  const chat = helper?.compacted_at == null ? helper?.chat_id ?? null : null;
+  const [stored, setStored] = useState<{
+    chat: number | null; brief: string | null; fromUser: boolean; pending: boolean; ids: Set<number>; steps: ToolCallEntry[];
+  }>(EMPTY_HISTORY);
   useEffect(() => {
     if (!API || chat === null) return;
     let gone = false;
-    http.get(`${API}/conversations/${chat}/messages`).then(res => {
-      const all: Message[] = Array.isArray(res?.data) ? res.data : [];
-      if (gone) return;
-      const told = all.findLastIndex(m => m.role === 'user');
-      setStored({ chat, brief: all[told]?.content ?? null, steps: all.slice(told + 1).flatMap(m => m.tool_calls ?? m.tools ?? []) });
-    }).catch(() => {});
-    return () => { gone = true; };
-  }, [API, chat, helper?.status, http]);
-  return stored.chat === chat ? stored : { brief: null, steps: [] };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let waiting = sent !== undefined;
+    const read = async () => {
+      try {
+        const res = await http.get(`${API}/conversations/${chat}/messages`);
+        if (gone) return;
+        const all: (Message & { helper_user?: boolean; helper_user_pending?: boolean })[] = Array.isArray(res?.data) ? res.data : [];
+        const told = all.findLastIndex(m => m.role === 'user');
+        const ids = new Set(all.flatMap(m => typeof m.id === 'number' ? [m.id] : []));
+        const pending = !!all[told]?.helper_user_pending;
+        waiting = pending || (sent !== undefined && !ids.has(sent));
+        setStored({
+          chat, brief: all[told]?.content ?? null, fromUser: !!all[told]?.helper_user, pending, ids,
+          steps: all.slice(told + 1).flatMap(m => m.tool_calls ?? m.tools ?? []),
+        });
+      } catch { /* The previous brief stays visible until it can be reread. */ }
+      if (!gone && waiting && helper?.status === 'running') timer = setTimeout(read, READ_PENDING_MS);
+    };
+    void read();
+    return () => { gone = true; clearTimeout(timer); };
+  }, [API, chat, helper?.status, helper?.last_result, helper?.updated_at, http, sent]);
+  return stored.chat === chat ? stored : EMPTY_HISTORY;
 }
 
 const FEW = 2;

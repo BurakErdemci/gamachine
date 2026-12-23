@@ -17,6 +17,7 @@ export const ALLOWED_INVOKE_CHANNELS = new Set([
   'move-entry',
   'app-token-get',
   'approval-mode-set',
+  'subagent-say',
   'app-zoom-set',
   'ui-language-set',
   'backend-workspace-path',

@@ -470,6 +470,17 @@ def start_background_turn(conversation_id: int, text: str, origin: str = "backgr
         raise RuntimeError("no turn executor registered (conversation router not created)")
     loop = asyncio.get_running_loop()
     _ACCEPT(conversation_id, text, origin)
+    return _start_pending_turn(conversation_id, loop)
+
+
+def start_pending_turn(conversation_id: int) -> str:
+    """Schedule a turn for inputs that are already stored."""
+    if _EXECUTOR is None:
+        raise RuntimeError("no turn executor registered (conversation router not created)")
+    return _start_pending_turn(conversation_id, asyncio.get_running_loop())
+
+
+def _start_pending_turn(conversation_id: int, loop: asyncio.AbstractEventLoop) -> str:
     with _LOCK:
         g = _gate(conversation_id)
         g.failed_opens = 0

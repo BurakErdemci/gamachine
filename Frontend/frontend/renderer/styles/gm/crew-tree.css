@@ -104,16 +104,23 @@
 .hroom .helper-thread { scrollbar-width: thin; }
 .hroom-foot { flex: none; width: 100%; max-width: 800px; margin: 0 auto; padding: 4px 40px 14px; }
 .hroom-card { max-height: 46vh; overflow-y: auto; margin-bottom: 10px; }
-.hroom-told { display: flex; align-items: center; gap: 16px; padding: 12px 14px 12px 16px; background: var(--paper-raised); border-radius: var(--radius-md); clip-path: var(--clip-sm); font-size: 14px; line-height: 20px; color: var(--ink-dim); }
-.hroom-told p { flex: 1; min-width: 0; margin: 0; }
-.hroom-told .btn { flex: none; white-space: nowrap; }
+.hroom-told { --h: 42px; --f: 14px; display: flex; align-items: flex-start; gap: 12px; color: var(--ink-dim); }
+.hroom-told .cs-write { background: var(--paper-raised); color: var(--ink); }
+.hroom-told .cs-write textarea, .hroom-told .cs-write button { color: var(--ink); }
+.hroom-told .cs-write textarea::placeholder { color: var(--ink-dim); }
+.helper-user-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.hroom-told .btn { flex: none; align-self: flex-start; min-height: var(--h); }
 .app-main > [hidden] { display: none; }
 @container stage (max-width: 520px) {
   .hroom-head { padding: 14px 20px 10px; }
   .hroom-foot { padding: 2px 18px 12px; }
   .hroom .helper-thread .thread-col { padding: 14px 18px 48px; }
-  .hroom-told { flex-direction: column; align-items: stretch; gap: 10px; }
+  .hroom-told { flex-direction: column; align-items: stretch; gap: 2px; }
+  .hroom-told .btn { min-height: 28px; }
 }
 
 :root[data-motion="reduced"] :is(.br-row, .br-chev, .br-does) { transition: none; animation: none; }
 @media (prefers-reduced-motion: reduce) { :is(.br-row, .br-chev, .br-does) { transition: none; animation: none; } }
+
+.app[data-phone] .hroom-told { --h: 44px; --f: 16px; }
+.app[data-phone] .phone-chat:has(.hroom) > .phone-composer > * { display: none; }
