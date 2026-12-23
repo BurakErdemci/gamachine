@@ -26,7 +26,8 @@ the same checks; `/subagents/start`, `/subagents/message` and the script-tool PU
         "elapsed_s": 185, "last_said": "Running the tests now.", "idle_s": 3,
         "card": null,
         "last_steps": [{"tool": "Read", "target": "src/app.ts", "ok": true, "seconds": 1}]
-      }
+      },
+      "pictures": [{"path": "C:\\Game\\Library\\GamachineCaptures\\step_f217.png", "kind": "game"}]
     }
   ],
   "fuse": {"tripped": false, "count": 2, "limit": 10, "paused": false, "held": 0},
@@ -34,7 +35,11 @@ the same checks; `/subagents/start`, `/subagents/message` and the script-tool PU
 }
 ```
 
-Row fields other than `progress` are the `subagents` table row as before (times are Unix seconds).
+Row fields other than `progress` and `pictures` are the `subagents` table row as before (times are Unix seconds).
+
+`pictures` holds at most the 6 newest pictures the helper captured in the game (`game`) or opened to look at
+(`look`) in its current or last turn, oldest first; empty after a backend restart. A path is the tool's own
+text, not checked: open it only through the guarded image channel (`read-image-file`).
 
 `progress` is `null` unless `status` is `running`. Otherwise:
 

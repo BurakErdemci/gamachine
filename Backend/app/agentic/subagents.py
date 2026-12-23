@@ -54,6 +54,7 @@ import httpx
 from agentic import turn_runner
 import unity_lanes
 from agentic import scene_ownership
+from game_pictures import captures_in_text, is_capture, is_picture
 from providers.workspace_config import is_provider_local_path
 from agy_step_gate import (MCP_CALL_TOOL, _AMBIGUOUS, _MCP_SERVER_KEYS, _MCP_TOOL_KEYS,
                            _one_arg)
@@ -156,6 +157,8 @@ LANE_STARTING, LANE_FAILED = "lane_starting", "lane_failed"
 LANE_PENDING_PATHS = 20
 LANE_PATH_CHARS = 120
 LAST_STEPS = 5
+# Pictures of the game a helper's turn is remembered by: the newest ones it captured or opened.
+LAST_PICTURES = 6
 TARGET_MAX_CHARS = 80
 SAID_MAX_CHARS = 160
 # agent_list adds "no activity for N min" from this many seconds without an event.
@@ -176,6 +179,9 @@ _NESTED_KEYS = ("arguments", "input", "params", "changes")
 # The generic MCP wrappers (agy's call_mcp_tool) name the server and the tool in their
 # arguments; the wrapper names and the key spellings are agy_step_gate's own.
 _MCP_WRAPPERS = frozenset({MCP_CALL_TOOL, "mcp_tool"})
+# Steps whose reply can hold captures of the game; a wrapper call (Codex, agy) hides the tool's own name.
+_PLAY_STEP = re.compile(r"(?:play_\w+|run_playtest|execute_code|run_script|mcpToolCall|call_mcp_tool|mcp_tool)$")
+_LOOK_STEP = re.compile(r"(?:^|[_.])(?:Read|read_file|view_file|view_image)$")
 _GATE_EVENTS = ("command_approval_needed", "question_needed")
 # Clock of the progress record; tests replace it.
 _now: Callable[[], float] = time.time
@@ -1541,6 +1547,14 @@ def row_progress(row: dict) -> Optional[dict]:
         return None
 
 
+def row_pictures(row: dict) -> list:
+    """The newest pictures of the game this helper captured or opened in its current or last turn, oldest
+    first: `{path, kind}`, kind `game` or `look`. Also for a finished helper, while this process lives."""
+    with _LOCK:
+        rec = _PROGRESS.get(row.get("child_conv"))
+        return [dict(p) for p in rec["pictures"]] if rec is not None else []
+
+
 def list_text(parent: int) -> str:
     rows = _DB.list_subagents(parent)
     if not rows:
@@ -1697,7 +1711,7 @@ def note_turn_start(conv: int) -> None:
         _PROGRESS[conv] = {
             "started": now, "ended": None, "event_at": now, "phase": THINKING,
             "open": [], "done": 0, "failed": 0, "last": deque(maxlen=LAST_STEPS),
-            "said": "", "tail": "", "gate": False, "seq": 0, "closed_seq": 0}
+            "said": "", "tail": "", "gate": False, "seq": 0, "closed_seq": 0, "pictures": []}
 
 
 def note_turn_end(conv: int) -> None:
@@ -1727,6 +1741,26 @@ def _close_step(rec: dict, step: dict, ok: bool, now: float) -> None:
                         "seconds": max(0, int(now - step["started_at"]))})
 
 
+def _see(rec: dict, paths: list, kind: str) -> None:
+    """Remembers pictures by path only; whoever draws one opens it through its own guard."""
+    pictures = rec["pictures"]
+    for path in paths:
+        known = next((p for p in pictures if p["path"] == path), None)
+        if known is not None:
+            pictures.remove(known)
+        pictures.append(known or {"path": path, "kind": kind})
+    del pictures[:-LAST_PICTURES]
+
+
+def _look_target(tool: str, data: dict) -> Optional[str]:
+    """The picture a step opens, when its path is whole: a lane helper's relative path means its lane."""
+    if not _LOOK_STEP.search(tool):
+        return None
+    args = _fold_args(data.get("arguments")) or _fold_args(data.get("input")) or {}
+    path = next((args[k] for k in ("file_path", "path") if isinstance(args.get(k), str)), "")
+    return path if is_picture(path) and re.match(r"[A-Za-z]:[\\/]|/", path) else None
+
+
 def note_event(conv: int, event: Any) -> None:
     """One event of the helper's running turn (`type`, `data`, as the router
     parses its SSE frames)."""
@@ -1742,6 +1776,11 @@ def note_event(conv: int, event: Any) -> None:
         rec["event_at"] = now
         if etype in _GATE_EVENTS:
             rec["gate"] = True
+            return
+        if etype == "script_progress":
+            shots = data.get("shots")
+            _see(rec, [s["path"] for s in (shots if isinstance(shots, list) else [])[-LAST_PICTURES:]
+                       if isinstance(s, dict) and is_capture(s.get("path"))], "game")
             return
         if etype not in ("text", "thinking", "tool_call", "tool_result", "response"):
             return  # status, usage...: activity, nothing else
@@ -1774,7 +1813,7 @@ def note_event(conv: int, event: Any) -> None:
             rec["seq"] += 1
             rec["open"].append({"tool": _one_line(_mcp_tool_name(raw, data), 40), "raw": raw,
                                 "target": _step_target(data), "started_at": now,
-                                "id": data.get("tool_id"), "seq": rec["seq"]})
+                                "id": data.get("tool_id"), "seq": rec["seq"], "look": _look_target(raw, data)})
             del rec["open"][:-_OPEN_MAX]
             rec["tail"] = ""
             rec["phase"] = RUNNING_TOOL
@@ -1794,6 +1833,11 @@ def note_event(conv: int, event: Any) -> None:
                 step = {"tool": _one_line(tool or "tool", 40), "raw": tool, "target": _step_target(data),
                         "started_at": now, "seq": rec["seq"]}
             _close_step(rec, step, data.get("success") is not False, now)
+            if data.get("success") is not False:
+                if step.get("look"):
+                    _see(rec, [step["look"]], "look")
+                elif _PLAY_STEP.search(step["tool"]) or _PLAY_STEP.search(str(step["raw"] or "")):
+                    _see(rec, captures_in_text(data.get("output") or data.get("summary"), LAST_PICTURES), "game")
             rec["phase"] = RUNNING_TOOL if open_steps else THINKING
 
 

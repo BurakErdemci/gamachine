@@ -170,6 +170,7 @@ def create_subagent_router(db: Any,
         rows = db.list_subagents(conversation_id)
         for row in rows:
             row["progress"] = subagents.row_progress(row)
+            row["pictures"] = subagents.row_pictures(row)
         return {"agents": rows, "fuse": subagents.fuse_state(conversation_id),
                 "text": subagents.list_text(conversation_id)}
 

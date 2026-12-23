@@ -1,8 +1,9 @@
-"""The pictures of the game that play tools leave on disk, found in what the tools returned.
+"""The pictures of the game that play tools leave on disk, found in what the tools returned or in its text.
 
 Only paths are read here, never files: the window opens a picture through its own guarded channel, so a
 path is untrusted text on the way there. The renderer finds them the same way (lib/playtest-script.ts).
 """
+import json
 import re
 from typing import Any, Iterator, Optional
 
@@ -49,3 +50,34 @@ def captures_in(value: Any, most: int = 40) -> list[dict]:
     for path, frame in walk(value, 0, None):
         found.setdefault(path, {"path": path} if frame is None else {"path": path, "frame": frame})
     return list(found.values())[-most:]
+
+
+_QUOTED_RE = re.compile(r'"((?:[^"\\]|\\.){1,1200}?\.(?:png|jpe?g))"', re.I)
+_SCAN_CHARS = 200_000
+
+
+def captures_in_text(text: Any, most: int = 6) -> list[str]:
+    """Capture paths quoted in a tool's reply text, oldest first. The reply is JSON that may be cut
+    anywhere or sit as a string inside another reply, so it is searched and not parsed."""
+    if not isinstance(text, str):
+        try:
+            text = json.dumps(text, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return []
+    text = text[:_SCAN_CHARS]
+    for _ in range(3):
+        found: dict = {}
+        for match in _QUOTED_RE.finditer(text):
+            try:
+                path = json.loads(f'"{match.group(1)}"')
+            except ValueError:
+                continue
+            if is_capture(path):
+                found.pop(path, None)
+                found[path] = True
+        if found:
+            return list(found)[-most:]
+        if '\\"' not in text:
+            break
+        text = text.replace('\\"', '"').replace("\\\\", "\\")
+    return []
