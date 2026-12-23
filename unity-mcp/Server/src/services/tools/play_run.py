@@ -41,7 +41,8 @@ def _result(response, full):
 
 
 def _summary(row, *, keep_final_capture):
-    if not isinstance(row, dict):
+    # Unity can supply the count and diagnostics before thinning the capture list.
+    if not isinstance(row, dict) or "capture_count" in row:
         return row
     result = {k: v for k, v in row.items()
               if k not in ("timeline", "captures", "timing_source", "memory_source", "gc_alloc_mb")}
@@ -106,8 +107,9 @@ async def play_run(
     action = action.lower()
     if not isinstance(full, bool) or not isinstance(headless, bool):
         return error("full and headless must be booleans.")
+    reply_params = {} if full else {"compact": True}
     if action in ("status", "stop"):
-        return _result(await send(ctx, "play_run", {"action": action}), full)
+        return _result(await send(ctx, "play_run", {"action": action, **reply_params}), full)
     if action == "wait":
         if not _number(timeout_seconds, -math.inf):
             return error("timeout_seconds must be a finite number.")
@@ -117,7 +119,7 @@ async def play_run(
         while monotonic() < deadline:
             try:
                 response = await asyncio.wait_for(
-                    send(ctx, "play_run", {"action": "status"}),
+                    send(ctx, "play_run", {"action": "status", **reply_params}),
                     timeout=max(0.001, deadline - monotonic()),
                 )
             except asyncio.TimeoutError:
@@ -152,7 +154,7 @@ async def play_run(
         )
     if not isinstance(autopilot, bool) or not isinstance(stop_on_error, bool):
         return error("autopilot and stop_on_error must be booleans.")
-    if not is_number(sample_seconds) or not -math.inf < sample_seconds < math.inf:
+    if not _number(sample_seconds, -math.inf):
         return error("sample_seconds must be a finite number.")
     sample_seconds = max(0.5, min(60, sample_seconds))
     if capture_every_seconds is not None and not _number(capture_every_seconds, 1):
@@ -182,7 +184,7 @@ async def play_run(
         if err:
             return error(err)
     params = {"action": "start", "seconds": seconds, "autopilot": autopilot,
-              "stop_on_error": stop_on_error, "sample_seconds": sample_seconds}
+              "stop_on_error": stop_on_error, "sample_seconds": sample_seconds, **reply_params}
     if headless:
         params["headless"] = True
     for key, value in (("seeds", batch), ("input", items), ("until", condition),

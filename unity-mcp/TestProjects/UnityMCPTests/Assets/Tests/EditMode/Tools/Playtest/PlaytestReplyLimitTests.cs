@@ -157,9 +157,80 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
             Assert.IsTrue(JToken.DeepEquals(data, ReadArchive(output["data"])));
         }
 
-        private JObject Limit(object response, string directory = null)
+        [TestCase("results")]
+        [TestCase("completed_results")]
+        public void CompactBatchThatFits_KeepsOriginalCountsAndWholeErrors(string rowKey)
         {
-            var output = JObject.Parse(Json(PlaytestReplyLimit.Apply(response, directory ?? _directory)));
+            string message = "Camera lost " + new string('e', 600) + " at Camera.cs:42";
+            var data = CapturedBatch(rowKey);
+            data["sheet_order"] = new JArray(new JObject { ["path"] = "sheet-source.png" });
+            data["last_frame"] = new JObject { ["path"] = "preview.png", ["image_base64"] = "AAAA" };
+            foreach (var row in data[rowKey].OfType<JObject>())
+            {
+                row["first_errors"] = new JArray(message);
+                row["captures"][17]["error"] = message;
+                row["captures"][18]["why"] = "fault";
+                row["captures"][39]["why"] = "end";
+            }
+            var source = data.DeepClone();
+            var response = new SuccessResponse("Run status.", data);
+            Assert.Greater(Json(response).Length, PlaytestReplyLimit.MaxCharacters);
+
+            var limited = Limit(response, compact: true)["data"];
+
+            Assert.IsNull(limited["reply_limit"]);
+            Assert.IsNull(limited["sheet_order"]);
+            Assert.AreEqual("AAAA", limited["last_frame"].Value<string>("image_base64"));
+            Assert.AreEqual(5, limited[rowKey].Count());
+            foreach (var row in limited[rowKey])
+            {
+                Assert.AreEqual(40, row.Value<int>("capture_count"));
+                Assert.AreEqual(message, row["first_errors"][0].Value<string>());
+                Assert.AreEqual(message, row["capture_errors"][0].Value<string>("error"));
+                Assert.IsNull(row["timeline"]);
+                var reasons = row["captures"].Values<string>("why");
+                CollectionAssert.AreEqual(rowKey == "results" ? new[] { "fault" } : new[] { "fault", "end" }, reasons);
+            }
+            Assert.IsTrue(JToken.DeepEquals(source, data));
+            Assert.IsFalse(Directory.Exists(_directory));
+        }
+
+        [Test]
+        public void CompactBatchOverLimit_ShowsOriginalCountsAndArchivesFullData()
+        {
+            var data = CapturedBatch("results");
+            foreach (var capture in data["results"].SelectMany(row => row["captures"]))
+                capture["error"] = new string('e', 3_000);
+
+            var limited = Limit(new SuccessResponse("Finished.", data), compact: true)["data"];
+
+            Assert.IsNotNull(limited["reply_limit"]);
+            Assert.AreEqual(5, limited["results"].Count());
+            Assert.IsTrue(limited["results"].All(row => row.Value<int>("capture_count") == 40));
+            Assert.IsTrue(JToken.DeepEquals(data, ReadArchive(limited)));
+        }
+
+        [Test]
+        public void FullBatchWithThinnedCaptures_ShowsOriginalCounts()
+        {
+            var data = CapturedBatch("results");
+            foreach (var capture in data["results"].SelectMany(row => row["captures"]))
+                capture["path"] = new string('p', 600) + ".png";
+
+            var limited = Limit(new SuccessResponse("Finished.", data))["data"];
+
+            Assert.IsNotNull(limited["reply_limit"]);
+            Assert.AreEqual(5, limited["results"].Count());
+            Assert.IsTrue(limited["results"].Any(row => row["captures"].Count() < 40));
+            Assert.IsTrue(limited["results"].All(row => row.Value<int>("capture_count") == 40));
+            Assert.IsTrue(JToken.DeepEquals(data, ReadArchive(limited)));
+        }
+
+        private JObject Limit(object response, string directory = null, bool compact = false)
+        {
+            string path = directory ?? _directory;
+            var reply = compact ? PlaytestReplyLimit.ApplyRun(response, path, compact: true) : PlaytestReplyLimit.Apply(response, path);
+            var output = JObject.Parse(Json(reply));
             var text = (JObject)output.DeepClone();
             (text["data"] as JObject)?.Remove("image_base64");
             (text["data"]?["image"] as JObject)?.Remove("image_base64");
@@ -171,6 +242,22 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
         private static JObject ReadArchive(JToken data) => JObject.Parse(File.ReadAllText(data.Value<string>("full_data_path")));
 
         private static string Json(object value) => JsonConvert.SerializeObject(value);
+
+        private static JObject CapturedBatch(string rowKey)
+        {
+            var rows = Enumerable.Range(0, 5).Select(seed =>
+            {
+                var row = (JObject)SampledRun(120)["results"][0];
+                row["seed"] = seed;
+                row["captures"] = new JArray(Enumerable.Range(0, 40).Select(index => new JObject
+                {
+                    ["path"] = $"capture-{index}.png",
+                    ["why"] = "interval"
+                }));
+                return row;
+            });
+            return new JObject { ["status"] = rowKey == "results" ? "done" : "running", [rowKey] = new JArray(rows) };
+        }
 
         private static JObject SampledRun(int count)
         {

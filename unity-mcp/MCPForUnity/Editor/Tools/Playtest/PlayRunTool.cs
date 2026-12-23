@@ -19,20 +19,24 @@ namespace MCPForUnity.Editor.Tools.Playtest
         public static async Task<object> HandleCommand(JObject @params)
         {
             @params ??= new JObject();
+            bool compact = new ToolParams(@params).GetBool("compact");
             string action = @params["action"]?.ToString().ToLowerInvariant() ?? "start";
             if (action == "start")
             {
                 string error = PlaytestRun.Start(@params, out var data);
-                return PlaytestReplyLimit.Apply(error == null
+                return PlaytestReplyLimit.ApplyRun(error == null
                     ? (object)new SuccessResponse("play_run started; poll status or wait.", data)
-                    : new ErrorResponse(error), PlaytestStepper.CaptureDir);
+                    : new ErrorResponse(error), PlaytestStepper.CaptureDir, compact);
             }
             if (action == "stop") await PlaytestRun.Stop();
             else if (action != "status") return new ErrorResponse("action must be start, status or stop.");
             var status = PlaytestRun.Status();
             if (status == null) return new ErrorResponse("No play_run job in this editor session; a script reload or play mode exit ends a running job.");
-            if (status["status"].ToString() == "running") return PlaytestReplyLimit.Apply(new PendingResponse("play_run is running; poll status.", 1.0, status), PlaytestStepper.CaptureDir);
-            return PlaytestReplyLimit.Apply(new SuccessResponse("play_run finished.", status), PlaytestStepper.CaptureDir);
+            if (status["status"].ToString() == "running")
+                return PlaytestReplyLimit.ApplyRun(new PendingResponse("play_run is running; poll status.", 1.0, status),
+                    PlaytestStepper.CaptureDir, compact);
+            return PlaytestReplyLimit.ApplyRun(new SuccessResponse("play_run finished.", status),
+                PlaytestStepper.CaptureDir, compact);
         }
     }
 

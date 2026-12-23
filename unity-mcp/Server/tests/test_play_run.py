@@ -1,6 +1,7 @@
 """Contract for background play_run transport, validation and images."""
 import asyncio
 import json
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -31,7 +32,7 @@ def sender(monkeypatch):
     {"autopilot": 1}, {"stop_on_error": "true"}, {"camera": 1},
     {"input": [{"frame": 0, "do": "invalid", "key": "space"}]},
     {"input": [{"frame": 0, "do": "press", "axis": "leftStick/x", "value": float("inf")}]},
-    {"seconds": 10**1000},
+    {"seconds": 10**1000}, {"sample_seconds": 10**1000},
 ])
 def test_invalid_start_never_sends(sender, kwargs):
     result = asyncio.run(tool.play_run(CTX, **kwargs))
@@ -45,7 +46,7 @@ def test_start_forwards_parameters_once(sender):
                   until={"hook": "hp", "op": "<=", "value": 0}, stop_on_error=False,
                   watch=["hp"], sample_seconds=2, camera="Main Camera")
     asyncio.run(tool.play_run(CTX, **params))
-    sender.assert_awaited_once_with(CTX, "play_run", {"action": "start", **params})
+    sender.assert_awaited_once_with(CTX, "play_run", {"action": "start", "compact": True, **params})
 
 
 def test_batch_with_capture_interval_never_sends(sender):
@@ -62,18 +63,20 @@ def test_single_seed_with_capture_interval_is_forwarded(sender):
     asyncio.run(tool.play_run(CTX, seeds=[1], capture_every_seconds=10))
     sender.assert_awaited_once_with(CTX, "play_run", {
         "action": "start", "seconds": 120, "seeds": [1], "autopilot": True,
-        "stop_on_error": True, "sample_seconds": 5, "capture_every_seconds": 10,
+        "stop_on_error": True, "sample_seconds": 5, "capture_every_seconds": 10, "compact": True,
     })
 
 
-def test_wait_polls_to_done(sender, monkeypatch):
+@pytest.mark.parametrize("full", [False, True])
+def test_wait_polls_to_done(sender, monkeypatch, full):
     pending = {"success": True, "_mcp_status": "pending", "data": {"status": "running"}}
     done = {"success": True, "data": {"status": "done", "results": []}}
     sender.side_effect = [pending, pending, done]
     monkeypatch.setattr(tool, "sleep", AsyncMock())
-    assert asyncio.run(tool.play_run(CTX, action="wait")) == done
+    assert asyncio.run(tool.play_run(CTX, action="wait", full=full)) == done
     assert sender.await_count == 3
-    assert all(c.args == (CTX, "play_run", {"action": "status"}) for c in sender.await_args_list)
+    params = {"action": "status"} if full else {"action": "status", "compact": True}
+    assert all(c.args == (CTX, "play_run", params) for c in sender.await_args_list)
 
 
 def test_wait_timeout_keeps_last_status(sender, monkeypatch):
@@ -121,6 +124,7 @@ def test_headless_start_reuses_the_same_job_and_validation(sender, options):
     asyncio.run(tool.play_run(CTX, seeds=[3, 7], **options))
     params = sender.await_args.args[2]
     assert params["headless"] is True and params["action"] == "start"
+    assert params["compact"] is True
     assert params["seeds"] == [3, 7]
     sender.reset_mock()
     for conflict in ({"camera": "Main"}, {"capture_every_seconds": 5}):
@@ -210,6 +214,21 @@ def test_running_batch_summary_keeps_the_completed_seed_final_capture(sender):
     assert full["data"]["completed_results"] == [row]
 
 
+@pytest.mark.parametrize("package_compacted", [False, True])
+def test_compact_preserves_counts_and_diagnostics_for_both_package_shapes(sender, package_compacted):
+    error = {"why": "interval", "error": "camera lost " + "e" * 600 + " at Camera.cs:42"}
+    fault = {"why": "fault", "path": "fault.png"}
+    final = {"why": "end", "path": "end.png"}
+    captures = [{"why": "interval", "path": f"interval{i}.png"} for i in range(37)]
+    expected = {"capture_count": 40, "capture_errors": [error], "captures": [fault, final]}
+    row = deepcopy(expected) if package_compacted else {"captures": [*captures, error, fault, final]}
+    sender.return_value = {"success": True, "data": {"status": "running", "completed_results": [row]}}
+
+    result = asyncio.run(tool.play_run(CTX, action="status"))
+
+    assert result["data"]["completed_results"] == [expected]
+
+
 def test_description_mentions_completed_results():
     from services.registry import get_registered_tools
     description = next(t["description"] for t in get_registered_tools() if t["name"] == "play_run")
@@ -217,6 +236,8 @@ def test_description_mentions_completed_results():
 
 
 @pytest.mark.parametrize("action", ["stop", "status"])
-def test_single_send_actions(sender, action):
-    asyncio.run(tool.play_run(CTX, action=action))
-    sender.assert_awaited_once_with(CTX, "play_run", {"action": action})
+@pytest.mark.parametrize("full", [False, True])
+def test_single_send_actions(sender, action, full):
+    asyncio.run(tool.play_run(CTX, action=action, full=full))
+    params = {"action": action} if full else {"action": action, "compact": True}
+    sender.assert_awaited_once_with(CTX, "play_run", params)

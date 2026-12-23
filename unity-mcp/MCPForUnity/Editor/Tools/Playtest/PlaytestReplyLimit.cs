@@ -13,23 +13,37 @@ namespace MCPForUnity.Editor.Tools.Playtest
         internal const int MaxCharacters = 20_000;
         private const int NoticeBudget = 200;
 
-        internal static object Apply(object response, string directory)
+        internal static object Apply(object response, string directory) => ApplyRun(response, directory, compact: false);
+
+        internal static object ApplyRun(object response, string directory, bool compact)
         {
             var reply = JObject.FromObject(response);
             var data = reply["data"] as JObject;
+            if (compact && data != null) CompactRunData(data);
             var images = new[] { data, data?["image"] as JObject, data?["last_frame"] as JObject }
                 .Where(owner => owner?.Property("image_base64")?.Value.Type == JTokenType.String)
                 .Select(owner => (Owner: owner, Property: owner.Property("image_base64")))
                 .ToList();
             foreach (var image in images) image.Property.Remove();
-            if (Size(reply) <= MaxCharacters) return response;
+            if (Size(reply) <= MaxCharacters)
+            {
+                if (!compact || data == null) return response;
+                foreach (var image in images) image.Owner.Add(image.Property);
+                return reply;
+            }
 
-            long entries = (data ?? reply).Descendants().OfType<JArray>().Sum(array => (long)array.Count);
             foreach (var image in images) image.Owner.Add(image.Property);
-            string path = WriteFullData(data ?? reply, directory);
+            // The archive still contains all original details, including those omitted from compact replies.
+            var fullData = compact && data != null ? (JObject)JObject.FromObject(response)["data"] : data ?? reply;
+            long entries = fullData.Descendants().OfType<JArray>().Sum(array => (long)array.Count);
+            string path = WriteFullData(fullData, directory);
             foreach (var image in images) image.Property.Remove();
 
             if (data == null) reply["data"] = data = new JObject();
+            if (!compact)
+                foreach (var row in Runs(data))
+                    if (row["captures"] is JArray captures && captures.Count > 0)
+                        row["capture_count"] = captures.Count;
             if (path != null) data["full_data_path"] = path;
             var shortened = new List<string>();
             int budget = MaxCharacters - NoticeBudget;
@@ -56,7 +70,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 // Keep a verdict and sample endpoints for each seed when the detailed rows cannot all fit.
                 int excess = Size(reply) - budget;
                 var rows = Runs(data).ToList();
-                foreach (string field in new[] { "first_errors", "autopilot_error", "stop_reason", "captures", "motion_faults" })
+                foreach (string field in new[] { "first_errors", "autopilot_error", "stop_reason", "captures", "capture_errors", "motion_faults" })
                 {
                     if (excess <= 0) break;
                     var details = rows.Select(row => row.Property(field)).Where(property => property != null)
@@ -95,6 +109,38 @@ namespace MCPForUnity.Editor.Tools.Playtest
             return reply;
         }
 
+        private static void CompactRunData(JObject data)
+        {
+            foreach (string field in new[] { "image_base64", "mime", "sheet_order" })
+                data.Remove(field);
+            foreach (string key in new[] { "results", "completed_results" })
+            {
+                foreach (var row in Objects(data[key]))
+                {
+                    var captures = row["captures"] as JArray;
+                    foreach (string field in new[] { "timeline", "captures", "timing_source", "memory_source", "gc_alloc_mb" })
+                        row.Remove(field);
+                    if (row["motion_faults"] is JArray motionFaults && motionFaults.Count == 0)
+                        row.Remove("motion_faults");
+
+                    if (captures == null || captures.Count == 0) continue;
+                    row["capture_count"] = captures.Count;
+                    var failures = new JArray(captures.OfType<JObject>().Where(HasCaptureError));
+                    if (failures.Count > 0) row["capture_errors"] = failures;
+                    var selected = new JArray(captures.OfType<JObject>().Where(item => item.Value<string>("why") == "fault"));
+                    if (key == "completed_results")
+                    {
+                        var final = captures.OfType<JObject>().LastOrDefault(item => item.Value<string>("why") == "end"
+                            && !string.IsNullOrEmpty(item.Value<string>("path")) && !HasCaptureError(item));
+                        if (final != null) selected.Add(final);
+                    }
+                    if (selected.Count > 0) row["captures"] = selected;
+                }
+            }
+        }
+
+        private static bool HasCaptureError(JObject capture) => !string.IsNullOrEmpty(capture.Value<string>("error"));
+
         private static int Size(JToken token) => token.ToString(Formatting.None).Length;
 
         private static string WriteFullData(JObject data, string directory)
@@ -131,6 +177,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 case "first_errors":
                 case "motion_faults":
                 case "captures":
+                case "capture_errors":
                 case "sheet_order":
                     return true;
                 default:
@@ -203,10 +250,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
             return changed;
         }
 
-        private static IEnumerable<JObject> Runs(JObject data)
-        {
-            return (data["results"] as JArray ?? data["completed_results"] as JArray ?? new JArray()).OfType<JObject>();
-        }
+        private static IEnumerable<JObject> Runs(JObject data) =>
+            Objects(data["results"]).Concat(Objects(data["completed_results"]));
 
         private static void KeepDiagnosticDetails(JObject data)
         {
@@ -218,10 +263,12 @@ namespace MCPForUnity.Editor.Tools.Playtest
             foreach (var row in Runs(data))
             {
                 Keep(row, "index", "seed", "frames", "game_seconds", "wall_seconds", "stopped_by", "stop_reason",
-                    "until", "errors", "warnings", "first_errors", "autopilot_error", "timeline", "captures", "motion_faults");
+                    "until", "errors", "warnings", "first_errors", "autopilot_error", "timeline", "captures",
+                    "capture_count", "capture_errors", "motion_faults");
                 foreach (var sample in Objects(row["timeline"]))
                     Keep(sample, "t", "frame");
                 KeepCaptures(row["captures"]);
+                KeepCaptures(row["capture_errors"]);
                 KeepFaults(row["motion_faults"]);
             }
             if (data["summary"] is JObject summary)
