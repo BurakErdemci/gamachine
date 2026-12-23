@@ -214,7 +214,7 @@ interface ChatPanelProps {
   setOriginalCode?: (code: string) => void;
   refreshFileTree: () => void;
   openFile: (path: string) => void;
-  sendMessage: (msg: string) => void;
+  sendMessage: (msg: string, images?: undefined, videos?: undefined, files?: undefined, source?: 'crew') => unknown;
   onCliLogin?: (family: string) => void;
   messagesEndRef: React.RefObject<HTMLDivElement>;
   ipc: any;
@@ -1011,7 +1011,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             first={crewShown.first} opener={crewShown.opener}
             card={mcpGate && { of: mcpGate.helper ? mcpGate.helper.chatId ?? LEAD : LEAD, node: React.cloneElement(gateCard, { onOpenHelper: undefined }) }} cardInChat={cardWaits && !mcpGate}
             onBringCard={crew.onBringCard} onStop={crew.onStop} onStopAll={crew.onStopAll} onClear={crew.onClear}
-            onSend={sendMessage} onOpenFile={openFile} onTalk={crew.onTalk} fromTalk={'fromTalk' in crewShown && !!crewShown.fromTalk} onClose={closeCrew}
+            onSend={text => sendMessage(text, undefined, undefined, undefined, 'crew')} onOpenFile={openFile} onTalk={crew.onTalk} fromTalk={'fromTalk' in crewShown && !!crewShown.fromTalk} onClose={closeCrew}
           />
         )}
 

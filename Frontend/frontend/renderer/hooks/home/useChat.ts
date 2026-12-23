@@ -1088,6 +1088,7 @@ export const useChat = (
     files?: UserFileAttachment[],
     onDispatch?: (sizeError?: PhoneChatSizeError) => void,
     queued?: QueuedMessage,
+    source?: 'crew',
   ) => {
     if (!user || !API) return;
     if (files && files.length > 10) {
@@ -1095,8 +1096,9 @@ export const useChat = (
       return;
     }
     const requested = targetOverride ?? activeConvIdRef.current;
-    // The composer's browser chips (page notes, pages asked about) ride along with the user's own message.
-    const chips = origin === 'user' && !remote ? (queuedChips ?? takeBrowserChips(requested)) : [];
+    const fromComposer = origin === 'user' && source !== 'crew';
+    // Queued messages carry their own chips, and Ekip leaves the composer's chips in place.
+    const chips = fromComposer && !remote ? (queuedChips ?? takeBrowserChips(requested)) : [];
     const slot = rt(keyOf(requested));
     const onPhone = isRemotePage();
     const requestFields = (convId: number) => ({
@@ -1134,7 +1136,7 @@ export const useChat = (
           images, videos, files, ultracode, remote, ...(chips.length > 0 ? { chips } : {}),
         };
         patchConv(keyOf(requested), r => ({ queue: [...r.queue, item] }));
-        if (targetOverride == null && !onDispatch) setChatInput('');
+        if (fromComposer && targetOverride == null && !onDispatch) setChatInput('');
         onDispatch?.();
         // Terminal Claude Code: a message typed while Claude works reaches it
         // at the next tool boundary of the same turn, without stopping it.
@@ -1239,7 +1241,7 @@ export const useChat = (
     if (!queued?.clientId) updateMessages(prev => [...prev, userMsg]);
     // The message box holds the user's draft for the chat on screen; a wake
     // turn (possibly of a chat in the background) never typed into it.
-    if (origin === 'user' && targetOverride == null && !onPhone) setChatInput('');
+    if (fromComposer && targetOverride == null && !onPhone) setChatInput('');
 
     // Özel kart render edilen slash komutları → asistan mesajını etiketle.
     //   /usage   → Claude (Claude Code) + Codex (app-server rateLimits kartı)
@@ -1342,8 +1344,8 @@ export const useChat = (
         }
         return;
       }
-      if (onPhone && origin === 'user' && targetOverride == null && !onDispatch && onScreen()) setChatInput('');
-      onDispatch?.();
+      if (onPhone && fromComposer && targetOverride == null && !onDispatch && onScreen()) setChatInput('');
+      if (source !== 'crew') onDispatch?.();
       const response = await fetch(`${API}/chat-stream`, {
         method: 'POST',
         signal: controller.signal,
@@ -1351,6 +1353,7 @@ export const useChat = (
         body,
       });
 
+      if (source === 'crew' && response.ok) onDispatch?.();
       settleChips(response.ok);
       if (queued?.clientId) {
         if (response.ok) markSubmitted(targetConvId, queued.clientId);
