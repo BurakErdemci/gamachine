@@ -133,6 +133,12 @@
 .app[data-phone] .thread-col { padding: 12px 14px 46px; }
 /* the line that says what happens now stands in that lower margin (chat-motion.css) */
 .app[data-phone] .now-line { left: 14px; right: 14px; bottom: 9px; }
+/* no margin for a robot to hang into: it takes its own room in the line, and so it does at a name */
+.app[data-phone] .now-seat.has-robot { width: 40px; }
+.app[data-phone] .crew-cell { width: 100%; }
+.app[data-phone] .msg .who-dot.model-dot { width: 32px; height: 20px; border-radius: 0; background: none; }
+.app[data-phone] .who-seat { right: 0; }
+.app[data-phone] .who-dot:not(.is-taken)::before { content: ""; position: absolute; left: 0; top: 6px; width: 9px; height: 9px; border-radius: 50%; background: var(--m); }
 /* The empty new chat: no mascot column on a phone. */
 .app[data-phone] .empty-figure, .app[data-phone] .empty-mascot { display: none; }
 

@@ -378,5 +378,13 @@ export function playGoing(steps: ToolCallEntry[] | undefined, text: string): Pla
   return facts.busy ? facts : null;
 }
 
+/** The agent has the game in its own hands right now, step by step. A run it only started plays without it. */
+export function playsByHand(steps: ToolCallEntry[] | undefined): boolean {
+  const last = steps?.[steps.length - 1];
+  const call = last && last.success === undefined ? playCall(last) : null;
+  if (!call) return false;
+  return call.tool === 'run_script' ? (last!.progress?.frames ?? 0) > 0 : call.tool === 'play_step' || call.tool === 'play_session' && call.args.action !== 'stop';
+}
+
 /** Something was really played or seen, so it is worth more than a line in the step list. */
 export const playShows = (f: PlayFacts): boolean => f.runs.length > 0 || f.motionFaults.length > 0 || !!f.shot || (f.frames ?? 0) > 0 || !!f.scripted && (f.scripted.stepped || f.scripted.ran || f.scripted.looked) || !!f.scenarios || f.asked > 0 && !f.failed;

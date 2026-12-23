@@ -3,7 +3,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import React, { useEffect } from 'react'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { useAutoScroll } from '../renderer/hooks/home/useAutoScroll'
-import { glideHeight, holdRoom } from '../renderer/lib/motion'
+import { FOLLOWED, glideHeight, holdRoom } from '../renderer/lib/motion'
 
 const VIEW = 600
 let list = 1000 // height of the list without the kept room
@@ -132,6 +132,15 @@ describe('the chat glides', () => {
     resize(1060); travel()
     expect(room()).toBe(0)
     expect(top).toBe(460)
+  })
+
+  it('what stands at the end is told as soon as the view is put back', () => {
+    opened()
+    const seen: number[] = []
+    screen.getByTestId('thread').addEventListener(FOLLOWED, () => seen.push(top))
+    act(() => { holdRoom(screen.getByTestId('card')) })
+    resize(760)
+    expect(seen.at(-1)).toBe(400)
   })
 
   it('another chat opens at its end, without a ride through it', () => {

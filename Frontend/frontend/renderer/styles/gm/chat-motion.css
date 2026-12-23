@@ -184,22 +184,43 @@ code.decided-what { font-size: 13px; color: var(--ink); }
 .looks-row img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .looks-more { position: absolute; right: 8px; bottom: 8px; padding: 2px 8px; background: var(--paper-bg); color: var(--ink); font-size: 13px; line-height: 20px; }
 
-/* ---------- what the helpers at work saw last ---------- */
-/* it stands at the end like the line below it and covers what comes out from under it */
-/* never the browser's scroll anchor: text growing above it would throw the thread up by a whole line */
+/* ---------- the helpers at work ---------- */
+/* they stand at the end like the line below them, on one floor; what one of them sees of the game hangs over it.
+   Never the browser's scroll anchor: text growing above would throw the thread up by a whole line */
 .watch { position: relative; z-index: 1; background: var(--paper-bg); overflow-anchor: none; }
-.watch:not(:has(.watch-tile)) { display: none; }
-.watch-row { display: flex; flex-wrap: wrap; gap: 12px; margin: 0; padding: 4px 0 0; list-style: none; }
+.crew-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 14px 12px; margin: 0; padding: 4px 0 0; list-style: none; }
 /* a second helper never resizes the first */
-.watch-tile { flex: none; width: min(232px, calc(50% - 6px)); min-width: 0; }
-.watch-shot .chat-zoom-image { display: block; width: 100%; height: 100%; padding: 0; border: 0; background: var(--paper-sunk); cursor: zoom-in; clip-path: var(--clip-md); }
+.crew-cell { flex: none; width: calc(50% - 6px); min-width: 0; }
+@container stage (min-width: 780px) { .crew-cell { width: calc((100% - 24px) / 3); } }
 /* one shape whatever the picture is: the next one never changes the height of the chat */
-.watch-shot { aspect-ratio: 16 / 9; }
+.watch-shot { aspect-ratio: 16 / 9; width: min(232px, 100%); }
+.watch-shot .chat-zoom-image { display: block; width: 100%; height: 100%; padding: 0; border: 0; background: var(--paper-sunk); cursor: zoom-in; clip-path: var(--clip-md); }
 .watch-shot img { display: block; width: 100%; height: 100%; object-fit: cover; }
-.watch-who { display: flex; align-items: center; gap: 6px; width: 100%; padding: 6px 0 0; border: 0; background: none; font-size: 13px; line-height: 20px; color: var(--ink-dim); text-align: left; cursor: pointer; }
-.watch-who .nm { flex: none; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--ink); }
-.watch-who:hover .nm { text-decoration: underline; text-underline-offset: 3px; }
-.watch-does { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crew-bot { --rb: 56px; display: flex; align-items: flex-end; gap: 10px; max-width: 100%; padding: 6px 8px 0 0; border: 0; background: none; text-align: left; cursor: pointer; }
+.watch-shot + .crew-bot { padding-top: 8px; }
+.crew-words { display: flex; flex-direction: column; min-width: 0; padding-bottom: 1px; font-size: 14px; line-height: 20px; color: var(--ink-dim); transition: opacity 160ms ease-out; }
+.crew-words .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--ink); }
+.crew-bot:hover .nm { text-decoration: underline; text-underline-offset: 3px; }
+.crew-bot:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+.crew-does { display: block; min-width: 0; font-size: 13px; }
+/* the words of a step change in one place, as on the line below */
+.crew-does .step { position: relative; display: grid; min-width: 0; overflow: hidden; }
+.crew-does .step-text { grid-area: 1 / 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crew-does .step-text.is-out { animation-duration: 110ms; }
+.crew-does .step-text.is-in { animation-delay: 90ms; animation-fill-mode: backwards; }
+.crew-cell[data-phase="ask"] .crew-does { color: var(--accent-text); font-weight: 600; }
+.crew-cell.is-leaving .crew-words { opacity: 0; }
+
+/* the chat's own robot on the last line: it hangs into the margin, the words stand where they always stood */
+.now-seat.has-robot { --rb: 44px; position: relative; }
+.now-seat.has-robot .rb { position: absolute; right: -4px; bottom: -3px; }
+/* and at a name */
+.who-dot { position: relative; }
+.model-dot.who-dot.is-taken { background: none; box-shadow: none; }
+.who-seat { --rb: 32px; position: absolute; right: -6px; top: 50%; width: var(--rb); aspect-ratio: 376 / 306; transform: translateY(-58%); }
+.who-seat .rb-still { display: block; }
+.note-bot { --rb: 30px; margin: -6px -1px -4px -2px; }
+
 /* a helper's report: its own headings stay below the card's name, its line breaks stay line breaks */
 .msg-note-body.msg-body { white-space: normal; }
 .msg-note-body.msg-body p { white-space: pre-line; }
@@ -234,9 +255,23 @@ code.decided-what { font-size: 13px; color: var(--ink); }
 @container stage (max-width: 520px) {
   .thread-col { padding-bottom: 48px; }
   .now-line { left: 18px; right: 18px; bottom: 10px; }
+  /* no margin to hang into: the robot takes its own room in the line */
+  .now-seat.has-robot { width: 40px; }
+  .crew-cell { width: 100%; }
   .play, .play[data-wide] { --play-shot: 100%; }
   .play-main { flex-direction: column; gap: 12px; }
   .play[data-full] .play-text { flex: none; }
+}
+
+/* a name without a margin beside it: the panel of a helper, a very narrow chat (a phone: phone.css) */
+.helper-thread .msg .who-dot.model-dot { width: 32px; height: 20px; border-radius: 0; background: none; }
+.helper-thread .who-seat { right: 0; }
+.helper-thread .who-dot:not(.is-taken)::before { content: ""; position: absolute; left: 0; top: 6px; width: 9px; height: 9px; border-radius: 50%; background: var(--m); }
+@container stage (max-width: 520px) {
+  /* Arena keeps its margin at this width too */
+  :root:not([data-theme="arena"]) .msg .who-dot.model-dot { width: 32px; height: 20px; border-radius: 0; background: none; }
+  :root:not([data-theme="arena"]) .who-seat { right: 0; }
+  :root:not([data-theme="arena"]) .who-dot:not(.is-taken)::before { content: ""; position: absolute; left: 0; top: 6px; width: 9px; height: 9px; border-radius: 50%; background: var(--m); }
 }
 
 /* ---------- calm ---------- */

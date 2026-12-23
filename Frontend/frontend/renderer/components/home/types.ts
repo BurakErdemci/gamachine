@@ -119,6 +119,8 @@ export interface Message {
   notices?: MessageNotice[];
   /** How long the turn took, measured here. Only on an answer that finished by itself in this window. */
   took_ms?: number;
+  /** The user pressed Stop while it was being written (known in this window only). */
+  stopped?: boolean;
   authProvider?: string;
   /** Written on a paired phone (remote control). Renderer-only: the backend
    *  stores no message source, so a reload drops the marker. */

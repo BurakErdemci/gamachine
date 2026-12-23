@@ -203,6 +203,8 @@ export const useAutoScroll = ({ glide = false }: { glide?: boolean } = {}): Auto
     room.given = give;
     room.box.style.height = `${give}px`;
     if (pinnedRef.current && thread.scrollTop < top) thread.scrollTop = top;
+    // What stands at the end measured itself before the view was put back: it would be drawn out of place for a frame.
+    thread.dispatchEvent(new Event(FOLLOWED));
   }, []);
   const stopRef = useRef<AbortController | null>(null);
   const dropRoom = useCallback(() => {
