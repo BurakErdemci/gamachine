@@ -14,7 +14,7 @@ export interface Seen {
 }
 export const NOTHING_SEEN: Seen = { rect: null, windowId: null, full: [] }
 
-const isInt = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value)
+export const isInt = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value)
 const isNum = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
 
 const area = (a: Rect, b: Rect) => Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x))
@@ -56,7 +56,10 @@ export function look(rows: any[], target: { pid: number; window_id: number | nul
     .map(r => toDip(r.rect))
   const full = screens.filter(screen => {
     const front = rects.find(rect => area(rect, screen.bounds) > 0)
-    return !!front && covers(front, screen.bounds)
+    // The driver supplies visible bounds, which can equal the work area for either a game or
+    // a maximized window. A screen with no reserved area gives us no way to tell them apart.
+    return !!front && !covers(screen.workArea, screen.bounds)
+      && covers(front, screen.bounds) && covers(screen.bounds, front)
   }).map(screen => screen.id)
   return { rect: raw ? toDip(raw) : null, windowId: raw ? row.window_id : null, full }
 }

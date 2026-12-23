@@ -90,7 +90,9 @@
 .cul-face { --rb: 46px; }
 .cul-tag-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; container-type: inline-size; }
 /* Title size follows the text column so a wide theme font still fits whole; only a long helper name is cut. */
-.cul-tag-title { font-size: clamp(12px, 5.6cqi, 14.5px); font-weight: 600; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cul-tag-title { display: flex; gap: .28em; font-size: clamp(12px, 5.6cqi, 14.5px); font-weight: 600; line-height: 1.2; white-space: nowrap; }
+.cul-tag-title > span { flex: none; }
+.cul-agent-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 750; }
 .cul-tag-meta {
   display: flex; align-items: baseline; gap: 5px; min-width: 0;
   font-size: 12px; line-height: 1.25; color: var(--toast-info); white-space: nowrap;
@@ -114,6 +116,8 @@
 .cul-ind[data-form="small"] .cul-tag { flex-basis: 100%; gap: 6px; padding: 0 6px 0 8px; }
 .cul-ind[data-form="small"] .cul-face { --rb: 32px; }
 .cul-ind[data-form="small"] .cul-stop { width: 28px; height: 26px; padding: 0; justify-content: center; }
+.cul-small-alert { font-size: 16px; font-weight: 800; color: var(--toast-err); }
+.cul-alert-message { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* ---------- the right-panel tab ---------- */
 

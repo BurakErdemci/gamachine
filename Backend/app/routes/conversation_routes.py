@@ -4156,7 +4156,19 @@ Max 300 kelime. Türkçe yaz.
         _check_token(x_session_token)
         claimed = body.get("conversation_id")
         lookup_failed: list = []
-        owner, _ = _verified_mcp_owner(claimed, x_session_token, lookup_failed)
+        input_event = body.get("input")
+        input_id = input_event.get("id") if isinstance(input_event, dict) else None
+        if isinstance(input_id, str) and re.fullmatch(r"[0-9a-f]{32}", input_id):
+            phase = input_event.get("phase")
+            if phase == "end" and type(claimed) is int:
+                computer_activity.finish_input(claimed, input_id)
+                return {"stop": None}
+            if phase != "start":
+                input_id = None
+        else:
+            input_id = None
+        owner, _ = _verified_mcp_owner(claimed, x_session_token, lookup_failed,
+                                       allow_background_task=input_id is not None)
         params = body.get("params")
         if not isinstance(params, dict):
             params = {}
@@ -4168,7 +4180,16 @@ Max 300 kelime. Türkçe yaz.
             # A lookup that raised stays a refusal even when a later lookup recovers.
             halted = bool(lookup_failed) or _names_missing_chat(claimed, fail_closed=True)
         enabled = computer_settings.enabled(db)
-        if enabled and not halted and body.get("check") is not True:
+        if enabled and not halted and input_id is not None:
+            tool = input_event.get("tool")
+            if isinstance(tool, str) and tool in computer_activity.SCREEN_TOOLS:
+                step_tool = input_event.get("step_tool")
+                if not isinstance(step_tool, str) or step_tool not in computer_activity.SCREEN_TOOLS:
+                    step_tool = tool
+                computer_activity.record(None if owner is _UNKNOWN_OWNER else owner,
+                                         tool, {**params, "foreground": True}, "allow",
+                                         input_id=input_id, input_tool=step_tool)
+        elif enabled and not halted and body.get("check") is not True:
             computer_activity.record(None if owner is _UNKNOWN_OWNER else owner,
                                      "computer_run_steps", params, "allow")
         return {"stop": "halted" if halted else "disabled" if not enabled else None}
@@ -4376,6 +4397,7 @@ Max 300 kelime. Türkçe yaz.
         # user message. A failed lookup fails closed.
         if _is_ordinary_chat(conversation_id) is not False:
             _computer_halted.add(conversation_id)
+        computer_activity.end(conversation_id)
         _reject_computer_use_pending(conversation_id, computer_gate.HALTED_REASON, "computer_halt")
         _stop_browser_for_chat(conversation_id)
         return {"halted": True, "conversation_id": conversation_id}

@@ -8,6 +8,7 @@ from collections import OrderedDict
 import asyncio
 import json
 import re
+from uuid import uuid4
 
 import httpx
 from mcp.server.mcpserver import MCPServer
@@ -240,13 +241,15 @@ async def _merge_panel_windows(result, pid):
         return result
 
 
-async def _batch_stop(params, check_only=False) -> str | None:
+async def _batch_stop(params, check_only=False, *, input_event=None) -> str | None:
     try:
         body = {"params": {key: params.get(key) for key in ("bundle_id", "app_name", "pid", "window_id")}}
         if params.get("foreground") is True:
             body["params"]["foreground"] = True
         if check_only:
             body["check"] = True
+        if input_event is not None:
+            body["input"] = input_event
         conversation_id = approval_bridge._conversation_id_from_env()
         if type(conversation_id) is int:
             body["conversation_id"] = conversation_id
@@ -453,6 +456,20 @@ class BackendApprovals:
             params.update(risky=True, risk_reason=named_critical if not existing or existing in named_critical
                           else f"{existing} · {named_critical}")
         return await approval_bridge.request_approval(tool, params=params, workspace_path="")
+
+    @asynccontextmanager
+    async def foreground_input(self, tool, step_tool, params):
+        if approval_bridge._conversation_id_from_env() is None:
+            yield None
+            return
+        input_id = uuid4().hex
+        try:
+            stop = await _batch_stop(params, check_only=True, input_event={
+                "id": input_id, "phase": "start", "tool": tool, "step_tool": step_tool,
+            })
+            yield stop
+        finally:
+            await _batch_stop({}, check_only=True, input_event={"id": input_id, "phase": "end"})
 
     async def batch_stop(self, params):
         return await _batch_stop({key: value for key, value in params.items()
@@ -695,7 +712,8 @@ class ComputerServer:
                     refusal = await self._dispatch_refusal(params)
                     if refusal is not None:
                         return _text(refusal, True)
-                    return await driver.call(validated.driver_tool, forward_args)
+                    refusal, result = await self._foreground_dispatch(driver, tool, validated.driver_tool, forward_args, params)
+                    return _text(refusal, True) if refusal else result
             if _foreground(forward_args):
                 refusal, result = await self._fronted_call(
                     driver, pid, forward_args.get("window_id"), validated.driver_tool, forward_args, params)
@@ -733,8 +751,20 @@ class ComputerServer:
             refusal = await self._dispatch_refusal(params or {})
             if refusal is not None:
                 return refusal, None
-            result = await driver.call(tool, args)
-            return None, result
+            return await self._foreground_dispatch(driver, f"computer_{tool}", tool, args, params or {})
+
+    async def _foreground_dispatch(self, driver, tool, driver_tool, args, params):
+        lifecycle = getattr(self.approvals, "foreground_input", None)
+        if lifecycle is None:
+            return None, await driver.call(driver_tool, args)
+        step_tool = tool
+        if tool == "computer_run_steps":
+            step = args["steps"][0]
+            step_tool = "computer_" + (step.get("tool") or next(key for key in step if key in policy.STEP_TOOLS))
+        async with lifecycle(tool, step_tool, params) as stop:
+            if stop is not None:
+                return {"halted": HALTED_REASON, "disabled": INACTIVE_REASON}.get(stop, UNVERIFIED_REASON), None
+            return None, await driver.call(driver_tool, args)
 
     async def _run_steps_split(self, driver, forward_args, params):
         steps = forward_args["steps"]
@@ -806,7 +836,15 @@ class ComputerServer:
                     if refusal is not None:
                         stop_reason = _refusal_code(refusal)
                         break
-                result = await driver.call("run_steps", call_args)
+                if asked.get("foreground"):
+                    dispatch_params = {**asked, "window_id": window_id}
+                    refusal, result = await self._foreground_dispatch(
+                        driver, "computer_run_steps", "run_steps", call_args, dispatch_params)
+                    if refusal is not None:
+                        stop_reason = _refusal_code(refusal)
+                        break
+                else:
+                    result = await driver.call("run_steps", call_args)
                 report = result.structured_content
                 try:
                     if not (isinstance(report, dict) and isinstance(report.get("steps"), list)):

@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events'
+import { ComputerFrame } from '../main/helpers/computer-frame'
 import path from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ComputerLive, HALT_SHORTCUT, IDLE_MS, pickWindow, PLATE_OUT_MS, FRONT_MS, type ComputerLiveDeps } from '../main/helpers/computer-use-live'
@@ -67,6 +68,8 @@ function fixture(options: { platform?: string; saved?: string; panel?: boolean }
     win.setContentProtection = vi.fn()
     win.close = vi.fn(() => { win.destroyed = true; win.emit('closed') })
     win.showInactive = vi.fn()
+    win.moveTop = vi.fn()
+    win.setIgnoreMouseEvents = vi.fn()
     win.getPosition = () => [400, 300]
     win.setAlwaysOnTop = vi.fn()
     win.setVisibleOnAllWorkspaces = vi.fn()
@@ -333,6 +336,102 @@ describe('computer-use-live: active', () => {
     await vi.advanceTimersByTimeAsync(1500)
     expect(f.indicators).toHaveLength(1)
     expect(f.spawn).not.toHaveBeenCalled()
+    f.live.shutdown()
+  })
+})
+
+describe('computer-use-live: activity ownership', () => {
+  it('starts from a screen action followed by a read and uses the foreground lifetime', async () => {
+    const f = fixture({ panel: false })
+    const body = activeBody()
+    const start = body.last.at - 100
+    f.state.activity = {
+      ...body, last_screen: { ...body.last, at: start, tool: 'computer_type_text', foreground: true },
+      last: { ...body.last, tool: 'computer_window_state' },
+      foreground: { tool: 'computer_type_text', start_at: start, end_at: null, expires_at: start + 135_000 },
+    }
+    f.live.beginPolling()
+    await vi.advanceTimersByTimeAsync(FRONT_MS + 1000)
+    expect(f.live.status()).toMatchObject({ active: true, front: true, frontTool: 'computer_type_text' })
+    expect(f.indicators).toHaveLength(1)
+    f.state.activity.foreground.end_at = Date.now()
+    await vi.advanceTimersByTimeAsync(FRONT_MS - 500)
+    expect(f.live.status().front).toBe(true)
+    await vi.advanceTimersByTimeAsync(500)
+    expect(f.live.status().front).toBe(false)
+    f.live.shutdown()
+  })
+
+  it('legacy foreground status and Stop suppression belong to the same conversation', async () => {
+    const f = fixture({ panel: false })
+    const first = activeBody()
+    f.state.activity = { ...first, last: { ...first.last, foreground: true } }
+    await f.live.tick()
+    expect(f.live.status().front).toBe(true)
+    await vi.advanceTimersByTimeAsync(500)
+    f.state.activity = activeBody({ conversation_id: 8 })
+    await f.live.tick()
+    expect(f.live.status()).toMatchObject({ conversationId: 8, front: false })
+    await f.live.halt()
+    await f.live.tick()
+    expect(f.live.isLive()).toBe(false)
+    f.state.activity = first
+    await f.live.tick()
+    expect(f.live.status()).toMatchObject({ conversationId: 7, active: true })
+    f.live.shutdown()
+  })
+
+  it('does not arm at foreground expiry with the pointer the agent left on Stop', async () => {
+    const f = fixture({ panel: false })
+    let point = { x: 700, y: 45 }
+    f.deps.cursor = () => point
+    const body = activeBody()
+    f.state.activity = { ...body, last: { ...body.last, foreground: true } }
+    f.live.beginPolling()
+    await vi.advanceTimersByTimeAsync(FRONT_MS + 200)
+    const mouse = f.indicators[0].setIgnoreMouseEvents
+    expect(f.live.status().front).toBe(false)
+    expect(mouse.mock.calls).toEqual([[true]])
+    point = { x: 710, y: 45 }
+    await vi.advanceTimersByTimeAsync(80)
+    point = { x: 720, y: 45 }
+    await vi.advanceTimersByTimeAsync(80)
+    expect(mouse.mock.calls).toEqual([[true], [false]])
+    f.live.shutdown()
+  })
+
+  it('keeps answering a hand that rests on Stop while the agent goes on in the background', async () => {
+    const f = fixture({ panel: false })
+    let point = { x: 700, y: 45 }
+    f.deps.cursor = () => point
+    const body = activeBody()
+    f.state.activity = body
+    f.live.beginPolling()
+    await vi.advanceTimersByTimeAsync(600)
+    for (const x of [710, 720, 720]) { point = { x, y: 45 }; await vi.advanceTimersByTimeAsync(80) }
+    const mouse = f.indicators[0].setIgnoreMouseEvents
+    expect(mouse.mock.calls.at(-1)).toEqual([false])
+    for (let i = 1; i <= 4; i++) {
+      f.state.activity = { ...body, last: { ...body.last, at: body.last.at + i * 700 } }
+      await vi.advanceTimersByTimeAsync(700)
+    }
+    expect(mouse.mock.calls.at(-1)).toEqual([false])
+    expect(mouse.mock.calls).toHaveLength(2)
+    f.live.shutdown()
+  })
+
+  it('closes a plate with a failed navigation and retries at a bounded pace', async () => {
+    const f = fixture({ panel: false })
+    vi.mocked(f.deps.loadIndicator).mockRejectedValueOnce(new Error('page broken'))
+    f.state.activity = activeBody()
+    f.live.beginPolling()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(f.indicators).toHaveLength(1)
+    expect(f.indicators[0].close).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(f.indicators).toHaveLength(2)
+    f.indicators[1].emit('ready-to-show')
+    expect(f.indicators[1].showInactive).toHaveBeenCalledOnce()
     f.live.shutdown()
   })
 })
@@ -933,6 +1032,68 @@ describe('computer-use-live: the light frame', () => {
     expect(f.frame.dispose).toHaveBeenCalledTimes(2)
     await f.pass(600)
     expect(f.frame.place).not.toBeNull()
+    f.live.shutdown()
+  })
+
+  it('does not dispatch a listing queued before lock, even if initialization resolves later', async () => {
+    const f = framed()
+    f.act()
+    await f.live.tick()
+    f.live.screenLocked(true)
+    await f.pass(1200)
+    expect(f.windowCalls()).toHaveLength(0)
+    f.live.screenLocked(false)
+    await f.pass(300)
+    expect(f.windowCalls().map(m => m.params.name)).toEqual(['list_windows'])
+    f.live.shutdown()
+  })
+
+  it('drops a stale frame after two errors and restores it on the next listing', async () => {
+    const f = framed()
+    f.act({ foreground: true })
+    f.live.beginPolling()
+    await f.pass(100)
+    expect(f.frame.place).toEqual(SCREEN)
+    f.state.windows = { isError: true, content: [{ type: 'text', text: 'not available' }] }
+    await f.pass(1000)
+    expect(f.frame.place).toEqual(SCREEN)
+    await f.pass(1000)
+    expect(f.frame.place).toBeNull()
+    expect(f.indicators[0].close).not.toHaveBeenCalled()
+    f.state.windows = listing([app()])
+    await f.pass(1000)
+    expect(f.frame.place).toEqual(SCREEN)
+    f.live.shutdown()
+  })
+
+  it('raises the plate after the whole-screen strips are layered', async () => {
+    const f = framed()
+    const layer = vi.fn(() => true)
+    const frame = new ComputerFrame({ calm: () => true, strip: () => ({
+      place: vi.fn(), draw: vi.fn(), show: vi.fn(), hide: vi.fn(), opacity: vi.fn(), close: vi.fn(), layer,
+    }) })
+    f.live.shutdown()
+    const live = new ComputerLive({ ...f.deps, frame })
+    f.act({ foreground: true })
+    await live.tick()
+    await f.pass(100)
+    const moveTop = f.indicators[0].moveTop
+    expect(frame.place?.kind).toBe('screen')
+    expect(layer).toHaveBeenCalledTimes(4)
+    expect(moveTop).toHaveBeenCalledOnce()
+    expect(moveTop.mock.invocationCallOrder[0]).toBeGreaterThan(layer.mock.invocationCallOrder.at(-1)!)
+    live.shutdown()
+  })
+
+  it('reports a failed preference write and retains the saved frame setting', async () => {
+    const f = framed()
+    f.act()
+    await f.live.tick()
+    await f.pass(100)
+    f.fs.writeFileSync.mockImplementationOnce(() => { throw new Error('disk unavailable') })
+    expect(await f.live.invoke({ op: 'frame-on', visible: false })).toHaveProperty('error')
+    expect(f.live.status().frameOn).toBe(true)
+    expect(f.frame.place).toEqual(WINDOW)
     f.live.shutdown()
   })
 

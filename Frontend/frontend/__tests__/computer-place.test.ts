@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { framePlace, look, NOTHING_SEEN, platePlace, plateRect, screenOf, type Screen, type Seen } from '../main/helpers/computer-place'
 import { PlateHover } from '../main/helpers/computer-plate-hover'
@@ -11,6 +13,12 @@ const same = (r: any) => r
 const row = (window_id: number, pid: number, z_index: number, b: ReturnType<typeof box>, over = {}) =>
   ({ window_id, pid, z_index, bounds: b, is_on_screen: true, minimized: false, app_name: 'app.exe', ...over })
 const seen = (over: Partial<Seen>): Seen => ({ ...NOTHING_SEEN, windowId: 9, rect: box(100, 100, 800, 600), ...over })
+
+it('defines the shared integer guard once across placement and live activity', () => {
+  const sources = ['computer-place.ts', 'computer-use-live.ts']
+    .map(file => readFileSync(resolve('main/helpers', file), 'utf8'))
+  expect(sources.join('\n').match(/\bconst isInt\b/g)).toHaveLength(1)
+})
 
 describe('look: what the listed windows say', () => {
   it('finds the named window and gives its place in DIP', () => {
@@ -39,6 +47,15 @@ describe('look: what the listed windows say', () => {
     // Something lies over the game: it is not what the user looks at.
     expect(full([row(3, 6, 1, RIGHT.bounds), row(4, 7, 2, box(5, 5, 300, 300))])).toEqual([])
   })
+})
+
+it('keeps the frame when visible bounds match a screen with no reserved area', () => {
+  const screen = { ...RIGHT, workArea: RIGHT.bounds }
+  for (const bounds of [screen.bounds, box(-8, -8, 2576, 1456)]) {
+    const measured = look([row(9, 5, 1, bounds)], { pid: 5, window_id: 9 }, 1, [screen], same)
+    expect(measured.full).toEqual([])
+    expect(framePlace(measured, false, [screen], screen)?.kind).toBe('window')
+  }
 })
 
 describe('framePlace', () => {
@@ -115,7 +132,11 @@ describe('PlateHover: whose hand is on the plate', () => {
   })
   it('answers a hand that travels over it while the agent has the mouse, until it has rested a while', () => {
     expect(run(true, [[90, 30], [120, 30], [180, 32], [240, 35], [240, 35]])).toEqual([false, false, true, true, true])
-    const rest: [number, number][] = [[120, 30], [180, 32], ...Array(5).fill([180, 32])]
-    expect(run(true, rest, 1000)).toEqual([false, true, true, true, true, false, false])
+    const hover = new PlateHover()
+    expect(hover.update({ x: 40, y: 30 }, plate, true, 0)).toBe(false)
+    expect(hover.update({ x: 80, y: 30 }, plate, true, 80)).toBe(false)
+    expect(hover.update({ x: 120, y: 30 }, plate, true, 160)).toBe(true)
+    expect(hover.update({ x: 120, y: 30 }, plate, true, 240)).toBe(true)
+    expect(hover.update({ x: 120, y: 30 }, plate, true, 3200)).toBe(false)
   })
 })

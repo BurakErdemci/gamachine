@@ -4,7 +4,7 @@ import type { HttpClient } from './remote-control'
 import { WIN_ENV_KEYS } from './computer-use'
 import type { ComputerFrame } from './computer-frame'
 import { HOVER_MS, PlateHover, type Point } from './computer-plate-hover'
-import { framePlace, frontFirst, look, NOTHING_SEEN, platePlace, plateRect, sameRect, type PlateForm, type PlateOffset, type Screen, type Seen } from './computer-place'
+import { framePlace, frontFirst, isInt, look, NOTHING_SEEN, platePlace, plateRect, sameRect, type PlateForm, type PlateOffset, type Screen, type Seen } from './computer-place'
 
 /** One computer call the backend let through (Backend/app/computer_use/activity.py). */
 export interface LiveAction {
@@ -44,6 +44,7 @@ export interface LivePayload {
   who: LiveWho | null
   /** The agent has the mouse or the keyboard now (or had it a moment ago). */
   front: boolean
+  frontTool?: string | null
   plate: { form: PlateForm; preview: boolean }
   at: number
 }
@@ -139,6 +140,7 @@ export const PLATE_TOP = 10
 /** The page fades within this before its window closes. */
 export const PLATE_OUT_MS = 260
 const PLATE_FILE = 'computer-live-plate.json'
+const PLATE_RETRY_POLLS = 4
 
 // A listing takes the driver about 250 ms (23 Dec 2026), so it is asked for once a second and sooner after an action.
 export const LOOK_MS = 1000
@@ -160,7 +162,6 @@ interface Proxy {
   dead: boolean
 }
 
-const isInt = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value)
 const str = (value: unknown) => (typeof value === 'string' && value ? value : null)
 const int = (value: unknown) => (isInt(value) ? value : null)
 
@@ -209,7 +210,8 @@ function parseTarget(raw: any): LiveTarget | null {
 }
 
 /** Rows of a list_windows answer, from structured content or a JSON text block. */
-function windowRows(result: any): any[] {
+function windowRows(result: any): any[] | null {
+  if (result?.isError) return null
   const sources: unknown[] = []
   if (result?.structuredContent !== undefined) sources.push(result.structuredContent)
   for (const block of Array.isArray(result?.content) ? result.content : []) {
@@ -221,12 +223,12 @@ function windowRows(result: any): any[] {
     const rows = Array.isArray(source) ? source : (source as any)?.windows
     if (Array.isArray(rows)) return rows
   }
-  return []
+  return null
 }
 
 /** The window to mirror: on screen first, then frontmost (highest z_index). */
 export function pickWindow(result: unknown, pid: number): number | null {
-  const rows = windowRows(result)
+  const rows = (windowRows(result) ?? [])
     .filter(row => row && isInt(row.window_id) && (row.pid === undefined || row.pid === pid))
   rows.sort((a, b) => (Number(b.is_on_screen !== false) - Number(a.is_on_screen !== false)) || frontFirst(a, b))
   return rows.length ? rows[0].window_id : null
@@ -258,9 +260,10 @@ export class ComputerLive {
   private conversationId: number | null = null
   private startedAt: number | null = null
   private last: LiveAction | null = null
+  private lastScreen: LiveAction | null = null
   private target: LiveTarget | null = null
   private lastActiveSeen = 0
-  private haltedAt: number | null = null
+  private readonly haltedAt = new Map<number, number>()
   private haltError = false
   private readonly haltInFlight = new Map<number, Promise<unknown>>()
   private panelVisible = false
@@ -274,7 +277,10 @@ export class ComputerLive {
   /** The plate's page is fading; its window closes when this runs out. */
   private leaving: ReturnType<typeof setTimeout> | null = null
   private who: LiveWho | null = null
-  private frontAt = -Infinity
+  private legacyFrontAt = -Infinity
+  private input: { tool: string | null; start: number; end: number | null; expires: number } | null = null
+  private indicatorRetryPolls = 0
+  private lookMisses = 0
   private seen: Seen = NOTHING_SEEN
   private moving = false
   /** The windows were asked for once in this run: until then nobody knows which screen the work is on. */
@@ -323,8 +329,7 @@ export class ComputerLive {
 
   /** A screen was added, removed or rescaled: what was measured before no longer holds. */
   screensChanged() {
-    this.seen = NOTHING_SEEN
-    this.plateScreen = null
+    this.stopLooking()
     this.deps.frame?.dispose()
     if (this.stopped || !this.live) return
     this.arrange(true)
@@ -335,11 +340,13 @@ export class ComputerLive {
   screenLocked(locked: boolean) {
     this.away = locked
     if (locked) {
+      this.stopLooking()
       this.deps.frame?.dispose()
       this.closeIndicator()
     } else if (!this.stopped && this.live) {
       this.arrange(true)
       this.lookSoon()
+      this.updateCapture()
     }
   }
 
@@ -370,6 +377,7 @@ export class ComputerLive {
       // A missed poll is no news; the idle timer below still runs.
     }
     if (this.stopped) return
+    if (this.indicatorRetryPolls > 0) this.indicatorRetryPolls--
     if (data) this.apply(data)
     // The backend explicitly ends finished turns; the timer covers missed polls or old backends.
     if (this.live && data && data.active !== true && data.ended === true) {
@@ -387,25 +395,48 @@ export class ComputerLive {
     const last = parseAction(data.last)
     const conversationId = isInt(data.conversation_id) && data.conversation_id > 0 ? data.conversation_id : null
     if (data.active !== true || conversationId === null || !last) return
-    // After a halt, only an action newer than the halt (the user's next turn) counts.
-    if (this.haltedAt !== null && last.at <= this.haltedAt) return
-    // A read-only or invisible call (clipboard, listings, window state) never starts the live view;
-    // a run that is already live keeps going on whatever the agent calls next.
-    if (!this.live && !touchesScreen(last.tool)) return
+    const startedAt = int(data.started_at)
+    const newRun = conversationId !== this.conversationId
+      || ('last_screen' in data && startedAt !== null && startedAt !== this.startedAt)
+    const screen = 'last_screen' in data ? parseAction(data.last_screen)
+      : touchesScreen(last.tool) ? last : newRun ? null : this.lastScreen
+    // Old actions from a stopped run must not reopen it, even when followed by a read.
+    const haltedAt = this.haltedAt.get(conversationId)
+    if (haltedAt !== undefined) {
+      if (!screen || screen.at <= haltedAt) return
+      this.haltedAt.delete(conversationId)
+    }
+    if ((!this.live || newRun) && !screen) return
     this.lastActiveSeen = this.now()
-    // A capture in flight belongs to the old conversation/target; its reply must never wear the new labels.
-    let identityChanged = false
-    if (conversationId !== this.conversationId) {
-      identityChanged = true
+    let identityChanged = newRun
+    if (newRun) {
       this.conversationId = conversationId
-      // A failed Stop belonged to the previous conversation.
+      this.startedAt = startedAt ?? this.now()
       this.haltError = false
-      this.startedAt = isInt(data.started_at) ? data.started_at : this.now()
+      this.legacyFrontAt = -Infinity
+      this.input = null
+      this.windowCache = null
+      this.stopLooking()
+      this.deps.frame?.set(null)
     }
     this.who = parseWho(data.who)
-    const acted = last.at !== this.last?.at && touchesScreen(last.tool)
+    const acted = !!screen && (newRun || screen.at !== this.lastScreen?.at || screen.tool !== this.lastScreen?.tool)
     this.last = last
-    if (acted && last.foreground) this.frontAt = this.now()
+    this.lastScreen = screen
+    if ('foreground' in data) {
+      this.legacyFrontAt = -Infinity
+      const raw = data.foreground
+      const input = raw && isInt(raw.start_at) && isInt(raw.expires_at)
+        ? { tool: str(raw.tool), start: raw.start_at, end: int(raw.end_at), expires: raw.expires_at }
+        : null
+      if (input && (input.start !== this.input?.start || input.tool !== this.input?.tool)) this.disarmPlate()
+      this.input = input
+    } else {
+      this.input = null
+      if (acted && screen.foreground) this.legacyFrontAt = this.now()
+    }
+    // A step in the background moves no pointer: a hand that rests on Stop keeps it.
+    if (acted && screen.foreground) this.disarmPlate()
     const target = parseTarget(data.target)
     if (target?.pid !== this.target?.pid || target?.window_id !== this.target?.window_id) {
       this.windowCache = null
@@ -421,6 +452,9 @@ export class ComputerLive {
       this.registerShortcut()
       this.arrange(true)
       this.lookAgain(0)
+    } else if (newRun) {
+      this.arrange(true)
+      this.lookAgain(0)
     } else if (acted) {
       this.deps.frame?.beat()
       this.lookSoon()
@@ -434,11 +468,14 @@ export class ComputerLive {
     this.conversationId = null
     this.startedAt = null
     this.last = null
+    this.lastScreen = null
     this.target = null
     this.windowCache = null
     this.haltError = false
     this.who = null
-    this.frontAt = -Infinity
+    this.legacyFrontAt = -Infinity
+    this.input = null
+    this.indicatorRetryPolls = 0
     this.stopLooking()
     this.unregisterShortcut()
     this.deps.frame?.end()
@@ -449,10 +486,13 @@ export class ComputerLive {
   }
 
   private payload(frame: string | null): LivePayload {
+    const resolvedWindow = this.windowCache?.windowId
+    const target = this.target?.window_id === null && resolvedWindow != null
+      ? { ...this.target, window_id: resolvedWindow } : this.target
     return {
       active: this.live, running: this.deps.host.running, conversationId: this.conversationId,
-      startedAt: this.startedAt, last: this.last, target: this.target, frame, haltError: this.haltError,
-      who: this.who, front: this.inFront(), plate: { form: this.plateForm, preview: this.prefs.preview }, at: this.now(),
+      startedAt: this.startedAt, last: this.last, target, frame, haltError: this.haltError,
+      who: this.who, front: this.inFront(), frontTool: this.input?.tool ?? this.lastScreen?.tool, plate: { form: this.plateForm, preview: this.prefs.preview }, at: this.now(),
     }
   }
 
@@ -499,10 +539,7 @@ export class ComputerLive {
         // The panel already called the host's halt itself; only forget the run here.
         if (!isInt(conversationId)) break
         this.deps.onHalt?.()
-        if (conversationId === this.conversationId) {
-          this.haltedAt = this.now()
-          this.goIdle()
-        }
+        this.suppressRun(conversationId)
         return { halted: true }
       case 'open-panel':
         this.deps.focusMain()
@@ -510,7 +547,7 @@ export class ComputerLive {
       case 'frame-on':
         // Settings > Computer: only the light goes; the plate with Stop stays.
         if (typeof visible !== 'boolean') break
-        this.savePrefs({ frame: visible })
+        if (!this.savePrefs({ frame: visible })) return { error: 'Computer frame setting could not be saved.' }
         if (this.live) this.arrange(true)
         return { frameOn: visible }
       case 'calm':
@@ -520,7 +557,7 @@ export class ComputerLive {
         return { calm: visible }
       case 'plate-preview':
         if (typeof visible !== 'boolean') break
-        this.savePrefs({ preview: visible })
+        if (!this.savePrefs({ preview: visible })) return { error: 'Computer preview setting could not be saved.' }
         if (this.live) { this.arrange(true); this.emit(null) }
         this.updateCapture()
         return { preview: visible }
@@ -569,12 +606,17 @@ export class ComputerLive {
       return reply && typeof reply === 'object' && !Array.isArray(reply) && reply.error !== undefined
         ? result : { error: 'Computer-use halt failed.' }
     }
-    // A newer run that started while the halt was in flight is not the one the host stopped.
-    if (this.conversationId === conversationId) {
-      this.haltedAt = this.now()
-      this.goIdle()
-    }
+    this.suppressRun(conversationId)
     return result
+  }
+
+  private suppressRun(conversationId: number) {
+    const now = this.now()
+    for (const [id, at] of this.haltedAt) {
+      if (now - at > 2 * IDLE_MS) this.haltedAt.delete(id)
+    }
+    this.haltedAt.set(conversationId, now)
+    if (this.conversationId === conversationId) this.goIdle()
   }
 
   // --- shortcut ---------------------------------------------------------
@@ -597,7 +639,12 @@ export class ComputerLive {
 
   // --- frame and plate ---------------------------------------------------
 
-  private inFront() { return this.live && this.now() - this.frontAt < FRONT_MS }
+  private inFront() {
+    if (!this.live) return false
+    const now = this.now()
+    if (!this.input) return now - this.legacyFrontAt < FRONT_MS
+    return this.input.end === null ? now < this.input.expires : now - this.input.end < FRONT_MS
+  }
 
   /** Puts the frame and the plate where they belong now. `now`: without waiting for the shortest stay. */
   private arrange(now = false) {
@@ -662,20 +709,30 @@ export class ComputerLive {
     const { cursor } = this.deps
     if (!cursor || !win.setIgnoreMouseEvents) return
     this.hover = new PlateHover()
-    this.takesMouse = false
-    win.setIgnoreMouseEvents(true)
+    this.takesMouse = true
+    this.disarmPlate()
     const step = () => {
       this.hoverTimer = null
       if (this.indicator !== win || win.isDestroyed()) return
-      const takes = this.hover.update(cursor(), this.placed, this.inFront(), this.now())
-      if (takes !== this.takesMouse) {
-        this.takesMouse = takes
-        win.setIgnoreMouseEvents!(!takes)
-      }
+      const now = this.now()
+      const drag = this.input?.end === null && now < this.input.expires && /(?:^|_)drag$/.test(this.input.tool ?? '')
+      this.setPlateMouse(this.hover.update(cursor(), this.placed, this.inFront(), now, drag))
       this.hoverTimer = this.later(step, HOVER_MS)
     }
     if (this.hoverTimer) this.clear(this.hoverTimer)
     this.hoverTimer = this.later(step, HOVER_MS)
+  }
+
+  private disarmPlate() {
+    this.hover.action()
+    this.setPlateMouse(false)
+  }
+
+  private setPlateMouse(takes: boolean) {
+    const win = this.indicator
+    if (!win || win.isDestroyed() || !this.deps.cursor || takes === this.takesMouse) return
+    win.setIgnoreMouseEvents?.(!takes)
+    this.takesMouse = takes
   }
 
   private placed: Rect | null = null
@@ -694,10 +751,15 @@ export class ComputerLive {
   }
 
   private savePrefs(change: Partial<ComputerLive['prefs']>) {
-    this.prefs = { ...this.prefs, ...change }
-    try { this.deps.fs.writeFileSync(this.prefsFile(), JSON.stringify(this.prefs), { mode: 0o600 }) } catch (error) {
+    const prefs = { ...this.prefs, ...change }
+    try {
+      this.deps.fs.writeFileSync(this.prefsFile(), JSON.stringify(prefs), { mode: 0o600 })
+    } catch (error) {
       this.log('[cua-live] plate settings not saved', error instanceof Error ? error.message : String(error))
+      return false
     }
+    this.prefs = prefs
+    return true
   }
 
   /** The user dragged the plate: it keeps that distance from the top centre, on whichever screen it stands. */
@@ -735,20 +797,27 @@ export class ComputerLive {
     this.seen = NOTHING_SEEN
     this.moving = false
     this.looked = false
+    this.lookMisses = 0
     this.framedAt = -Infinity
     this.platedAt = -Infinity
     this.plateScreen = null
   }
 
   private async lookOnce(token: number) {
+    if (token !== this.lookToken || this.away) return
+    this.lookTimer = null
     let soon = false
     try {
       if (this.deps.host.running && this.deps.host.socketPath) {
         const proxy = await this.ensureProxy()
+        if (token !== this.lookToken || this.away) return
         // Every open window, of which only the target's place and whether one fills a screen are kept.
         const listing = await this.call(proxy, 'list_windows', {})
         if (token !== this.lookToken) return
-        const seen = look(windowRows(listing), this.target?.pid ? { pid: this.target.pid, window_id: this.target.window_id } : null,
+        const rows = windowRows(listing)
+        if (!rows) throw new Error('Invalid window listing')
+        this.lookMisses = 0
+        const seen = look(rows, this.target?.pid ? { pid: this.target.pid, window_id: this.target.window_id } : null,
           this.deps.pid ?? process.pid, this.deps.screens().all, this.deps.toDip ?? (rect => rect))
         // While the user drags or sizes the window the frame steps aside, and comes back where it rests.
         soon = !!this.seen.rect && !!seen.rect && seen.windowId === this.seen.windowId && !sameRect(seen.rect, this.seen.rect)
@@ -763,7 +832,11 @@ export class ComputerLive {
       if (token !== this.lookToken) return
       this.log('[cua-live] windows not listed', error instanceof Error ? error.message : String(error))
       this.killProxy()
-      this.looked = true
+      if (++this.lookMisses === 2) {
+        this.seen = NOTHING_SEEN
+        this.moving = this.looked = false
+        this.arrange(true)
+      }
     }
     if (token === this.lookToken) this.lookAgain(soon ? LOOK_SOON_MS : LOOK_MS)
   }
@@ -771,7 +844,7 @@ export class ComputerLive {
   // --- indicator --------------------------------------------------------
 
   private openIndicator() {
-    if (this.indicatorOpen()) return
+    if (this.indicatorOpen() || this.indicatorRetryPolls > 0) return
     const bounds = this.plateBounds()
     let win: IndicatorWindow
     try {
@@ -789,6 +862,7 @@ export class ComputerLive {
         webPreferences: { preload: this.deps.preload, backgroundThrottling: false },
       })
     } catch (error) {
+      this.indicatorRetryPolls = PLATE_RETRY_POLLS
       this.log('[cua-live] indicator failed', error instanceof Error ? error.message : String(error))
       return
     }
@@ -813,13 +887,16 @@ export class ComputerLive {
         if (!this.stopped) this.updateCapture()
       }
     })
-    try {
-      const loading = this.deps.loadIndicator(win)
-      if (loading && typeof (loading as Promise<unknown>).catch === 'function') {
-        (loading as Promise<unknown>).catch(error => this.log('[cua-live] indicator page failed', String(error)))
-      }
-    } catch (error) {
+    const loadFailed = (error: unknown) => {
+      if (this.indicator !== win) return
+      this.indicatorRetryPolls = PLATE_RETRY_POLLS
       this.log('[cua-live] indicator page failed', String(error))
+      this.closeIndicator()
+    }
+    try {
+      void Promise.resolve(this.deps.loadIndicator(win)).catch(loadFailed)
+    } catch (error) {
+      loadFailed(error)
     }
     this.updateCapture()
   }
@@ -851,7 +928,7 @@ export class ComputerLive {
   // --- frames -----------------------------------------------------------
 
   private wantsFrames() {
-    return this.live && this.deps.host.running && !!this.deps.host.socketPath && !!this.target?.pid
+    return this.live && !this.away && this.deps.host.running && !!this.deps.host.socketPath && !!this.target?.pid
       // The Computer tab, a paired browser's Screen tab, the card in the chat or the plate's unfolded picture needs live frames.
       && (this.panelVisible || this.remoteVisible || this.cardVisible || (this.prefs.preview && this.plateForm === 'full' && this.indicatorOpen()))
   }
@@ -902,6 +979,7 @@ export class ComputerLive {
     const target = this.target
     if (!target?.pid) return null
     const proxy = await this.ensureProxy()
+    if (token !== this.captureToken || this.away) return null
     let windowId = target.window_id
     if (windowId === null) {
       const cached = this.windowCache
