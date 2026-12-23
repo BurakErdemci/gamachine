@@ -71,7 +71,7 @@ const WRITE = /^(?:Write|WriteFile|write_file|write_to_file|save_file|create_fil
 const EDIT = /^(?:Edit|MultiEdit|NotebookEdit|edit_file|apply_patch|str_replace\w*|StrReplaceFile|(?:multi_)?replace_file_content|script_apply_edits|apply_text_edits)$/i;
 const READ = /^(?:Read|NotebookRead|read_\w+|ReadFile|view|view_\w+|show_image|Glob|Grep|GrepSearch|grep_search|search_\w+|find_\w+|list_\w+|harness_\w+|unity_window_capture|get_\w+|ReadMediaFile)$/i;
 const RUN = /^(?:Bash|BashOutput|Shell|powershell|commandExecution|run_command|run_terminal_command|run_shell_command|execute_command)$/i;
-const LEAD = /^(?:agent_(?:start|send|stop|list|models)|Task|Agent|Subagent|TodoWrite|todo_write|update_plan)$/;
+const LEAD = /^(?:agent_(?:start|send|message|stop|close|list|models)|Task|Agent|Subagent|TodoWrite|todo_write|update_plan)$/;
 const AWAIT = /^agent_(?:result|wait)$/;
 
 const LOOKS_ONLY = /^(?:cat|type|less|head|tail|ls|dir|tree|pwd|wc|file|stat|rg|grep|findstr|find|fd|Get-Content|Get-ChildItem|Get-Item|Select-String|Test-Path|Resolve-Path|cd|git (?:status|log|diff|show|ls-files|branch))(?=\s|$)/i;
@@ -114,7 +114,7 @@ export function stepDoing(tool: string, args?: unknown, target = ''): Doing {
   if (AWAIT.test(name)) return { phase: 'wait', key: 'now.crew' };
   const unity = /^mcp__unity-?mcp__|^unity-?mcp\./i.test(real.tool);
   if (name === 'team_board') return { phase: 'read', key: 'now.board' };
-  if (LEAD.test(name)) return { phase: 'lead', key: /^agent_(?:start|send)$|^Task$|^Agent$|^Subagent$/.test(name) ? 'now.handOut' : 'now.plan' };
+  if (LEAD.test(name)) return { phase: 'lead', key: /^agent_(?:start|send|message)$|^Task$|^Agent$|^Subagent$/.test(name) ? 'now.handOut' : 'now.plan' };
   if (WRITE.test(name)) return named('now.writeOne', 'now.write', 'write');
   if (RUN.test(name)) return onlyLooks(commandIn(args) || real.target) ? { phase: 'read', key: 'now.search' } : { phase: 'run', key: 'now.run' };
   if (EDIT.test(name)) return named('now.editOne', 'now.edit', 'write');
