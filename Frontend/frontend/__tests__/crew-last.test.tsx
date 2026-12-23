@@ -1,4 +1,4 @@
-﻿import React from 'react'
+import React from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { CrewScreen, type CrewScreenProps } from '../renderer/components/crew/CrewScreen'

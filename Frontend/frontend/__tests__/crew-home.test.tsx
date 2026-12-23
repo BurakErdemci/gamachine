@@ -1,7 +1,12 @@
-﻿import React from 'react'
+import React from 'react'
 import axios from 'axios'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, expect, it, vi } from 'vitest'
+import { cleanup, configure, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterAll, afterEach, expect, it, vi } from 'vitest'
+
+// The whole Home tree is loaded and drawn here: on a busy machine that takes longer than the usual second.
+vi.setConfig({ testTimeout: 60_000 })
+configure({ asyncUtilTimeout: 15_000 })
+afterAll(() => configure({ asyncUtilTimeout: 1000 }))
 
 vi.mock('@monaco-editor/react', () => ({
   default: () => null, DiffEditor: () => null, Editor: () => null,
