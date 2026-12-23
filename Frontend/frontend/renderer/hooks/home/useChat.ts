@@ -1,7 +1,7 @@
 import { useState, useCallback, useEffect, useRef, useMemo, useSyncExternalStore } from 'react';
 import { fileCard, removeFileCard, type FileCard, type FileRequest, type FileSetter } from '../../lib/fileCards';
 import axios from 'axios';
-import { Message, Conversation, UserData, AIConfig, GenerationMode, toGenerationMode, ChatActivity, ContextUsage } from '../../components/home/types';
+import { Message, Conversation, UserData, AIConfig, GenerationMode, toGenerationMode, ChatActivity, ContextUsage, ToolCallEntry } from '../../components/home/types';
 import { PendingFile } from '../../components/home/FileCreationApproval';
 import { confirmDialog } from '../../components/ui/ConfirmDialog';
 import { applyCardClosed, deliveryFromFetch, gateFailure } from './gateResponse';
@@ -13,6 +13,7 @@ import { stripBidi } from '../../lib/modelText';
 import { streamDraw } from '../../lib/streamDraw';
 import { keepPlaces } from '../../lib/answerFlow';
 import { keepLiveFacts, matchAnswers } from '../../lib/liveFacts';
+import { chatWork, endOf } from '../../lib/chatWork';
 import { decisionsOf, forgetDecisions, hasPendingDecision } from '../../lib/decisions';
 import { isBranchIn, leftTabOf } from '../../lib/convFamily';
 import {
@@ -137,6 +138,18 @@ const resolveArg = <T,>(arg: SetArg<T>, prev: T): T =>
   typeof arg === 'function' ? (arg as (p: T) => T)(prev) : arg;
 
 export type ConvStatus = 'running' | 'awaiting' | 'unread';
+
+/** What a working chat does at this moment, as the words and poses of its last line are read from (NowLine). */
+export interface ChatNow {
+  detail: string;
+  step: ToolCallEntry | null;
+  /** The step has its result. Kept apart: the step's object is filled in place. */
+  over: boolean;
+  /** Frames of the game went by in it. */
+  plays: boolean;
+  /** Words of the answer are there. */
+  wrote: boolean;
+}
 
 /** How a chat's last turn ended on its own; a user Stop records nothing. */
 export type TurnEnd = { seq: number; failed: boolean };
@@ -332,6 +345,10 @@ export const useChat = (
     }
     if (next.loading !== cur.loading) next.startedAt = next.loading ? patch.startedAt ?? Date.now() : null;
     runtimesRef.current = { ...runtimesRef.current, [id]: next };
+    // Every way a turn can end passes here: its own stream, one followed from outside, Stop.
+    if (cur.loading && !next.loading && id !== NO_CONV) {
+      chatWork.turnOver(id, next.messages, workspacePathRef.current, endOf(next.messages, !!patch.turnEnd?.failed));
+    }
     const draw = drawRef.current;
     const wait = piece ? draw.at + streamDraw.everyMs - Date.now() : 0;
     // More than the whole wait means the clock was set back.
@@ -2494,6 +2511,28 @@ export const useChat = (
     return out;
   }, [runtimes, activeConvId]);
 
+  // What each working chat does now, for the chat list. The same object until a step begins or ends or the
+  // status line changes, so a stream of words does not redraw the row.
+  const nowRef = useRef<Record<number, ChatNow>>({});
+  const chatNow = useMemo(() => {
+    const out: Record<number, ChatNow> = {};
+    let same = true;
+    for (const [key, r] of Object.entries(runtimes)) {
+      const id = Number(key);
+      if (id === NO_CONV || !r.loading) continue;
+      const last = r.messages[r.messages.length - 1];
+      const answer = last?.role === 'assistant' ? last : null;
+      const step = answer?.tool_calls?.[answer.tool_calls.length - 1] ?? null;
+      const next: ChatNow = { detail: r.activity?.detail ?? '', step, over: step?.success !== undefined, plays: !!step?.progress?.frames, wrote: !!answer?.content };
+      const was = nowRef.current[id];
+      const kept = was && (Object.keys(next) as (keyof ChatNow)[]).every(k => was[k] === next[k]);
+      if (!kept) same = false;
+      out[id] = kept ? was : next;
+    }
+    if (same && Object.keys(out).length === Object.keys(nowRef.current).length) return nowRef.current;
+    return (nowRef.current = out);
+  }, [runtimes]);
+
   const attention = useMemo(() => {
     const out: Record<number, ChatAttention> = {};
     for (const [key, r] of Object.entries(runtimes)) {
@@ -2527,7 +2566,7 @@ export const useChat = (
     fetchConversations, fetchMessages, createNewConversation,
     selectConversation, deleteConversation, saveRename,
     branchConversation, setBranchHidden, closeBranch, deleteBranch, renameConversation,
-    convStatus, attention,
+    convStatus, attention, chatNow,
     sendMessage, stopMessage, setWakeDefaults,
     queue: screen.queue, queuePaused: screen.queuePaused,
     bgTasks,
