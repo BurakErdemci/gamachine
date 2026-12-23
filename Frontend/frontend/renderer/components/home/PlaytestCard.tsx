@@ -1,4 +1,6 @@
-import React, { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useDialogKeys } from '../../hooks/useDialogKeys';
 import { useLang, type TKey } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { calm, glideHeight } from '../../lib/motion';
@@ -65,6 +67,7 @@ export function playHeadline(f: PlayFacts, t: T): string {
     return t('play.timeAll', { n });
   }
   if (f.frames) return t('play.stepped');
+  if (f.moreShots.length) return t('play.lookedMany', { n: f.moreShots.length + 1 });
   return t(f.shot ? 'play.looked' : 'play.opened');
 }
 
@@ -89,6 +92,69 @@ function useShot(path: string | undefined, workspacePath?: string | null) {
   }, [path, workspacePath]);
   // The last frame stays until the next one is ready, so the picture never blinks.
   return { url: shot?.url ?? null, waiting: !!path && shot?.path !== path };
+}
+
+function PlaytestGallery({ paths, firstUrl, workspacePath }: { paths: string[]; firstUrl: string; workspacePath?: string | null }) {
+  const { t } = useLang();
+  const opener = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const close = useCallback(() => {
+    setOpen(false);
+    opener.current?.focus();
+  }, []);
+  const label = t('play.pictureOf', { k: 1, n: paths.length });
+  return (
+    <>
+      <button ref={opener} className="chat-zoom-image" type="button"
+        aria-label={t('chat.image.enlarge', { name: label })} onClick={() => setOpen(true)}>
+        <img src={firstUrl} alt={label} />
+      </button>
+      {open && <PlaytestLightbox paths={paths} firstUrl={firstUrl} workspacePath={workspacePath} onClose={close} />}
+    </>
+  );
+}
+
+function PlaytestLightbox({ paths, firstUrl, workspacePath, onClose }: {
+  paths: string[]; firstUrl: string; workspacePath?: string | null; onClose: () => void;
+}) {
+  const { t } = useLang();
+  const panel = useRef<HTMLDivElement>(null);
+  const close = useRef<HTMLButtonElement>(null);
+  const [page, setPage] = useState(0);
+  const total = paths.length;
+  const index = Math.min(page, total - 1);
+  const move = useCallback((by: number) => {
+    setPage(current => Math.max(0, Math.min(total - 1, Math.min(current, total - 1) + by)));
+  }, [total]);
+  const navigate = useCallback((event: KeyboardEvent) => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    move(event.key === 'ArrowLeft' ? -1 : 1);
+  }, [move]);
+  useDialogKeys(panel, close, onClose, navigate);
+  const label = t('play.pictureOf', { k: index + 1, n: total });
+  return createPortal(
+    <div ref={panel} className="chat-img-lightbox play-lightbox" role="dialog" aria-modal="true" aria-label={t('play.pictures')}
+      onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
+      <button ref={close} className="chat-img-close" type="button" aria-label={t('chat.image.close')} onClick={onClose}>×</button>
+      {index === 0
+        ? <img src={firstUrl} alt={label} />
+        : <LightboxPicture key={paths[index]} path={paths[index]} workspacePath={workspacePath} label={label} />}
+      <div className="play-lightbox-nav">
+        <button type="button" className="chat-img-close" aria-label={t('play.previousPicture')} disabled={index === 0} onClick={() => move(-1)}>‹</button>
+        <span className="num" aria-live="polite" aria-label={label}>{index + 1} / {total}</span>
+        <button type="button" className="chat-img-close" aria-label={t('play.nextPicture')} disabled={index === total - 1} onClick={() => move(1)}>›</button>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function LightboxPicture({ path, workspacePath, label }: { path: string; workspacePath?: string | null; label: string }) {
+  const { t } = useLang();
+  const { url, waiting } = useShot(path, workspacePath);
+  return url ? <img src={url} alt={label} /> : <p role="status">{t(waiting ? 'chat.image.loading' : 'chat.image.failed')}</p>;
 }
 
 const Pips: React.FC<{ facts: PlayFacts; busy: boolean }> = ({ facts, busy }) => {
@@ -162,9 +228,7 @@ function useCarry(slot: React.RefObject<HTMLElement>, full: boolean) {
  */
 export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; live?: boolean; workspacePath?: string | null }> = ({ calls, earlier, live, workspacePath }) => {
   const { t } = useLang();
-  // The stream writes a reply into the call it already has, so the calls are compared by what they hold.
-  const held = calls.map(c => `${c.entry.id}:${c.entry.success}:${(c.entry.output ?? c.entry.summary ?? '').length}`).join();
-  const facts = useMemo(() => playFacts(calls, earlier), [held]); // eslint-disable-line react-hooks/exhaustive-deps
+  const facts = useMemo(() => playFacts(calls, earlier), [calls, earlier]);
   const { url, waiting } = useShot(facts.shot, workspacePath);
   const news = useContext(NewsContext);
   const busy = !!live && facts.busy;
@@ -227,6 +291,10 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
     facts.errors === 0 && !missingRuns && !missingScenarios ? t('play.clean') : facts.errors ? t('play.errors', { n: facts.errors }) : null,
     !busy && missingRuns && !headlineReportsMissingRuns(facts) ? t('play.cut', { k: played, n: facts.asked }) : null,
   ].filter(Boolean).join(' · ');
+  const motionCount = facts.motionFaults.reduce((total, fault) => total + fault.count, 0);
+  const motionKinds = [...new Set(facts.motionFaults.map(fault => fault.kind))];
+  const motionLabels = motionKinds.map(kind => t(`play.motion.${kind}`)).join(', ');
+  const motionDetail = [...new Set(facts.motionFaults.map(fault => stripBidi(fault.message)))].join('\n');
   const bad = !busy && (!!facts.failed || !!facts.errors || facts.runs.some(r => r.outcome === 'error' || !!r.errors) || !!facts.scenarios?.failed);
 
   return (
@@ -238,6 +306,11 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
             <p className="play-title" role="status">{title}</p>
             <Pips facts={facts} busy={busy} />
             {small && <p className="play-small num">{small}</p>}
+            {motionCount > 0 && (
+              <p className="play-small" title={motionDetail}>
+                {t(motionCount === 1 ? 'play.motionOne' : 'play.motionMany', { n: motionCount, kinds: motionLabels })}
+              </p>
+            )}
             {(facts.failed || facts.firstError) && !busy && <p className="play-error">{stripBidi(facts.failed || facts.firstError || '')}</p>}
             {full && facts.state.length > 0 && (
               <dl className="play-state">
@@ -247,7 +320,9 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
           </div>
           {drawn && url && (
             <div className="play-shot" style={{ aspectRatio: shape.current ?? undefined }}>
-              <ZoomableImage src={url} name={t('play.shot')} alt={t('play.shot')} />
+              {facts.shot && facts.moreShots.length > 0 && !waiting
+                ? <PlaytestGallery key={facts.shot} paths={[facts.shot, ...facts.moreShots]} firstUrl={url} workspacePath={workspacePath} />
+                : <ZoomableImage src={url} name={t('play.shot')} alt={t('play.shot')} />}
             </div>
           )}
         </div>

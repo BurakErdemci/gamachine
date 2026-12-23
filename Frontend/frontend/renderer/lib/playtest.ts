@@ -7,23 +7,27 @@
  * drops the piece it was cut in, and `cut` says that something is missing.
  */
 import type { ToolCallEntry } from '../components/home/types';
+import { asObject, captureShots, picturePath, readMotion, type MotionFault, type MotionReport } from './playtest-motion';
 
-const PLAY = /(?:^|[_./:])(play_session|play_step|play_run|play_capture|run_playtest)$/;
-export type PlayTool = 'play_session' | 'play_step' | 'play_run' | 'play_capture' | 'run_playtest';
+const PLAY = /(?:^|[_./:])(play_session|play_step|play_run|play_capture|run_playtest|execute_code)$/;
+export type PlayTool = 'play_session' | 'play_step' | 'play_run' | 'play_capture' | 'run_playtest' | 'execute_code';
 
 export interface PlayCall { tool: PlayTool; args: Record<string, unknown>; entry: ToolCallEntry }
 
-const asObject = (v: unknown): Record<string, any> => (v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, any> : {});
-
 export function playCall(entry: ToolCallEntry): PlayCall | null {
-  const direct = PLAY.exec(entry.tool || '');
-  if (direct) return { tool: direct[1] as PlayTool, args: asObject(entry.args), entry };
-  // Codex names every MCP call the same and keeps the tool and its (JSON text) arguments inside.
   const args = asObject(entry.args);
-  const inner = typeof args.tool === 'string' ? PLAY.exec(args.tool) : null;
-  if (!inner) return null;
-  const given = typeof args.arguments === 'string' ? readJson(args.arguments).value : args.arguments;
-  return { tool: inner[1] as PlayTool, args: asObject(given), entry };
+  const direct = PLAY.exec(typeof entry.tool === 'string' ? entry.tool : '');
+  // Codex names every MCP call the same and keeps the tool and its (JSON text) arguments inside.
+  const match = direct ?? (typeof args.tool === 'string' ? PLAY.exec(args.tool) : null);
+  if (!match) return null;
+  const tool = match[1] as PlayTool;
+  if (tool === 'execute_code') {
+    // Code execution stays a regular step unless its reply includes an actual look at the game.
+    const reply = readReply(entry);
+    if (!reply?.ok || !captureShots(reply.capture, reply.open).length) return null;
+  }
+  const given = direct ? args : typeof args.arguments === 'string' ? readJson(args.arguments).value : args.arguments;
+  return { tool, args: asObject(given), entry };
 }
 
 /** JSON as far as `text` goes. An object the text was cut in is in `open`; a number or word cut short is dropped. */
@@ -93,11 +97,12 @@ export function readJson(text: string): { value: unknown; cut: boolean; open: Se
   } catch { return { value: undefined, cut: false, open }; }
 }
 
-interface Reply { ok: boolean; error?: string; data: Record<string, any>; cut: boolean; open: Set<unknown> }
+interface Reply { ok: boolean; error?: string; data: Record<string, any>; capture: Record<string, unknown>; cut: boolean; open: Set<unknown> }
 
 function readReply(entry: ToolCallEntry): Reply | null {
   // agy puts the whole reply in `summary`; the others keep one line of it there.
-  const raw = (entry.output || entry.summary || '').replace(/\n… \[[^\]]*\]\s*$/, '');
+  const output = entry.output || entry.summary;
+  const raw = (typeof output === 'string' ? output : '').replace(/\n… \[[^\]]*\]\s*$/, '');
   const start = raw.indexOf('{');
   if (start < 0) return null;
   let read = readJson(raw.slice(start));
@@ -110,7 +115,7 @@ function readReply(entry: ToolCallEntry): Reply | null {
   const top = asObject(read.value);
   if (!('success' in top) && !('data' in top)) return null;
   const error = top.error ?? asObject(top.data).error;
-  return { ok: top.success !== false, error: typeof error === 'string' ? error : undefined, data: asObject(top.data), cut: read.cut, open: read.open };
+  return { ok: top.success !== false, error: typeof error === 'string' ? error : undefined, data: asObject(top.data), capture: asObject(top.capture), cut: read.cut, open: read.open };
 }
 
 /** `goal`: the condition the agent waited for came true, but nothing says it was a win. */
@@ -135,6 +140,8 @@ export interface PlayFacts {
   state: [string, string][];
   /** Full-size picture on disk (Library/GamachineCaptures). */
   shot?: string;
+  moreShots: string[];
+  motionFaults: MotionFault[];
   scenarios?: { passed: number | null; failed: number | null };
   /** Speed test only (no pictures). */
   bench: boolean;
@@ -203,12 +210,14 @@ interface PlayJob {
   runs: PlayRun[];
   asked: number;
   until: Record<string, unknown>;
+  motion: MotionReport[];
+  lastShot?: string;
   cut: boolean;
 }
 
 function newJob(call?: PlayCall): PlayJob {
   return {
-    runs: [], cut: false,
+    runs: [], motion: [], cut: false,
     asked: Array.isArray(call?.args.seeds) ? call.args.seeds.length : 1,
     until: asObject(call?.args.until),
   };
@@ -220,7 +229,7 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
     calls: calls.length,
     // Closing the game or asking about it is not playing.
     busy: calls.some(c => c.entry.success === undefined && !(c.tool === 'play_session' && c.args.action !== 'start')),
-    runs: [], asked: 0, cut: false, frames: 0, errors: null, state: [], bench: false,
+    runs: [], asked: 0, cut: false, frames: 0, errors: null, state: [], moreShots: [], motionFaults: [], bench: false,
   };
   const jobs = new Set<PlayJob>();
   const acceptedStart = (call: PlayCall, reply = readReply(call.entry)) =>
@@ -237,7 +246,11 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
     const list = Object.entries(asObject(state)).filter(([k]) => !outcomeKey(k)).map(([k, v]) => [k, plain(v)] as const).filter((e): e is [string, string] => e[1] !== null);
     if (list.length) facts.state = list;
   };
-  const seeShot = (path: unknown) => { if (typeof path === 'string' && /\.(png|jpe?g)$/i.test(path)) facts.shot = path; };
+  const seeShots = (paths: string[]) => {
+    if (!paths.length) return;
+    [facts.shot, ...facts.moreShots] = new Set(paths);
+  };
+  const seeShot = (path: unknown) => { if (picturePath(path)) seeShots([path]); };
 
   for (const call of calls) {
     const reply = readReply(call.entry);
@@ -248,7 +261,8 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
       setBench(call);
     }
     if (!reply) {
-      if (call.entry.success === false) facts.failed = (call.entry.output || call.entry.summary || '').split('\n')[0].slice(0, 160) || facts.failed;
+      const output = call.entry.output || call.entry.summary;
+      if (call.entry.success === false && typeof output === 'string') facts.failed = output.split('\n')[0].slice(0, 160) || facts.failed;
       continue;
     }
     if (!reply.ok) { facts.failed = reply.error?.split('\n')[0].slice(0, 160) ?? facts.failed; continue; }
@@ -270,7 +284,17 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
       jobs.add(now);
       if (typeof data.runs === 'number') now.asked = data.runs;
       const rows = Array.isArray(data.results) ? data.results : Array.isArray(data.completed_results) ? data.completed_results : null;
+      let lastShot: string | undefined;
       if (rows) {
+        rows.forEach((row, i) => {
+          const report = readMotion(asObject(row), reply.open);
+          const previous = now.motion[i];
+          // Compact and truncated replies can repeat a finished run with fewer details.
+          now.motion[i] = {
+            faults: previous && previous.faults.length > report.faults.length ? previous.faults : report.faults,
+            shots: [...new Set([...(previous?.shots ?? []), ...report.shots])],
+          };
+        });
         const whole = rows.filter(row => !reply.open.has(row)).map(asObject);
         const arrived = whole.map(row => ({
           outcome: outcomeOf(row, now.until), seed: typeof row.seed === 'number' ? row.seed : null,
@@ -286,10 +310,18 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
           seeState(row.final_state);
           const first = asObject(Array.isArray(row.first_errors) ? row.first_errors[0] : null).message;
           if (typeof first === 'string') facts.firstError ??= first.split('\n')[0].slice(0, 160);
-          for (const c of Array.isArray(row.captures) ? row.captures : []) seeShot(asObject(c).path);
+          for (const c of Array.isArray(row.captures) ? row.captures : []) {
+            const { why, path } = asObject(c);
+            if (why !== 'fault' && picturePath(path)) lastShot = path;
+          }
         }
       } else if (reply.cut && now.runs.length < now.asked) now.cut = true;
-      seeShot(asObject(data.last_frame).path);
+      const finalFrame = asObject(data.last_frame).path;
+      if (picturePath(finalFrame)) lastShot = finalFrame;
+      if (lastShot) now.lastShot = lastShot;
+      const faultShots = now.motion.flatMap(report => report.shots);
+      if (faultShots.length) seeShots(now.lastShot ? [...faultShots, now.lastShot] : faultShots);
+      else seeShot(lastShot);
     } else if (call.tool === 'play_step') {
       const frames = replyCount(data.frames_stepped, reply.cut ? null : 0);
       facts.frames = facts.frames === null || frames === null ? null : facts.frames + frames;
@@ -298,8 +330,9 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
       seeState(data.state);
       for (const c of Array.isArray(data.captures) ? data.captures : []) seeShot(asObject(c).path);
       seeShot(asObject(data.image).path);
-    } else if (call.tool === 'play_capture') seeShot(data.path);
-    else if (call.tool === 'run_playtest' && (reply.cut || typeof data.passed === 'number' || typeof data.failed === 'number')) {
+    } else if (call.tool === 'play_capture' || call.tool === 'execute_code') {
+      seeShots(captureShots(call.tool === 'play_capture' ? data : reply.capture, reply.open));
+    } else if (call.tool === 'run_playtest' && (reply.cut || typeof data.passed === 'number' || typeof data.failed === 'number')) {
       const missing = reply.cut ? null : 0;
       facts.scenarios = { passed: replyCount(data.passed, missing), failed: replyCount(data.failed, missing) };
     }
@@ -307,6 +340,7 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
   facts.busy ||= playing;
   for (const job of jobs) {
     facts.runs.push(...job.runs);
+    facts.motionFaults.push(...job.motion.flatMap(report => report.faults));
     facts.asked += job.asked;
     facts.cut ||= job.cut;
   }
@@ -331,4 +365,4 @@ export function playGoing(steps: ToolCallEntry[] | undefined, text: string): Pla
 }
 
 /** Something was really played or seen, so it is worth more than a line in the step list. */
-export const playShows = (f: PlayFacts): boolean => f.runs.length > 0 || !!f.shot || (f.frames ?? 0) > 0 || !!f.scenarios || f.asked > 0 && !f.failed;
+export const playShows = (f: PlayFacts): boolean => f.runs.length > 0 || f.motionFaults.length > 0 || !!f.shot || (f.frames ?? 0) > 0 || !!f.scenarios || f.asked > 0 && !f.failed;
