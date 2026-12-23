@@ -6,6 +6,7 @@ import { LIVE_FEATURES_EVENT } from '../../../lib/liveFeatures';
 import { stripBidi } from '../../../lib/modelText';
 import { isRemotePage } from '../../../lib/remote/transport';
 import { useKeepComputerPicture } from '../../../lib/liveWork';
+import { useComputerFrame } from '../../../lib/computerFrame';
 import {
   computerUseStatus, hasComputerUseSettingsIpc, isComputerUseError, openScreenSettings, removeComputerGrant,
   requestAccessibility, restartComputerUse, setComputerUseCardsOff, setComputerUseEnabled, type ComputerUseStatus,
@@ -106,6 +107,7 @@ export const ComputerUsePage = ({ saved, showToast }: { saved: () => void; showT
   };
 
   const [keepPicture, setKeepPicture] = useKeepComputerPicture();
+  const [frameOn, setFrameOn] = useComputerFrame();
   const enabled = status?.settings.enabled === true;
   const available = status?.available === true;
   const perms = status?.permissions;
@@ -183,6 +185,12 @@ export const ComputerUsePage = ({ saved, showToast }: { saved: () => void; showT
               />
             )}
           />
+          {!isRemotePage() && <SetRow
+            testId="cu-frame-row"
+            name={t('cu.set.frame')}
+            hint={t(frameOn ? 'cu.set.frameOn' : 'cu.set.frameOff')}
+            control={<SetSwitch checked={frameOn} onToggle={() => { void setFrameOn(!frameOn).then(ok => (ok ? saved() : fail())); }} label={t('cu.set.frame')} disabled={!desktop} testId="cu-frame-switch" />}
+          />}
           {!isRemotePage() && <SetRow
             testId="cu-keep-row"
             name={t('cu.set.keepPicture')}
