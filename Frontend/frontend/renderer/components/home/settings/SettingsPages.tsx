@@ -1,4 +1,5 @@
 import React from 'react';
+import axios from 'axios';
 
 import { useLang, type Lang, type TKey } from '../../../lib/i18n';
 import { displayName } from '../../../lib/displayName';
@@ -28,6 +29,71 @@ export const APP_VERSION: string = (appPackage as { version?: string }).version 
 
 // ───────────────────────────── Genel ─────────────────────────────
 
+export const HelperRetentionContext = React.createContext<{
+  api: string;
+  token?: string | null;
+  readOnly: boolean;
+} | null>(null);
+
+const RETENTION_DAYS = [7, 30, 90, 0] as const;
+type RetentionDays = typeof RETENTION_DAYS[number];
+
+const HelperRetentionRow = ({ saved }: { saved: () => void }) => {
+  const connection = React.useContext(HelperRetentionContext);
+  const { t } = useLang();
+  const [days, setDays] = React.useState<RetentionDays>(30);
+  const [ready, setReady] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const [failed, setFailed] = React.useState(false);
+  const api = connection?.api;
+  const token = connection?.token;
+  React.useEffect(() => {
+    if (!api) return;
+    let current = true;
+    setReady(false);
+    setFailed(false);
+    const config = token ? { headers: { 'X-Session-Token': token } } : undefined;
+    void axios.get(api + '/subagents/retention', config).then(response => {
+      if (!current) return;
+      if (RETENTION_DAYS.includes(response.data?.days)) {
+        setDays(response.data.days);
+        setReady(true);
+      } else setFailed(true);
+    }).catch(() => { if (current) setFailed(true); });
+    return () => { current = false; };
+  }, [api, token]);
+
+  if (!connection) return null;
+  const change = async (value: RetentionDays) => {
+    if (!ready || busy || connection.readOnly || value === days) return;
+    setBusy(true);
+    setFailed(false);
+    try {
+      const config = token ? { headers: { 'X-Session-Token': token } } : undefined;
+      const response = await axios.post(connection.api + '/subagents/retention', { days: value }, config);
+      if (response.data?.days !== value) throw new Error('Retention value was not saved');
+      setDays(value);
+      saved();
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const name = t('set.helperRetention');
+  return <SetRow
+    name={name} testId="helper-retention-row"
+    hint={failed ? <>{t('set.helperRetentionHint')} <span role="alert">{t('set.helperRetentionFailed')}</span></>
+      : t('set.helperRetentionHint')}
+    control={<span className="gm-select"><select aria-label={name} value={days}
+      disabled={!ready || busy || connection.readOnly} onChange={event => { void change(Number(event.target.value) as RetentionDays); }}>
+      {RETENTION_DAYS.map(value => <option key={value} value={value}>
+        {value === 0 ? t('set.helperRetentionNever') : t('set.helperRetentionDays', { n: value })}
+      </option>)}
+    </select><Chev /></span>}
+  />;
+};
+
 export const GeneralPage = ({
   lang, onLangChange, autoTitles, autoTitlesSaving, onToggleAutoTitles,
   dictationAutoLang, dictationAutoLangSaving, onToggleDictationAutoLang, onOpenGuide, onReplayTour, tourSteps, saved,
@@ -39,6 +105,7 @@ export const GeneralPage = ({
   saved: () => void;
 }) => {
   const { t } = useLang();
+  const helperRetention = React.useContext(HelperRetentionContext);
   return (
     <>
       <SetPageHead title={t('set.nav.genel')} lede={t('set.lede.genel')} />
@@ -59,15 +126,16 @@ export const GeneralPage = ({
           />
         </SetCard>
       </SetGroup>
-      {onToggleAutoTitles && (
+      {(onToggleAutoTitles || helperRetention) && (
         <SetGroup title={t('set.group.chat')} guide="settings-auto-title">
           <SetCard>
-            <SetRow
+            {onToggleAutoTitles && <SetRow
               name={t('settings.autoTitles')}
               hint={t('settings.autoTitlesHint')}
               control={<SetSwitch checked={autoTitles} label={t('settings.autoTitles')} testId="auto-titles-toggle"
                 disabled={autoTitlesSaving} onToggle={async () => { if (await onToggleAutoTitles() === true) saved(); }} />}
-            />
+            />}
+            {helperRetention && <HelperRetentionRow saved={saved} />}
           </SetCard>
         </SetGroup>
       )}

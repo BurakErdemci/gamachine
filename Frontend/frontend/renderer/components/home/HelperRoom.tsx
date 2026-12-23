@@ -69,10 +69,11 @@ export const HelperRoom: React.FC<{
   const { t } = useLang();
   const name = stripBidi(helper.name);
   const title = stripBidi(parentTitle);
-  const status = shownStatus(helper, asking);
-  const running = helper.status === 'running';
+  const compacted = helper.compacted_at != null;
+  const status = compacted ? helper.status : shownStatus(helper, asking);
+  const running = !compacted && helper.status === 'running';
   // Another card may be in hand: this helper's comes forward when its conversation is opened.
-  const needsCard = !approval && !!asking?.has(helper.chat_id);
+  const needsCard = !compacted && !approval && !!asking?.has(helper.chat_id);
   useEffect(() => { if (needsCard) onAskApproval(); }, [needsCard, helper.chat_id]); // eslint-disable-line react-hooks/exhaustive-deps
   const told = running ? 'tree.toldBy' : status === 'done' || status === 'idle' ? 'tree.ended.done' : 'tree.ended.other';
   return (
@@ -98,13 +99,13 @@ export const HelperRoom: React.FC<{
       </header>
       <HelperPane API={API} helper={helper} parentId={parentId} asking={asking} fetchedAt={fetchedAt} workspacePath={workspacePath} onStop={onStop}
         room={running ? <LiveTail key={helper.agent_id} helper={helper} asking={asking} fetchedAt={fetchedAt} workspacePath={workspacePath} /> : null} />
-      <footer className="hroom-foot">
+      {!compacted && <footer className="hroom-foot">
         {approval && <div className="hroom-card">{approval}</div>}
         <div className="hroom-told">
           <p>{t(told, { name })}</p>
           <button type="button" className="btn btn-ghost btn-sm" onClick={onWrite} data-testid="helper-room-write">{t('tree.write')}</button>
         </div>
-      </footer>
+      </footer>}
     </section>
   );
 };

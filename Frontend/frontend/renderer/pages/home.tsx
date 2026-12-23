@@ -18,6 +18,7 @@ import { CliLoginPanel } from '../components/home/CliLoginPanel';
 import { ChatPanel } from '../components/home/ChatPanel';
 import type { ProviderReady } from '../components/home/types';
 import { SettingsScreen } from '../components/home/settings/SettingsScreen';
+import { HelperRetentionContext } from '../components/home/settings/SettingsPages';
 import { APP_VERSION } from '../components/home/settings/SettingsPages';
 import type { SettingsPage } from '../components/home/settings/pages';
 import { ExportModal } from '../components/home/ExportModal';
@@ -232,6 +233,9 @@ export default function Home() {
   // The helpers of all chats, for the branches in the chat list.
   const { store: crew, working: crewWorking } = useCrewTree({
     API, token: auth.user?.sessionToken, chat: chat.activeConvId, status: chat.convStatus, chats: chat.conversations.length,
+    refreshChat: () => helpers.refresh(),
+    onDismissed: undo => { showToast(t('tree.cleared'), 'info', 6000, { action: { label: t('tree.undoClear'), onClick: undo } }); },
+    onDismissError: () => { showToast(t('tree.clearFailed'), 'error'); },
   });
   const chatStatus = useMemo(() => withCrew(chat.convStatus, crewWorking), [chat.convStatus, crewWorking]);
   // Re-read helpers at turn boundaries and when messages land, and signal when the parent can resume one.
@@ -254,16 +258,16 @@ export default function Home() {
   useEffect(() => { setOpenHelperId(null); }, [chat.activeConvId]);
   const openHelper = helpers.helpers.find(h => h.agent_id === openHelperId) ?? null;
   // A branch of the chat list opens its helper's conversation in the middle, in place of the main chat's.
-  const [room, setRoom] = useState<{ chat: number; agent: string } | null>(null);
+  const [room, setRoom] = useState<{ chat: number; agent: string; helper?: Helper } | null>(null);
   useEffect(() => { setRoom(r => (r && r.chat === chat.activeConvId ? r : null)); }, [chat.activeConvId]);
   const roomHelper = room && room.chat === chat.activeConvId
-    ? helpers.helpers.find(h => h.agent_id === room.agent) ?? crew.get(room.chat).find(h => h.agent_id === room.agent) ?? null : null;
+    ? helpers.helpers.find(h => h.agent_id === room.agent) ?? crew.get(room.chat).find(h => h.agent_id === room.agent) ?? room.helper ?? null : null;
   const openBranch = (h: Helper) => {
     const parent = chat.conversations.find(c => c.id === h.parent_conv);
     if (!parent || chat.editingId) return;
     setProfileOpen(false); closeGuide();
     if (!roomHelper) readAt.current = parent.id === chat.activeConvId && !chatScroll.isPinned ? readingPlace(threadRef.current) : null;
-    setRoom({ chat: parent.id, agent: h.agent_id });
+    setRoom({ chat: parent.id, agent: h.agent_id, helper: h });
     if (chat.activeConvId !== parent.id) void chat.selectConversation(parent);
   };
 
@@ -1201,6 +1205,7 @@ export default function Home() {
 
   // Pieces the desktop frame and the phone shell (components/phone/PhoneShell.tsx) both draw.
   const settingsScreen = (
+    <HelperRetentionContext.Provider value={API ? { api: API, token: auth.user?.sessionToken, readOnly: isRemotePage() } : null}>
     <SettingsScreen
       open={ai.showSettings} page={settingsPage} onPageChange={setSettingsPage}
       aiConfig={ai.aiConfig} availableModels={ai.availableModels} providersWithKeys={ai.providersWithKeys}
@@ -1222,6 +1227,7 @@ export default function Home() {
       onOpenProfile={openProfile} onProfileReset={() => { void profileStats.afterReset(); }}
       onOpenGuide={() => guide.openGuide()} onReplayTour={() => guide.openTour(1)} tourSteps={guide.coreSteps}
     />
+    </HelperRetentionContext.Provider>
   );
   // The chat's props as one object, and the panel itself passed in: the desktop stage keeps its
   // <ChatPanel> and <McpUnknownTray> inline, and each <ChatPanel> names the workspace-check prop
