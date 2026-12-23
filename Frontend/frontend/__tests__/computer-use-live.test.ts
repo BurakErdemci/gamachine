@@ -167,6 +167,37 @@ describe('computer-use-live: active', () => {
     f.live.shutdown()
   })
 
+  it('Stop from a card halts the chat of that card, also when another chat has the computer by now', async () => {
+    const f = fixture()
+    f.state.activity = activeBody()
+    f.live.beginPolling()
+    await vi.advanceTimersByTimeAsync(10)
+    f.host.invoke.mockClear()
+    await f.live.invoke({ op: 'halt', conversationId: 4 })
+    expect(f.host.invoke.mock.calls).toEqual([[{ op: 'halt', conversationId: 4 }]])
+    expect(f.onHalt).not.toHaveBeenCalled()
+    expect(f.live.status()).toMatchObject({ active: true, conversationId: 7 })
+    await f.live.invoke({ op: 'halt', conversationId: 7 })
+    expect(f.live.status()).toMatchObject({ active: false })
+    f.live.shutdown()
+  })
+
+  it('takes frames for a card in the chat only while one is on screen', async () => {
+    const f = fixture({ panel: false })
+    f.state.activity = activeBody()
+    f.live.beginPolling()
+    await vi.advanceTimersByTimeAsync(10)
+    f.indicators[0].emit('closed')
+    const during = async () => { const before = f.frames().length; await vi.advanceTimersByTimeAsync(1500); return f.frames().length - before }
+    expect(await during()).toBe(0)
+    await f.live.invoke({ op: 'card-visible', visible: true })
+    expect(await during()).toBeGreaterThan(0)
+    await f.live.invoke({ op: 'card-visible', visible: false })
+    await vi.advanceTimersByTimeAsync(300)
+    expect(await during()).toBe(0)
+    f.live.shutdown()
+  })
+
   it('spawns one MCP proxy on the host socket with a minimal, secret-free environment', async () => {
     const f = fixture()
     f.state.activity = activeBody()
