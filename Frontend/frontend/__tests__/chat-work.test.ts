@@ -121,3 +121,52 @@ describe('git changes as somebody reads them', () => {
   })
   it('compares paths by one key', () => { expect(fileKey('C:\\A\\b.cs')).toBe('c:/a/b.cs') })
 })
+
+it('counts two added blank lines in a replacement', () => {
+  const steps = [edit('A.cs', 'value', 'value\n\n')]
+  expect(touched(steps, P).files[0].size).toEqual({ add: 2, del: 0 })
+  expect(touched([create('B.cs', '\n')], P).files[0].size).toEqual({ add: 1, del: 0 })
+})
+
+it('omits the number when two fragments may belong to the same line', () => {
+  const steps = [edit('A.cs', 'foo', 'bar'), edit('A.cs', 'baz', 'qux')]
+  expect(touched(steps, P).files[0].size).toBeUndefined()
+})
+
+it('keeps the end of a surviving chat even after its heavy record ages out', () => {
+  const book = new WorkBook()
+  book.turnOver(1, [answer([edit('A.cs', 'x', 'y')])], P, 'fail', 1)
+  for (let i = 2; i <= 151; i++) book.turnOver(i, [answer([create('B.cs', 'x')])], P, 'done', i)
+  for (const copy of [book, new WorkBook()]) {
+    expect(copy.get(1)?.end).toBe('fail')
+    expect(copy.get(1)?.files).toEqual([])
+    expect(copy.get(151)?.files).toHaveLength(1)
+  }
+})
+
+it('records a failed turn without a project, retaining any earlier files', () => {
+  const book = new WorkBook()
+  book.turnOver(1, [answer([create('A.cs', 'x')])], P, 'done')
+  book.turnOver(1, [], null, 'fail')
+  book.turnOver(2, [], null, 'stop')
+  expect(book.get(1)?.end).toBe('fail')
+  expect(book.lay(1, P).files).toHaveLength(1)
+  expect(new WorkBook().get(2)?.end).toBe('stop')
+})
+
+it('counts each newly reported helper write once, invalidating the old line count', () => {
+  const book = new WorkBook()
+  book.turnOver(1, [answer([create('A.cs', 'x')])], P, 'done')
+  const report = (done: number) => helperFiles({
+    agent_id: '1', chat_id: 9, name: 'helper', status: 'running',
+    progress: { steps_done: done, last_steps: [{ tool: 'Edit', target: 'A.cs', ok: true }] },
+  }, P)
+  book.add(1, P, report(1), [])
+  expect(book.lay(1, P).files[0]).toMatchObject({ n: 2 })
+  expect(book.lay(1, P).files[0].size).toBeUndefined()
+  book.add(1, P, report(2), [])
+  expect(book.lay(1, P).files[0]).toMatchObject({ n: 3 })
+  const was = book.get(1)
+  book.add(1, P, report(2), [])
+  expect(book.get(1)).toBe(was)
+})

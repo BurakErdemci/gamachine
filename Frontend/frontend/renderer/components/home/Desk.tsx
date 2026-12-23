@@ -194,8 +194,8 @@ const GitRow: React.FC<{ file: ChangedFile; from?: string; open: boolean; onOpen
   const body = (
     <>
       <Ic>{fileGlyph(extOf(name))}</Ic>
-      <span className="dk-name">{name}</span>
-      <span className="dk-dir"><bdi>{dir}</bdi></span>
+      <span className="dk-name">{stripBidi(name)}</span>
+      <span className="dk-dir"><bdi>{stripBidi(dir)}</bdi></span>
       {/* "Changed" is what this list is about; only the other two are said. */}
       {word && <span className="dk-word" data-status={file.status}>{t(word)}</span>}
     </>
@@ -203,8 +203,8 @@ const GitRow: React.FC<{ file: ChangedFile; from?: string; open: boolean; onOpen
   return (
     <li>
       {/* A deleted file has nothing to open. */}
-      {file.status === 'deleted' ? <div className="dk-row" data-gone="" title={rel}>{body}</div>
-        : <button type="button" className="dk-row" title={rel} aria-current={open ? 'true' : undefined} onClick={() => onOpen(file.path)}>{body}</button>}
+      {file.status === 'deleted' ? <div className="dk-row" data-gone="" title={stripBidi(rel)}>{body}</div>
+        : <button type="button" className="dk-row" title={stripBidi(rel)} aria-current={open ? 'true' : undefined} onClick={() => onOpen(file.path)}>{body}</button>}
     </li>
   );
 };
@@ -215,9 +215,9 @@ const Group: React.FC<{ dir: string; files: ChangedFile[]; current: string | nul
   const [most, setMost] = useState(PAGE);
   return (
     <li>
-      <button type="button" className="dk-group" aria-expanded={open} aria-label={t('desk.folder', { ad: dir || './', n: files.length })} onClick={() => setOpen(v => !v)}>
+      <button type="button" className="dk-group" aria-expanded={open} aria-label={t('desk.folder', { ad: stripBidi(dir) || './', n: files.length })} onClick={() => setOpen(v => !v)}>
         <Ic className="ic dk-chev">{FT_ICON.chev}</Ic>
-        <span className="dk-dir"><bdi>{dir || './'}</bdi></span>
+        <span className="dk-dir"><bdi>{stripBidi(dir) || './'}</bdi></span>
         <span className="ws-count">{files.length}</span>
       </button>
       {open && (

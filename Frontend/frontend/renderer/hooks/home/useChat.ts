@@ -13,7 +13,7 @@ import { stripBidi } from '../../lib/modelText';
 import { streamDraw } from '../../lib/streamDraw';
 import { keepPlaces } from '../../lib/answerFlow';
 import { keepLiveFacts, matchAnswers } from '../../lib/liveFacts';
-import { chatWork, endOf } from '../../lib/chatWork';
+import { chatWork, endOf, type WorkEnd } from '../../lib/chatWork';
 import { decisionsOf, forgetDecisions, hasPendingDecision } from '../../lib/decisions';
 import { isBranchIn, leftTabOf } from '../../lib/convFamily';
 import {
@@ -183,6 +183,8 @@ interface ConvRuntime {
   loaded: boolean;
   loading: boolean;
   startedAt: number | null;
+  workScope: { project: string | null; before: ReadonlySet<number> } | null;
+  workSteps: readonly ToolCallEntry[];
   // Canlı aktivite: Claude'un o an ne yaptığı (düşünüyor/araç/subagent) + token sayacı.
   // Backend status event'lerinden beslenir; done/error/stop'ta temizlenir.
   activity: ChatActivity | null;
@@ -232,7 +234,7 @@ interface ConvRuntime {
 }
 
 const EMPTY_RUNTIME: ConvRuntime = {
-  messages: [], loaded: false, loading: false, startedAt: null, activity: null, contextUsage: null,
+  messages: [], loaded: false, loading: false, startedAt: null, workScope: null, workSteps: [], activity: null, contextUsage: null,
   pendingCommand: null, commandQueue: [], pendingQuestion: null, questionQueue: [],
   fileCards: [], bridgeGates: [], lastCard: 0, turnEnd: null,
   unread: false, unsynced: false, clientOnly: false, queue: [], queuePaused: false,
@@ -321,7 +323,7 @@ export const useChat = (
   const drawRef = useRef<{ at: number; timer?: ReturnType<typeof setTimeout> }>({ at: 0 });
   // `piece`: a piece of streamed text. The ref has it at once; the page draws it at most every
   // streamDraw.everyMs, together with what arrived meanwhile. Any other change draws at once.
-  const patchConv = useCallback((id: number, fn: (r: ConvRuntime) => Partial<ConvRuntime>, piece = false) => {
+  const patchConv = useCallback((id: number, fn: (r: ConvRuntime) => Partial<ConvRuntime>, piece = false, workEnd?: WorkEnd) => {
     const cur = runtimesRef.current[id] ?? EMPTY_RUNTIME;
     const patch = fn(cur);
     const next = { ...cur, ...patch };
@@ -343,11 +345,26 @@ export const useChat = (
         return entry;
       });
     }
-    if (next.loading !== cur.loading) next.startedAt = next.loading ? patch.startedAt ?? Date.now() : null;
+    if (next.loading && !cur.loading) {
+      next.startedAt = patch.startedAt ?? Date.now();
+      next.workScope = patch.workScope ?? { project: workspacePathRef.current, before: new Set(cur.messages.map(m => m.id)) };
+    } else if (!next.loading && cur.loading) {
+      next.startedAt = null;
+      next.workScope = null;
+      next.workSteps = EMPTY_RUNTIME.workSteps;
+    }
+    const scope = next.workScope;
+    if (!piece && patch.messages && scope) {
+      next.workSteps = next.messages.flatMap(m => m.role === 'assistant' && !scope.before.has(m.id) ? m.tool_calls ?? [] : []);
+    }
     runtimesRef.current = { ...runtimesRef.current, [id]: next };
     // Every way a turn can end passes here: its own stream, one followed from outside, Stop.
     if (cur.loading && !next.loading && id !== NO_CONV) {
-      chatWork.turnOver(id, next.messages, workspacePathRef.current, endOf(next.messages, !!patch.turnEnd?.failed));
+      const started = cur.workScope;
+      // A final server read can replace the live messages' ids and omit their steps.
+      const turn = cur.messages.filter(m => !started?.before.has(m.id));
+      const ending = next.messages.filter(m => !started?.before.has(m.id));
+      chatWork.turnOver(id, turn, started?.project ?? null, workEnd ?? endOf(ending, !!patch.turnEnd?.failed));
     }
     const draw = drawRef.current;
     const wait = piece ? draw.at + streamDraw.everyMs - Date.now() : 0;
@@ -1175,10 +1192,10 @@ export const useChat = (
       // while the conversation is being created; anything queued there in
       // that window belongs to the new chat.
       created = await createNewConversation();
-      const { queue: waiting, startedAt } = rt(NO_CONV);
+      const { queue: waiting, startedAt, workScope } = rt(NO_CONV);
       patchConv(NO_CONV, () => ({ loading: false, ...(created ? { queue: [] } : { queuePaused: waiting.length > 0 }) }));
       if (!created) { addBrowserChips(requested, chips); return; }
-      patchConv(created, r => ({ loading: true, startedAt, queue: [...waiting, ...r.queue] }));
+      patchConv(created, r => ({ loading: true, startedAt, workScope, queue: [...waiting, ...r.queue] }));
     }
     const targetConvId: number = requested || created!;
     // A user message hands the chat's browser tab back to the agent (a queued one does the
@@ -1550,15 +1567,18 @@ export const useChat = (
                   }
                   else if (data.type === 'tool_call') {
                     const args = typeof data.arguments === 'string' ? JSON.parse(data.arguments) : data.arguments;
-                    (updated.tool_calls ||= []).push({ tool: data.tool, args: args, summary: data.summary || undefined, id: data.tool_id || `c${nextClientMsgId()}`, at: updated.content.length });
+                    updated.tool_calls = [...(msg.tool_calls ?? []), { tool: data.tool, args, summary: data.summary || undefined, id: data.tool_id || `c${nextClientMsgId()}`, at: updated.content.length }];
                   }
                   else if (data.type === 'script_progress') {
                     // Cumulative, so one that was missed changes nothing.
-                    const running = updated.tool_calls?.find(t => t.id === data.tool_id);
-                    if (running && Array.isArray(data.shots)) running.progress = { calls: Number(data.calls) || 0, frames: Number(data.frames) || 0, errors: typeof data.errors === 'number' ? data.errors : null, shots: data.shots };
+                    if (Array.isArray(data.shots)) {
+                      updated.tool_calls = msg.tool_calls?.map(t => t.id === data.tool_id ? {
+                        ...t, progress: { calls: Number(data.calls) || 0, frames: Number(data.frames) || 0, errors: typeof data.errors === 'number' ? data.errors : null, shots: data.shots },
+                      } : t);
+                    }
                   }
                   else if (data.type === 'tool_result') {
-                    updated.tool_calls ||= [];
+                    updated.tool_calls = [...(msg.tool_calls ?? [])];
                     // 1) tool_id ile birebir eşle (en güvenilir); 2) sondan geriye ilk
                     // sonuçsuz aynı-isimli chip; 3) hiçbiri yoksa ayrı chip (örn. arka plan görevi).
                     let tc = data.tool_id ? updated.tool_calls.find(t => t.id === data.tool_id) : undefined;
@@ -1569,9 +1589,10 @@ export const useChat = (
                       }
                     }
                     if (tc) {
-                      tc.summary = data.summary ?? tc.summary;
-                      tc.success = data.success;
-                      if (data.output) tc.output = data.output;
+                      updated.tool_calls[updated.tool_calls.indexOf(tc)] = {
+                        ...tc, summary: data.summary ?? tc.summary, success: data.success,
+                        ...(data.output ? { output: data.output } : {}),
+                      };
                     } else {
                       updated.tool_calls.push({ tool: data.tool, summary: data.summary, success: data.success, output: data.output || undefined, at: updated.content.length });
                     }
@@ -1898,7 +1919,7 @@ export const useChat = (
     const id = followOf(convId).aiId;
     patchConv(convId, r => ({
       messages: r.messages.map(m => (m.id === id ? { ...m, content: (m.content || '') + text } : m)),
-    }));
+    }), true);
   };
   // Tool and status ring events of a followed turn, shown as the normal
   // stream shows them: tool cards on the bubble, the activity row's step and
@@ -1911,9 +1932,11 @@ export const useChat = (
       let activity = r.activity;
       const messages = r.messages.map(m => {
         if (m.id !== id) return m;
-        const calls = [...(m.tool_calls || [])];
+        const original = m.tool_calls ?? [];
+        let calls = original;
         for (const e of live) {
           if (e.kind === 'tool_call') {
+            if (calls === original) calls = [...original];
             const name = String(e.name ?? '');
             calls.push({ tool: name, args: undefined, summary: e.summary || undefined, id: `c${nextClientMsgId()}` });
             if (name !== 'TodoWrite') {
@@ -1922,6 +1945,7 @@ export const useChat = (
             }
           } else if (e.kind === 'tool_result') {
             const name = String(e.name ?? '');
+            if (calls === original) calls = [...original];
             let k = calls.length - 1;
             while (k >= 0 && !(calls[k].tool === name && calls[k].success === undefined)) k--;
             if (k >= 0) calls[k] = { ...calls[k], summary: e.summary ?? calls[k].summary, success: !!e.success };
@@ -1935,10 +1959,10 @@ export const useChat = (
             activity = { detail: cevir('activity.writing'), tokens: activity?.tokens };
           }
         }
-        return { ...m, tool_calls: calls };
+        return calls === original ? m : { ...m, tool_calls: calls };
       });
       return { messages, activity };
-    });
+    }, !live.some(e => e.kind === 'tool_call' || e.kind === 'tool_result'));
   };
   // The backend records turn_end just before it stores the reply, so a read
   // at turn end can miss the reply: the streamed placeholder stays on screen
@@ -2005,7 +2029,7 @@ export const useChat = (
       ...(status === 'stopped'
         ? { queuePaused: r.queuePaused || r.queue.length > 0 }
         : { turnEnd: { seq: ++eventSeqRef.current, failed }, queuePaused: r.queuePaused || (failed && r.queue.length > 0) }),
-    }));
+    }), false, status === 'stopped' ? 'stop' : failed ? 'fail' : 'done');
     endSentTurn(convId);
     void replayQueue(convId);
     if (status === 'done') drainQueueRef.current(convId);
@@ -2024,10 +2048,10 @@ export const useChat = (
       const startSeq = Number(events[i].seq);
       if (f.start === startSeq) { if (text) appendFollowed(convId, text); }
       else await beginFollow(convId, startSeq, text, events[i]);
-      if (f.start === startSeq && !end) showFollowedLive(convId, tail);
+      if (f.start === startSeq) showFollowedLive(convId, tail);
     } else if (f.start !== null) {
       if (text) appendFollowed(convId, text);
-      if (!end) showFollowedLive(convId, tail);
+      showFollowedLive(convId, tail);
     }
     if (end) await endFollow(convId, String(end.status ?? 'done'), f.start !== null || wasFollowing, !resync);
     // Results between turns have no live placeholder. Keep them separate
@@ -2416,7 +2440,7 @@ export const useChat = (
       // "Send now" without inject keeps its old rule: the queue waits paused
       // unless that message is still there to go out.
       ...(drainAfter ? {} : { queuePaused: r.queue.length > 0 }),
-    }));
+    }), false, 'stop');
     endSentTurn(key);
     // Claude Code's Stop: "If you have messages queued, Claude Code sends them
     // next" - once the backend has cancelled the turn. 'sent' ones wait for
@@ -2555,7 +2579,7 @@ export const useChat = (
     conversations, setConversations,
     activeConvId, setActiveConvId,
     messages, setMessages,
-    loading, setLoading, startedAt: screen.startedAt,
+    loading, setLoading, startedAt: screen.startedAt, turnProject: screen.workScope?.project ?? null, turnSteps: screen.workSteps,
     chatInput, setChatInput,
     contextUsage, setContextUsage, applyContextReport,
     isCompacting, setIsCompacting,

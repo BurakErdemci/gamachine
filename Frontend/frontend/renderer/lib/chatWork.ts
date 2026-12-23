@@ -60,9 +60,10 @@ export function writes(step: Pick<ToolCallEntry, 'tool' | 'args' | 'summary'>, p
   return named && /\.[A-Za-z0-9]{1,12}$/.test(named.trim()) ? inProject(named.trim(), project) : null;
 }
 
-const chop = (s: string) => s.replace(/\r?\n$/, '');
-/** Lines that came and went. The end of the last line is not a line of its own. */
-export const sizeOf = (before: string, after: string) => lineDelta(chop(before), chop(after));
+// The extra line lets lineDelta distinguish one blank line from an empty file.
+const withEnd = (text: string) => text ? text.replace(/\r?\n$/, '') + '\n\0' : '\0';
+/** Lines that came and went. A final terminator belongs to the preceding line. */
+export const sizeOf = (before: string, after: string) => lineDelta(withEnd(before), withEnd(after));
 
 export interface TextEdit { old: string; next: string; all: boolean }
 /** What a step did to its file's text: single replacements, a whole new text, or null when its arguments do not say. */
@@ -79,11 +80,45 @@ export function textOf(step: Pick<ToolCallEntry, 'args'>): { edits: TextEdit[] }
   return typeof a.content === 'string' ? { whole: a.content } : null;
 }
 
+type ChangeText = { edits: TextEdit[] } | { whole: string };
+
+const wholeLine = (text: string) => !text || text.endsWith('\n');
+
+function editSize(source: readonly TextEdit[]): WorkFile['size'] {
+  const edits: TextEdit[] = [];
+  for (const edit of source) {
+    const last = edits.at(-1);
+    if (last && last.next && last.next === edit.old) edits[edits.length - 1] = { ...edit, old: last.old };
+    else edits.push(edit);
+  }
+  if (edits.every(e => wholeLine(e.old) && wholeLine(e.next))) {
+    return sizeOf(edits.map(e => e.old).join(''), edits.map(e => e.next).join(''));
+  }
+  // Unrelated fragments may be on the same line. Their counts cannot be added.
+  if (edits.length !== 1) return undefined;
+  const { old, next } = edits[0];
+  if (!old || !next) return undefined;
+  return lineDelta(old, next);
+}
+
+function nextText(known: ChangeText, edits: readonly TextEdit[]): ChangeText | null {
+  if ('edits' in known) {
+    for (const edit of edits) known.edits.push(edit);
+    return known;
+  }
+  let whole = known.whole;
+  for (const { old, next } of edits) {
+    const at = whole.indexOf(old);
+    if (!old || at < 0 || whole.indexOf(old, at + 1) >= 0) return null;
+    whole = whole.slice(0, at) + next + whole.slice(at + old.length);
+  }
+  return { whole };
+}
+
 /** Files this list of steps changed. `now`: the one being written at this moment. */
 export function touched(steps: readonly ToolCallEntry[], project: string | null): { files: WorkFile[]; now: string | null } {
   const files = new Map<string, WorkFile>();
-  // Both sides of all edits of a file together: a line one step brought and the next one took away is not counted.
-  const sides = new Map<string, { old: string[]; next: string[] } | null>();
+  const sides = new Map<string, ChangeText | null>();
   let now: string | null = null;
   for (const step of steps) {
     if (step.success === false) continue;
@@ -94,13 +129,16 @@ export function touched(steps: readonly ToolCallEntry[], project: string | null)
     const fresh = files.get(key)?.fresh || /created successfully/i.test(step.output ?? '');
     files.set(key, { path, ...(fresh ? { fresh } : {}), n: (files.get(key)?.n ?? 0) + 1 });
     const text = textOf(step);
-    const known = sides.has(key) ? sides.get(key)! : { old: [], next: [] };
-    if (!text || !known || ('edits' in text && text.edits.some(e => e.all)) || ('whole' in text && !fresh)) sides.set(key, null);
-    // A whole text replaces everything the steps before it brought.
-    else if ('whole' in text) sides.set(key, { old: [], next: [text.whole] });
-    else sides.set(key, { old: [...known.old, ...text.edits.map(e => e.old)], next: [...known.next, ...text.edits.map(e => e.next)] });
+    const known = sides.has(key) ? sides.get(key) ?? null : { edits: [] };
+    if (!text) sides.set(key, null);
+    else if ('whole' in text) sides.set(key, fresh ? text : null);
+    else sides.set(key, known && !text.edits.some(e => e.all) ? nextText(known, text.edits) : null);
   }
-  for (const [key, side] of sides) if (side) files.set(key, { ...files.get(key)!, size: sizeOf(side.old.filter(Boolean).map(chop).join('\n'), side.next.filter(Boolean).map(chop).join('\n')) });
+  for (const [key, side] of sides) {
+    if (!side) continue;
+    const size = 'whole' in side ? sizeOf('', side.whole) : editSize(side.edits);
+    if (size) files.set(key, { ...files.get(key)!, size });
+  }
   // A step that never got its answer is not "now" once another one came after it.
   const last = steps[steps.length - 1];
   return { files: [...files.values()], now: last && last.success === undefined ? now : null };
@@ -119,12 +157,34 @@ export function endOf(messages: readonly Message[], failed: boolean): WorkEnd {
   return failed ? 'fail' : 'done';
 }
 
-/** The files a helper's record names. It keeps its last steps only, and a long path is cut: those are left out. */
-export function helperFiles(h: Helper, project: string | null): WorkFile[] {
+interface HelperTouch {
+  agent: string;
+  step: string;
+  done?: number;
+  elapsed?: number;
+  running: boolean;
+}
+type ReportedFile = WorkFile & { touch?: HelperTouch };
+interface HelperCursor {
+  last: HelperTouch;
+  seen: Set<string>;
+}
+
+/** The files in the helper's rolling list of completed steps. */
+export function helperFiles(h: Helper, project: string | null): ReportedFile[] {
+  const progress = h.progress;
+  if (progress?.phase === 'queued') return [];
   const by = { name: h.name, cast: castOf(h.provider_type, h.model_name) };
-  return (h.progress?.last_steps ?? []).filter(s => s.ok !== false).flatMap(s => {
-    const path = writes({ tool: s.tool, summary: s.target ?? '' }, project);
-    return path ? [{ path, by }] : [];
+  const steps = progress?.last_steps ?? [];
+  const done = progress?.steps_done;
+  const offset = Math.max(0, (done ?? steps.length) - steps.length);
+  return steps.flatMap((s, i) => {
+    const path = s.ok === false ? null : writes({ tool: s.tool, summary: s.target ?? '' }, project);
+    if (!path) return [];
+    return [{ path, by, touch: {
+      agent: h.agent_id, step: JSON.stringify([offset + i, s.tool, s.target, s.seconds]),
+      done, elapsed: progress?.elapsed_s, running: h.status === 'running',
+    } }];
   });
 }
 export const helperNow = (h: Helper, project: string | null): string | null =>
@@ -134,6 +194,8 @@ export const helperNow = (h: Helper, project: string | null): string | null =>
 export const FILES_MOST = 60;
 export const SHOTS_MOST = 24;
 const CHATS_MOST = 150;
+const STORAGE_CHARS_MOST = 2_000_000;
+const HELPER_HISTORY_MOST = 20;
 export const CHAT_WORK_KEY = 'gm.chatWork';
 
 /** Files not known yet are added at the end; a known one keeps its place and whoever touched it first. The same array when nothing is new. */
@@ -167,7 +229,9 @@ export class WorkBook {
   /** What was known of a chat apart from the steps below: from before this window, and from its helpers. */
   private base = new Map<number, ChatWork>();
   /** Every finished step of this window that touched a file or the game, each once. In memory only: their texts are what a change is shown from. */
-  private steps = new Map<number, Map<string, ToolCallEntry>>();
+  private steps = new Map<number, { project: string; entries: Map<string, ToolCallEntry> }>();
+  private heavy = new Set<number>();
+  private helperCursors = new Map<number, Map<string, HelperCursor>>();
   private listeners = new Set<() => void>();
   subscribe = (fn: () => void) => { this.listeners.add(fn); return () => { this.listeners.delete(fn); }; };
 
@@ -182,12 +246,18 @@ export class WorkBook {
           this.of.set(e[0], {
             ...EMPTY, at: w.at, project: w.project, end: ['done', 'fail', 'stop'].includes(w.end) ? w.end : null,
             // `n` counts the touches of one window; what was looked at is not remembered over a restart.
-            files: w.files.filter((f: any) => typeof f?.path === 'string').map(({ n: _n, ...f }: WorkFile) => f), shots: w.shots.filter((s: unknown) => typeof s === 'string'),
+            files: w.files.filter((f: any) => typeof f?.path === 'string').slice(-FILES_MOST).map(({ n: _n, ...f }: WorkFile) => f), shots: w.shots.filter((s: unknown) => typeof s === 'string').slice(-SHOTS_MOST),
           });
         }
       }
     } catch { /* No storage: the records live as long as the window. */ }
-    this.of.forEach((w, id) => this.base.set(id, w));
+    this.of.forEach((w, id) => {
+      if (w.files.length || w.shots.length) {
+        this.base.set(id, w);
+        this.heavy.add(id);
+      }
+    });
+    this.trim();
     return this.of;
   }
   get = (chat: number): ChatWork | null => this.all().get(chat) ?? null;
@@ -196,53 +266,133 @@ export class WorkBook {
     const all = this.all();
     all.delete(chat);
     all.set(chat, next);
-    while (all.size > CHATS_MOST) this.drop(all.keys().next().value!);
+    this.heavy.delete(chat);
+    if (next.files.length || next.shots.length) this.heavy.add(chat);
+    else this.clearHeavy(chat);
+    this.trim();
     this.save();
   }
-  private drop(chat: number) { this.all().delete(chat); this.base.delete(chat); this.steps.delete(chat); }
+  private clearHeavy(chat: number) {
+    this.heavy.delete(chat);
+    this.base.delete(chat);
+    this.steps.delete(chat);
+    this.helperCursors.delete(chat);
+  }
+  private drop(chat: number) {
+    this.all().delete(chat);
+    this.clearHeavy(chat);
+  }
+  private trimOldest() {
+    const chat = this.heavy.values().next().value;
+    if (chat === undefined) return;
+    const { at, end } = this.all().get(chat)!;
+    this.all().set(chat, { ...EMPTY, at, end });
+    this.clearHeavy(chat);
+  }
+  private trim() {
+    while (this.heavy.size > CHATS_MOST) this.trimOldest();
+  }
   private save() {
-    try { localStorage.setItem(CHAT_WORK_KEY, JSON.stringify([...this.all()])); } catch { /* as above */ }
+    try {
+      let text = JSON.stringify([...this.all()]);
+      while (text.length > STORAGE_CHARS_MOST && this.heavy.size) {
+        this.trimOldest();
+        text = JSON.stringify([...this.all()]);
+      }
+      localStorage.setItem(CHAT_WORK_KEY, text);
+    } catch { /* The in-memory record is still available. */ }
     this.listeners.forEach(fn => fn());
   }
 
   /** The steps of this window, with `more` that are not written down yet. */
-  stepsOf(chat: number, more: readonly ToolCallEntry[] = []): ToolCallEntry[] { return [...(this.steps.get(chat)?.values() ?? []), ...more]; }
+  stepsOf(chat: number, more: readonly ToolCallEntry[] = [], project?: string): ToolCallEntry[] {
+    const known = this.steps.get(chat);
+    const entries = known && (project === undefined || fileKey(known.project) === fileKey(project)) ? known.entries : null;
+    const persisted = [...(entries?.values() ?? [])];
+    if (!entries || !more.length) return [...persisted, ...more];
+    const saved = new Set(persisted);
+    return [...persisted, ...more.filter(step => step.id ? !entries.has(step.id) : !saved.has(step))];
+  }
 
   /** What `chat` left in `project`, a turn that still runs (`live`: its steps) included. */
   lay(chat: number, project: string, live: readonly ToolCallEntry[] = []): Pick<ChatWork, 'files' | 'shots'> & { now: string | null } {
     this.all();
     const base = this.base.get(chat);
     const mine = base && fileKey(base.project) === fileKey(project) ? base : EMPTY;
-    const steps = this.stepsOf(chat, live);
+    const steps = this.stepsOf(chat, live, project);
     const { files, now } = touched(steps, project);
-    return { files: joinFiles(mine.files, files), shots: joinShots(mine.shots, gameShots(steps, project)), now };
+    const joined = joinFiles(mine.files, files);
+    const previous = this.get(chat);
+    if (!previous || !previous.files.length || fileKey(previous.project) !== fileKey(project)) {
+      return { files: joined, shots: joinShots(mine.shots, gameShots(steps, project)), now };
+    }
+    const order = new Map(previous.files.map((f, i) => [fileKey(f.path), i]));
+    return {
+      files: [...joined].sort((a, b) => (order.get(fileKey(a.path)) ?? Infinity) - (order.get(fileKey(b.path)) ?? Infinity)),
+      shots: joinShots(mine.shots, gameShots(steps, project)), now,
+    };
   }
 
   /** A turn of `chat` is over. All its steps may be given again: a known one is not counted twice. */
   turnOver(chat: number, messages: readonly Message[], project: string | null, end: WorkEnd, at = Date.now()) {
-    if (!project) return;
     const was = this.get(chat);
-    const known = this.steps.get(chat) ?? new Map<string, ToolCallEntry>();
-    this.steps.set(chat, known);
+    if (!project) {
+      this.write(chat, { ...(was ?? EMPTY), end, at });
+      return;
+    }
+    const known = this.steps.get(chat);
+    const scope = known && fileKey(known.project) === fileKey(project) ? known : { project, entries: new Map<string, ToolCallEntry>() };
     for (const m of messages) if (m.role === 'assistant') m.tool_calls?.forEach((step, i) => {
-      if (step.success !== undefined && (writes(step, project) || playCall(step))) known.set(step.id ?? `${m.id}:${i}`, step);
+      if (step.success !== undefined && ((step.success && writes(step, project)) || playCall(step))) scope.entries.set(step.id ?? `${m.id}:${i}`, step);
     });
+    if (scope !== known && !scope.entries.size && was && fileKey(was.project) !== fileKey(project)) {
+      this.write(chat, { ...was, end, at });
+      return;
+    }
+    if (scope !== known && was && was.project && fileKey(was.project) !== fileKey(project)) this.clearHeavy(chat);
+    this.steps.set(chat, scope);
     const { files, shots } = this.lay(chat, project);
-    // The project on screen may have changed while the turn ran: nothing of this one is taken for the other's.
-    if (was && fileKey(was.project) !== fileKey(project) && !files.length && !shots.length) { this.write(chat, { ...was, end, at }); return; }
     this.write(chat, { files, shots, end, at, project });
   }
 
+  private newHelperTouch(chat: number, touch: HelperTouch): boolean {
+    let cursors = this.helperCursors.get(chat);
+    if (!cursors) this.helperCursors.set(chat, cursors = new Map());
+    let cursor = cursors.get(touch.agent);
+    const last = cursor?.last;
+    if (!cursor || (last && (
+      (!last.running && touch.running) ||
+      (touch.done !== undefined && last.done !== undefined && touch.done < last.done) ||
+      (touch.elapsed !== undefined && last.elapsed !== undefined && touch.elapsed < last.elapsed)
+    ))) {
+      cursor = { last: touch, seen: new Set() };
+      cursors.set(touch.agent, cursor);
+      if (cursors.size > FILES_MOST) cursors.delete(cursors.keys().next().value!);
+    }
+    cursor.last = touch;
+    if (cursor.seen.has(touch.step)) return false;
+    cursor.seen.add(touch.step);
+    if (cursor.seen.size > HELPER_HISTORY_MOST) cursor.seen.delete(cursor.seen.values().next().value!);
+    return true;
+  }
+
   /** What helpers of `chat` left, whenever their records say something new. */
-  add(chat: number, project: string | null, files: readonly WorkFile[], shots: readonly string[]) {
+  add(chat: number, project: string | null, files: readonly ReportedFile[], shots: readonly string[]) {
     if (!project || (!files.length && !shots.length)) return;
-    const was = this.get(chat) ?? { ...EMPTY, project };
+    const kept = this.get(chat);
+    const was = kept?.project ? kept : { ...(kept ?? EMPTY), project };
     if (fileKey(was.project) !== fileKey(project)) return;
-    const next = { ...was, files: joinFiles(was.files, files), shots: joinShots(was.shots, shots) };
+    const known = new Map(was.files.map(f => [fileKey(f.path), f]));
+    const additions = files.flatMap(({ touch, by, ...file }): WorkFile[] => {
+      if (touch && !this.newHelperTouch(chat, touch)) return [];
+      const first = known.get(fileKey(file.path));
+      const author = first ? first.by : by;
+      return [{ ...file, ...(author ? { by: author } : {}), ...(by ? { n: 1 } : {}) }];
+    });
+    const next = { ...was, files: joinFiles(was.files, additions), shots: joinShots(was.shots, shots) };
     if (next.files === was.files && next.shots === was.shots) return;
     const base = this.base.get(chat) ?? { ...EMPTY, project };
-    const known = new Set(was.files.map(f => fileKey(f.path)));
-    this.base.set(chat, { ...base, files: joinFiles(base.files, files.filter(f => !known.has(fileKey(f.path)))), shots: joinShots(base.shots, shots) });
+    this.base.set(chat, { ...base, files: joinFiles(base.files, additions), shots: joinShots(base.shots, shots) });
     this.write(chat, next);
   }
 

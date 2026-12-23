@@ -192,6 +192,7 @@ interface KodPaneProps {
   isDirty: boolean;
   onSave: () => void;
   onCloseFile: () => void;
+  diskChange?: { load: () => void; keep: () => void };
   /** The change on screen (the card's diff), or null. */
   diff: WsDiff | null;
   /** The card's handlers for that change, when a card is waiting on it. */
@@ -218,7 +219,7 @@ interface KodPaneProps {
  * the card's own handlers (lib/pendingChange.ts), so the card and the strip are one decision.
  */
 export const KodPane: React.FC<KodPaneProps> = ({
-  workspacePath, openedFilePath, isDirty, onSave, onCloseFile, diff, change: waiting, fileEditor, diffEditor, hint, empty, review, reviewEditor, onBack,
+  workspacePath, openedFilePath, isDirty, onSave, onCloseFile, diskChange, diff, change: waiting, fileEditor, diffEditor, hint, empty, review, reviewEditor, onBack,
 }) => {
   const { t } = useLang();
   const [view, setView] = useState<'file' | 'diff'>(diff ? 'diff' : 'file');
@@ -230,14 +231,20 @@ export const KodPane: React.FC<KodPaneProps> = ({
   const file = openedFilePath ? splitPath(openedFilePath, workspacePath) : null;
   const shown = view === 'diff' && diff ? 'diff' : file ? 'file' : diff ? 'diff' : 'none';
   const dPath = diff ? splitPath(diff.path || diff.name, workspacePath) : null;
-  const delta = diff ? lineDelta(diff.original, diff.modified) : null;
+  const original = diff?.original;
+  const modified = diff?.modified;
+  const delta = useMemo(() => original === undefined || modified === undefined ? null : lineDelta(original, modified), [original, modified]);
   const fresh = !!diff && !diff.original;
 
   // A file that did not exist has nothing to compare with: its text is the change.
   const change = review?.change ?? null;
   const reviewing = shown === 'file' && !!review?.on && !!change && change.source !== 'new';
   const about = shown === 'diff' && dPath ? dPath : file;
-  const size = shown === 'diff' ? delta : change && (reviewing || change.source === 'new') ? sizeOf(change.before, change.after) : review?.file?.size ?? null;
+  const before = change?.before;
+  const after = change?.after;
+  const showChangeSize = reviewing || change?.source === 'new';
+  const reviewSize = useMemo(() => showChangeSize && before !== undefined && after !== undefined ? sizeOf(before, after) : null, [showChangeSize, before, after]);
+  const size = shown === 'diff' ? delta : reviewSize ?? review?.file?.size ?? null;
   const by = shown === 'file' ? review?.file?.by : undefined;
 
   return (
@@ -294,6 +301,14 @@ export const KodPane: React.FC<KodPaneProps> = ({
               <button type="button" className="ed-btn ed-tab-x" aria-label={t('ws.closeFile', { ad: file.name })} title={t('ws.closeFile', { ad: file.name })} onClick={onCloseFile}><Ic>{X_ICON}</Ic></button>
             )}
           </span>
+        </div>
+      )}
+
+      {shown === 'file' && diskChange && (
+        <div className="ed-head ed-disk">
+          <span role="status">{t('file.diskChanged')}</span>
+          <button type="button" className="ed-btn" onClick={diskChange.load}>{t('file.loadDisk')}</button>
+          <button type="button" className="ed-btn" onClick={diskChange.keep}>{t('file.keepMine')}</button>
         </div>
       )}
 

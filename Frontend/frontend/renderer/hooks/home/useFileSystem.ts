@@ -23,6 +23,7 @@ export async function invokeVia(client: any, channel: string, ...args: unknown[]
 }
 
 const invokeChecked = (channel: string, ...args: unknown[]) => invokeVia(ipc, channel, ...args);
+const nameOf = (path: string) => path.split(/[\\/]/).pop() || path;
 
 // One file reaches this hook under several legitimate spellings: the tree hands
 // out absolute host paths, an approved agent operation names the file relative
@@ -97,18 +98,21 @@ const useLatestRequest = () => {
   // a caller cancel the in-flight request SELECTIVELY instead of cancelling
   // every pending request whenever anything changes.
   const konu = useRef<string | null>(null);
+  const pending = useRef(false);
   return useRef({
     // Become the owner; the returned predicate reports whether still the owner.
     claim: (bekleyen: string | null = null) => {
       const mine = ++seq.current;
       konu.current = bekleyen;
+      pending.current = true;
       return () => seq.current === mine;
     },
     // The path the owner is waiting for, or null when it has none to name.
     subject: () => konu.current,
+    pending: () => pending.current,
     // The owner announcing that its request is no longer in flight. Only the
     // current owner calls it, so it cannot erase a newer claim's subject.
-    settle: () => { konu.current = null; },
+    settle: () => { konu.current = null; pending.current = false; },
     // Watch the CURRENT owner without becoming it. Background readers — tree
     // refresh, directory expansion, git status, last-workspace restore — must be
     // droppable by a newer action, but claiming would make each of them cancel a
@@ -117,7 +121,7 @@ const useLatestRequest = () => {
     observe: () => { const seen = seq.current; return () => seq.current === seen; },
     // Become the owner without an async continuation of one's own — used by the
     // synchronous actions (close, switch, preview) that supersede pending work.
-    invalidate: () => { seq.current += 1; konu.current = null; },
+    invalidate: () => { seq.current += 1; konu.current = null; pending.current = false; },
   }).current;
 };
 
@@ -129,38 +133,60 @@ export const useFileSystem = (API: string, user: UserData | null, showToast: (ms
   const [fileTree, setFileTree] = useState<FileEntry[]>([]);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
   const [dirContents, setDirContents] = useState<Record<string, FileEntry[]>>({});
-  const [openedFilePath, setOpenedFilePath] = useState<string | null>(null);
-  const [code, setCode] = useState('');
-  const [originalCode, setOriginalCode] = useState('');
-  const [isDirty, setIsDirty] = useState(false);
+  const [openedFilePath, storeOpenedPath] = useState<string | null>(null);
+  const [code, storeCode] = useState('');
+  const [originalCode, storeOriginal] = useState('');
+  const isDirty = code !== originalCode;
+  const [diskChange, storeDiskChange] = useState<{ path: string } | null>(null);
+  const [retryDiskRead, setRetryDiskRead] = useState(0);
+  const [saving, setSaving] = useState(false);
   // The editor and the 3D preview share one content area, so at most one of
   // `openedFilePath` / `previewFile` may be set. The invariant lives here
   // because both are written here.
   const [previewFile, setPreviewFile] = useState<{ path: string; name: string } | null>(null);
 
-  // The editor path as it is RIGHT NOW, for the async continuations that must
-  // not answer from the render they were created in. Assigned during render
-  // rather than from an effect on purpose: an IPC reply is a promise
-  // continuation, and passive effects are not guaranteed to have flushed by the
-  // time one runs, so an effect-written ref could still hold the previous path.
+  // IPC can answer before React renders the latest keystroke.
   const openedFilePathRef = useRef(openedFilePath);
-  openedFilePathRef.current = openedFilePath;
+  const codeRef = useRef(code);
+  const originalRef = useRef(originalCode);
+  const isDirtyRef = useRef(isDirty);
+  const textRevision = useRef(0);
+  const diskChangeRef = useRef(diskChange);
+  const diskRead = useRef(0);
+  const savingRef = useRef(false);
+
+  const setDiskChange = useCallback((change: { path: string } | null) => {
+    diskChangeRef.current = change;
+    storeDiskChange(change);
+  }, []);
+  const setOpenedFilePath = useCallback((path: string | null) => {
+    if (path !== openedFilePathRef.current) setDiskChange(null);
+    openedFilePathRef.current = path;
+    storeOpenedPath(path);
+  }, [setDiskChange]);
+  const setCode = useCallback((text: string) => {
+    if (text !== codeRef.current) textRevision.current++;
+    codeRef.current = text;
+    isDirtyRef.current = text !== originalRef.current;
+    storeCode(text);
+  }, []);
+  const setOriginalCode = useCallback((text: string) => {
+    originalRef.current = text;
+    isDirtyRef.current = codeRef.current !== text;
+    storeOriginal(text);
+  }, []);
+  const replaceEditor = useCallback((path: string | null, text = '') => {
+    setOpenedFilePath(path);
+    setCode(text);
+    setOriginalCode(text);
+    setDiskChange(null);
+  }, [setOpenedFilePath, setCode, setOriginalCode, setDiskChange]);
 
   const workspaceRequest = useLatestRequest();
   const contentRequest = useLatestRequest();
-
-  // Read by the async open paths below, which must see the buffer as it is now.
-  const isDirtyRef = useRef(isDirty);
-  isDirtyRef.current = isDirty;
-
-  const closeFile = useCallback(() => {
-    contentRequest.invalidate();
-    openedFilePathRef.current = null;
-    isDirtyRef.current = false;
-    setOpenedFilePath(null);
-    setCode('');
-    setOriginalCode('');
-    setIsDirty(false);
+  const settleOpen = useCallback(() => {
+    contentRequest.settle();
+    if (diskChangeRef.current) setRetryDiskRead(n => n + 1);
   }, [contentRequest]);
 
   /**
@@ -168,27 +194,37 @@ export const useFileSystem = (API: string, user: UserData | null, showToast: (ms
    * them without a word, and the chat's "Open in panel" / tool "Details" links made it easy to
    * hit (P2 audit). Asks first; `true` = go ahead.
    */
-  const confirmDropEdits = useCallback(async (): Promise<boolean> => {
-    if (!isDirtyRef.current) return true;
-    const open: unknown = openedFilePathRef.current;
-    const ad = typeof open === 'string' ? open.split(/[\\/]/).pop() || '' : '';
-    return confirmDialog(cevir('file.discardConfirm', { ad }), cevir('file.discardButton'), cevir('confirm.cancel'));
+  const confirmDropEdits = useCallback((action: 'open' | 'close' | 'reload' = 'open'): Promise<boolean> => {
+    const ad = nameOf(openedFilePathRef.current ?? '');
+    const message = action === 'close' ? 'file.closeDirty' : action === 'reload' ? 'file.loadDiskConfirm' : 'file.discardConfirm';
+    const button = action === 'close' ? 'file.closeUnsaved' : action === 'reload' ? 'file.loadDisk' : 'file.discardButton';
+    return confirmDialog(cevir(message, { ad }), cevir(button), cevir('confirm.cancel'));
   }, []);
+
+  const closeFile = useCallback(() => {
+    contentRequest.invalidate();
+    const current = contentRequest.observe();
+    const revision = textRevision.current;
+    const close = () => { if (current() && revision === textRevision.current) replaceEditor(null); };
+    if (!isDirtyRef.current) { close(); return; }
+    return confirmDropEdits('close').then(ok => { if (ok) close(); });
+  }, [contentRequest, confirmDropEdits, replaceEditor]);
 
   const showPreview = useCallback((filePath: string) => {
     contentRequest.invalidate();
-    setOpenedFilePath(null);
-    setCode('');
-    setOriginalCode('');
-    setPreviewFile({ path: filePath, name: filePath.split(/[\\/]/).pop() || filePath });
-  }, [contentRequest]);
+    replaceEditor(null);
+    setPreviewFile({ path: filePath, name: nameOf(filePath) });
+  }, [contentRequest, replaceEditor]);
 
   // Synchronous while the buffer is clean, as it always was: only a dirty buffer waits on the ask.
   const openPreview = useCallback((filePath: string) => {
     if (!isDirtyRef.current) { showPreview(filePath); return; }
-    // A throw here would otherwise surface as an unhandled rejection with no caller to see it.
-    void confirmDropEdits().then(ok => { if (ok) showPreview(filePath); }).catch(err => console.error(err));
-  }, [confirmDropEdits, showPreview]);
+    const current = contentRequest.claim(filePath);
+    const revision = textRevision.current;
+    void confirmDropEdits().then(ok => {
+      if (ok && current() && revision === textRevision.current) showPreview(filePath);
+    }).catch(err => console.error(err)).finally(() => { if (current()) settleOpen(); });
+  }, [confirmDropEdits, showPreview, contentRequest, settleOpen]);
 
   const closePreview = useCallback(() => setPreviewFile(null), []);
 
@@ -250,12 +286,10 @@ export const useFileSystem = (API: string, user: UserData | null, showToast: (ms
       if (samePath(acikYol, oldPath) && newPath && routeForFile(newPath) === 'text') {
         setOpenedFilePath(newPath);
       } else {
-        setOpenedFilePath(null);
-        setCode('');
-        setOriginalCode('');
+        replaceEditor(null);
       }
     }
-  }, [yolEtkilendi, samePath, contentRequest]);
+  }, [yolEtkilendi, samePath, contentRequest, setOpenedFilePath, replaceEditor]);
 
   // What a path operation must still be true for when its IPC answers.
   //
@@ -279,7 +313,7 @@ export const useFileSystem = (API: string, user: UserData | null, showToast: (ms
   const [gitStatus, setGitStatus] = useState<{ isRepo: boolean; files: Record<string, string>; dirs: Record<string, string>; mtimes?: Record<string, number>; originalPaths?: Record<string, string> }>({ isRepo: false, files: {}, dirs: {} });
   const refreshGitStatus = useCallback(async (ws?: string | null) => {
     const target = ws ?? workspacePath;
-    if (!ipc || !target) return;
+    if (!ipc || !target || document.hidden) return;
     // The badges describe ONE workspace. A status computed for the workspace the
     // user just left repaints the new tree with the old repo's file states, and
     // nothing on screen says the colours belong to another project.
@@ -294,36 +328,82 @@ export const useFileSystem = (API: string, user: UserData | null, showToast: (ms
   // Periyodik tazeleme (20 sn) — dışarıda (IDE/terminal) yapılan değişiklikler de yansısın
   useEffect(() => {
     if (!workspacePath) { setGitStatus({ isRepo: false, files: {}, dirs: {} }); return; }
-    refreshGitStatus(workspacePath);
-    const iv = setInterval(() => refreshGitStatus(workspacePath), 20000);
-    return () => clearInterval(iv);
+    let interval: ReturnType<typeof setInterval> | undefined;
+    const onVisibility = () => {
+      if (document.hidden) {
+        clearInterval(interval);
+        interval = undefined;
+      } else if (interval === undefined) {
+        void refreshGitStatus(workspacePath);
+        interval = setInterval(() => refreshGitStatus(workspacePath), 20000);
+      }
+    };
+    onVisibility();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      clearInterval(interval);
+    };
   }, [workspacePath, refreshGitStatus]);
   
-  // Track dirty state
+  const readDiskChange = useCallback(async (ask: boolean) => {
+    const change = diskChangeRef.current;
+    if (!ipc || !change || contentRequest.pending() || savingRef.current) return;
+    const ownsContent = contentRequest.observe();
+    const read = ++diskRead.current;
+    const revision = textRevision.current;
+    const current = () => ownsContent() && diskRead.current === read && diskChangeRef.current === change;
+    if (isDirtyRef.current && (!ask || !(await confirmDropEdits('reload')))) return;
+    if (!current() || (ask && revision !== textRevision.current)) return;
+    const result = await ipc.invoke('read-file', change.path, workspacePath).catch(() => null);
+    if (!current() || savingRef.current || (ask ? revision !== textRevision.current : isDirtyRef.current)) return;
+    if (typeof result?.content === 'string') replaceEditor(change.path, result.content);
+    else if (ask) showToast(cevir('file.openFailed', { yol: change.path }), 'warning');
+  }, [workspacePath, contentRequest, confirmDropEdits, replaceEditor, showToast]);
+
+  const loadDiskText = useCallback(() => readDiskChange(true), [readDiskChange]);
+  const keepMine = useCallback(() => setDiskChange(null), [setDiskChange]);
+
   useEffect(() => {
-    setIsDirty(code !== originalCode);
-  }, [code, originalCode]);
+    if (diskChange && !isDirty && !saving) void readDiskChange(false);
+  }, [diskChange, isDirty, saving, retryDiskRead, readDiskChange]);
 
   const saveFile = useCallback(async () => {
-    if (!ipc || !openedFilePath || !workspacePath) return false;
-    const halaGecerli = contentRequest.observe();
-    const res = await invokeChecked('write-file', openedFilePath, code, workspacePath);
-    if (res.success) {
-      // The write itself succeeded and is still reported as such, but the
-      // baseline it establishes belongs to the file that was open when the save
-      // started: applying it to a file opened since would mark that other file's
-      // unsaved text as already on disk.
-      if (halaGecerli()) {
-        setOriginalCode(code);
-        setIsDirty(false);
+    const path = openedFilePathRef.current;
+    if (!ipc || !path || !workspacePath || savingRef.current || contentRequest.pending()) return false;
+    const ownsContent = contentRequest.observe();
+    const text = codeRef.current;
+    const baseline = originalRef.current;
+    const revision = textRevision.current;
+    const current = () => ownsContent() && openedFilePathRef.current === path;
+    const sameDraft = () => current() && textRevision.current === revision && originalRef.current === baseline;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const disk = await ipc.invoke('read-file', path, workspacePath).catch(() => null);
+      if (!sameDraft()) return false;
+      const change = diskChangeRef.current;
+      if (change || disk?.content !== baseline) {
+        const ok = await confirmDialog(cevir('file.overwriteDisk', { ad: nameOf(path) }), cevir('file.overwriteButton'), cevir('confirm.cancel'));
+        if (!ok || !sameDraft() || (diskChangeRef.current && diskChangeRef.current !== change)) return false;
+      }
+
+      const res = await invokeChecked('write-file', path, text, workspacePath);
+      if (!res.success) {
+        showToast(cevir('file.saveError', { hata: res.error || cevir('common.unknown') }), 'error');
+        return false;
+      }
+      if (current()) {
+        setOriginalCode(text);
+        if (diskChangeRef.current === change) setDiskChange(null);
       }
       showToast(cevir('file.saved'), 'success');
       return true;
-    } else {
-      showToast(cevir('file.saveError', { hata: res.error || cevir('common.unknown') }), 'error');
-      return false;
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
-  }, [code, openedFilePath, workspacePath, showToast, contentRequest]);
+  }, [workspacePath, showToast, contentRequest, setOriginalCode, setDiskChange]);
 
   const [treeContextMenu, setTreeContextMenu] = useState<{ x: number; y: number; entry: FileEntry } | null>(null);
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
@@ -390,9 +470,7 @@ export const useFileSystem = (API: string, user: UserData | null, showToast: (ms
         setExpandedDirs(new Set());
         setDirContents({});
         setPreviewFile(null);
-        setOpenedFilePath(null);
-        setCode('');
-        setOriginalCode('');
+        replaceEditor(null);
         return false;
       }
     }
@@ -403,9 +481,7 @@ export const useFileSystem = (API: string, user: UserData | null, showToast: (ms
     // stops a read still in flight for the old workspace from refilling it.
     contentRequest.invalidate();
     setPreviewFile(null);
-    setOpenedFilePath(null);
-    setCode('');
-    setOriginalCode('');
+    replaceEditor(null);
     setWorkspacePath(path);
     setRootFolderPath(path);
     if (ipc) {
@@ -442,7 +518,7 @@ export const useFileSystem = (API: string, user: UserData | null, showToast: (ms
     }
     // Still the current claim after the last await: the workspace really opened.
     return gecerliMi();
-  }, [API, user, workspaceRequest, contentRequest]);
+  }, [API, user, workspaceRequest, contentRequest, replaceEditor, showToast]);
 
   const refreshFileTree = useCallback(async () => {
     if (!ipc || !workspacePath) return;
@@ -493,15 +569,18 @@ export const useFileSystem = (API: string, user: UserData | null, showToast: (ms
     // opened while the dialog was up would vanish in favour of the older text
     // file the picker eventually returns.
     const gecerliMi = contentRequest.claim();
-    const result = await ipc.invoke('open-file-dialog');
-    if (!gecerliMi()) return;
-    if (result) {
-      setCode(result.content);
-      setOriginalCode(result.content);
-      setOpenedFilePath(result.path);
+    try {
+      const result = await ipc.invoke('open-file-dialog');
+      if (!gecerliMi() || !result) return;
+      const revision = textRevision.current;
+      if (isDirtyRef.current && !(await confirmDropEdits())) return;
+      if (!gecerliMi() || revision !== textRevision.current) return;
+      replaceEditor(result.path, result.content);
       setPreviewFile(null);
+    } finally {
+      if (gecerliMi()) settleOpen();
     }
-  }, [contentRequest]);
+  }, [contentRequest, confirmDropEdits, replaceEditor, settleOpen]);
 
   const closeWorkspace = useCallback(() => {
     // Closing is a decision ABOUT the workspace, so it has to outrank whatever
@@ -516,12 +595,16 @@ export const useFileSystem = (API: string, user: UserData | null, showToast: (ms
     setFileTree([]);
     setExpandedDirs(new Set());
     setDirContents({});
-    setOpenedFilePath(null);
-    setCode('');
+    replaceEditor(null);
     setPreviewFile(null);
-  }, [workspaceRequest, contentRequest]);
+  }, [workspaceRequest, contentRequest, replaceEditor]);
 
-  const openFile = useCallback(async (filePath: string) => {
+  const openFile = useCallback(async (filePath: string, quiet = false) => {
+    if (quiet) {
+      const path = openedFilePathRef.current;
+      if (path && samePath(path, filePath)) setDiskChange({ path });
+      return;
+    }
     // The file tree routes by extension before it calls anything; this is the
     // OTHER way into the content area — chat file links and problem-list
     // entries call `openFile` directly. Without the same routing here a 3D
@@ -531,49 +614,33 @@ export const useFileSystem = (API: string, user: UserData | null, showToast: (ms
     // The file already open with unsaved edits: showing it is the whole request, and a re-read
     // would throw the edits away.
     if (isDirtyRef.current && openedFilePathRef.current && samePath(openedFilePathRef.current, filePath)) return;
-    if (isDirtyRef.current && !(await confirmDropEdits())) return;
-    if (routeForFile(filePath) !== 'text') { showPreview(filePath); return; }
-    if (!ipc) return;
-    // Claiming WITH the path: a path-changing operation that lands while this
-    // read is out needs to know whether the read is for the path it changed.
     const gecerliMi = contentRequest.claim(filePath);
-    const result = await ipc.invoke('read-file', filePath, workspacePath);
-    // A slow read landing after the user picked something else would undo that
-    // choice: it writes the editor and clears `previewFile`, so a model the
-    // user selected meanwhile disappears in favour of the older text file. The
-    // toasts below belong to the abandoned request too — a warning about a file
-    // nobody is waiting for is noise attached to the wrong screen.
-    if (!gecerliMi()) return;
-    contentRequest.settle();
-    if (result?.error === 'unsupported') {
-      showToast(cevir('file.unsupported'), 'warning');
-      return;
+    const revision = textRevision.current;
+    try {
+      if (isDirtyRef.current && !(await confirmDropEdits())) return;
+      if (!gecerliMi() || revision !== textRevision.current) return;
+      if (routeForFile(filePath) !== 'text') { showPreview(filePath); return; }
+      if (!ipc) return;
+      const result = await ipc.invoke('read-file', filePath, workspacePath);
+      if (!gecerliMi() || revision !== textRevision.current) return;
+      if (result?.error === 'unsupported') {
+        showToast(cevir('file.unsupported'), 'warning');
+        return;
+      }
+      if (result?.error === 'too-large') {
+        showToast(cevir('file.tooLarge'), 'warning');
+        return;
+      }
+      if (result && result.content != null) {
+        replaceEditor(result.path, result.content);
+        setPreviewFile(null);
+        return;
+      }
+      showToast(cevir('file.openFailed', { yol: filePath }), 'warning');
+    } finally {
+      if (gecerliMi()) settleOpen();
     }
-    if (result?.error === 'too-large') {
-      showToast(cevir('file.tooLarge'), 'warning');
-      return;
-    }
-    if (result && result.content != null) {
-      setCode(result.content);
-      setOriginalCode(result.content);
-      setOpenedFilePath(result.path);
-      setPreviewFile(null);
-      return;
-    }
-    // ⚠️ Bu dal eskiden SESSİZDİ ve bu bir arıza sınıfıydı: ana süreçteki
-    // handler her hatada `null` dönüyor (dosya yok, workspace dışı, okuma
-    // hatası, workspace hiç seçilmemiş — hepsi aynı `null`). Dosya ağacından
-    // tıklandığında bu nadirdi, ama sohbetteki bir dosya LİNKİ artık buraya
-    // düşebiliyor: model olmayan ya da workspace dışında bir yol yazabilir.
-    // Sessiz dönmek, kullanıcıya tıkladığı şeyin bozuk olduğunu değil
-    // uygulamanın bozuk olduğunu düşündürür.
-    //
-    // Sebebi ayırt edemiyoruz (handler tek bir `null` döndürüyor, bunu
-    // değiştirmek onay/güvenlik yüzeyine dokunan ayrı bir iş), o yüzden mesaj
-    // TAHMİN ETMİYOR — ne bilmediğimizi söylüyor ve yolu gösteriyor ki
-    // kullanıcı kendisi karar verebilsin.
-    showToast(cevir('file.openFailed', { yol: filePath }), 'warning');
-  }, [workspacePath, showToast, showPreview, confirmDropEdits, samePath, contentRequest]);
+  }, [workspacePath, showToast, showPreview, confirmDropEdits, samePath, contentRequest, replaceEditor, settleOpen, setDiskChange]);
 
   const toggleDir = useCallback(async (dirPath: string) => {
     const next = new Set(expandedDirs);
@@ -827,7 +894,7 @@ export const useFileSystem = (API: string, user: UserData | null, showToast: (ms
 
   return {
     workspacePath, savedWorkspacePath, lastWorkspacePath, fileTree, openedFilePath, code, setCode, setOriginalCode, setOpenedFilePath, closeFile,
-    isDirty, saveFile, previewFile, openPreview, closePreview,
+    isDirty, saveFile, diskChanged: !!diskChange, loadDiskText, keepMine, previewFile, openPreview, closePreview,
     fetchLastWorkspace, selectWorkspace, openFolder, closeWorkspace, openFile, refreshFileTree,
     openFilePicker, treeCreating, setTreeCreating, treeCreateValue, setTreeCreateValue,
     submitTreeCreate, expandedDirs, dirContents, toggleDir, treeDragSource, treeDragTarget,
