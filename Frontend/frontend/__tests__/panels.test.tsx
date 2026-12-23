@@ -13,13 +13,23 @@ vi.mock('@xterm/xterm/css/xterm.css', () => ({}))
 const http = vi.hoisted(() => ({ get: vi.fn(async (..._a: any[]) => ({ data: {} as any })) }))
 vi.mock('axios', () => ({ default: http }))
 
+const lineCalls = vi.hoisted(() => ({ count: 0 }))
+vi.mock('../renderer/lib/pendingChange', async importOriginal => {
+  const original = await importOriginal<typeof import('../renderer/lib/pendingChange')>()
+  return { ...original, lineDelta: (...args: Parameters<typeof original.lineDelta>) => {
+    lineCalls.count++
+    return original.lineDelta(...args)
+  } }
+})
+
+import { GitChanges } from '../renderer/components/home/Desk'
 import { Sidebar } from '../renderer/components/home/Sidebar'
 import { ChangedFiles, KodPane } from '../renderer/components/home/Workspace'
 import { TerminalPanel, newErrors, placeIn } from '../renderer/components/home/TerminalPanel'
 import { BrowserStart } from '../renderer/components/home/BrowserStart'
 import { chatWork, fileKey } from '../renderer/lib/chatWork'
 import { chatDays, findChats } from '../renderer/lib/chatDays'
-import { agentPages, localPages, unityDocs, whereOf } from '../renderer/lib/startPage'
+import { agentPages, localPages, unityDocs, useAnswering, whereOf } from '../renderer/lib/startPage'
 import { useReview, type Review } from '../renderer/hooks/home/useReview'
 import { translations } from '../renderer/lib/i18n'
 import type { Desk } from '../renderer/hooks/home/useDesk'
@@ -120,7 +130,7 @@ describe('the files of this chat', () => {
 describe('reading the changes one by one', () => {
   const files = ['A.cs', 'B.cs', 'C.cs'].map(x => file(x))
   const desk = deskOf(files)
-  const hook = (props: any) => renderHook((p: any) => useReview({ chat: 1, desk, path: null, code: '', dirty: false, project: P, git: false, on: true, setOn: noop, open: noop, steps: [], ...p }), { initialProps: props })
+  const hook = (props: any) => renderHook((p: any) => useReview({ chat: 1, desk, path: null, code: '', project: P, git: false, on: true, setOn: noop, open: noop, steps: [], ...p }), { initialProps: props })
   it('goes on from the first that was not looked at, in the order of the list, and around', () => {
     const open = vi.fn()
     const { result, rerender } = hook({ open })
@@ -131,15 +141,15 @@ describe('reading the changes one by one', () => {
     act(() => result.current.step(-1))
     expect(open).toHaveBeenLastCalledWith(files[0].path)
   })
-  it('reads the open file again when it is written again, but not over somebody\'s typing', () => {
+  it('reports every new disk write to the editor', () => {
     const open = vi.fn()
     const { rerender } = hook({ open, path: files[0].path })
     const again = deskOf([{ ...files[0], n: 2 }, files[1], files[2]])
     rerender({ open, path: files[0].path, desk: again })
     expect(open).toHaveBeenCalledWith(files[0].path, true)
     open.mockClear()
-    rerender({ open, path: files[0].path, dirty: true, desk: deskOf([{ ...files[0], n: 3 }, files[1], files[2]]) })
-    expect(open).not.toHaveBeenCalled()
+    rerender({ open, path: files[0].path, desk: deskOf([{ ...files[0], n: 3 }, files[1], files[2]]) })
+    expect(open).toHaveBeenCalledWith(files[0].path, true)
   })
   it('asks git only when the chat itself cannot tell, and shows the difference', async () => {
     ipc.invoke.mockImplementation(async (channel: string) => (channel === 'git-original' ? { content: 'old' } : null))
@@ -245,4 +255,52 @@ describe('the browser before a page', () => {
     expect(onOpen).toHaveBeenCalledWith('tilemap')
     fetched.mockRestore()
   })
+})
+
+it('memoizes the line count across unchanged Kod renders', () => {
+  const element = () => <KodPane workspacePath={P} openedFilePath={P + '/A.cs'} isDirty={false}
+    onSave={noop} onCloseFile={noop} diff={null} change={null} fileEditor={null} diffEditor={null}
+    review={review({ on: true, change: { source: 'chat', before: 'a\nb', after: 'a\nc' } })} />
+  const h = render(element())
+  const initial = lineCalls.count
+  for (let i = 0; i < 20; i++) h.rerender(element())
+  expect(lineCalls.count).toBe(initial)
+})
+
+it('strips bidi controls from the names and titles in the git changes list', () => {
+  const files = [{ path: P + '/A.cs', rel: 'As\u202Esets/evil\u202Egnp.cs', status: 'modified' }]
+  const opened = vi.fn()
+  render(<GitChanges files={files} onOpen={opened} />)
+  const row = screen.getByRole('button', { name: /evilgnp.cs/ })
+  expect(row.textContent).toContain('Assets')
+  expect(row.title).toBe('Assets/evilgnp.cs')
+  fireEvent.click(row)
+  expect(opened).toHaveBeenCalledWith(files[0].path)
+})
+
+it('asks a previously opened local server in a way the browser can answer: no-cors allows only `redirect: follow`', async () => {
+  const fetch = vi.fn(async () => ({}))
+  vi.stubGlobal('fetch', fetch)
+  try {
+    const links = [{ url: 'http://localhost:5173/path', title: 'local', where: '', favicon: '' }]
+    renderHook(() => useAnswering(links, true))
+    await act(async () => {})
+    expect(fetch).toHaveBeenCalledWith('http://localhost:5173', expect.objectContaining({ mode: 'no-cors', credentials: 'omit' }))
+    expect(vi.mocked(fetch).mock.calls[0][1]).not.toHaveProperty('redirect')
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('shows the disk change and forwards both editor actions', () => {
+  const load = vi.fn()
+  const keep = vi.fn()
+  render(<KodPane workspacePath={P} openedFilePath={P + '/A.cs'} isDirty
+    onSave={noop} onCloseFile={noop} diff={null} change={null}
+    fileEditor={null} diffEditor={null} diskChange={{ load, keep }} />)
+  expect(screen.getByRole('status').textContent).toBe(tr['file.diskChanged'])
+  fireEvent.click(screen.getByRole('button', { name: tr['file.loadDisk'] }))
+  fireEvent.click(screen.getByRole('button', { name: tr['file.keepMine'] }))
+  expect(load).toHaveBeenCalledTimes(1)
+  expect(keep).toHaveBeenCalledTimes(1)
 })

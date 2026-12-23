@@ -75,6 +75,8 @@ export function useAnswering(links: StartLink[], ask: boolean): StartLink[] {
     const stop = new AbortController();
     const timer = setTimeout(() => stop.abort(), 1500);
     let alive = true;
+    // A `no-cors` request with any `redirect` but follow always fails (measured in Electron). One that leads off this
+    // computer is stopped by the page's own connect-src (main/helpers/csp.ts).
     void Promise.all(key.split('\n').map(origin => fetch(origin, { mode: 'no-cors', credentials: 'omit', cache: 'no-store', signal: stop.signal }).then(() => origin, () => null)))
       .then(found => { if (alive) setUp(new Set(found.filter((o): o is string => o !== null))); });
     return () => { alive = false; clearTimeout(timer); stop.abort(); };

@@ -32,8 +32,8 @@ export interface Review {
  * right panel, newest first. A file that is written again while it is open is read again, unless the user is
  * typing in it.
  */
-export function useReview({ chat, desk, path, code, dirty, project, git, on, setOn, open, steps }: {
-  chat: number | null; desk: Desk; path: string | null; code: string; dirty: boolean; project: string | null; git: boolean;
+export function useReview({ chat, desk, path, code, project, git, on, setOn, open, steps }: {
+  chat: number | null; desk: Desk; path: string | null; code: string; project: string | null; git: boolean;
   /** Kept by the page: opening a file from the tree or a link shows its text. */
   on: boolean; setOn: (on: boolean) => void;
   open: (path: string, quiet?: boolean) => void; steps: readonly ToolCallEntry[];
@@ -45,8 +45,8 @@ export function useReview({ chat, desk, path, code, dirty, project, git, on, set
   const [head, setHead] = useState<{ key: string; got: { content?: string; missing?: boolean } | null } | null>(null);
   const here = keyOf(path);
   const touches = file?.n ?? 0;
-  // The steps' own objects are filled in place: the number of touches says when there is something new in them.
-  const mine = useMemo(() => (path && chat !== null ? changeInChat(chatWork.stepsOf(chat, steps), path, code, project) : null), [path, code, chat, project, touches]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The touch count includes completed steps and writes from helpers.
+  const mine = useMemo(() => (path && chat !== null ? changeInChat(chatWork.stepsOf(chat, steps, project ?? undefined), path, code, project) : null), [path, code, chat, project, steps, touches]);
   const wanted = on && !mine && git && !!path && !!project && head?.key !== here;
   useEffect(() => {
     if (!wanted) return;
@@ -58,12 +58,12 @@ export function useReview({ chat, desk, path, code, dirty, project, git, on, set
   const change = useMemo(() => mine ?? (head?.key === here ? changeSinceCommit(head.got, code) : null), [mine, head, here, code]);
 
   // It is written again while it is on screen: the text is read again, and nobody's typing is lost.
-  const last = useRef({ here, touches });
+  const last = useRef({ chat, here, touches });
   useEffect(() => {
     const was = last.current;
-    last.current = { here, touches };
-    if (path && was.here === here && touches > was.touches && !dirty) open(path, true);
-  }, [here, touches, dirty, path, open]);
+    last.current = { chat, here, touches };
+    if (path && was.chat === chat && was.here === here && touches > was.touches) open(path, true);
+  }, [chat, here, touches, path, open]);
 
   // What was looked at, and at which touch; in memory, for this window.
   const looked = useRef(new Map<string, number>());

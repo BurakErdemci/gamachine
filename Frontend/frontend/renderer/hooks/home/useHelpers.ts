@@ -60,6 +60,8 @@ export interface Helper {
  */
 export interface FuseState { tripped: boolean; paused?: boolean; held: number; count?: number; limit?: number }
 
+const NO_HELPERS: Helper[] = [];
+
 export interface HelpersApi {
   helpers: Helper[];
   fuse: FuseState | null;
@@ -149,7 +151,8 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
   /** Every list that is applied, with the chat it belongs to. */
   onList?: (chat: number, helpers: Helper[]) => void;
 }): HelpersApi {
-  const [helpers, setHelpers] = useState<Helper[]>([]);
+  const [list, setList] = useState<{ owner: number; helpers: Helper[] } | null>(null);
+  const helpers = list && list.owner === conversationId ? list.helpers : NO_HELPERS;
   const [fuse, setFuse] = useState<FuseState | null>(null);
   const [stale, setStale] = useState(false);
   const snapshot = useRef<Helper[]>([]);
@@ -184,7 +187,7 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
       const parsed = parseHelperList(res?.data);
       snapshot.current = parsed.helpers;
       if (stopBatch.current?.ids !== runningIds(parsed.helpers)) stopBatch.current = null;
-      setHelpers(parsed.helpers);
+      setList({ owner: id, helpers: parsed.helpers });
       onListRef.current?.(id, parsed.helpers);
       setFuse(parsed.fuse);
       setFetchedAt(Date.now());
@@ -194,7 +197,7 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
       if (++failures.current === 3) {
         setStale(true);
         const list = snapshot.current.map(helper => ({ ...helper, stale: true }));
-        setHelpers(list);
+        setList({ owner: id, helpers: list });
         onListRef.current?.(id, list);
       }
     }
@@ -210,7 +213,7 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
     failures.current = 0;
     stopBatch.current = null;
     setStale(false);
-    setHelpers([]);
+    setList(null);
     setFuse(null);
     fence();
     void refresh();

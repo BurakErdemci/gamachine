@@ -814,22 +814,22 @@ export default function Home() {
   }, [fs.workspacePath]);
 
   // What the chat on screen did: the right panel starts from it (components/home/Desk.tsx).
-  const desk = useDesk({ chat: chat.activeConvId, messages: chat.messages, loading: chat.loading, helpers: helpers.helpers, project: fs.workspacePath });
-  // A step that is over may have left an error in Unity: a new number for each one that ended, and for the turn itself.
-  const drawerPulse = `${chat.activeConvId} ${chat.loading} ${(chat.loading && chat.messages[chat.messages.length - 1]?.tool_calls?.filter(s => s.success !== undefined && /unity|script|play/i.test(s.tool)).length) || 0}`;
+  const desk = useDesk({ chat: chat.activeConvId, messages: chat.messages, loading: chat.loading, helpers: helpers.helpers, project: fs.workspacePath, turnProject: chat.turnProject, turnSteps: chat.turnSteps });
+  const lastSteps = chat.turnSteps;
+  const finishedUnitySteps = useMemo(() => lastSteps.filter(s => s.success !== undefined && /unity|script|play/i.test(s.tool)).length, [lastSteps]);
+  const drawerPulse = `${chat.activeConvId} ${chat.loading} ${finishedUnitySteps}`;
   const unityVersion = useUnityVersion(fs.workspacePath);
-  const openForReview = useCallback((path: string, quiet?: boolean) => { if (!quiet) wsReveal(tabForPath(path)); void fs.openFile(path); }, [wsReveal, fs.openFile]);
-  const lastAnswer = chat.loading ? chat.messages[chat.messages.length - 1] : null;
+  const openForReview = useCallback((path: string, quiet?: boolean) => { if (!quiet) wsReveal(tabForPath(path)); void fs.openFile(path, quiet); }, [wsReveal, fs.openFile]);
   const review = useReview({
-    chat: chat.activeConvId, desk, path: fs.openedFilePath, code: fs.code, dirty: fs.isDirty, project: fs.workspacePath, git: !!fs.gitStatus?.isRepo,
-    on: reviewOn, setOn: setReviewOn, open: openForReview, steps: (lastAnswer?.role === 'assistant' && lastAnswer.tool_calls) || NO_STEPS,
+    chat: chat.activeConvId, desk, path: fs.openedFilePath, code: fs.code, project: fs.workspacePath, git: !!fs.gitStatus?.isRepo,
+    on: reviewOn, setOn: setReviewOn, open: openForReview, steps: chat.turnProject && fs.workspacePath && fileKey(chat.turnProject) === fileKey(fs.workspacePath) ? lastSteps : NO_STEPS,
   });
   // A file named in the chat was most often just changed there: then the change is what is asked for.
   const deskFiles = useRef(desk.files);
   deskFiles.current = desk.files;
   const { look: lookAtFile } = review;
   const openFromChat = useCallback((path: string) => (deskFiles.current.some(f => fileKey(f.path) === fileKey(path)) ? lookAtFile(path) : openInPanel(path)), [lookAtFile, openInPanel]);
-  useEffect(() => { if (conversationsReady && chat.conversations.length) chatWork.keep(chat.conversations.map(c => c.id)); }, [conversationsReady, chat.conversations]);
+  useEffect(() => { if (conversationsReady) chatWork.keep(chat.conversations.map(c => c.id)); }, [conversationsReady, chat.conversations]);
 
   // Sahne's "Changed files" uses the file tree's git status. Lowercase keys
   // match the workspace and seen record. Original paths supply the row and its open action.
@@ -1843,8 +1843,8 @@ export default function Home() {
                 openedFilePath={fs.openedFilePath}
                 isDirty={fs.isDirty}
                 onSave={() => { void fs.saveFile(); }}
-                // As the old top bar's X did: the buffer goes with the file.
                 onCloseFile={fs.closeFile}
+                diskChange={fs.diskChanged ? { load: fs.loadDiskText, keep: fs.keepMine } : undefined}
                 diff={kodDiff}
                 change={pendingChange}
                 hint={<CsharpProjectHint inProject={csInProject} />}

@@ -804,11 +804,11 @@ describe('stale-preview-state', () => {
   it('inventories the hook surface, so a seventh path operation cannot arrive unnoticed', () => {
     const { result } = mount()
     expect(Object.keys(result.current).sort()).toEqual([
-      'changeExportDir', 'closeFile', 'closePreview', 'closeWorkspace', 'code', 'deleteFile', 'dirContents',
+      'changeExportDir', 'closeFile', 'closePreview', 'closeWorkspace', 'code', 'deleteFile', 'dirContents', 'diskChanged',
       'expandedDirs', 'exportFileName', 'exportModal', 'exportMultipleFiles', 'exportSingleFile',
       'fetchLastWorkspace', 'fileTree', 'gitStatus', 'handleExportToUnity', 'handleTreeContextMenu',
       'handleTreeDelete', 'handleTreeDragLeave', 'handleTreeDragOver', 'handleTreeDragStart',
-      'handleTreeDrop', 'isDirty', 'lastWorkspacePath', 'openFile', 'openFilePicker', 'openFolder',
+      'handleTreeDrop', 'isDirty', 'keepMine', 'lastWorkspacePath', 'loadDiskText', 'openFile', 'openFilePicker', 'openFolder',
       'openPreview', 'openedFilePath', 'pendingDelete', 'pendingGenFiles', 'previewFile',
       'refreshFileTree', 'refreshGitStatus', 'renameValue', 'renamingPath', 'rootFolderPath',
       'saveFile', 'savedWorkspacePath', 'selectWorkspace', 'setCode', 'setExportFileName', 'setExportModal',
