@@ -114,7 +114,7 @@ const ConversationRow = React.memo(({
   const work = useChatWork(chats);
   const endText = useEndText();
   const treeId = `crew-${conv.id}`;
-  const has = group.helpers.length > 0;
+  const has = group.helpers.length > 0 || (group.older ?? 0) > 0;
   const open = group.shape === 'open';
   // While a helper's conversation is in the middle its row is the marked one, and this is where it belongs.
   const isParent = isActive && helperId !== null;

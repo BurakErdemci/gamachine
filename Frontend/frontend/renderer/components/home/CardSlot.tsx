@@ -131,7 +131,8 @@ export const CardSlot: React.FC<{ id: string; className?: string; children: Reac
       if (thread && chat === shownChat) handOffFocus(el, thread, id, chat);
       const height = el.offsetHeight;
       if (calm() || !height || chat !== shownChat || !el.parentNode) return;
-      holdRoom(el);
+      // With robots at work under it the text comes down with the fold and they stay where they are; else its place waits for the next words.
+      if (!thread?.querySelector('.watch')) holdRoom(el);
       const choice = choiceOn(el);
       const picture = el.cloneNode(true) as HTMLElement;
       picture.className = 'card-picture';

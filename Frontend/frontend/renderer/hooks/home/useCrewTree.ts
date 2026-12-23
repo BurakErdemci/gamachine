@@ -1,18 +1,18 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import axios from 'axios';
-import { CrewStore } from '../../lib/crewTree';
+import { canClearHelper, CrewStore } from '../../lib/crewTree';
 import { parseHelperList } from './useHelpers';
 import type { ConvStatus } from './useChat';
 
 export const CREW_POLL_MS = 2500;
-type Http = { get: (...a: any[]) => Promise<any> };
+type Http = { get: (...a: any[]) => Promise<any>; post?: (...a: any[]) => Promise<any> };
 
 /**
  * The helpers of all chats for the chat list (GET /subagents/overview). The chat on screen has its own read
- * (`useHelpers`, which writes into the same store), so this one runs on a timer only while a helper or a turn
- * of ANOTHER chat is at work; otherwise it reads once when the chats, or what they do, change.
+ * (useHelpers, which writes into the same store). Other chats poll quickly during work and refresh
+ * slowly when idle so the overview reflects the 24-hour threshold.
  */
-export function useCrewTree({ API, token, chat, status, chats, http = axios as unknown as Http, pollMs = CREW_POLL_MS }: {
+export function useCrewTree({ API, token, chat, status, chats, onDismissed, onDismissError, refreshChat, http = axios as unknown as Http, pollMs = CREW_POLL_MS }: {
   API?: string;
   token?: string | null;
   /** The chat on screen. */
@@ -21,6 +21,9 @@ export function useCrewTree({ API, token, chat, status, chats, http = axios as u
   /** How many chats are listed: a deleted one took its helpers along. */
   chats: number;
   http?: Http;
+  refreshChat?: () => Promise<void>;
+  onDismissed?: (undo: () => void) => void;
+  onDismissError?: () => void;
   pollMs?: number;
 }): { store: CrewStore; working: ReadonlySet<number> } {
   const store = useRef<CrewStore>();
@@ -41,19 +44,71 @@ export function useCrewTree({ API, token, chat, status, chats, http = axios as u
     const mine = ++seq.current;
     try {
       const res = await http.get(`${API}/subagents/overview`, token ? { headers: { 'X-Session-Token': token } } : undefined);
-      if (mine === seq.current) crew.putAll(parseHelperList(res?.data).helpers);
+      if (mine === seq.current) crew.putAll(parseHelperList(res?.data).helpers, res?.data?.older);
     } catch (err: any) {
       if (err?.response?.status === 404) setMissing(true);
       // Anything else is a blip: the rows stay as they were and the next read tells.
     }
   };
 
+  const headers = token ? { headers: { 'X-Session-Token': token } } : undefined;
+  crew.loadOlder = API ? async (parent, cursor) => {
+    try {
+      const suffix = cursor ? '&cursor=' + encodeURIComponent(cursor) : '';
+      const res = await http.get(API + '/subagents/overview?conversation_id=' + parent + '&older=1' + suffix, headers);
+      return {
+        helpers: parseHelperList(res?.data).helpers.map(h => ({ ...h, older: true })),
+        cursor: typeof res?.data?.cursor === 'string' ? res.data.cursor : null,
+      };
+    } catch (error) {
+      onDismissError?.();
+      throw error;
+    }
+  } : undefined;
+  crew.clearFinished = API && http.post ? async (parents, helper) => {
+    const post = http.post!;
+    const refresh = async () => { await Promise.all([read.current(), refreshChat?.()]); };
+    const dismissed = await Promise.all(parents.map(async parent => {
+      const visible = helper ? [helper] : crew.get(parent).filter(h => canClearHelper(h));
+      const ids = visible.map(h => h.agent_id);
+      const body = { conversation_id: parent, ...(helper ? { agent_id: helper.agent_id } : {}) };
+      crew.hide(parent, ids, !helper);
+      try {
+        const res = await post(API + '/subagents/dismiss', body, headers);
+        const removed: string[] = Array.isArray(res?.data?.agent_ids) ? res.data.agent_ids.map(String) : [];
+        const history = visible.filter(h => h.older && removed.includes(h.agent_id));
+        return { parent, ids, removed, history, body, at: res?.data?.dismissed_at, count: Number(res?.data?.dismissed), failed: false };
+      } catch {
+        return { parent, ids, removed: [], history: [], body, at: null, count: 0, failed: true };
+      }
+    }));
+    await refresh();
+    for (const item of dismissed) {
+      crew.settleHide(item.parent, item.removed, true);
+      crew.settleHide(item.parent, item.ids, false);
+    }
+    if (dismissed.some(item => item.failed)) onDismissError?.();
+    if (dismissed.some(item => item.count > 0)) {
+      onDismissed?.(() => {
+        void (async () => {
+          const undo = dismissed.filter(item => item.count > 0 && typeof item.at === 'number');
+          const results = await Promise.allSettled(undo.map(async item => {
+            const res = await post(API + '/subagents/restore', { ...item.body, dismissed_at: item.at }, headers);
+            if (res?.data?.restored === item.count) crew.restoreOlder(item.parent, item.history);
+          }));
+          await refresh();
+          if (results.some(result => result.status === 'rejected')) onDismissError?.();
+        })();
+      });
+    }
+  } : undefined;
+
   useEffect(() => { crew.own(null); }, [chat, crew]);
   useEffect(() => { if (!missing) void read.current(); }, [API, token, chat, running, chats, missing]);
   useEffect(() => {
-    if (!elsewhere || missing) return;
-    const id = setInterval(() => { void read.current(); }, pollMs);
+    if (missing || !chats) return;
+    const id = setInterval(() => { void read.current(); }, elsewhere ? pollMs : 60_000);
     return () => clearInterval(id);
-  }, [elsewhere, missing, pollMs]);
+  }, [elsewhere, missing, pollMs, chats]);
   return { store: crew, working };
 }

@@ -63,21 +63,24 @@ export const HelperRoom: React.FC<{
   approval?: React.ReactNode;
   onAskApproval: () => void;
   onBack: () => void;
+  /** Back to the crew's own screen, when it was opened from there. */
+  onCrew?: () => void;
   onWrite: () => void;
   onStop: (agentId: string) => void;
-}> = ({ API, helper, parentId, parentTitle, parentWaits, asking, fetchedAt, workspacePath, approval, onAskApproval, onBack, onWrite, onStop }) => {
+}> = ({ API, helper, parentId, parentTitle, parentWaits, asking, fetchedAt, workspacePath, approval, onAskApproval, onBack, onCrew, onWrite, onStop }) => {
   const { t } = useLang();
   const name = stripBidi(helper.name);
   const title = stripBidi(parentTitle);
-  const status = shownStatus(helper, asking);
-  const running = helper.status === 'running';
+  const compacted = helper.compacted_at != null;
+  const status = compacted ? helper.status : shownStatus(helper, asking);
+  const running = !compacted && helper.status === 'running';
   // Another card may be in hand: this helper's comes forward when its conversation is opened.
-  const needsCard = !approval && !!asking?.has(helper.chat_id);
+  const needsCard = !compacted && !approval && !!asking?.has(helper.chat_id);
   useEffect(() => { if (needsCard) onAskApproval(); }, [needsCard, helper.chat_id]); // eslint-disable-line react-hooks/exhaustive-deps
   const told = running ? 'tree.toldBy' : status === 'done' || status === 'idle' ? 'tree.ended.done' : 'tree.ended.other';
   return (
     <section className="hroom" aria-label={name} data-testid="helper-room"
-      onKeyDown={e => { if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); onBack(); } }}>
+      onKeyDown={e => { if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); (onCrew ?? onBack)(); } }}>
       <header className="hroom-head">
         <div className="hroom-path">
           <button type="button" className="hroom-back" onClick={onBack} aria-label={t('tree.back', { title })} title={t('tree.back', { title })} data-testid="helper-room-back">
@@ -91,20 +94,22 @@ export const HelperRoom: React.FC<{
         <div className="hroom-meta">
           <StatusLamp status={status} t={t} />
           {helper.model_name && <span className="hroom-model">{stripBidi(helper.model_name)}</span>}
-          {running && <div className="tb-actions"><button type="button" className="tb-act" data-testid="helper-room-stop" onClick={() => onStop(helper.agent_id)}>
+          {(running || onCrew) && <div className="tb-actions">{onCrew && <button type="button" className="tb-act" data-testid="helper-room-crew" onClick={onCrew}>
+            <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"><circle cx="7" cy="7.5" r="2.4" /><circle cx="13.5" cy="7.5" r="2" /><path d="M2.8 15.5c.6-2.6 2.2-4 4.2-4s3.6 1.4 4.2 4M12 11.6c2.2-.3 4 1 4.6 3.9" /></svg>{t('crewView.toCrew')}
+          </button>}{running && <button type="button" className="tb-act" data-testid="helper-room-stop" onClick={() => onStop(helper.agent_id)}>
             <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="5.5" y="5.5" width="9" height="9" rx="1.2" /></svg>{t('helper.stop')}
-          </button></div>}
+          </button>}</div>}
         </div>
       </header>
       <HelperPane API={API} helper={helper} parentId={parentId} asking={asking} fetchedAt={fetchedAt} workspacePath={workspacePath} onStop={onStop}
         room={running ? <LiveTail key={helper.agent_id} helper={helper} asking={asking} fetchedAt={fetchedAt} workspacePath={workspacePath} /> : null} />
-      <footer className="hroom-foot">
+      {!compacted && <footer className="hroom-foot">
         {approval && <div className="hroom-card">{approval}</div>}
         <div className="hroom-told">
           <p>{t(told, { name })}</p>
           <button type="button" className="btn btn-ghost btn-sm" onClick={onWrite} data-testid="helper-room-write">{t('tree.write')}</button>
         </div>
-      </footer>
+      </footer>}
     </section>
   );
 };

@@ -90,6 +90,7 @@ export function useUnityLinkPulse(status: UnityMCPStatus | undefined): boolean {
 interface UnityMcpToggleProps {
   status: UnityMCPStatus;
   toggling: boolean;
+  autoResuming?: boolean;
   /** A blocked connection diagnostic from the backend. */
   reason: string | null;
   reasonCode?: string | null;
@@ -151,6 +152,7 @@ const LockGlyph = () => (
 export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
   status,
   toggling,
+  autoResuming = false,
   reason,
   reasonCode = null,
   reasonLines = [],
@@ -242,7 +244,7 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
   const live = !!attempt && (attempt.sent || (toggling && !attempt.problem));
   const refusedStatus = attempt?.problem?.kind === 'refused' ? attempt.statusBefore : undefined;
   const switchStatus = refusedStatus ?? status;
-  const showLaunch = (status === 'starting' || status === 'running') && !attempt && !toggling
+  const showLaunch = (status === 'starting' || status === 'running') && !autoResuming && !attempt && !toggling
     && !!onLaunchUnity && editorOpen === false && shown !== 'connected' && !launched && loadingSince === null;
   // The press answers at once: the knob goes over while the request is still on its way.
   const state = STATE[live && (status === 'off' || status === 'blocked') ? 'starting' : refusedStatus ?? shown];
@@ -250,8 +252,9 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
   const gaveUp = switchStatus === 'blocked' && reasonCode === 'supervisor_gave_up';
   const waiting = shown === 'starting' || shown === 'running';
   const hint = loadingSince !== null ? 'unity.hintLoading' : state.hint ?? (state.visual === 'on' && projectMismatch ? 'unity.hintProjectMismatch'
+    : waiting && autoResuming && editorOpen === false ? 'unity.hintAutoResume'
     : waiting && dialog ? 'unity.dialogBlocking'
-    : waiting && slowConnect ? 'unity.hintBringForward' : null);
+    : waiting && slowConnect && !autoResuming ? 'unity.hintBringForward' : null);
   const hintText = hint === 'unity.hintLoading' && loadingSince !== null
     ? `${typeof targetProject === 'string' && targetProject.length > 0 ? t('unity.hintLoading', { name: targetProject }) : t('unity.hintLoadingGeneric')}${
       Number.isFinite(loadingSince) ? ` · ${elapsedClock(Date.now() - loadingSince)}` : ''}`
@@ -327,7 +330,7 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
           : refusedStatus === 'off' || refusedStatus === 'blocked' ? onRetry : () => onToggle()}
         // `blocked` stays PRESSABLE: after the user closes the conflicting server, this button
         // is their only way to retry.
-        disabled={!attempt && (toggling || status === 'starting')}
+        disabled={!attempt && (toggling || (status === 'starting' && !autoResuming))}
       >
         <span className="sr-only">{t('unity.switchLabel')}</span>
         <span className="us-track" aria-hidden="true">

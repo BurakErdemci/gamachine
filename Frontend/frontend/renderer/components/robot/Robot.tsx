@@ -11,7 +11,7 @@ import { Rig, stage } from './stage';
 export const Robot = React.memo(forwardRef<Rig | null, {
   cast: Cast;
   phase: RobotPhase;
-  /** On the forehead, when another of its kind is around (`numbersOf`). */
+  /** On its temple, when another of its kind is around (`numbersOf`). */
   no?: number;
   full?: boolean;
   className?: string;
@@ -20,7 +20,7 @@ export const Robot = React.memo(forwardRef<Rig | null, {
 }>(function Robot({ cast, phase, no, full = false, className = '', name }, ref) {
   const root = useRef<HTMLSpanElement>(null);
   const rig = useRef<Rig | null>(null);
-  const html = useMemo(() => ({ __html: `<span class="rb-x"><span class="rb-y"><span class="rb-body">${robotMarkup(cast, full, no)}</span></span></span>` }), [cast, full, no]);
+  const html = useMemo(() => ({ __html: `<span class="rb-x"><span class="rb-y"><span class="rb-body">${robotMarkup(cast, full)}</span></span></span>` }), [cast, full]);
   const now = useRef(phase);
   now.current = phase;
 
@@ -31,6 +31,12 @@ export const Robot = React.memo(forwardRef<Rig | null, {
     stage.join(mine);
     return () => { stage.leave(mine); rig.current = null; };
   }, [html, full]);
+  // Not part of the drawing: another of its kind may come while it is on its way.
+  useLayoutEffect(() => {
+    const mark = root.current!.querySelector<SVGGElement>('.rb-no')!;
+    mark.style.display = no ? '' : 'none';
+    mark.querySelector('text')!.textContent = no ? String(no) : '';
+  }, [html, no]);
   useLayoutEffect(() => { if (rig.current && rig.current.phase !== phase) rig.current.pose(phase); }, [phase]);
   useImperativeHandle(ref, () => rig.current!, [html, full]);
 

@@ -63,8 +63,10 @@ const skull = (cast: Cast, no?: number) => {
     + '<path fill="A" stroke="none" d="M184 340Q300 370 416 340L414 354Q300 386 186 354Z"/>'
     + `<rect x="190" y="202" width="220" height="126" rx="${out}" fill="A"/><rect x="209" y="220" width="182" height="90" rx="${inn}" fill="${INK}" stroke="none"/>`
     + (WORN[cast] ?? '')
-    + (no ? `<circle cx="300" cy="180" r="33" fill="${CREAM}"/><text x="300" y="197" text-anchor="middle" font-family="Chakra Petch, sans-serif" font-weight="700" font-size="48" fill="${INK}" stroke="none">${no}</text>` : '');
+    + (no ? badge(no) : '');
 };
+/** On the temple: large enough to read at 56 px, clear of the raised hand and of the thought on the other side. */
+const badge = (no: number | '') => `<circle cx="178" cy="196" r="50" fill="${CREAM}"/><text x="178" y="225" text-anchor="middle" font-family="Chakra Petch, sans-serif" font-weight="700" font-size="82" fill="${INK}" stroke="none">${no}</text>`;
 
 /** Every look the visor can have; the pose shows one of each. */
 export const EYES = {
@@ -128,12 +130,12 @@ const looks = <K extends string>(all: Record<K, string>, prefix: string) =>
   (Object.keys(all) as K[]).map(k => `<g class="${prefix}${k}" fill="${CREAM}" stroke="none">${all[k]}</g>`).join('');
 
 /** One robot as separate sheets that lie on each other, so each part can move without the others being drawn again. */
-export function robotMarkup(cast: Cast, full: boolean, no?: number): string {
+export function robotMarkup(cast: Cast, full: boolean): string {
   const box = full ? FULL : FACE;
   // Small outlines would vanish: the face alone is drawn with a heavier pen.
   const ink = full ? 7 : 10;
   const part = (name: string, body: string, inner = '') => `<span class="rb-p rb-${name}">${sheet(body, cast, box, ink)}${inner}</span>`;
-  const head = `<span class="rb-p rb-head">${SPRINGS[cast] ? part('gear', SPRINGS[cast]!) : ''}${sheet(skull(cast, no), cast, box, ink)}${part('eyes', looks(EYES, 'e-'))}${part('mouth', looks(MOUTHS, 'm-'))}</span>`;
+  const head = `<span class="rb-p rb-head">${SPRINGS[cast] ? part('gear', SPRINGS[cast]!) : ''}${sheet(skull(cast) + `<g class="rb-no">${badge('')}</g>`, cast, box, ink)}${part('eyes', looks(EYES, 'e-'))}${part('mouth', looks(MOUTHS, 'm-'))}</span>`;
   const held = (draw: (h: Held) => string) => (Object.keys(HELD) as Held[]).map(h => `<g class="h-${h}">${draw(h)}</g>`).join('');
   if (!full) {
     return `${head}${part('thought', THOUGHT)}${part('held', held(h => HELD[h]))}`
@@ -142,7 +144,7 @@ export function robotMarkup(cast: Cast, full: boolean, no?: number): string {
   const flip = (s: string) => `<span class="rb-p rb-flip">${s}</span>`;
   const arm = part('arm', ARM, part('fore', FOREARM));
   return `<span class="rb-shadow"></span>${part('leg rb-left', LEG)}${flip(part('leg rb-right', LEG))}`
-    + `<span class="rb-p rb-upper">${sheet(TORSO, cast, box, ink)}${head}${part('thought', THOUGHT)}${part('held', held(lower))}<span class="rb-p rb-side rb-left">${arm}</span>${flip(`<span class="rb-p rb-side rb-right">${arm}</span>`)}</span>`;
+    + `<span class="rb-p rb-upper"><span class="rb-p rb-torso">${sheet(TORSO, cast, box, ink)}</span>${head}${part('thought', THOUGHT)}${part('held', held(lower))}<span class="rb-p rb-side rb-left">${arm}</span>${flip(`<span class="rb-p rb-side rb-right">${arm}</span>`)}</span>`;
 }
 
 export type Mood = 'calm' | 'glad' | 'hurt' | 'shut';

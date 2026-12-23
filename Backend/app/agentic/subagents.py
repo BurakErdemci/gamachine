@@ -459,6 +459,78 @@ def _parse_lane_workspace(workspace: Any) -> Optional[tuple[str, str]]:
     return None
 
 
+def has_open_lane(child: int, workspace: Optional[str]) -> bool:
+    # A caller may hold SQLite's write lock. Result delivery can hold this lock
+    # while writing a parent message, so contention must protect the helper.
+    if not _LOCK.acquire(blocking=False):
+        return True
+    try:
+        key = _CHILD_LANE.get(child)
+        record = _LANES.get(key)
+        if child in _LANE_TASKS or key in _MERGING_LANES or key in _STOP_TASKS:
+            return True
+        if record is not None and record.state in ("starting", "ready"):
+            return True
+        if record is not None:
+            workspace = record.dir
+    finally:
+        _LOCK.release()
+    parsed = _parse_lane_workspace(workspace)
+    if parsed is None:
+        return False
+    # A legacy editor lane can lose its folder while the branch still holds work.
+    # Prove the branch is gone in ordinary Git repos. Otherwise keep its history.
+    try:
+        os.lstat(workspace)
+        return True
+    except FileNotFoundError:
+        project, lane = parsed
+    except OSError:
+        return True
+    git_dir = os.path.join(project, ".git")
+    if not os.path.isfile(os.path.join(git_dir, "HEAD")) or os.path.lexists(os.path.join(git_dir, "reftable")):
+        return True
+    ref = f"refs/heads/gamachine/{lane}"
+    try:
+        os.lstat(os.path.join(git_dir, *ref.split("/")))
+        return True
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return True
+    try:
+        with open(os.path.join(git_dir, "packed-refs"), "rb") as refs:
+            suffix = b" " + ref.encode("ascii")
+            return any(line.rstrip().endswith(suffix) for line in refs)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def helper_protection_snapshot() -> Callable[[int, Optional[str]], bool]:
+    from agentic import cards
+
+    waiting = {card["conversation_id"] for card in cards.list_pending()}
+    return lambda child, workspace: child in waiting or has_open_lane(child, workspace)
+
+
+def cleanup_child_blocked(child: int) -> bool:
+    from agentic import cards
+    from providers import agy_session, claude_sdk_session, codex_session, manager
+
+    if not _LOCK.acquire(blocking=False):
+        return True
+    try:
+        if child in _RELEASING:
+            return True
+    finally:
+        _LOCK.release()
+    return (turn_runner.busy(child) or bool(cards.list_pending(child)) or manager.has_live_session(child)
+            or any(module.peek_session(child) is not None
+                   for module in (agy_session, claude_sdk_session, codex_session)))
+
+
 def _get_admission_lock() -> asyncio.Lock:
     loop = asyncio.get_running_loop()
     with _LOCK:
@@ -830,11 +902,27 @@ def _own_row(parent: int, agent_id: Any) -> dict:
     return row
 
 
+def _compacted_error(row: dict) -> SubagentError:
+    return SubagentError(
+        409, f"Sub-agent #{row['id']} was cleaned. Start a new helper with agent_start. "
+        f"The old result is available via agent_result({row['id']}).", "compacted")
+
+
+def _mark_running(row: dict) -> None:
+    if not _DB.set_subagent_status(row["id"], RUNNING):
+        current = _DB.get_subagent(row["id"])
+        if current and current.get("compacted_at") is not None:
+            raise _compacted_error(current)
+        raise SubagentError(404, "This sub-agent no longer exists.", "unknown_agent")
+
+
 def message(parent: int, agent_id: Any, text: Any) -> dict:
     """A message from the main agent: queued to the child's next turn boundary,
     or a new turn when it is not running (an interrupted or finished child
     continues on its stored session)."""
     row = _own_row(parent, agent_id)
+    if row.get("compacted_at") is not None:
+        raise _compacted_error(row)
     if not isinstance(text, str) or not text.strip():
         raise SubagentError(400, "text is required.", "bad_text")
     if len(text) > MESSAGE_MAX_CHARS:
@@ -887,12 +975,12 @@ def message(parent: int, agent_id: Any, text: Any) -> dict:
         if (other_starting or other_running) and record is not None and record.state in ("starting", "ready") and not stop_pending:
             raise SubagentError(409, "Bu şerit başka bir yardımcıda çalışıyor.", "lane_busy")
         if lane_task is not None and not lane_task.done():
+            _mark_running(row)
             if _RESUME_CHILD is not None:
                 try:
                     _RESUME_CHILD(child)
                 except Exception:
                     logger.exception("[subagents] child %s not resumed", child)
-            _DB.set_subagent_status(row["id"], RUNNING)
             with _LOCK:
                 _OPEN_FAILS.pop(child, None)
             mid = _DB.add_message(child, "user", clean_text)
@@ -908,7 +996,13 @@ def message(parent: int, agent_id: Any, text: Any) -> dict:
             raise SubagentError(409, "This lane was reused in a different mode.", "lane_busy")
         op_id = op["operation_id"] if op else None
         if op and op["receipt"] is not None:
-            op_id = _DB.begin_lane_operation(lane_key[1], lane_key[2], child, op["claims"])
+            try:
+                op_id = _DB.begin_lane_operation(lane_key[1], lane_key[2], child, op["claims"])
+            except LookupError:
+                current = _DB.get_subagent(row["id"])
+                if current and current.get("compacted_at") is not None:
+                    raise _compacted_error(current) from None
+                raise SubagentError(404, "This sub-agent no longer exists.", "unknown_agent") from None
         if record is not None and record.state == "ready" and not stop_pending:
             restart_lane = False
         else:
@@ -926,12 +1020,12 @@ def message(parent: int, agent_id: Any, text: Any) -> dict:
                 else:
                     record.state = "starting"
 
+    _mark_running(row)
     if _RESUME_CHILD is not None:
         try:
             _RESUME_CHILD(child)
         except Exception:
             logger.exception("[subagents] child %s not resumed", child)
-    _DB.set_subagent_status(row["id"], RUNNING)
     forget_released(child)
     with _LOCK:
         _OPEN_FAILS.pop(child, None)  # the gate also starts its retries over
@@ -1308,8 +1402,11 @@ async def _ordered_apply(main, record, key, parent, op, kwargs):
             kwargs["before_empty_cleanup"] = lambda: _DB.mark_empty_cleanup(op["operation_id"])
         result = await asyncio.to_thread(unity_lanes.merge_lane, main, record, **kwargs)
         result = _merge_response(key[2], op, result)
-        if op and result.get("result") in ("merged", "empty"):
-            _DB.finish_lane_operation(op["operation_id"], result)
+        if result.get("result") in ("merged", "empty"):
+            if op:
+                _DB.finish_lane_operation(op["operation_id"], result)
+            else:
+                _DB.finish_editor_lane(record.dir, key[0])
         return result
 
 
@@ -1539,7 +1636,7 @@ def row_progress(row: dict) -> Optional[dict]:
     if row.get("status") != RUNNING:
         return None
     try:
-        return progress(row["child_conv"])
+        return progress(row["child_conv"], queued=row.get("queued_input"))
     except Exception:
         logger.exception("[subagents] progress of chat %s not read", row.get("child_conv"))
         return None
@@ -1556,8 +1653,9 @@ def row_pictures(row: dict) -> list:
         return [dict(p) for p in rec["pictures"]] if rec is not None else []
 
 
-def list_text(parent: int) -> str:
-    rows = _DB.list_subagents(parent)
+def list_text(parent: int, rows: Optional[list] = None) -> str:
+    if rows is None:
+        rows = _DB.list_subagents(parent)
     if not rows:
         return "No sub-agents in this chat."
     with _LOCK:
@@ -1568,14 +1666,16 @@ def list_text(parent: int) -> str:
         line = f"#{r['id']} \"{r['name']}\" {r['model_name']} (effort {r['effort']}): {r['status']}"
         if r["status"] != RUNNING:
             cid = r.get("child_conv")
-            if cid in released:
+            if r.get("compacted_at") is not None:
+                line += " - steps cleaned; old result available with agent_result"
+            elif cid in released:
                 line += " - released; agent_message continues it"
             elif manager.has_live_session(cid):
                 line += " - session open; agent_close frees it"
         if r.get("last_result"):
             line += f" - {_preview(r['last_result'])}"
         lines.append(line)
-        p = row_progress(r)
+        p = r["progress"] if "progress" in r else row_progress(r)
         if p is not None:
             lines.append("  " + progress_line(p))
     return "\n".join(lines)
@@ -1583,6 +1683,7 @@ def list_text(parent: int) -> str:
 
 def result(parent: int, agent_id: Any) -> dict:
     row = _own_row(parent, agent_id)
+    summary = {**row, "chat_id": row["child_conv"]}
     head = f"Sub-agent #{row['id']} \"{row['name']}\" ({row['model_name']}), {row['status']}:\n"
     op = _DB.lane_operation(row["child_conv"])
     if op and op["receipt"] is None:
@@ -1594,9 +1695,9 @@ def result(parent: int, agent_id: Any) -> dict:
         parts.append("Its result arrives in this chat by itself when it finishes; do not poll.")
         if text:
             parts.append(f"Previous result:\n{text}")
-        return {"status": row["status"], "agent_id": row["id"], "progress": p,
+        return {"agent": summary, "status": row["status"], "agent_id": row["id"], "progress": p,
                 "text": head + "\n".join(parts)}
-    return {"status": row["status"], "agent_id": row["id"], "progress": None,
+    return {"agent": summary, "status": row["status"], "agent_id": row["id"], "progress": None,
             "text": head + (text or "No result.")}
 
 
@@ -1924,7 +2025,7 @@ def _lane_view(conv: int, now: float) -> Optional[dict]:
             "idle_s": 0, "card": None, "last_steps": []}
 
 
-def progress(conv: int) -> Optional[dict]:
+def progress(conv: int, *, queued: Optional[bool] = None) -> Optional[dict]:
     """What this helper chat is doing (the SUBAGENTS_API.md `progress`
     object); None when it has never run a turn in this process and waits for
     nothing. A running turn's record is live; an ended one is frozen; inputs
@@ -1942,7 +2043,9 @@ def progress(conv: int) -> Optional[dict]:
     lane_view = _lane_view(conv, now)
     if lane_view is not None:
         return lane_view
-    if _DB is not None and _DB.count_turn_inputs(conv) > 0:
+    if queued is None:
+        queued = _DB is not None and _DB.count_turn_inputs(conv) > 0
+    if queued:
         base = snap or {"started": now, "ended": now, "event_at": now, "phase": QUEUED,
                         "open": [], "done": 0, "failed": 0, "last": [], "said": ""}
         view = _view(base, now, QUEUED)
@@ -1952,13 +2055,14 @@ def progress(conv: int) -> Optional[dict]:
     return None if snap is None else _view(snap, now)
 
 
-def fuse_state(parent: int) -> dict:
+def fuse_state(parent: int, held: Optional[int] = None) -> dict:
     """The fuse as the UI shows it: tripped (FUSE_LIMIT automatic turns in a
     row), paused (the user's Stop), and how many results wait."""
     with _LOCK:
         count = _FUSE.get(parent, 0)
         paused = parent in _PAUSED
-    held = _DB.count_held_results(parent) if _DB is not None else 0
+    if held is None:
+        held = _DB.count_held_results(parent) if _DB is not None else 0
     return {"tripped": count >= FUSE_LIMIT, "count": count, "limit": FUSE_LIMIT,
             "paused": paused, "held": held}
 

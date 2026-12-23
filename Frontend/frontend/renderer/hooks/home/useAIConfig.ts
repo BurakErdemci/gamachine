@@ -4,6 +4,7 @@ import { AIConfig, AvailableModels, ProviderReady, UserData } from '../../compon
 import { apiHataDetayMetni, apiHataMesaji } from '../../lib/apiError';
 import { aktifDil, cevir, kayitliDil } from '../../lib/i18n';
 import { backendWorkspacePath } from '../../lib/backendWorkspacePath';
+import { isRemotePage } from '../../lib/remote/transport';
 import { shortModelId } from '../../lib/modelText';
 import { EDITOR_GONE_MS, unityRefusalText, type UnityAttempt } from '../../lib/unityJourney';
 
@@ -133,7 +134,7 @@ interface UnityPress {
 export const UNITY_DONE_MS = 2600;
 
 export const useAIConfig = (API: string, user: UserData | null, showToast: (msg: string, type: any) => void, workspacePath?: string,
-  unityLauncherRef?: MutableRefObject<UnityLauncher | null>) => {
+  unityLauncherRef?: MutableRefObject<UnityLauncher | null>, savedWorkspacePath?: string | null) => {
   const [aiConfig, setAiConfigState] = useState<AIConfig>({
     provider_type: 'subscription', api_key: '', model_name: 'claude-sonnet-4-6', thinking_level: 'medium'
   });
@@ -166,7 +167,9 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
   const [unityMcpProjects, setUnityMcpProjects] = useState<string[]>([]);
   const [connectedWorkspace, setConnectedWorkspace] = useState<string | null>(null);
   const workspaceConnected = !!workspacePath && connectedWorkspace === workspacePath;
-  const workspaceStatusRef = useRef<{ workspace?: string; active: boolean; generation?: number } | null>(null);
+  const workspaceStatusRef = useRef<{ workspace?: string; active: boolean; generation?: number; automatic?: boolean } | null>(null);
+  const [autoResumingWorkspace, setAutoResumingWorkspace] = useState<string | null>(null);
+  const manualActionRef = useRef(0);
   const [unityMcpSlow, setUnityMcpSlow] = useState(false);
   const connectingSinceRef = useRef<number | null>(null);
   const [unityMcpToggling, setUnityMcpToggling] = useState(false);
@@ -196,7 +199,7 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
   useEffect(() => { setUnityEditorOpen(null); setEditorLoading(null); }, [workspacePath, setEditorLoading]);
   const unityFactsRef = useRef<{ project: boolean | null; package: boolean | null; opened: boolean | null }>({ project: null, package: null, opened: null });
   const pressRef = useRef<UnityPress | null>(null);
-  const pendingToggle = useRef<object | null>(null);
+  const pendingToggle = useRef<{ workspace?: string } | null>(null);
   // The press being carried out (lib/unityJourney.ts turns it into the card); null when there is none.
   const [unityAttempt, setUnityAttemptState] = useState<UnityAttempt | null>(null);
   const attemptRef = useRef<UnityAttempt | null>(null);
@@ -204,17 +207,18 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
   const patchAttempt = useCallback((id: number, change: Partial<UnityAttempt>) => {
     if (attemptRef.current?.id === id) setUnityAttempt({ ...attemptRef.current, ...change });
   }, [setUnityAttempt]);
-  const stopPress = useCallback(async (press: UnityPress) => {
+  const stopPress = useCallback(async (press: UnityPress, preserveMemory = false) => {
     if (!API || !press.backendPath) return;
     await axios.post(`${API}/mcp/unity/toggle`, {
       enabled: false, workspace_path: press.backendPath, press_id: press.id, generation: press.generation,
+      ...(preserveMemory && { preserve_memory: true }),
     }).catch(() => {});
   }, [API]);
   useEffect(() => {
     setUnityAttempt(null);
     unityFactsRef.current = { project: null, package: null, opened: null };
     if (pressRef.current && pressRef.current.workspace !== workspacePath) {
-      void stopPress(pressRef.current);
+      void stopPress(pressRef.current, true);
       pressRef.current = null;
       pendingToggle.current = null;
       setUnityMcpToggling(false);
@@ -275,17 +279,22 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
       const statusWorkspace = hostWorkspace ? await backendWorkspacePath(hostWorkspace) : null;
       const res = await axios.get(`${API}/mcp/unity/status`, statusWorkspace ? { params: { workspace: statusWorkspace } } : undefined);
       if (!guncelMi() || workspacePathRef.current !== hostWorkspace) return;
+      const automatic = !!hostWorkspace && res.data?.workspace_active === true && res.data?.auto_resuming === true;
+      const reported = unityMcpStatusOku(res.data?.status);
+      // The automatic connection remains enabled while its server is starting or recovering.
+      const status = automatic && reported === 'off' ? 'starting' : reported;
       // An answer sent for a project the user has since left says nothing about the current one.
       if (workspacePathRef.current === hostWorkspace) {
-        const known = unityMcpStatusOku(res.data?.status) !== 'unknown';
+        const known = status !== 'unknown';
         setUnityEditorOpen(known && statusWorkspace && res.data?.editor_state_known !== false
           && typeof res.data?.editor_open === 'boolean' ? res.data.editor_open : null);
         setConnectedWorkspace(hostWorkspace && statusWorkspace && res.data?.status === 'connected' && res.data?.workspace_connected === true
           ? hostWorkspace : null);
         workspaceStatusRef.current = typeof res.data?.workspace_active === 'boolean'
-          ? { workspace: hostWorkspace, active: res.data.workspace_active,
+          ? { workspace: hostWorkspace, active: res.data.workspace_active, automatic,
             generation: typeof res.data?.generation === 'number' ? res.data.generation : undefined }
           : null;
+        setAutoResumingWorkspace(automatic ? hostWorkspace ?? null : null);
         const loadingS = res.data?.editor_loading_s;
         setEditorLoading(known && statusWorkspace && res.data?.editor_loading === true
           ? (typeof loadingS === 'number' && Number.isFinite(loadingS) ? Date.now() - loadingS * 1000 : NaN) : null);
@@ -300,7 +309,6 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
             problem: attempt.problem?.kind === 'launch' ? null : attempt.problem });
         }
       }
-      const status = unityMcpStatusOku(res.data?.status);
       const reason = typeof res.data?.reason === 'string' ? res.data.reason : null;
 
       // Toggle ON sonrası 30s içinde 'off' gelirse yoksay — sunucu henüz başlıyor olabilir.
@@ -358,6 +366,7 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
       // haklıydı; eksik olan "bilinmiyor" seçeneğiydi.
       setConnectedWorkspace(null);
       workspaceStatusRef.current = null;
+      setAutoResumingWorkspace(null);
       setUnityMcpStatus('unknown');
       setUnityMcpProjects([]);
       updateConnectionWait('unknown');
@@ -399,8 +408,10 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
     const rescan = options?.retry === true && existingAttempt?.sent && unityEditorOpen === null;
     const measured = workspaceStatusRef.current;
     const unassigned = !!workspacePath && !!measured && (measured.workspace !== workspacePath || !measured.active);
-    if (unityMcpStatus === 'starting' && !unassigned && !options?.retry) return false;
-    const turningOn = options?.retry === true || unityConnectable(unityMcpStatus) || unassigned;
+    const stoppingAutoResume = measured?.automatic === true && !unassigned && !unityConnectable(unityMcpStatus);
+    if (unityMcpStatus === 'starting' && !unassigned && !options?.retry && !stoppingAutoResume) return false;
+    const turningOn = !stoppingAutoResume && (options?.retry === true || unityConnectable(unityMcpStatus) || unassigned);
+    manualActionRef.current++;
     const facts = unityFactsRef.current;
     const canLaunch = !!unityLauncherRef?.current;
     const refusedStatus = existingAttempt?.problem?.kind === 'refused' ? existingAttempt.statusBefore : undefined;
@@ -418,13 +429,14 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
       return false;
     }
 
-    const request = {};
+    const request = { workspace: workspacePath };
     pendingToggle.current = request;
     setUnityMcpToggling(true);
     const nesil = ++fetchNesilRef.current;
     let press: UnityPress | null = null;
     const current = () => mountedRef.current && workspacePathRef.current === workspacePath
-      && (attempt ? attemptRef.current?.id === attempt.id : nesil === fetchNesilRef.current);
+      && (attempt ? attemptRef.current?.id === attempt.id
+        : stoppingAutoResume ? pendingToggle.current === request : nesil === fetchNesilRef.current);
     try {
       const mcpWorkspace = workspacePath ? await backendWorkspacePath(workspacePath) : null;
       if (!current()) return false;
@@ -444,7 +456,7 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
       });
       if (press && typeof data?.generation === 'number') press.generation = data.generation;
       if (!current()) {
-        if (press && press.generation !== undefined && data?.server_started === true) void stopPress(press);
+        if (press && press.generation !== undefined && data?.server_started === true) void stopPress(press, true);
         return false;
       }
       if (data?.status === 'ignored' || data?.status === 'cancelled') {
@@ -479,8 +491,13 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
         pollRef.current = setInterval(fetchUnityMcpStatus, 3000);
         if (attempt) setTimeout(() => { if (attemptRef.current?.id === attempt.id) void fetchUnityMcpStatus(); }, 800);
       } else {
+        fetchNesilRef.current++;
         stopPolling();
         startingUntilRef.current = 0;
+        if (stoppingAutoResume) {
+          workspaceStatusRef.current = null;
+          setAutoResumingWorkspace(null);
+        }
         setUnityMcpStatus('off');
         setUnityMcpProjects([]);
         setConnectedWorkspace(null);
@@ -575,6 +592,36 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
       stopPolling();
     };
   }, [API]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!API || !user?.sessionToken || !workspacePath || !savedWorkspacePath
+      || typeof window === 'undefined' || !(window as any).ipc || isRemotePage()
+      || pendingToggle.current?.workspace === workspacePath) return;
+    let current = true;
+    const manualAction = manualActionRef.current;
+    void (async () => {
+      try {
+        const { data } = await axios.post(`${API}/mcp/unity/auto-resume`, {
+          workspace_path: savedWorkspacePath, language: kayitliDil() ?? aktifDil(),
+        }, { headers: { 'X-Session-Token': user.sessionToken } });
+        if (!current || workspacePathRef.current !== workspacePath || manualActionRef.current !== manualAction
+          || data?.status !== 'started' || typeof data.generation !== 'number') return;
+
+        startingUntilRef.current = 0;
+        workspaceStatusRef.current = { workspace: workspacePath, active: true, generation: data.generation, automatic: true };
+        setAutoResumingWorkspace(workspacePath);
+        setUnityAttempt(null);
+        setUnityMcpStatus('starting');
+        setUnityMcpProjects([]);
+        setConnectedWorkspace(null);
+        updateConnectionWait('starting');
+        void fetchUnityMcpStatus();
+      } catch {
+        // The regular status poll still describes the switch if quiet start was refused.
+      }
+    })();
+    return () => { current = false; };
+  }, [API, user?.sessionToken, workspacePath, savedWorkspacePath, fetchUnityMcpStatus, setUnityAttempt, updateConnectionWait]);
 
   // Puts on screen the model of chat `convId`, or with no chat the default for
   // a new one. Read fresh on every activation: another window or the phone may
@@ -848,6 +895,7 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
     effectiveProvider,
     displayModelName,
     unityMcpStatus,
+    unityAutoResuming: !!workspacePath && autoResumingWorkspace === workspacePath,
     unityMcpProjects,
     unityWorkspaceConnected: workspaceConnected,
     unityMcpSlow,

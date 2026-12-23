@@ -38,6 +38,7 @@ import '../styles/gm/polish.css'
 import '../styles/gm/chat-motion.css'
 import '../styles/gm/live-work.css'
 import '../styles/gm/robots.css'
+import '../styles/gm/crew.css'
 import '../styles/gm/crew-tree.css'
 import '../styles/gm/panels.css'
 // The web remote's phone layout, after every base and per-theme file but Özel's (which stays last, see

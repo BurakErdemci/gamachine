@@ -20,14 +20,18 @@ import { AnswerBody } from './AnswerBody';
 import { CardSlot, markCardDecision, showChat } from './CardSlot';
 import { nowPhase, nowText } from './NowLine';
 import { LeadLine, useLeadStand, type LeadEnd } from './LeadLine';
-import { HelperWatch } from './HelperWatch';
+import { CLI_NAME, HelperWatch } from './HelperWatch';
+import { CrewScreen } from '../crew/CrewScreen';
+import type { RobotsAre } from '../crew/CrewPill';
+import { LEAD } from '../crew/places';
+import { followCrew } from '../../lib/crewLog';
 import { NameSeat } from '../robot/Robot';
 import { castOf, numbersOf, type Cast } from '../../lib/robotPhase';
 import { useSendMotion } from '../../lib/sendMotion';
 import { foldClick } from '../../lib/foldMotion';
 import { addDecision, decisionsOf, deliveryVerdict, onDecisions, verdictKey, type Verdict } from '../../lib/decisions';
 import { stripBidi } from '../../lib/modelText';
-import { playGoing, playsByHand } from '../../lib/playtest';
+import { playCall, playFacts, playGoing, playsByHand, type PlayCall } from '../../lib/playtest';
 import { parseBrowserContext } from '../../lib/browserNotes';
 import { SlashCommandCard } from './SlashCommandCard';
 import { ThinkingBlock } from './ThinkingBlock';
@@ -260,6 +264,20 @@ interface ChatPanelProps {
   askingHelpers?: ReadonlySet<number>;
   /** Opens a helper's read-only conversation in the workspace (by its id or its chat). Pressing a robot ends here too. */
   onOpenHelper?: (ref: { agentId?: string; chatId?: number | null }) => void;
+  /** What the full-screen crew view needs beyond the chat (components/crew). Without it a pressed robot opens the helper's conversation. */
+  crew?: {
+    fetchedAt: number;
+    onStop: (agentId: string) => void;
+    onStopAll: () => void;
+    onClear: () => void;
+    /** Brings the waiting card of this helper's chat to the front of the queue. */
+    onBringCard: (chatId: number) => void;
+    /** Opened from outside the chat, on somebody (`LEAD` or a helper's id): the pill, or a helper's conversation. */
+    opened: { first: string; fromTalk?: boolean } | null;
+    onClosed: () => void;
+    onTalk: (agentId: string) => void;
+    onRobots: (are: RobotsAre) => void;
+  } | null;
   /** The fuse held this chat after too many automatic turns in a row. */
   fuse?: { onContinue: () => Promise<ContinueAnswer | boolean>; tripped?: boolean; held?: number } | null;
 }
@@ -270,6 +288,12 @@ const endOf = (msg: Message | null | undefined): LeadEnd => !msg ? null
   : msg.took_ms != null ? 'done'
   : msg.notices?.some(n => n.kind === 'stopped') || /(?:^|\n)❌ /.test(msg.content ?? '') ? 'fail' : null;
 const MOOD = { done: 'calm', fail: 'hurt', stop: 'shut' } as const;
+
+/** Pictures of the game the main agent made in this answer, oldest first. */
+const leadPictures = (msg: Message | undefined): string[] => {
+  const calls = (msg?.tool_calls ?? []).map(playCall).filter((c): c is PlayCall => !!c);
+  return calls.length ? playFacts(calls).reel.map(s => s.path).slice(-6) : [];
+};
 
 export const ChatPanel: React.FC<ChatPanelProps> = ({
   messages,
@@ -323,6 +347,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   pick,
   askingHelpers,
   onOpenHelper,
+  crew,
   fuse,
 }) => {
   const { t } = useLang();
@@ -444,6 +469,15 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const targetAnswer = prior ?? lastAnswer;
   const mcpTarget = targetAnswer && { id: targetAnswer.id };
 
+  // Who was pressed; the chat it was pressed in: another chat takes its own crew's screen away with it.
+  const [crewAt, setCrewAt] = useState<{ chat: number | null; first: string; opener: HTMLElement | null } | null>(null);
+  const openCrew = useCallback((first: string, opener: HTMLElement | null) => setCrewAt({ chat: activeConvId, first, opener }), [activeConvId]);
+  const crewShown = crew && (crewAt?.chat === activeConvId ? crewAt : crew.opened ? { chat: activeConvId, opener: null, ...crew.opened } : null);
+  const closeCrew = useCallback(() => { setCrewAt(null); crew?.onClosed(); }, [crew?.onClosed]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (crewAt && crewAt.chat !== activeConvId) setCrewAt(null);
+  // Written down also while the screen is closed: the backend keeps only the newest few steps.
+  followCrew(helpers ?? []);
+
   // The empty new chat is drawn by home.tsx in the thread's place (mission board).
   if (isChatEmpty(activeConvId, messages.length, loading, hasMcpCard)) return null;
 
@@ -470,6 +504,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const leadCast: Cast = loading && !newestAnswer?.provider ? castOf(pick?.provider, pick?.model) : castOf(newestAnswer?.provider, newestAnswer?.model);
   const decidedLast = !!lastAnswer && decisionsOf(lastAnswer.id).some(d => d.at === lastAnswer.content.length && d.verdict !== 'undelivered' && d.verdict !== 'unsure');
   const nowFacts = { waiting: cardWaits, playing: !!game && !playsByHand(lastAnswer?.tool_calls), decided: decidedLast, activity, steps: lastAnswer?.tool_calls, text: lastAnswer?.content };
+  const leadNow = leadStand === 'crew' || (crewWaits && !working) ? { phase: cardWaits ? 'ask' as const : 'wait' as const, text: t(cardWaits ? 'now.yours' : 'now.crew') }
+    : { phase: nowPhase(t, nowFacts), text: nowText(t, nowFacts) };
+  const end = endOf(newestAnswer);
+  const leadRest = { phase: end ?? 'idle' as const, text: end ? t(({ done: 'crew.done', fail: 'crew.failed', stop: 'crew.stopped' } as const)[end]) : t('helper.st.idle') };
+  const leadAgent = loading && !newestAnswer?.provider ? null : messageAgent(newestAnswer?.provider, newestAnswer?.model, modelCatalog);
   const target = fixTarget.current;
   const prevRows = rowsRef.current;
   const rows: typeof prevRows = new Map();
@@ -505,6 +544,38 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       onReject={() => { markCardDecision(`fix-${pendingFix.messageId}`); setPendingFix(null); }}
     />
   ) : null;
+
+  // One request, drawn in the chat and, while the crew view covers it, there too; whichever is pressed decides for both.
+  const gateCard = (
+    <McpApprovalCards
+      gate={mcpGate}
+      workspaceMismatch={mcpWorkspaceMismatch}
+      workspaceCheckPending={mcpWorkspaceCheckPending}
+      openWorkspacePath={mcpOpenWorkspacePath}
+      onResolved={onMcpResolved}
+      apiBase={apiBase}
+      sessionToken={user?.sessionToken ?? ''}
+      showToast={showToast}
+      refreshFileTree={refreshFileTree}
+      pendingGenFiles={pendingGenFiles}
+      setPendingGenFiles={setPendingGenFiles}
+      pendingDelete={pendingDelete}
+      setPendingDelete={setPendingDelete}
+      pendingCommand={pendingCommand}
+      setPendingCommand={setPendingCommand}
+      pendingFix={pendingFix}
+      setPendingFix={setPendingFix}
+      setDiffFile={setDiffFile}
+      onOpenFile={openFile}
+      setCode={setCode}
+      phonePaired={phonePaired}
+      onOpenHelper={onOpenHelper}
+      onApproveCommand={onApproveCommand}
+      onAnswerQuestion={onAnswerQuestion}
+      target={mcpTarget}
+      onDecided={(gateId, verdict, what, more) => mcpTarget?.id != null && decided(mcpTarget.id, gateId, verdict, what, more)}
+    />
+  );
 
   return (
     <div ref={columnRef} className="thread-col" data-testid="thread-col" onClick={foldClick}>
@@ -562,7 +633,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               // "Started on its own" line when the parent went on because of it.
               <HelperResultCard
                 content={msg.content}
-                no={numbersOf(leadCast, (helpers ?? []).filter(h => !h.dismissed)).get(parseHelperResult(msg.content)?.agentId ?? '')}
+                no={numbersOf((helpers ?? []).filter(h => !h.dismissed)).get(parseHelperResult(msg.content)?.agentId ?? '')}
                 helper={helpers?.find(h => h.agent_id === parseHelperResult(msg.content)?.agentId) ?? null}
                 latest={!messages.slice(msgIdx + 1).some(m => isHelperResult(m) && parseHelperResult(m.content)?.agentId === parseHelperResult(msg.content)?.agentId)}
                 workspacePath={workspacePath}
@@ -901,37 +972,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             workspace seçilmemişken de (ChatPanel hiç mount olmadan) çizilmek
             zorunda: köprü ürünün görünüm durumundan bağımsız çalışıyor ve o
             durumda istek 180 sn sonra sessizce reddediliyordu. */}
-        <McpApprovalCards
-          gate={mcpGate}
-          workspaceMismatch={mcpWorkspaceMismatch}
-          workspaceCheckPending={mcpWorkspaceCheckPending}
-          openWorkspacePath={mcpOpenWorkspacePath}
-          onResolved={onMcpResolved}
-          apiBase={apiBase}
-          sessionToken={user?.sessionToken ?? ''}
-          showToast={showToast}
-          refreshFileTree={refreshFileTree}
-          pendingGenFiles={pendingGenFiles}
-          setPendingGenFiles={setPendingGenFiles}
-          pendingDelete={pendingDelete}
-          setPendingDelete={setPendingDelete}
-          pendingCommand={pendingCommand}
-          setPendingCommand={setPendingCommand}
-          pendingFix={pendingFix}
-          setPendingFix={setPendingFix}
-          setDiffFile={setDiffFile}
-          onOpenFile={openFile}
-          setCode={setCode}
-          phonePaired={phonePaired}
-          onOpenHelper={onOpenHelper}
-          onApproveCommand={onApproveCommand}
-          onAnswerQuestion={onAnswerQuestion}
-          target={mcpTarget}
-          onDecided={(gateId, verdict, what, more) => mcpTarget?.id != null && decided(mcpTarget.id, gateId, verdict, what, more)}
-        />
+        {gateCard}
 
-        {/* The helpers at work. Pressing one opens its conversation today; the full-screen crew view will open from here. */}
-        <HelperWatch key={`crew${activeConvId}`} helpers={helpers} lead={leadCast} asking={askingHelpers} workspacePath={workspacePath} onHere={setCrewHere} onOpen={h => onOpenHelper?.({ agentId: h.agent_id })} />
+        {/* The helpers at work. Pressing one opens the whole crew, full screen, out of that very robot. */}
+        <HelperWatch key={`crew${activeConvId}`} helpers={helpers} asking={askingHelpers} workspacePath={workspacePath} onHere={setCrewHere} onRobots={crew?.onRobots}
+          onOpen={(h, from) => (crew ? openCrew(h.agent_id, from) : onOpenHelper?.({ agentId: h.agent_id }))} />
 
         {/* One line for the whole turn, always at the end: a counter that moves proves the turn is alive ("is it stuck?"). */}
         {leadStand && (
@@ -940,14 +985,33 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             cast={leadCast}
             stand={leadStand}
             came={leadCame}
-            phase={leadStand === 'crew' ? cardWaits ? 'ask' : 'wait' : nowPhase(t, nowFacts)}
-            text={leadStand === 'crew' ? t(cardWaits ? 'now.yours' : 'now.crew') : nowText(t, nowFacts)}
-            end={endOf(newestAnswer)}
+            phase={leadNow.phase}
+            text={leadNow.text}
+            end={end}
             onHome={leadIsHome}
+            onOpen={crew ? from => openCrew(LEAD, from) : undefined}
             waiting={cardWaits}
             still={!!game && game.asked > 1}
             tokens={fmtTok(activity?.tokens) ? `${fmtTok(activity?.tokens)} token` : null}
             elapsed={fmtElapsed(elapsedSec)}
+          />
+        )}
+
+        {crewShown && (
+          <CrewScreen
+            key={`stage${activeConvId}`}
+            API={apiBase} chat={activeConvId} helpers={helpers ?? []} asking={askingHelpers} fetchedAt={crew.fetchedAt}
+            modelCatalog={modelCatalog} workspacePath={workspacePath}
+            lead={{
+              cast: leadCast, name: leadAgent?.name || CLI_NAME[leadCast] || t('crewView.lead'), model: leadAgent?.model ?? null,
+              ...(working || crewWaits ? leadNow : leadRest),
+              asked: messages.findLast(m => m.role === 'user')?.content ?? null,
+              steps: newestAnswer?.tool_calls ?? [], pictures: leadPictures(newestAnswer), since: loading ? turnStartedAt ?? null : null,
+            }}
+            first={crewShown.first} opener={crewShown.opener}
+            card={mcpGate && { of: mcpGate.helper ? mcpGate.helper.chatId ?? LEAD : LEAD, node: React.cloneElement(gateCard, { onOpenHelper: undefined }) }} cardInChat={cardWaits && !mcpGate}
+            onBringCard={crew.onBringCard} onStop={crew.onStop} onStopAll={crew.onStopAll} onClear={crew.onClear}
+            onSend={sendMessage} onOpenFile={openFile} onTalk={crew.onTalk} fromTalk={'fromTalk' in crewShown && !!crewShown.fromTalk} onClose={closeCrew}
           />
         )}
 

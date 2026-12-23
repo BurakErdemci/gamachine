@@ -52,7 +52,7 @@ def create_workspace_router(db):
                 logger.debug("[Workspace] Previous workspace unavailable: %s", e)
             db.save_workspace(user_id, req.path)
             try:
-                from routes.mcp_routes import start_mcp_for, stop_mcp
+                from routes.mcp_routes import _remember_unity_intent, start_mcp_for, stop_mcp
 
                 # enabled covers the starting state, where is_running() is still False.
                 if unity_mcp_manager.enabled or unity_mcp_manager.is_running():
@@ -67,6 +67,7 @@ def create_workspace_router(db):
                             await start_mcp_for(req.path, background_tasks, language=unity_mcp_manager.language)
                         except HTTPException as e:
                             return {"status": "success", "mcp": {"state": "off", "reason": e.detail}}
+                        _remember_unity_intent(req.path, True)
                         return {"status": "success", "mcp": {"state": "switched"}}
                 elif not unity_mcp_disabled():
                     # Under the switch the project's autoconnect file belongs to the live Gamachine.

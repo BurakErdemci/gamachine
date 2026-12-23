@@ -7,8 +7,9 @@ chat 403 on the sub-agent routes (depth 1). Errors are FastAPI `{"detail": ...}`
 or `{"message", "code", ...}` where a code is listed below. Ids in a JSON body may be numbers or strings
 of digits.
 
-The phone's web remote reaches every route below through the UI dispatcher (remote/ui_dispatch.py), with
-the same checks; `/subagents/start`, `/subagents/message` and the script-tool PUT stay desktop/agent only.
+The phone's web remote can list, clear and restore helpers, read the retention setting, stop a
+helper and continue held results through the UI dispatcher (remote/ui_dispatch.py), with the same
+ownership checks. It cannot change retention.
 
 ## GET /subagents/list?conversation_id=N
 
@@ -35,7 +36,10 @@ the same checks; `/subagents/start`, `/subagents/message` and the script-tool PU
 }
 ```
 
-Row fields other than `progress` and `pictures` are the `subagents` table row as before (times are Unix seconds).
+Times are Unix seconds. Polling older or dismissed helpers returns their metadata with a null
+`last_result`. `compacted_at` is the time the private chat was removed, or null. The child id
+remains stable. Add `&agent_id=A` to retrieve one helper's full result and metadata under `agent`
+for its room or result card.
 
 `pictures` holds at most the 6 newest pictures the helper captured in the game (`game`) or opened to look at
 (`look`) in its current or last turn, oldest first; empty after a backend restart. A path is the tool's own
@@ -63,7 +67,7 @@ text, not checked: open it only through the guarded image channel (`read-image-f
 
 The record lives in the backend's memory only: after an app restart a helper has none until its next
 turn (it is `interrupted` then anyway). Poll this route for the live line; every call reads fresh
-values (one database read per helper, no provider call).
+values (two indexed reads for the chat and its helpers, with no provider call).
 
 `fuse`: `tripped` when `count` (automatic turns of this chat started by results since the user's last
 message) reached `limit`; `paused` after the user's Stop in this chat; `held` = results waiting. Show
@@ -71,10 +75,31 @@ the Continue button while `held > 0`.
 
 ## GET /subagents/overview
 
-The helpers of every chat of the user in one read, for the branches in the chat list:
-`{"agents": [...]}`, ordered by `parent_conv` and `id`. A row is a `/subagents/list` row without
-`last_result`, `pictures` and `dismissed`; helpers the user cleared away are left out. `progress` is
-`null` unless `status` is `running`, and then holds only `phase`, `step`, `steps_done` and `idle_s`.
+Returns `{"agents": [...], "older": {"12": 25}}`. Rows are ordered by parent chat and helper id.
+Dismissed helpers are omitted. Finished helpers whose last turn ended over 24 hours ago are
+counted in `older`, unless they have a held result, an open lane or a pending user decision.
+Recent rows omit `last_result`, `pictures` and `dismissed`. Running progress contains `phase`,
+`step`, `steps_done` and `idle_s`.
+
+Use `?conversation_id=N&older=1` for up to 50 older rows from one owned chat, newest first.
+The response has `agents` and `cursor`. Pass the returned cursor to request the next page.
+A null cursor marks the last page.
+
+## POST /subagents/dismiss and /subagents/restore
+
+Send `{"conversation_id": N}` to act on finished helpers of a chat or add `"agent_id": A` to
+target one helper. A successful dismissal returns `dismissed`, the changed `agent_ids`, and
+`dismissed_at` if any changed. Pass `dismissed_at` to restore exactly that batch. Restore
+returns `{"restored": count}`. Dismissal hides the helper. Restarting a resumable helper
+clears its dismissal.
+
+## GET /subagents/retention and POST /subagents/retention
+
+Read or set `{"days": 30}`. Allowed day values are 7, 30, 90 and 0 (no compaction).
+Dismissed helpers have seven days from dismissal when retention is enabled. Compaction
+removes the private steps and files and keeps the result. The main chat's messages and
+cards stay readable. Messaging a compacted helper returns 409 with instructions to start
+a new one and recover the old result through `agent_result`.
 
 ## GET /subagents/fuse?conversation_id=N
 

@@ -6,7 +6,8 @@
 .rb.is-full { aspect-ratio: 600 / 640; }
 .rb :is(.rb-x, .rb-y, .rb-body, .rb-p, .rb-shadow) { position: absolute; inset: 0; display: block; }
 .rb svg { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: visible; }
-.rb :is(.rb-body, .rb-head, .rb-gear, .rb-eyes, .rb-mouth, .rb-held, .rb-glove, .rb-upper, .rb-arm, .rb-fore) { will-change: transform; }
+/* No `will-change`: a robot between two gestures is one flat picture, and only what moves is lifted onto a layer
+   while it does. Eight standing layers for each robot were a fifth of what five of them cost (23 Dec 2026). */
 .rb .rb-p { transition: translate 260ms var(--rb-move), rotate 260ms var(--rb-move), scale 260ms var(--rb-move), opacity 120ms linear; }
 .rb :is(.rb-glove, .rb-arm, .rb-fore) { transition-duration: 320ms, 320ms, 280ms, 120ms; transition-timing-function: var(--rb-spring), var(--rb-spring), var(--rb-spring), linear; }
 .rb { --rb-move: cubic-bezier(.3, .7, .2, 1); --rb-spring: cubic-bezier(.3, 1.35, .5, 1); }
@@ -24,6 +25,7 @@
 .rb .rb-glove.rb-right { transform-origin: 75% 91.5%; }
 .rb.is-full .rb-body { transform-origin: 50% 96%; }
 .rb.is-full .rb-upper { transform-origin: 50% 79%; }
+.rb.is-full .rb-torso { transform-origin: 50% 58%; }
 .rb.is-full .rb-head { transform-origin: 50% 58%; }
 .rb.is-full .rb-gear { transform-origin: 50% 28.4%; }
 .rb.is-full .rb-eyes { transform-origin: 50% 40%; }

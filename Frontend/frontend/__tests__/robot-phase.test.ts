@@ -19,12 +19,11 @@ describe('who it is', () => {
     expect(castOf('api-ollama', 'qwen')).toBe('other')
     expect(castOf(null, null)).toBe('other')
   })
-  it('numbers only the second of a kind, so nobody on the page changes when another comes', () => {
+  it('numbers helpers of one kind and nobody else; the main agent does not count', () => {
     const h = (id: string, model_name: string) => ({ agent_id: id, provider_type: 'subscription', model_name })
     const one = [h('2', 'gpt-6-luna')]
-    const more = [h('10', 'gpt-6-luna'), h('3', 'claude-opus-5-6'), ...one]
-    expect([...numbersOf('claude', one)]).toEqual([['2', undefined]])
-    expect([...numbersOf('claude', more)]).toEqual([['2', undefined], ['3', 2], ['10', 2]])
+    expect([...numbersOf(one)]).toEqual([['2', undefined]])
+    expect(Object.fromEntries(numbersOf([h('10', 'gpt-6-luna'), h('3', 'claude-opus-5-6'), ...one]))).toEqual({ 2: 1, 10: 2, 3: undefined })
   })
 })
 

@@ -98,7 +98,7 @@ export const HelperResultCard = ({ content, helper, no, latest, startedTurn, wor
   return <>
     <div className="msg-note is-agent" data-m={familyOf(ident)} data-testid="helper-result">
       <div className="msg-note-head">
-        <StillRobot cast={castOf(ident.provider_type, ident.model_name)} no={no} mood={parsed.status === 'error' ? 'hurt' : parsed.status === 'done' ? 'glad' : 'shut'} className="note-bot" />
+        <StillRobot cast={castOf(ident.provider_type, ident.model_name)} no={no} mood={parsed.status === 'error' ? 'hurt' : parsed.status === 'done' ? 'glad' : 'shut'} className="note-bot" name={`h${parsed.agentId}`} />
         <span className="nm">{stripBidi(parsed.name)}</span>
         <span className="md">{stripBidi(helper?.model_name || parsed.model)}</span>
         <StatusLamp status={parsed.status} t={t} />

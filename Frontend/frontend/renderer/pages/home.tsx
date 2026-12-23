@@ -18,7 +18,7 @@ import { CliLoginPanel } from '../components/home/CliLoginPanel';
 import { ChatPanel } from '../components/home/ChatPanel';
 import type { ProviderReady } from '../components/home/types';
 import { SettingsScreen } from '../components/home/settings/SettingsScreen';
-import { APP_VERSION } from '../components/home/settings/SettingsPages';
+import { APP_VERSION, HelperRetentionContext, UnitySettingsAPI } from '../components/home/settings/SettingsPages';
 import type { SettingsPage } from '../components/home/settings/pages';
 import { ExportModal } from '../components/home/ExportModal';
 import { ModelSelector } from '../components/home/ModelSelector';
@@ -71,6 +71,9 @@ import { withCrew } from '../lib/crewTree';
 import { addDecision } from '../lib/decisions';
 import { useTurnQueue } from '../hooks/home/useTurnQueue';
 import { HelperStrip } from '../components/home/HelperStrip';
+import { CrewPill, type RobotsAre } from '../components/crew/CrewPill';
+import { LEAD } from '../components/crew/places';
+import { helperRef } from '../lib/helperRef';
 import { HelperPane, HelperTabLabel } from '../components/home/HelperPane';
 import { useChatNotifications } from '../hooks/home/useChatNotifications';
 import { useAutoScroll } from '../hooks/home/useAutoScroll';
@@ -175,7 +178,7 @@ export default function Home() {
   const me = useDisplayName(API, !auth.isLoading);
   const fs = useFileSystem(API, auth.user, showToast as any);
   const unityLauncher = useRef<UnityLauncher | null>(null);
-  const ai = useAIConfig(API, auth.user, showToast as any, fs.workspacePath, unityLauncher);
+  const ai = useAIConfig(API, auth.user, showToast as any, fs.workspacePath, unityLauncher, fs.savedWorkspacePath);
   const hasAutoLoadedRef = useRef(false);
   
   const chat = useChat(
@@ -238,6 +241,9 @@ export default function Home() {
   // The helpers of all chats, for the branches in the chat list.
   const { store: crew, working: crewWorking } = useCrewTree({
     API, token: auth.user?.sessionToken, chat: chat.activeConvId, status: chat.convStatus, chats: chat.conversations.length,
+    refreshChat: () => helpers.refresh(),
+    onDismissed: undo => { showToast(t('tree.cleared'), 'info', 6000, { action: { label: t('tree.undoClear'), onClick: undo } }); },
+    onDismissError: () => { showToast(t('tree.clearFailed'), 'error'); },
   });
   const chatStatus = useMemo(() => withCrew(chat.convStatus, crewWorking), [chat.convStatus, crewWorking]);
   // Re-read helpers at turn boundaries and when messages land, and signal when the parent can resume one.
@@ -247,6 +253,10 @@ export default function Home() {
     nudge: helperNudge(chat),
   });
   const helperAsking = useMemo(() => new Set(helperAskingIds), [helperAskingIds]);
+  // A card that came or was decided changes what its helper does: read at once, or its hand stays up until the next poll.
+  const cardNow = mcp.activeGate?.gateId;
+  const { refresh: readHelpers } = helpers;
+  useEffect(() => { void readHelpers(); }, [cardNow, readHelpers]);
   // Shown once the fuse holds results back; Continue is the backend's to release them.
   // Results held back (the fuse, or a Stop): the notice and Continue show whenever any wait.
   const fuseShown = (helpers.fuse?.held ?? 0) > 0;
@@ -255,21 +265,26 @@ export default function Home() {
     API, token: auth.user?.sessionToken, conversationId: chat.activeConvId, active: chat.loading,
     local: chat.queue, removeLocal: chat.deleteQueued,
   });
+  // The crew, full screen, opened from outside the chat; and whether the chat's robots can be seen.
+  const [crewOpen, setCrewOpen] = useState<{ first: string; fromTalk?: boolean } | null>(null);
+  const closeCrew = useCallback(() => setCrewOpen(null), []);
+  const [robots, setRobots] = useState<RobotsAre>('none');
+  useEffect(() => { setCrewOpen(null); }, [chat.activeConvId]);
   // One helper conversation at a time in the workspace (D2): a new one takes the tab's place.
   const [openHelperId, setOpenHelperId] = useState<string | null>(null);
   useEffect(() => { setOpenHelperId(null); }, [chat.activeConvId]);
   const openHelper = helpers.helpers.find(h => h.agent_id === openHelperId) ?? null;
   // A branch of the chat list opens its helper's conversation in the middle, in place of the main chat's.
-  const [room, setRoom] = useState<{ chat: number; agent: string } | null>(null);
+  const [room, setRoom] = useState<{ chat: number; agent: string; helper?: Helper; /** It was opened from the crew's screen: the way back leads there. */ fromCrew?: boolean } | null>(null);
   useEffect(() => { setRoom(r => (r && r.chat === chat.activeConvId ? r : null)); }, [chat.activeConvId]);
   const roomHelper = room && room.chat === chat.activeConvId
-    ? helpers.helpers.find(h => h.agent_id === room.agent) ?? crew.get(room.chat).find(h => h.agent_id === room.agent) ?? null : null;
+    ? helpers.helpers.find(h => h.agent_id === room.agent) ?? crew.get(room.chat).find(h => h.agent_id === room.agent) ?? room.helper ?? null : null;
   const openBranch = (h: Helper) => {
     const parent = chat.conversations.find(c => c.id === h.parent_conv);
     if (!parent || chat.editingId) return;
     setProfileOpen(false); closeGuide();
     if (!roomHelper) readAt.current = parent.id === chat.activeConvId && !chatScroll.isPinned ? readingPlace(threadRef.current) : null;
-    setRoom({ chat: parent.id, agent: h.agent_id });
+    setRoom({ chat: parent.id, agent: h.agent_id, helper: h });
     if (chat.activeConvId !== parent.id) void chat.selectConversation(parent);
   };
 
@@ -1232,27 +1247,31 @@ export default function Home() {
 
   // Pieces the desktop frame and the phone shell (components/phone/PhoneShell.tsx) both draw.
   const settingsScreen = (
-    <SettingsScreen
-      open={ai.showSettings} page={settingsPage} onPageChange={setSettingsPage}
-      aiConfig={ai.aiConfig} availableModels={ai.availableModels} providersWithKeys={ai.providersWithKeys}
-      providersWithKeysLoaded={ai.providersWithKeysLoaded}
-      onClose={closeSettings} onLogout={handleLogout} onDeleteKey={ai.deleteApiKey}
-      defaultModel={ai.defaultConfig} onSaveDefaultModel={ai.saveDefaultModel}
-      onSaveApiKey={ai.saveApiKey} onUseCustomModel={ai.applyCustomModel}
-      unityMcpStatus={ai.unityMcpStatus} unityMcpToggling={ai.unityMcpToggling} onToggleUnityMcp={ai.toggleUnityMcp}
-      unityProjectName={unityProjectName}
-      lang={lang} onLangChange={setLang}
-      approvalMode={chat.generationMode} onApprovalModeChange={(m) => chat.setGenerationMode(m, 'settings')}
-      autoTitles={autoTitles.autoTitles} autoTitlesSaving={autoTitles.autoTitlesSaving}
-      onToggleAutoTitles={autoTitles.toggleAutoTitles}
-      dictationAutoLang={dictation.autoLanguageCpu} dictationAutoLangSaving={dictation.autoLanguageCpuSaving}
-      onToggleDictationAutoLang={dictation.toggleAutoLanguageCpu}
-      onRemoteStatus={remote.setStatus}
-      usage={usage.data} user={auth.user} API={API} http={axios} showToast={showToast as any}
-      userName={me.name} onSaveName={me.saveName}
-      onOpenProfile={openProfile} onProfileReset={() => { void profileStats.afterReset(); }}
-      onOpenGuide={() => guide.openGuide()} onReplayTour={() => guide.openTour(1)} tourSteps={guide.coreSteps}
-    />
+    <HelperRetentionContext.Provider value={API ? { api: API, token: auth.user?.sessionToken, readOnly: isRemotePage() } : null}>
+    <UnitySettingsAPI.Provider value={backendReady && ipc && !isRemotePage() ? API : ''}>
+      <SettingsScreen
+        open={ai.showSettings} page={settingsPage} onPageChange={setSettingsPage}
+        aiConfig={ai.aiConfig} availableModels={ai.availableModels} providersWithKeys={ai.providersWithKeys}
+        providersWithKeysLoaded={ai.providersWithKeysLoaded}
+        onClose={closeSettings} onLogout={handleLogout} onDeleteKey={ai.deleteApiKey}
+        defaultModel={ai.defaultConfig} onSaveDefaultModel={ai.saveDefaultModel}
+        onSaveApiKey={ai.saveApiKey} onUseCustomModel={ai.applyCustomModel}
+        unityMcpStatus={ai.unityMcpStatus} unityMcpToggling={ai.unityMcpToggling} onToggleUnityMcp={ai.toggleUnityMcp}
+        unityProjectName={unityProjectName}
+        lang={lang} onLangChange={setLang}
+        approvalMode={chat.generationMode} onApprovalModeChange={(m) => chat.setGenerationMode(m, 'settings')}
+        autoTitles={autoTitles.autoTitles} autoTitlesSaving={autoTitles.autoTitlesSaving}
+        onToggleAutoTitles={autoTitles.toggleAutoTitles}
+        dictationAutoLang={dictation.autoLanguageCpu} dictationAutoLangSaving={dictation.autoLanguageCpuSaving}
+        onToggleDictationAutoLang={dictation.toggleAutoLanguageCpu}
+        onRemoteStatus={remote.setStatus}
+        usage={usage.data} user={auth.user} API={API} http={axios} showToast={showToast as any}
+        userName={me.name} onSaveName={me.saveName}
+        onOpenProfile={openProfile} onProfileReset={() => { void profileStats.afterReset(); }}
+        onOpenGuide={() => guide.openGuide()} onReplayTour={() => guide.openTour(1)} tourSteps={guide.coreSteps}
+      />
+    </UnitySettingsAPI.Provider>
+    </HelperRetentionContext.Provider>
   );
   // The chat's props as one object, and the panel itself passed in: the desktop stage keeps its
   // <ChatPanel> and <McpUnknownTray> inline, and each <ChatPanel> names the workspace-check prop
@@ -1282,6 +1301,12 @@ export default function Home() {
     queued: turnQueue.items, onRemoveQueued: turnQueue.remove,
     queuePaused: chat.queuePaused, onResumeQueue: chat.resumeQueue,
     helpers: helpers.helpers, askingHelpers: helperAsking, pick: { provider: ai.aiConfig.provider_type, model: ai.aiConfig.model_name }, onOpenHelper: showHelper,
+    crew: phone ? null : {
+      fetchedAt: helpers.fetchedAt, opened: crewOpen, onClosed: closeCrew, onRobots: setRobots,
+      onStop: id => { void helpers.stop(id); }, onStopAll: () => { void helpers.stopAll(); }, onClear: () => { void helpers.dismissFinished(); },
+      onBringCard: id => { void mcp.poll(id); },
+      onTalk: agent => { if (chat.activeConvId != null) { readAt.current = chatScroll.isPinned ? null : readingPlace(threadRef.current); setRoom({ chat: chat.activeConvId, agent, fromCrew: true }); } },
+    },
     fuse: fuseShown ? { onContinue: helpers.continueTurns, tripped: !!helpers.fuse?.tripped, held: helpers.fuse?.held ?? 0 } : null,
   };
   // A helper's card in its own conversation (HelperRoom): the same card, and the main chat keeps the decision.
@@ -1304,9 +1329,17 @@ export default function Home() {
   const stepMessage = (direction: ChatNavDirection) => stepChatMessage(threadRef.current, direction, () => {
     chatScroll.scrollToBottom(); setHasUnreadBelow(false);
   });
-  // The helpers strip sits in the thread wrap, above the scroller: it is drawn whenever the open chat has a
-  // helper, not only while ChatPanel draws messages, and an opened list never scrolls out of reach.
-  const helperStrip = (
+  // Above the scroller, in the thread wrap. On the desktop only the way to the robots, when they are out of sight;
+  // the phone has no crew screen and keeps the strip with its list.
+  const helperStrip = !phone ? (
+    <CrewPill helpers={helpers.helpers} asking={helperAsking} robots={robots} onOpen={() => {
+        // A chat without a message has no main agent to stand among them: the first helper's conversation, then.
+        const first = helpers.helpers.find(h => !h.dismissed);
+        if (chatEmpty && first && chat.activeConvId != null) setRoom({ chat: chat.activeConvId, agent: first.agent_id });
+        else setCrewOpen({ first: LEAD });
+      }}
+      onFind={() => { chatScroll.scrollToBottom(); setHasUnreadBelow(false); }} />
+  ) : (
     <HelperStrip
       helpers={helpers.helpers}
       fetchedAt={helpers.fetchedAt}
@@ -1571,6 +1604,7 @@ export default function Home() {
           <UnityMcpToggle
             status={ai.unityMcpStatus}
             toggling={ai.unityMcpToggling}
+            autoResuming={ai.unityAutoResuming}
             reason={ai.unityMcpReason}
             reasonCode={ai.unityMcpReasonCode}
             reasonLines={ai.unityMcpReasonLines}
@@ -1709,9 +1743,10 @@ export default function Home() {
             ) : undefined}
             onAskApproval={() => { void mcp.poll(roomHelper.chat_id); }}
             onBack={() => setRoom(null)}
+            onCrew={room?.fromCrew ? () => { setCrewOpen({ first: roomHelper.agent_id, fromTalk: true }); setRoom(null); } : undefined}
             onWrite={() => {
               setRoom(null);
-              const start = t('tree.draft', { name: stripBidi(roomHelper.name) });
+              const start = t('tree.draft', { ref: helperRef(roomHelper, t) });
               requestAnimationFrame(() => composerPickers.current?.editDraft(now => (now.trim() ? now : start)));
             }}
             onStop={id => { void helpers.stop(id); }}

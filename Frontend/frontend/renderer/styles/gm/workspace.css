@@ -447,4 +447,8 @@ button.prob:hover { background: color-mix(in srgb, var(--term-text) 6%, transpar
 .ro-stop:hover { background: var(--paper-sunk); }
 .helper-thread { flex: 1; min-height: 0; overflow-y: auto; }
 .helper-thread .thread-col { max-width: none; padding: 16px 18px 20px; }
+.brief-added { margin-top: 10px; font-size: var(--fs-small); color: var(--ink-faint); }
+.brief-added > summary { width: fit-content; cursor: pointer; }
+.brief-added > summary:hover { color: var(--ink); }
+.brief-added > p { margin: 6px 0 0; }
 .helper-note { font-size: var(--fs-small); color: var(--ink-faint); }

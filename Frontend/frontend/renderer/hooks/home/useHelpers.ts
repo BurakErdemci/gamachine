@@ -1,9 +1,8 @@
 /**
  * useHelpers — the helpers (sub-agents) a chat started, read from GET /subagents/list.
  *
- * Polled every 2 s only while at least one helper runs (or the fuse holds the chat), and not at
- * all for a chat that never started one: a closed chat with twelve finished helpers must not keep
- * a timer alive. `nudge` re-reads once when the caller sees something that may have started or
+ * Polls quickly while work or results are pending. A chat with finished helpers refreshes more
+ * slowly so an open branch can cross its 24-hour threshold without another turn. `nudge` re-reads once when the caller sees something that may have started or
  * finished a helper (a turn ending, a helper result arriving), which restarts the poll if needed.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -45,6 +44,10 @@ export interface Helper {
   last_result?: string | null;
   progress?: HelperProgress | null;
   dismissed?: boolean;
+  older?: boolean;
+  updated_at?: number;
+  protected?: boolean;
+  compacted_at?: number | null;
   /** Newest last: pictures of the game it captured (`game`) or opened (`look`) in its current or last turn. */
   pictures?: { path: string; kind?: string }[];
 }
@@ -188,17 +191,18 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
 
   const [, parentLoading] = nudge?.split(':') ?? [];
   // A parent can resume a dismissed helper without adding another message to the turn.
-  const live = helpers.some(h => h.status === 'running' || (parentLoading === 'true' && h.dismissed))
+  const live = parentLoading === 'true' || helpers.some(h => h.status === 'running')
     || (fuse?.held ?? 0) > 0;
+  const hasHelpers = helpers.length > 0;
   const wasLive = useRef(live);
   useEffect(() => {
     // The poll is ending: one last read settles what the final tick may have missed.
     if (wasLive.current && !live) void refresh();
     wasLive.current = live;
-    if (!live) return;
-    const id = setInterval(() => { void refresh(); }, pollMs);
+    if (!live && !hasHelpers) return;
+    const id = setInterval(() => { void refresh(); }, live ? pollMs : 60_000);
     return () => clearInterval(id);
-  }, [live, pollMs, refresh]);
+  }, [live, hasHelpers, pollMs, refresh]);
 
   const stop = useCallback(async (agentId: string) => {
     if (!API) return;

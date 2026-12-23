@@ -114,27 +114,32 @@ vi.mock('axios', () => {
   return { default: { get: offline, post: offline, put: offline, delete: offline, patch: offline, defaults: { headers: { common: {} } }, isAxiosError: () => false }, isAxiosError: () => false }
 })
 
+// What a live card's helper name in the chat does: the desktop has no other way to the side panel's helper tab in a chat without messages.
+const opens = vi.hoisted(() => ({ helper: (_: any) => {} }))
+vi.mock('../renderer/components/home/LiveWork', async () => {
+  const actual: any = await vi.importActual('../renderer/components/home/LiveWork')
+  return { ...actual, useLiveWork: (a: any) => { opens.helper = a.onOpenHelper; return actual.useLiveWork(a) } }
+})
+
 const helperRow = { agent_id: 'hammer-v2', chat_id: 176, name: 'HAMMER-V2', model_name: 'gpt-6.2-sol', provider_type: 'subscription',
   effort: 'medium', status: 'done', last_result: 'ok', progress: null }
 
 async function mountHome() {
   homeRig.helpers = [helperRow]
-  // The strip opens closed by default; this test clicks a chip of the open strip.
-  localStorage.setItem('gm.helperStrip.open', '1')
   vi.stubGlobal('ipc', {
     invoke: async (c: string) => (c === 'get-backend-base-url' ? 'http://x' : c === 'app-token-get' ? 'tok' : c === 'remote-control' ? { ok: false, code: 'no_desktop' } : undefined),
     on: () => () => {},
   })
   const Home = (await import('../renderer/pages/home')).default
   render(<Home />)
-  await screen.findByTestId('helper-strip')
+  await screen.findByTestId('crew-pill')
 }
 const tabNamed = (re: RegExp) => screen.queryAllByRole('tab').find(el => re.test(el.textContent || ''))
 
 const wsTabs = () => Array.from(document.querySelectorAll<HTMLElement>('.ws-tabs [role="tab"]'))
 const tab = (name: RegExp) => wsTabs().find(el => name.test(el.textContent || ''))!
 const selected = () => wsTabs().filter(el => el.getAttribute('aria-selected') === 'true').map(el => el.textContent)
-const chip = () => screen.getByTestId('helper-chip-hammer-v2').querySelector('.crew-chip-top') as HTMLElement
+const openHelper = () => act(() => opens.helper(helperRow))
 
 describe('Home wiring', () => {
   afterEach(() => { cleanup(); vi.unstubAllGlobals() })
@@ -142,7 +147,7 @@ describe('Home wiring', () => {
   it('the X closes the helper tab, returns to the tab shown just before it and leaves the panel open', async () => {
     await mountHome()
     fireEvent.click(tab(/^Code$/))
-    fireEvent.click(chip())
+    openHelper()
     expect(selected()).toEqual(['HAMMER-V2'])
     // however the helper tab became active: Files, then a click on the helper tab itself
     fireEvent.click(tab(/^Preview$/))
@@ -155,8 +160,8 @@ describe('Home wiring', () => {
     expect(wsTabs().some(el => /HAMMER-V2/.test(el.textContent || ''))).toBe(false)
     expect(screen.queryByRole('button', { name: 'Close helper tab' })).toBeNull()
     expect(document.querySelector('[role="tablist"]')).not.toBeNull()
-    // the strip's chip brings the tab back
-    fireEvent.click(chip())
+    // opened again, the tab is back
+    openHelper()
     expect(selected()).toEqual(['HAMMER-V2'])
   }, 90000)
 })

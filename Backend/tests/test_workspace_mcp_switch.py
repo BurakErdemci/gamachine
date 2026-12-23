@@ -98,6 +98,21 @@ def test_switch_stops_old_project_before_starting_new_one(switch):
     switch.db.save_workspace.assert_called_once_with(1, str(switch.new))
 
 
+@pytest.mark.parametrize("editor_open", [True, False])
+def test_handoff_remembers_only_a_successful_new_connection(switch, monkeypatch, editor_open):
+    settings = {}
+    monkeypatch.setattr(mcp_routes, "_settings_store",
+                        SimpleNamespace(get_setting=settings.get, set_setting=settings.__setitem__))
+    mcp_routes._remember_unity_intent(str(switch.old), True)
+    switch.os.unity_editor_open = editor_open
+    result = save(switch)
+    assert result["mcp"]["state"] == ("switched" if editor_open else "off")
+    expected = [mcp_routes._workspace_key(str(switch.old))]
+    if editor_open:
+        expected.insert(0, mcp_routes._workspace_key(str(switch.new)))
+    assert mcp_routes._remembered_workspaces() == expected
+
+
 def test_switch_reports_refusal_and_leaves_mcp_off(switch, monkeypatch):
     detail = "The new project's Unity Editor is not open."
     start = AsyncMock(side_effect=HTTPException(status_code=409, detail=detail))

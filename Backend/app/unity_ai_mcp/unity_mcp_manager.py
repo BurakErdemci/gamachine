@@ -421,6 +421,9 @@ class UnityMCPManager:
         self.mcp_port = configured_mcp_port()
         self._starting = False  # Çift başlatmayı önler
         self._autoconnect_workspaces: set[str] = set()
+        self.auto_resume_attempts: set[str] = set()
+        self.auto_resume_generation: Optional[int] = None
+        self._quiet_server = False
         self.active_workspace: Optional[str] = None
         self.active_press: Optional[str] = None
         self.press_owner: Optional[str] = None
@@ -816,6 +819,7 @@ class UnityMCPManager:
         # kaybetmek demekti; (a) o boşluğu kapatıyor ve tersi de doğru — (a) tek
         # başına kullanıcıya eyleme dönüştürülebilir bir ad veremiyor.
         reason = self._reason(reason)
+        quiet = reason == "auto_resume" or (reason == "supervisor_restart" and self._quiet_server)
         occupant = self.port_occupant()
         from .mcp_port_guard import (
             foreign_port_owner_infos, port_busy_message, process_creation_time, terminate_port_listeners,
@@ -835,15 +839,15 @@ class UnityMCPManager:
             return False
 
         if occupant.identity == ServerIdentity.FOREIGN:
-            # A stale server can keep its port without answering HTTP. The sweep
-            # requires the installation command and a creation stamp for every kill.
-            try:
-                cleanup = terminate_port_listeners(self.mcp_port)
-                if cleanup.killed and not cleanup.refused:
-                    self.invalidate_identity_cache()
-                    occupant = self.port_occupant()
-            except OSError as error:
-                logger.debug("[UnityMCP] Stale listener cleanup failed: %s", error)
+            # A manual start can clean up a verified stale listener.
+            if not quiet:
+                try:
+                    cleanup = terminate_port_listeners(self.mcp_port)
+                    if cleanup.killed and not cleanup.refused:
+                        self.invalidate_identity_cache()
+                        occupant = self.port_occupant()
+                except OSError as error:
+                    logger.debug("[UnityMCP] Stale listener cleanup failed: %s", error)
             if occupant.identity != ServerIdentity.NONE:
                 self.last_error = self._blocked_reason(occupant)
                 logger.error(f"[UnityMCP] {self.last_error}")
@@ -922,12 +926,15 @@ class UnityMCPManager:
                 # uvx options must precede the command; "--from" opens the tail.
                 at = cmd.index("--from")
                 cmd[at:at] = ["--constraints", constraints]
+            launch_options = {"creationflags": subprocess.CREATE_NO_WINDOW} if quiet and sys.platform == "win32" else {}
             self.process = subprocess.Popen(
                 cmd,
                 stdout=log_file,
                 stderr=log_file,
                 env=mcp_env,
+                **launch_options,
             )
+            self._quiet_server = quiet
             self._started_process = (self.process, process_creation_time(self.process.pid))
             logger.info(f"[UnityMCP] Sunucu başlatıldı (PID: {self.process.pid}, port: {self.mcp_port})")
             self._starting = False
@@ -1507,7 +1514,7 @@ class UnityMCPManager:
                 ):
                     return False
                 self._write_autoconnect_settings(workspace_path, auto_start=True)
-                if bring_forward:
+                if bring_forward and (scoped_focus or not self._quiet_server):
                     if scoped_focus:
                         await asyncio.to_thread(focus_editor, workspace_path)
                     else:
@@ -1516,6 +1523,30 @@ class UnityMCPManager:
                 return True
         logger.warning("[UnityMCP] Server %ds içinde hazır olmadı, autoconnect scripti yazılmadı.", timeout)
         return False
+
+    def package_is_current(self, workspace_path: str) -> bool:
+        """Read the record of the embedded Gamachine package without changing the project."""
+        if not _is_unity_project(workspace_path):
+            return False
+        packages, manifest, target = _package_paths(workspace_path)
+        record_path = os.path.join(target, _FILES_RECORD)
+        try:
+            _require_plain(workspace_path, packages, manifest, target, record_path, *_settings_paths(workspace_path))
+            if self._manifest_dependency(manifest) is not None:
+                return False
+            with open(record_path, encoding="utf-8") as stored:
+                record = json.load(stored)
+            recorded = record["files"]
+            if not isinstance(recorded, dict) or "package.json" not in recorded:
+                return False
+            source = os.path.join(self.project_root, "unity-mcp", "MCPForUnity")
+            if record["sourceDigest"] != _tree_digest(source):
+                return False
+            installed = _installed_files(target)
+            return all(path in installed and _file_hash(installed[path]) == digest
+                       for path, digest in recorded.items())
+        except (OSError, ValueError, AttributeError, KeyError, TypeError, _Refused):
+            return False
 
     def install_package(self, workspace_path: str, write_autoconnect: bool = True) -> bool:
         """
