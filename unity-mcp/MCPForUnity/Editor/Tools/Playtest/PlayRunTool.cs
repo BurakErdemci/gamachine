@@ -23,14 +23,16 @@ namespace MCPForUnity.Editor.Tools.Playtest
             if (action == "start")
             {
                 string error = PlaytestRun.Start(@params, out var data);
-                return error == null ? (object)new SuccessResponse("play_run started; poll status or wait.", data) : new ErrorResponse(error);
+                return PlaytestReplyLimit.Apply(error == null
+                    ? (object)new SuccessResponse("play_run started; poll status or wait.", data)
+                    : new ErrorResponse(error), PlaytestStepper.CaptureDir);
             }
             if (action == "stop") await PlaytestRun.Stop();
             else if (action != "status") return new ErrorResponse("action must be start, status or stop.");
             var status = PlaytestRun.Status();
             if (status == null) return new ErrorResponse("No play_run job in this editor session; a script reload or play mode exit ends a running job.");
-            if (status["status"].ToString() == "running") return new PendingResponse("play_run is running; poll status.", 1.0, status);
-            return new SuccessResponse("play_run finished.", status);
+            if (status["status"].ToString() == "running") return PlaytestReplyLimit.Apply(new PendingResponse("play_run is running; poll status.", 1.0, status), PlaytestStepper.CaptureDir);
+            return PlaytestReplyLimit.Apply(new SuccessResponse("play_run finished.", status), PlaytestStepper.CaptureDir);
         }
     }
 

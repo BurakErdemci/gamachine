@@ -16,15 +16,15 @@ namespace MCPForUnity.Editor.Tools.Playtest
             if (PlaytestRun.Running) return new ErrorResponse("a play_run job is running; call play_run stop or wait first.");
             @params ??= new JObject();
             var err = PlaytestStepper.Parse(@params, out var spec);
-            if (err != null) return new ErrorResponse(err);
+            if (err != null) return PlaytestReplyLimit.Apply(new ErrorResponse(err), PlaytestStepper.CaptureDir);
             if (@params["max_size"] != null) spec.ImageMaxSize = System.Math.Max(16, System.Math.Min(1280, @params["max_size"].Value<int>()));
             if (@params["format"]?.ToString() == "png") spec.Jpeg = false;
             spec.Camera = @params["camera"]?.ToString();
 
             var data = await PlaytestStepper.Start(spec);
-            if (data["error"] != null && data["stopped_by"] == null) return new ErrorResponse(data["error"].ToString());
+            if (data["error"] != null && data["stopped_by"] == null) return PlaytestReplyLimit.Apply(new ErrorResponse(data["error"].ToString()), PlaytestStepper.CaptureDir);
             string msg = $"Stepped {data["frames_stepped"]} frames (stopped by {data["stopped_by"]}); errors {data["errors"]}.";
-            return new SuccessResponse(msg, data);
+            return PlaytestReplyLimit.Apply(new SuccessResponse(msg, data), PlaytestStepper.CaptureDir);
         }
     }
 }

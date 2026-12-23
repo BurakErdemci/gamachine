@@ -16,7 +16,7 @@ namespace MCPForUnity.Runtime.Playtest
         private const long TargetBytes = 750_000_000;
         private static readonly TimeSpan MinimumAge = TimeSpan.FromMinutes(30);
         private static readonly Regex OwnedName = new Regex(
-            @"\A(?:.+_f-?[0-9]+(?:_[1-9][0-9]*)?\.png|playrun_[0-9a-f]{32}_sheet\.jpg)\z",
+            @"\A(?:.+_f-?[0-9]+(?:_[1-9][0-9]*)?\.png|playrun_[0-9a-f]{32}_sheet\.jpg|playreply_[0-9a-f]{32}\.json)\z",
             RegexOptions.CultureInvariant);
         private static int s_Writes;
 
@@ -33,7 +33,7 @@ namespace MCPForUnity.Runtime.Playtest
             }
             catch (Exception)
             {
-                // Retention is best-effort and must never turn a written image into a failed capture.
+                // Retention is best-effort and must never turn a written artifact into a failed write.
             }
         }
 
