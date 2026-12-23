@@ -33,6 +33,7 @@ it.each([
     untrustedWorkspace: () => false,
     isTrustedRoot: () => true,
     ownFiltersOff: async () => [],
+    ownRepository: async () => true,
     safeGit: () => async (args: string[]) => (args.includes('rev-parse') ? root + '\n' : ' M ' + rel + '\0'),
     path: paths,
     collectMtimes,

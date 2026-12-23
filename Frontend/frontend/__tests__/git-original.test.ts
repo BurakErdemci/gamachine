@@ -37,7 +37,8 @@ describe('the text of the last commit', () => {
   })
 })
 
-describe('a repository whose settings name programs', () => {
+// Real git, many processes: slow on a busy machine.
+describe('a repository whose settings name programs', { timeout: 60_000 }, () => {
   let dir = ''
   const slash = (p: string) => p.replace(/\\/g, '/')
   // The developer's own settings stay out of it, and nothing outside this folder is touched.

@@ -1,6 +1,6 @@
 import React from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { CrewScreen, type CrewScreenProps } from '../renderer/components/crew/CrewScreen'
 import { HelperRoom } from '../renderer/components/home/HelperRoom'
 import { useHelpers, type Helper } from '../renderer/hooks/home/useHelpers'
@@ -149,4 +149,23 @@ it('lets the dialog, menu, lightbox and editable field handle Escape before leav
   // The message box keeps its words, so it does not hold the user.
   fireEvent.keyDown(room.container.querySelector('.helper-write textarea')!, { key: 'Escape' })
   expect(onBack).toHaveBeenCalledTimes(2)
+})
+
+it('asks again for the helpers when the first read of a chat fails, and never of a backend without them', async () => {
+  vi.useFakeTimers()
+  try {
+    const row = { id: 1, child_conv: 41, parent_conv: 7, name: 'Builder', status: 'running' }
+    const get = vi.fn().mockRejectedValueOnce(new Error('not up yet')).mockResolvedValue({ data: { agents: [row] } })
+    const first = renderHook(() => useHelpers({ API: 'http://x', conversationId: 7, http: { get, post: vi.fn() } }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(first.result.current.helpers).toHaveLength(0)
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    expect(first.result.current.helpers.map(h => h.name)).toEqual(['Builder'])
+    first.unmount()
+
+    const none = vi.fn().mockRejectedValue({ response: { status: 404 } })
+    renderHook(() => useHelpers({ API: 'http://x', conversationId: 7, http: { get: none, post: vi.fn() } }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+    expect(none).toHaveBeenCalledTimes(1)
+  } finally { vi.useRealTimers() }
 })

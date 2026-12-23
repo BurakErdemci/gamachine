@@ -155,6 +155,8 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
   const helpers = list && list.owner === conversationId ? list.helpers : NO_HELPERS;
   const [fuse, setFuse] = useState<FuseState | null>(null);
   const [stale, setStale] = useState(false);
+  /** The last read failed: with an empty list nothing else would ask again, and helpers at work stayed unseen. */
+  const [missed, setMissed] = useState(false);
   const snapshot = useRef<Helper[]>([]);
   const failures = useRef(0);
   const stopBatch = useRef<{ chat: number; ids: string } | null>(null);
@@ -184,6 +186,7 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
       appliedRef.current = seq;
       failures.current = 0;
       setStale(false);
+      setMissed(false);
       const parsed = parseHelperList(res?.data);
       snapshot.current = parsed.helpers;
       if (stopBatch.current?.ids !== runningIds(parsed.helpers)) stopBatch.current = null;
@@ -191,9 +194,11 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
       onListRef.current?.(id, parsed.helpers);
       setFuse(parsed.fuse);
       setFetchedAt(Date.now());
-    } catch {
+    } catch (error: any) {
       if (!current()) return;
       appliedRef.current = seq;
+      // A backend without helpers answers 404 for good.
+      setMissed(error?.response?.status !== 404);
       if (++failures.current === 3) {
         setStale(true);
         const list = snapshot.current.map(helper => ({ ...helper, stale: true }));
@@ -213,6 +218,7 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
     failures.current = 0;
     stopBatch.current = null;
     setStale(false);
+    setMissed(false);
     setList(null);
     setFuse(null);
     fence();
@@ -231,10 +237,10 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
     // The poll is ending: one last read settles what the final tick may have missed.
     if (wasLive.current && !live) void refresh();
     wasLive.current = live;
-    if (!live && !hasHelpers && !stale) return;
-    const id = setInterval(() => { void refresh(); }, live || stale ? pollMs : 60_000);
+    if (!live && !hasHelpers && !stale && !missed) return;
+    const id = setInterval(() => { void refresh(); }, live || stale || missed ? pollMs : 60_000);
     return () => clearInterval(id);
-  }, [live, hasHelpers, stale, pollMs, refresh]);
+  }, [live, hasHelpers, stale, missed, pollMs, refresh]);
 
   const stop = useCallback(async (agentId: string) => {
     if (!API) return false;
