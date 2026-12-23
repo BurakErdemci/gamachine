@@ -35,6 +35,8 @@ export interface HelperProgress {
 export interface Helper {
   agent_id: string;
   chat_id: number;
+  /** The chat that started it. */
+  parent_conv?: number;
   name: string;
   model_name?: string | null;
   provider_type?: string | null;
@@ -125,19 +127,23 @@ export const helperNudge = (chat: { activeConvId: number | null; loading: boolea
 // The parent chat signals its conversation, loading state, and message count.
 type HelperNudge = `${number | null | undefined}:${boolean}:${number}`;
 
-export function useHelpers({ API, conversationId, token, http = axios as unknown as Http, nudge, pollMs = HELPER_POLL_MS }: {
+export function useHelpers({ API, conversationId, token, http = axios as unknown as Http, nudge, pollMs = HELPER_POLL_MS, onList }: {
   API?: string;
   conversationId: number | null | undefined;
   token?: string | null;
   http?: Http;
   nudge?: HelperNudge;
   pollMs?: number;
+  /** Every list that is applied, with the chat it belongs to. */
+  onList?: (chat: number, helpers: Helper[]) => void;
 }): HelpersApi {
   const [helpers, setHelpers] = useState<Helper[]>([]);
   const [fuse, setFuse] = useState<FuseState | null>(null);
   const [fetchedAt, setFetchedAt] = useState(() => Date.now());
   const convRef = useRef(conversationId);
   convRef.current = conversationId;
+  const onListRef = useRef(onList);
+  onListRef.current = onList;
   // Reads can land out of order: a list read that left before a Stop and lands after the Stop's
   // own read would show the helper Running again (audit F1). Every read is numbered; a response is
   // applied only if it is newer than the last one applied and than the last action (Stop, Continue).
@@ -158,6 +164,7 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
       appliedRef.current = seq;
       const parsed = parseHelperList(res?.data);
       setHelpers(parsed.helpers);
+      onListRef.current?.(id, parsed.helpers);
       setFuse(parsed.fuse);
       setFetchedAt(Date.now());
     } catch {
