@@ -448,8 +448,16 @@ function grow(from: DOMRect, frame: WorkFrame, work: Work): void {
     if (src) {
       const img = picture(src);
       try { await img.decode(); } catch { /* the first picture stays */ }
-      // The same top, going on below it. Only what the page keeps at its lower edge (a cookie bar) changes place.
-      if (ghost.isConnected) sheet.appendChild(img).animate([{ opacity: 0 }, { opacity: 1 }], 120);
+      if (ghost.isConnected) {
+        // The same top, going on below it: it is drawn on downwards behind the first picture. That one only fades out
+        // because of what the page keeps at its lower edge (a cookie bar), which has another place now.
+        const first = sheet.lastElementChild!;
+        const seen = first.getBoundingClientRect().height;
+        sheet.prepend(img);
+        const below = Math.max(0, 1 - seen / (img.getBoundingClientRect().height || seen)) * 100;
+        img.animate([{ clipPath: `inset(0 0 ${below}% 0)` }, { clipPath: 'inset(0)' }], { duration: 120, easing: 'ease-out' });
+        first.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 120, fill: 'forwards' });
+      }
     }
     whole = true;
   });

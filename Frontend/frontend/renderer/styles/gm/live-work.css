@@ -46,8 +46,7 @@ button.work-stage { cursor: pointer; }
 .work-ghost { position: fixed; inset: 0; z-index: 60; overflow: hidden; pointer-events: none; }
 .work-ghost > div { position: absolute; left: 0; top: 0; overflow: hidden; will-change: transform, width; }
 .work-ghost img { display: block; width: 100%; height: auto; }
-.work-ghost img + img { position: relative; }
-.work-ghost img:first-child:not(:last-child) { position: absolute; left: 0; top: 0; }
+.work-ghost img + img { position: absolute; left: 0; top: 0; }
 
 /* a helper's page in the Canlı tab */
 .live-side { position: relative; }
