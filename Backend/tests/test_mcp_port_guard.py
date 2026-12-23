@@ -15,31 +15,25 @@ sunucumuz portta kalır, uygulama bir daha hiç açılamazdı:
 Gerçek süreç öldürülmüyor: `lsof`/`ps`/`os.kill` katmanı mock'lanıyor.
 """
 
+import json
 import os
 
 import pytest
 
 from unity_ai_mcp import mcp_port_guard as guard
-from unity_ai_mcp.mcp_port_guard import ProcessInfo
+from unity_ai_mcp.mcp_port_guard import ProcessInfo, _terminate as terminate_one
 
 PORT = 8080
 
-# Canlı ölçümden alınmış gerçek komut satırları (2026-07-27, macOS).
-OUR_LISTENER_CMD = (
-    "/opt/homebrew/.../Python /var/folders/.../archive-v0/XFCPZLc5n8IFgxJU/bin/"
-    "mcp-for-unity --transport http --http-url http://127.0.0.1:8080 "
-    "--project-scoped-tools"
-)
-OUR_UVX_CMD = (
-    "/Users/x/.local/bin/uv tool uvx --no-cache --from /Users/x/unity-mcp/Server "
-    "mcp-for-unity --transport http --http-url http://127.0.0.1:8080"
-)
+SERVER_ARGS = "--transport http --http-url http://127.0.0.1:8080 --project-scoped-tools"
+OUR_UVX_CMD = f'uvx --from "local-source" mcp-for-unity {SERVER_ARGS}'
+OTHER_UVX_CMD = f'uvx --from "another-source" mcp-for-unity {SERVER_ARGS}'
 # Kullanıcının 8080'de duran alakasız dev server'ı — korunması gereken taraf.
 FOREIGN_CMD = "node /Users/x/projects/blog/node_modules/.bin/next dev -p 8080"
 
 
 @pytest.fixture
-def fake_world(monkeypatch):
+def fake_world(monkeypatch, tmp_path):
     """Süreç tablosunu ve öldürme çağrılarını taklit eder.
 
     `killed` listesi testin tek gözlem noktası: bir PID'in orada OLMAMASI
@@ -51,13 +45,16 @@ def fake_world(monkeypatch):
             self.listeners = []          # porta oturan PID'ler
             self.table = {}              # pid -> ProcessInfo
             self.killed = []
+            self.stamps = {}
 
     world = World()
+    monkeypatch.setattr(guard, "_installation_server_dirs", lambda: [tmp_path / "local-source"], raising=False)
+    monkeypatch.setattr(guard, "process_creation_time", world.stamps.get, raising=False)
 
     monkeypatch.setattr(guard, "list_listening_pids", lambda port=PORT: list(world.listeners))
     monkeypatch.setattr(guard, "query_process", lambda pid: world.table.get(pid))
 
-    def _fake_terminate(pid):
+    def _fake_terminate(pid, *creation_stamp):
         world.killed.append(pid)
         return True
 
@@ -67,6 +64,7 @@ def fake_world(monkeypatch):
 
 def _register(world, pid, command, ppid=1):
     world.table[pid] = ProcessInfo(pid=pid, ppid=ppid, command=command)
+    world.stamps[pid] = 100 + pid
 
 
 # ─── Yön 1: yabancı süreç ÖLDÜRÜLMEZ ────────────────────────────────────────
@@ -94,14 +92,14 @@ def test_foreign_process_produces_actionable_message(fake_world):
     assert "4242" in result.message
 
 
-def test_foreign_process_survives_even_next_to_our_server(fake_world):
+def test_foreign_process_survives_even_next_to_our_server(fake_world, tmp_path):
     """Karışık durum: aynı portu iki süreç raporlarsa yalnız bizimki ölmeli.
 
     Tek başına 'yabancı' testi, 'bir yabancı görünce hepsini bağışla' gibi
     yanlış bir düzeltmeyi yakalamaz.
     """
     _register(fake_world, 4242, FOREIGN_CMD)
-    _register(fake_world, 5150, OUR_LISTENER_CMD)
+    _register(fake_world, 5150, OUR_UVX_CMD.replace('local-source', str(tmp_path / 'local-source')))
     fake_world.listeners = [4242, 5150]
 
     result = guard.terminate_port_listeners(PORT)
@@ -135,9 +133,19 @@ def test_foreign_owner_blocks_start_instead_of_killing(fake_world):
 # ─── Yön 2: kendi sürecimiz ÖLDÜRÜLÜR ───────────────────────────────────────
 
 
-def test_our_server_is_killed_by_command_marker(fake_world):
+def test_our_orphaned_cache_entry_is_recognized(fake_world, tmp_path):
     """Önceki oturumdan kalan yetim: ata zinciri yok, elde yalnız komut satırı."""
-    _register(fake_world, 5150, OUR_LISTENER_CMD, ppid=1)
+    environment = tmp_path / "archive-v0" / "fixture"
+    if guard.sys.platform == "win32":
+        entry = environment / "Scripts" / "mcp-for-unity.exe"
+        packages = environment / "Lib" / "site-packages"
+    else:
+        entry = environment / "bin" / "mcp-for-unity"
+        packages = environment / "lib" / "python3.12" / "site-packages"
+    metadata = packages / "mcpforunityserver-1.0.dist-info" / "direct_url.json"
+    metadata.parent.mkdir(parents=True)
+    metadata.write_text(json.dumps({"url": (tmp_path / "local-source").as_uri()}), encoding="utf-8")
+    _register(fake_world, 5150, f'"{entry}" {SERVER_ARGS}')
     fake_world.listeners = [5150]
 
     result = guard.terminate_port_listeners(PORT)
@@ -147,9 +155,9 @@ def test_our_server_is_killed_by_command_marker(fake_world):
     assert result.refused == []
 
 
-def test_our_uvx_wrapper_is_also_recognized(fake_world):
+def test_our_uvx_wrapper_is_also_recognized(fake_world, tmp_path):
     """Belirteç ara uvx sürecinin argv'sinde de var; port sahibi o olabilir."""
-    _register(fake_world, 5133, OUR_UVX_CMD)
+    _register(fake_world, 5133, OUR_UVX_CMD.replace('local-source', str(tmp_path / 'local-source')))
     fake_world.listeners = [5133]
 
     guard.terminate_port_listeners(PORT)
@@ -157,19 +165,41 @@ def test_our_uvx_wrapper_is_also_recognized(fake_world):
     assert fake_world.killed == [5133]
 
 
-def test_descendant_is_killed_without_marker(fake_world):
-    """Kendi ağacımızdaki torun, komut satırı tanınmasa da bizimdir.
-
-    Gerçek yerleşimden: dinleyici bizim Popen çocuğumuz değil, uvx'in çocuğu.
-    """
-    me = os.getpid()
-    _register(fake_world, 6001, "uvx wrapper", ppid=me)          # bizim çocuğumuz
-    _register(fake_world, 6002, "some-renamed-binary", ppid=6001)  # torun = dinleyici
+def test_unverified_backend_descendant_listener_survives(fake_world):
+    _register(fake_world, 6001, "unrelated-job", ppid=os.getpid())
+    _register(fake_world, 6002, FOREIGN_CMD, ppid=6001)
     fake_world.listeners = [6002]
 
-    guard.terminate_port_listeners(PORT)
+    result = guard.terminate_port_listeners(PORT)
 
-    assert fake_world.killed == [6002]
+    assert fake_world.killed == []
+    assert result.refused == [6002]
+
+
+def test_other_installations_server_is_not_killed(fake_world, tmp_path):
+    command = OTHER_UVX_CMD.replace("another-source", str(tmp_path / "another-source"))
+    _register(fake_world, 5133, command)
+    fake_world.listeners = [5133]
+
+    assert guard.terminate_port_listeners(PORT).refused == [5133]
+    assert fake_world.killed == []
+
+
+def test_listener_identity_is_rechecked_at_the_signal(fake_world, monkeypatch, tmp_path):
+    command = OUR_UVX_CMD.replace("local-source", str(tmp_path / "local-source"))
+    _register(fake_world, 5150, command)
+    fake_world.listeners = [5150]
+
+    def recycled(pid):
+        fake_world.stamps[pid] += 1
+        return fake_world.table[pid]
+
+    monkeypatch.setattr(guard, "query_process", recycled)
+    monkeypatch.setattr(guard, "_terminate", terminate_one)
+    monkeypatch.setattr(guard.os, "kill", lambda pid, sig: fake_world.killed.append(pid))
+    result = guard.terminate_port_listeners(PORT)
+    assert result.refused == [5150]
+    assert fake_world.killed == []
 
 
 def test_explicitly_owned_pid_is_killed(fake_world):
@@ -181,7 +211,7 @@ def test_explicitly_owned_pid_is_killed(fake_world):
     _register(fake_world, 7007, "orphaned-after-reparent", ppid=1)
     fake_world.listeners = [7007]
 
-    guard.terminate_port_listeners(PORT, owned_pids={7007})
+    guard.terminate_port_listeners(PORT, owned_pids={7007: fake_world.stamps[7007]})
 
     assert fake_world.killed == [7007]
 
@@ -220,15 +250,18 @@ def test_stop_server_does_not_kill_foreign_process(fake_world, monkeypatch):
     assert fake_world.killed == []
 
 
-def test_stop_server_kills_our_own_server(fake_world, monkeypatch):
+def test_stop_server_kills_our_own_server(fake_world, monkeypatch, tmp_path):
     from unity_ai_mcp.unity_mcp_manager import unity_mcp_manager
 
-    _register(fake_world, 5150, OUR_LISTENER_CMD)
+    _register(fake_world, 5150, OUR_UVX_CMD.replace('local-source', str(tmp_path / 'local-source')))
     fake_world.listeners = [5150]
 
     class FakeProc:
         pid = 5133
         terminated = False
+
+        def poll(self):
+            return None
 
         def terminate(self):
             FakeProc.terminated = True
@@ -236,13 +269,17 @@ def test_stop_server_kills_our_own_server(fake_world, monkeypatch):
         def wait(self, timeout=None):
             return 0
 
-    monkeypatch.setattr(unity_mcp_manager, "process", FakeProc())
+    process = FakeProc()
+    monkeypatch.setattr(unity_mcp_manager, "process", process)
+    monkeypatch.setattr(unity_mcp_manager, "_started_process", (process, 100))
+    fake_world.stamps[process.pid] = 100
+    monkeypatch.setattr(guard, "process_table", lambda: {process.pid: os.getpid()})
     monkeypatch.setattr(unity_mcp_manager, "is_running", lambda: False)
 
     unity_mcp_manager.stop_server()
 
     assert FakeProc.terminated is True          # kendi Popen çocuğumuz
-    assert fake_world.killed == [5150]          # ve portu tutan torun
+    assert fake_world.killed == [5150]          # verified installation listener
 
 
 def test_start_server_refuses_when_port_is_foreign(fake_world, monkeypatch):
@@ -251,12 +288,15 @@ def test_start_server_refuses_when_port_is_foreign(fake_world, monkeypatch):
     Eski davranışta uvx sessizce bind edemiyor, start_server yine True dönüyor
     ve toggle sonsuza kadar sarıda kalıyordu.
     """
-    from unity_ai_mcp.unity_mcp_manager import unity_mcp_manager
+    from unity_ai_mcp import unity_mcp_manager as module
+    unity_mcp_manager = module.unity_mcp_manager
 
     _register(fake_world, 4242, FOREIGN_CMD)
     fake_world.listeners = [4242]
     monkeypatch.setattr(unity_mcp_manager, "is_running", lambda: False)
     monkeypatch.setattr(unity_mcp_manager, "_starting", False)
+    monkeypatch.setattr(unity_mcp_manager, "port_occupant",
+                        lambda: module.Occupant(module.ServerIdentity.NONE, "stubbed socket probe"))
 
     # Buraya kadar gelirse gerçek uvx spawn'ı olurdu — testin patlaması doğru.
     assert unity_mcp_manager.start_server() is False

@@ -37,22 +37,25 @@ Yani dinleyen süreç bizim `Popen` çocuğumuz değil, **torunumuz**.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import shlex
 import signal
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from typing import Iterable, List, Optional, Sequence, Set, Union
+from pathlib import Path
+from typing import List, Mapping, Optional, Sequence, Set, Union
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
+
+from process_tree import creation_time as _windows_creation_time, note_kill, process_table
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MCP_PORT = 8080
 
-# Sunucumuzun komut satırında zorunlu olarak geçen belirteç. Hem uvx'in kendi
-# argv'sinde (`uvx --from <Server> mcp-for-unity ...`) hem de asıl dinleyici
-# torunun argv'sinde geçtiği için, port sahibinin ağacın hangi katmanı olduğunu
-# bilmemize gerek kalmıyor.
 SERVER_COMMAND_MARKER = "mcp-for-unity"
 
 # Ata zinciri yürürken üst sınır: `ps` tutarsız bir ppid döndürürse (ya da bir
@@ -213,10 +216,123 @@ def query_process(pid: int) -> Optional[ProcessInfo]:
     return ProcessInfo(pid=pid, ppid=ppid, command=command.strip())
 
 
-def has_server_marker(pid: int) -> bool:
-    """Sürecin komut satırı bizim sunucumuzu mu gösteriyor?"""
-    info = query_process(pid)
-    return bool(info and SERVER_COMMAND_MARKER in info.command)
+def _installation_server_dirs() -> list[Path]:
+    from .unity_mcp_manager import _app_data_dir, unity_mcp_manager
+
+    directories = [Path(unity_mcp_manager.server_dir)]
+    if getattr(sys, "frozen", False):
+        directories.append(Path(_app_data_dir()) / "unity-mcp" / "Server")
+    return directories
+
+
+def _server_command(info: ProcessInfo, port: int) -> bool:
+    """Recognize this installation's uvx invocation or its installed entry point."""
+    try:
+        args = [arg.strip('"') for arg in shlex.split(info.command, posix=sys.platform != "win32")]
+    except ValueError:
+        return False
+    if args[-5:] != ["--transport", "http", "--http-url", f"http://127.0.0.1:{port}", "--project-scoped-tools"]:
+        return False
+    launcher = args[:-5]
+    if not launcher:
+        return False
+    dirs = {os.path.normcase(os.path.realpath(path)) for path in _installation_server_dirs()}
+    if (len(launcher) >= 4 and launcher[-3] == "--from" and launcher[-1] == SERVER_COMMAND_MARKER
+            and Path(launcher[-2]).is_absolute()
+            and Path(launcher[0]).stem.lower() in ("uv", "uvx")):
+        return os.path.normcase(os.path.realpath(launcher[-2])) in dirs
+
+    entry = Path(launcher[-1])
+    if (not entry.is_absolute() or entry.stem.lower() != SERVER_COMMAND_MARKER
+            or entry.parent.name.lower() not in ("bin", "scripts")):
+        return False
+    # uvx launches the entry point from its cache. The wheel's direct origin
+    # identifies the local Server source even after the wrapper has exited.
+    environment = entry.parent.parent
+    if sys.platform == "win32":
+        packages = (environment / "Lib" / "site-packages").glob("mcpforunityserver-*.dist-info")
+    else:
+        packages = (environment / "lib").glob("python*/site-packages/mcpforunityserver-*.dist-info")
+    for package in packages:
+        try:
+            origin = urlsplit(json.loads((package / "direct_url.json").read_text(encoding="utf-8"))["url"])
+            if origin.scheme == "file" and not origin.netloc:
+                if os.path.normcase(os.path.realpath(url2pathname(origin.path))) in dirs:
+                    return True
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+    return False
+
+
+def process_creation_time(pid: int) -> Optional[int]:
+    """Get a comparable creation stamp with subsecond resolution."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    if sys.platform == "win32":
+        return _windows_creation_time(pid)
+    try:
+        if sys.platform == "darwin":
+            import ctypes
+
+            class ProcBSDInfo(ctypes.Structure):
+                # Darwin's proc_bsdinfo: the creation timeval follows its fixed-size metadata.
+                _fields_ = [("ids", ctypes.c_uint32 * 12), ("names", ctypes.c_char * 48),
+                            ("job", ctypes.c_uint32 * 6), ("seconds", ctypes.c_uint64),
+                            ("microseconds", ctypes.c_uint64)]
+
+            query = ctypes.CDLL("/usr/lib/libSystem.B.dylib").proc_pidinfo
+            query.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+            query.restype = ctypes.c_int
+            info = ProcBSDInfo()
+            size = ctypes.sizeof(info)
+            if query(pid, 3, 0, ctypes.byref(info), size) == size:  # PROC_PIDTBSDINFO
+                return info.seconds * 1_000_000 + info.microseconds
+        elif sys.platform.startswith("linux"):
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            return int(stat.rsplit(")", 1)[1].split()[19])  # starttime, field 22
+    except (OSError, AttributeError, IndexError, ValueError):
+        pass
+    return None
+
+
+def verified_descendants(root_pid: int, root_created: int) -> Optional[dict[int, int]]:
+    """Snapshot timed parent edges. None means the root or part of the tree is unknown."""
+    if process_creation_time(root_pid) != root_created:
+        return None
+    try:
+        parents = process_table()
+        if not parents:
+            return None
+        by_parent: dict[int, list[int]] = {}
+        for pid, parent in parents.items():
+            by_parent.setdefault(parent, []).append(pid)
+
+        verified = {root_pid: root_created}
+        frontier = [root_pid]
+        while frontier:
+            parent = frontier.pop()
+            for pid in by_parent.get(parent, []):
+                if pid in verified or pid == os.getpid() or pid <= 1:
+                    continue
+                created = process_creation_time(pid)
+                if created is None:
+                    return None
+                if created >= verified[parent]:
+                    verified[pid] = created
+                    frontier.append(pid)
+
+        # A PID can be reused between the parent snapshot and the time read.
+        # Confirm every retained edge in a second snapshot and each stamp after it.
+        if len(verified) > 1:
+            confirmed = process_table()
+            if any(confirmed.get(pid) != parents[pid] for pid in verified if pid != root_pid):
+                return None
+        if any(process_creation_time(pid) != stamp for pid, stamp in verified.items()):
+            return None
+        del verified[root_pid]
+        return verified
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def is_descendant_of(pid: int, ancestor_pid: int) -> bool:
@@ -237,92 +353,88 @@ def is_descendant_of(pid: int, ancestor_pid: int) -> bool:
 
 
 def collect_owned_listeners(
-    port: int = DEFAULT_MCP_PORT, ancestor_pid: Optional[int] = None
+    port: int = DEFAULT_MCP_PORT, ancestor_pid: Optional[int] = None, *, pids: Optional[list[int]] = None
 ) -> Set[int]:
-    """Porta oturan, bizim süreç ağacımızdaki PID'ler.
-
-    ZAMANLAMA KRİTİK: bu çağrı, aradaki uvx süreci öldürülmeden ÖNCE yapılmalı.
-    uvx ölünce dinleyici torun init'e evlat ediniliyor (ppid=1) ve ata zinciri
-    bir daha kurulamıyor; o noktadan sonra elde yalnız komut satırı belirteci
-    kalıyor.
-    """
+    """Report backend descendants for the read-only start preflight."""
     ancestor = os.getpid() if ancestor_pid is None else ancestor_pid
-    return {pid for pid in list_listening_pids(port) if is_descendant_of(pid, ancestor)}
+    listeners = list_listening_pids(port) if pids is None else pids
+    return {pid for pid in listeners if is_descendant_of(pid, ancestor)}
 
 
-def _terminate(pid: int) -> bool:
-    """Tek bir PID'i durdurur. Süreç çoktan gitmişse de True (hedefe ulaşıldı)."""
-    from process_tree import note_kill
+def _terminate(pid: int, expected_created: int) -> bool:
+    """Signal a single process after checking the identity of the kill target."""
+    if pid <= 1 or pid == os.getpid():
+        return False
+    if process_creation_time(pid) != expected_created:
+        return False
     note_kill("mcp_port_guard._terminate", [pid])
     if sys.platform == "win32":
-        # /T: uvx ara süreci ile asıl dinleyici ayrı PID'ler; ağacı birlikte kapat.
-        return _run(["taskkill", "/PID", str(pid), "/T", "/F"]) is not None
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x1001, False, pid)  # QUERY_LIMITED_INFORMATION | TERMINATE
+        if not handle:
+            return False
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not kernel.GetProcessTimes(handle, *(ctypes.byref(value) for value in times)):
+                return False
+            created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+            return created == expected_created and bool(kernel.TerminateProcess(handle, 1))
+        finally:
+            kernel.CloseHandle(handle)
+
+    if process_creation_time(pid) != expected_created:
+        return False
     try:
         os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return True
-    except OSError as e:
-        logger.warning(f"[PortGuard] PID {pid} durdurulamadı: {e}")
+    except OSError as error:
+        logger.debug("[PortGuard] Could not terminate PID %s: %s", pid, error)
         return False
     return True
 
 
 def terminate_port_listeners(
     port: int = DEFAULT_MCP_PORT,
-    owned_pids: Iterable[int] = (),
+    owned_pids: Optional[Mapping[int, int]] = None,
 ) -> PortCleanupResult:
-    """Porttaki dinleyicilerden **yalnız kimliği doğrulananları** durdurur.
-
-    Bir PID üç yoldan biriyle "bizim" sayılır:
-      1. `owned_pids` — çağıran onu kendisi başlattığını biliyor (en güçlü kanıt),
-      2. bu sürecin ağacında bir torun,
-      3. komut satırında `mcp-for-unity` belirteci var (önceki oturumdan kalan
-         yetim için tek geçerli yol).
-
-    Hiçbiri tutmuyorsa süreç **öldürülmez**, `refused` listesine yazılır.
-    """
-    owned = set(owned_pids)
+    """Stop verified listeners using their original PID and creation stamp."""
     result = PortCleanupResult(port=port)
-    self_pid = os.getpid()
-
     for pid in list_listening_pids(port):
-        # Kendimizi öldürmeyelim: backend başka bir portta dinliyor ama bu
-        # koruma bedava ve yanlış yapılandırmada felaketi önlüyor.
-        if pid == self_pid:
+        if pid <= 1 or pid == os.getpid():
             continue
-        if pid in owned or is_descendant_of(pid, self_pid) or has_server_marker(pid):
-            if _terminate(pid):
-                result.killed.append(pid)
+        created = process_creation_time(pid)
+        if created is not None:
+            if owned_pids is not None and pid in owned_pids:
+                owned = owned_pids[pid] == created
             else:
-                result.refused.append(pid)
-        else:
-            result.refused.append(pid)
-            logger.warning(
-                f"[PortGuard] PID {pid} {port} portunu tutuyor ama bizim sunucumuz "
-                f"değil — DOKUNULMADI."
-            )
+                info = query_process(pid)
+                owned = info is not None and _server_command(info, port)
+            if owned and _terminate(pid, created):
+                result.killed.append(pid)
+                continue
+        result.refused.append(pid)
+        logger.warning("[PortGuard] Could not verify or stop PID %s on port %s.", pid, port)
     return result
 
 
 def foreign_port_owner_infos(port: int = DEFAULT_MCP_PORT) -> List[ProcessInfo]:
-    """Portu tutan ve bize ait OLMAYAN süreçler — PID **ve** komut satırıyla.
-
-    `foreign_port_owners` bunun yalnız PID'lerini veren ince sarmalayıcısı.
-    Ayrı bir fonksiyon olmasının sebebi: komut satırı `has_server_marker`
-    içinde zaten sorgulanıp atılıyordu, ve kullanıcıya gösterilecek mesajın
-    ona ihtiyacı var. Ek sistem çağrısı doğurmuyor.
-
-    Süreç tablosu okunamayan PID **yabancı sayılır** (fail-closed) — mevcut
-    davranış korunuyor. Gerekçesi: bilinmeyen bir sürecin portu tuttuğu
-    durumda başlatmayı denemek uvx'in sessizce ölmesiyle sonuçlanıyor.
-    """
+    """Report listeners the start preflight cannot identify as this server."""
     self_pid = os.getpid()
     infos: List[ProcessInfo] = []
-    for pid in list_listening_pids(port):
-        if pid == self_pid or is_descendant_of(pid, self_pid):
+    listeners = list_listening_pids(port)
+    related = collect_owned_listeners(port, pids=listeners)
+    for pid in listeners:
+        if pid == self_pid or pid in related:
             continue
         info = query_process(pid)
-        if info is not None and SERVER_COMMAND_MARKER in info.command:
+        if info is not None and _server_command(info, port):
             continue
         infos.append(info if info is not None else ProcessInfo(pid=pid, ppid=None, command=""))
     return infos

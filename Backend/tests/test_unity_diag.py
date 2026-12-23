@@ -123,17 +123,18 @@ def test_start_server_reason_defaults_to_unknown(mgr, home, monkeypatch):
 
 
 def test_stop_server_records_reason_and_killed(mgr, home, monkeypatch):
-    class Cleanup:
-        killed = [31, 32]
-        refused = False
-        message = ""
-
-    monkeypatch.setattr(guard, "collect_owned_listeners", lambda port: set())
-    monkeypatch.setattr(guard, "terminate_port_listeners", lambda port, owned_pids=None: Cleanup())
     mgr.process = _Proc(pid=555)
+    mgr._started_process = (mgr.process, 100)
+    monkeypatch.setattr(guard, "process_table", lambda: {31: 555})
+    monkeypatch.setattr(guard, "process_creation_time", {555: 100, 31: 101, 32: 98}.get)
+    monkeypatch.setattr(guard, "list_listening_pids", lambda port: [32])
+    monkeypatch.setattr(guard, "query_process", lambda pid: None)
+    killed = []
+    monkeypatch.setattr(guard, "_terminate", lambda pid, stamp: killed.append(pid) or True)
     mgr.stop_server(reason="toggle_off")
+    assert killed == [31]
     (rec,) = [r for r in records(home) if r["event"] == "server_stop"]
-    assert rec["reason"] == "toggle_off" and rec["process_pid"] == 555 and rec["killed_pids"] == [31, 32]
+    assert rec["reason"] == "toggle_off" and rec["process_pid"] == 555 and rec["killed_pids"] == [31]
 
 
 def test_server_exit_record_has_returncode(mgr, home):

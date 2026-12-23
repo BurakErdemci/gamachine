@@ -7,7 +7,6 @@ import json
 import os
 import subprocess
 import sys
-from types import SimpleNamespace
 
 import pytest
 
@@ -280,18 +279,22 @@ def test_installer_kill_is_accounted(mgr, table, monkeypatch):
 def test_port_guard_kill_is_accounted(mgr, table, monkeypatch):
     from unity_ai_mcp import mcp_port_guard as guard
     seen = []
-    monkeypatch.setattr(guard, "_run", lambda argv, *a, **k: seen.append(sites_so_far()) or "")
+    monkeypatch.setattr(guard.sys, "platform", "linux")
+    monkeypatch.setattr(guard, "process_creation_time", lambda pid: 100)
     monkeypatch.setattr(guard.os, "kill", lambda pid, sig: seen.append(sites_so_far()))
-    assert guard._terminate(MCP_PID) is True
+    assert guard._terminate(MCP_PID, 100) is True
     assert seen == [["mcp_port_guard._terminate"]]
     assert diag_records("kill_accounting")[-1]["mcp_in_targets"] is True
 
 
 def test_stop_server_terminate_and_kill_are_accounted(mgr, table, monkeypatch):
+    from unity_ai_mcp import mcp_port_guard as guard
     manager, boundary = mgr
     seen, swept = [], []
-    monkeypatch.setattr("process_tree._kill_pids_sync", swept.extend)
     server = manager.process
+    manager._started_process = (server, 100)
+    monkeypatch.setattr(guard, "process_creation_time", {MCP_PID: 100, 5000: 101}.get)
+    monkeypatch.setattr(guard, "_terminate", lambda pid, created: swept.append((pid, created)) or True)
     server.terminate = lambda: seen.append(("terminate", sites_so_far()))  # never exits: wait times out
 
     def kill():
@@ -309,7 +312,7 @@ def test_stop_server_terminate_and_kill_are_accounted(mgr, table, monkeypatch):
     assert seen == [("terminate", ["unity_mcp_manager.stop_server.terminate"]),
                     ("kill", ["unity_mcp_manager.stop_server.terminate", "unity_mcp_manager.stop_server.kill"])]
     assert diag_records("kill_accounting")[0]["mcp_in_targets"] is True
-    assert swept == [5000]  # the server under uvx, which no listener query names here
+    assert swept == [(5000, 101)]  # the server under uvx, which no listener query names here
 
 
 def test_recent_kills_drop_records_older_than_the_window(mgr, table):
@@ -342,19 +345,59 @@ def test_note_kill_never_raises_into_the_kill_path(mgr, table, monkeypatch, brok
         assert len(boundary.seen) == 2  # both kills still fired
 
 
-def test_a_stop_right_after_the_start_takes_the_unborn_server_with_it(monkeypatch):
-    """The port has no listener yet, so only the process tree knows the server uvx has just spawned."""
-    from unity_ai_mcp import mcp_port_guard
-    manager = um.UnityMCPManager()
-    manager.process = SimpleNamespace(pid=4_100_001, terminate=lambda: None, wait=lambda timeout: 0)
-    reads = iter([[4_100_002], [4_100_002, 4_100_003]])
+def test_a_stop_right_after_the_start_takes_the_unborn_server_with_it(mgr, monkeypatch):
+    """On Windows a child can appear between the first snapshot and termination."""
+    from unity_ai_mcp import mcp_port_guard as guard
+
+    manager, _ = mgr
+    server = manager.process
+    manager._started_process = (server, 100)
+    parents = {5000: MCP_PID}
+
+    def terminate():
+        parents[5001] = 5000
+        server.returncode = 1
+
     killed = []
-    monkeypatch.setattr(um, "unity_mcp_disabled", lambda: False)
-    monkeypatch.setattr(process_tree, "note_kill", lambda *a: None)
-    monkeypatch.setattr(process_tree, "collect_descendants", lambda pid: next(reads))
-    monkeypatch.setattr(process_tree, "_kill_pids_sync", killed.extend)
-    monkeypatch.setattr(mcp_port_guard, "collect_owned_listeners", lambda port: set())
-    monkeypatch.setattr(mcp_port_guard, "terminate_port_listeners",
-                        lambda port, owned_pids: SimpleNamespace(killed=[], refused=[], message=""))
+    monkeypatch.setattr(server, "terminate", terminate)
+    monkeypatch.setattr(guard.sys, "platform", "win32")
+    monkeypatch.setattr(guard, "process_creation_time", {MCP_PID: 100, 5000: 101, 5001: 102}.get)
+    monkeypatch.setattr(guard, "process_table", lambda: parents.copy())
+    monkeypatch.setattr(guard, "_terminate", lambda pid, created: killed.append((pid, created)) or True)
+    monkeypatch.setattr(process_tree, "note_kill", lambda *args: None)
     manager.stop_server()
-    assert killed == [4_100_002, 4_100_003]
+    assert killed == [(5001, 102), (5000, 101)]
+
+
+@pytest.mark.parametrize("case", ["older-grandchild", "reused-root", "reused-root-exited", "unreadable-child"])
+def test_stop_checks_creation_order_at_every_edge(mgr, monkeypatch, case):
+    from unity_ai_mcp import mcp_port_guard as guard
+
+    manager, _ = mgr
+    server = manager.process
+    manager._started_process = (server, 100)
+    parents = {5000: MCP_PID, 5001: 5000, 5002: 5000, 5003: 5001}
+    stamps = {MCP_PID: 100, 5000: 110, 5001: 105, 5002: 112, 5003: 113}
+    if case.startswith("reused-root"):
+        stamps[MCP_PID] = 101
+    if case == "reused-root-exited":
+        server.exit(0)
+    if case == "unreadable-child":
+        del stamps[5001]
+    killed = []
+    monkeypatch.setattr(guard, "process_table", lambda: parents, raising=False)
+    monkeypatch.setattr(guard, "process_creation_time", stamps.get, raising=False)
+    monkeypatch.setattr(guard, "_terminate", lambda pid, *stamp: killed.append(pid) or True)
+    monkeypatch.setattr(process_tree, "collect_descendants", lambda pid: list(parents))
+    monkeypatch.setattr(process_tree, "_kill_pids_sync", killed.extend)
+    if case.startswith("reused-root"):
+        def unexpected_cleanup(*args, **kwargs):
+            pytest.fail("A recycled root cannot authorize a port sweep")
+
+        monkeypatch.setattr(guard, "terminate_port_listeners", unexpected_cleanup)
+    manager.stop_server()
+    if case == "older-grandchild":
+        assert killed == [5002, 5000]
+    else:
+        assert killed == []
+    assert server.calls == ([] if case.startswith("reused-root") else ["terminate", "wait"])

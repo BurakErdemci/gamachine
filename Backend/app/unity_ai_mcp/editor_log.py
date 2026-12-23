@@ -5,6 +5,8 @@ import os
 import re
 import sys
 
+from .unity_project_presence import _same_dir
+
 
 def editor_log_path(platform: str | None = None, env=None, home=None) -> str | None:
     """Locate Editor.log without falling back to a previous editor session."""
@@ -25,23 +27,43 @@ def editor_log_path(platform: str | None = None, env=None, home=None) -> str | N
 _BRIDGE_FOLDERS = {"MCPForUnity", "com.coplaydev.unity-mcp"}
 
 
-def bridge_compile_errors(path: str, limit: int = 5) -> list[str]:
+def bridge_compile_errors(path: str, limit: int = 5, *, workspace: str | None = None) -> list[str]:
     """Return distinct bridge errors from the latest compile in a bounded tail."""
-    return _compile_errors(path, limit, lambda folders: bool(_BRIDGE_FOLDERS.intersection(folders)))
+    return _compile_errors(path, limit, lambda folders: bool(_BRIDGE_FOLDERS.intersection(folders)), workspace)
 
 
-def project_compile_errors(path: str, limit: int = 5) -> list[str]:
+def project_compile_errors(path: str, limit: int = 5, *, workspace: str | None = None) -> list[str]:
     """Return distinct errors of the project's own scripts (Assets/) from the latest compile."""
-    return _compile_errors(path, limit, lambda folders: folders[:1] == ["Assets"])
+    return _compile_errors(path, limit, lambda folders: folders[:1] == ["Assets"], workspace)
 
 
-def _compile_errors(path: str, limit: int, wanted) -> list[str]:
+_PROJECT_MARKER = re.compile(r"^\s*(?:-projectPath\b|Successfully changed project path to:)(.*)$", re.IGNORECASE)
+
+
+def _project_in(lines: list[str], previous: str | None = None) -> tuple[str | None, int]:
+    last_marker = 0
+    for index, line in enumerate(lines):
+        match = _PROJECT_MARKER.match(line)
+        if match:
+            value = match.group(1).strip()
+            if not value and index + 1 < len(lines):
+                value = lines[index + 1].strip()
+            previous = value.strip('"') or None
+            last_marker = index + 1
+    return previous, last_marker
+
+
+def _compile_errors(path: str, limit: int, wanted, workspace: str | None = None) -> list[str]:
     try:
         if not path or limit <= 0:
             return []
         with open(path, "rb") as log:
             log.seek(0, os.SEEK_END)
             start = max(0, log.tell() - 2 * 1024 * 1024)
+            head = []
+            if start and workspace:
+                log.seek(0)
+                head = log.read(min(start, 64 * 1024)).decode('utf-8', errors='replace').splitlines()
             log.seek(start)
             tail = log.read(2 * 1024 * 1024)
         if start:
@@ -49,9 +71,13 @@ def _compile_errors(path: str, limit: int, wanted) -> list[str]:
             tail = tail.partition(b"\n")[2]
         lines = tail.decode("utf-8", errors="replace").splitlines()
         last_compile = 0
+        if workspace:
+            project, last_compile = _project_in(lines, _project_in(head)[0])
+            if not project or not _same_dir(project, workspace):
+                return []
         for index, line in enumerate(lines):
             if line.startswith("[ScriptCompilation] Requested script compilation"):
-                last_compile = index + 1
+                last_compile = max(last_compile, index + 1)
         errors = []
         seen = set()
         for line in lines[last_compile:]:

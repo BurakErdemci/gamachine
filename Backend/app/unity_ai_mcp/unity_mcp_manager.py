@@ -252,6 +252,16 @@ def _complete_digest(path) -> Optional[str]:
         return None
 
 
+def _activate_macos_editor(pid: int) -> bool:
+    # PID activation distinguishes editors sharing one Unity bundle.
+    script = ("ObjC.import('AppKit'); "
+              f"$.NSRunningApplication.runningApplicationWithProcessIdentifier({pid})"
+              ".activateWithOptions($.NSApplicationActivateAllWindows);")
+    result = subprocess.run(["osascript", "-l", "JavaScript", "-e", script], timeout=5,
+                            env=build_spawn_env(), capture_output=True, text=True)
+    return result.returncode == 0 and result.stdout.strip() == "true"
+
+
 def _bring_editor_forward(project_path: str) -> None:
     try:
         if sys.platform != "darwin":
@@ -263,17 +273,10 @@ def _bring_editor_forward(project_path: str) -> None:
             return
         pid = int(pid)
         # Unity imports the autoconnect script only when the editor gains focus (measured 25 Oct 2026).
-        # Two editors share one bundle: open -a picks the first; lsappinfo setfront fails in the background (measured 29 Oct 2026).
-        script = ("ObjC.import('AppKit'); "
-                  f"$.NSRunningApplication.runningApplicationWithProcessIdentifier({pid})"
-                  ".activateWithOptions($.NSApplicationActivateAllWindows);")
         try:
-            result = subprocess.run(["osascript", "-l", "JavaScript", "-e", script], timeout=5,
-                                    env=build_spawn_env(), capture_output=True, text=True)
-            if result.returncode == 0 and result.stdout.strip() == "true":
+            if _activate_macos_editor(pid):
                 return
-            logger.debug("[UnityMCP] PID activation failed for %s (rc=%s, output=%r); falling back to the bundle.",
-                         pid, result.returncode, result.stdout)
+            logger.debug("[UnityMCP] PID activation failed for %s; falling back to the bundle.", pid)
         except Exception:
             logger.debug("[UnityMCP] PID activation failed for %s; falling back to the bundle.", pid, exc_info=True)
         result = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], timeout=5, capture_output=True, text=True,
@@ -292,13 +295,40 @@ def _bring_editor_forward(project_path: str) -> None:
 
 def focus_editor(project_path: str) -> bool:
     """Raise this project's editor window because the user asked for it; True when it is in front."""
-    if sys.platform == "darwin":
-        _bring_editor_forward(project_path)
-        return True
-    pid = unity_project_presence.editor_pid(project_path)
-    if sys.platform != "win32" or pid is None:
+    if sys.platform not in ("darwin", "win32"):
         return False
+    pid = unity_project_presence.editor_pid(project_path)
+    if pid is None:
+        return False
+    if sys.platform == "darwin":
+        try:
+            if not _activate_macos_editor(int(pid)):
+                return False
+            front = subprocess.run(["/usr/bin/lsappinfo", "front"], timeout=2, env=build_spawn_env(),
+                                   capture_output=True, text=True, check=True)
+            asn = front.stdout.strip()
+            if not re.fullmatch(r"ASN:0x[0-9a-fA-F]+-0x[0-9a-fA-F]+:", asn):
+                return False
+            info = subprocess.run(["/usr/bin/lsappinfo", "info", "-only", "pid", asn],
+                                  timeout=2, env=build_spawn_env(), capture_output=True, text=True, check=True)
+            pids = re.findall(r"\bpid\s+=\s+([0-9]+)\b", info.stdout)
+            return len(pids) == 1 and int(pids[0]) == pid
+        except Exception:
+            logger.debug("[UnityMCP] Could not raise the editor window.", exc_info=True)
+            return False
     try:
+        # Windows' EditorInstance lookup authenticates the image name. Check
+        # the command as well: a stale Library entry can reference a reused PID.
+        script = f"(Get-CimInstance Win32_Process -Filter 'ProcessId = {int(pid)}').CommandLine"
+        process = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                                 env=build_spawn_env(), creationflags=0x08000000 if os.name == "nt" else 0,
+                                 timeout=3, capture_output=True, text=True, check=True)
+        command = process.stdout.strip()
+        quoted = re.search(r'(?<!\S)-projectPath\s+"([^"]+)"', command, re.IGNORECASE)
+        paths = [quoted.group(1)] if quoted else unity_project_presence._project_candidates(command)
+        if len(paths) != 1 or not unity_project_presence._same_dir(paths[0], project_path):
+            return False
+
         import ctypes
         from ctypes import wintypes
         user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -330,6 +360,10 @@ def focus_editor(project_path: str) -> bool:
             user32.ShowWindow(found[0], 9)  # SW_RESTORE
         # A waiting dialog is what must be answered: raise it, not the disabled window behind it.
         target = user32.GetLastActivePopup(found[0]) or found[0]
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(target, ctypes.byref(owner))
+        if owner.value != pid or not user32.IsWindowVisible(target):
+            return False
         user32.SetForegroundWindow(target)
         # Windows may refuse and only flash the taskbar button; report what is really in front.
         return user32.GetForegroundWindow() == target
@@ -383,10 +417,13 @@ class UnityMCPManager:
 
     def __init__(self):
         self.process: Optional[subprocess.Popen] = None
+        self._started_process: Optional[tuple[subprocess.Popen, Optional[int]]] = None
         self.mcp_port = configured_mcp_port()
         self._starting = False  # Çift başlatmayı önler
         self._autoconnect_workspaces: set[str] = set()
         self.active_workspace: Optional[str] = None
+        self.active_press: Optional[str] = None
+        self.press_owner: Optional[str] = None
         # None until a toggle sets it: an off-write then keeps the language already on disk.
         self.language: Optional[str] = None
         self.enabled = False  # MCP is intended on (true while the server is still starting)
@@ -785,7 +822,7 @@ class UnityMCPManager:
                        occupant=str(occupant.identity), detail=occupant.detail)
             return False
 
-        from .mcp_port_guard import foreign_port_owner_infos, port_busy_message
+        from .mcp_port_guard import foreign_port_owner_infos, port_busy_message, process_creation_time
         try:
             foreign = foreign_port_owner_infos(self.mcp_port)
         except Exception as e:
@@ -877,6 +914,7 @@ class UnityMCPManager:
                 stderr=log_file,
                 env=mcp_env,
             )
+            self._started_process = (self.process, process_creation_time(self.process.pid))
             logger.info(f"[UnityMCP] Sunucu başlatıldı (PID: {self.process.pid}, port: {self.mcp_port})")
             self._starting = False
             self._started_at = time.monotonic()
@@ -899,69 +937,71 @@ class UnityMCPManager:
             return False
 
     def stop_server(self, reason: str = "unknown") -> None:
-        """
-        MCP sunucusunu durdurur.
-
-        Portu tutan süreç kendi `Popen` çocuğumuz DEĞİL, torunumuz: `uvx` aracı
-        ayrı bir süreç olarak çalıştırıyor. O yüzden `self.process`'i kapatmak
-        tek başına portu boşaltmaya yetmiyor ve porta ikinci bir geçiş şart.
-        Ama o geçiş artık porttaki her şeyi değil, yalnız kimliği doğrulanan
-        süreçleri kapatıyor (bkz. mcp_port_guard).
-        """
+        """Stop the started process and clean up identity-verified children and listeners."""
         if unity_mcp_disabled():
             return
-        from .mcp_port_guard import collect_owned_listeners, terminate_port_listeners
-        reason = self._reason(reason)
+        from process_tree import note_kill
+        from .mcp_port_guard import _terminate, process_creation_time, terminate_port_listeners, verified_descendants
 
-        # Durdurmanın ardından 2 sn boyunca "hâlâ ayakta" okunmasın.
+        reason = self._reason(reason)
         self.invalidate_identity_cache()
         self._reset_health_memory()
 
-        # Ata zinciri, ARADAKİ uvx ölmeden önce örneklenmeli: uvx gidince
-        # dinleyici torun init'e evlat ediniliyor (ppid=1) ve "bizim" olduğu bir
-        # daha ebeveynlikle kanıtlanamıyor.
-        owned_pids = set()
-        had_own_process = self.process is not None
-        if had_own_process:
-            try:
-                owned_pids = collect_owned_listeners(self.mcp_port)
-            except Exception as e:
-                logger.debug(f"[UnityMCP] Süreç ağacı okunamadı: {e}")
+        process = self.process
+        stopped_pid = process.pid if process is not None else None
+        killed_pids: list[int] = []
+        can_clean_listeners = process is None
+        owned_pids: dict[int, int] = {}
+        descendants: Optional[dict[int, int]] = None
+        if process is not None:
+            started = self._started_process
+            root_created = started[1] if started is not None and started[0] is process else None
+            current_created = process_creation_time(stopped_pid) if root_created is not None else None
+            root_exited = process.poll() is not None
+            reused_root = current_created is not None and current_created != root_created
+            if root_created is not None:
+                owned_pids[stopped_pid] = root_created
+            if root_created is not None and current_created == root_created:
+                descendants = verified_descendants(stopped_pid, root_created)
 
-        # Kendi subprocess'imizi durdur
-        stopped_pid = self.process.pid if self.process else None
-        killed_pids: list = []
-        if self.process:
-            from process_tree import _kill_pids_sync, collect_descendants, note_kill
-            note_kill("unity_mcp_manager.stop_server.terminate", [stopped_pid])
-            tree = collect_descendants(stopped_pid)
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                note_kill("unity_mcp_manager.stop_server.kill", [stopped_pid])
-                self.process.kill()
+            # A Popen handle is the only target when the tree cannot be verified.
+            # A different start stamp means the original root is already gone.
+            if not root_exited and not reused_root:
+                note_kill("unity_mcp_manager.stop_server.terminate", [stopped_pid])
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    note_kill("unity_mcp_manager.stop_server.kill", [stopped_pid])
+                    process.kill()
+
+            if descendants is not None:
+                # Windows preserves the original parent PID and the Popen handle
+                # keeps that PID reserved. Capture late children while it is held.
+                if sys.platform == "win32":
+                    late = verified_descendants(stopped_pid, root_created)
+                    if late is not None:
+                        descendants = {**late, **descendants}
+                for pid, created in reversed(list(descendants.items())):
+                    if _terminate(pid, created):
+                        killed_pids.append(pid)
+
+            if descendants is not None:
+                owned_pids.update(descendants)
+            can_clean_listeners = not reused_root and (root_exited or descendants is not None)
             self.process = None
-            # A stop right after a start finds no listener yet, so the port sweep below misses the server
-            # uvx has just spawned; it then came up with nobody owning it (measured 23 Dec 2026).
-            # The second read catches a child born during the terminate: Windows keeps the dead parent's id.
-            _kill_pids_sync([pid for pid in dict.fromkeys(tree + collect_descendants(stopped_pid)) if pid not in owned_pids])
+            self._started_process = None
 
-        # `had_own_process` şartı is_running()'e ek: sunucumuzu biz başlattıysak
-        # /health bir an cevap vermese bile torun süreci sızdırmadan kapatmalıyız.
-        if had_own_process or self.is_running():
+        if can_clean_listeners and (process is not None or self.is_running()):
             try:
                 cleanup = terminate_port_listeners(self.mcp_port, owned_pids=owned_pids)
-                killed_pids = cleanup.killed
+                killed_pids.extend(pid for pid in cleanup.killed if pid not in killed_pids)
                 if cleanup.killed:
-                    logger.info(
-                        f"[UnityMCP] Port {self.mcp_port} LISTEN temizlendi "
-                        f"(PID'ler: {cleanup.killed})"
-                    )
+                    logger.info("[UnityMCP] Stopped port %s listeners: %s", self.mcp_port, cleanup.killed)
                 if cleanup.refused:
                     logger.warning(f"[UnityMCP] {cleanup.message}")
-            except Exception as e:
-                logger.warning(f"[UnityMCP] Port temizlenemedi: {e}")
+            except Exception as error:
+                logger.warning("[UnityMCP] Port cleanup failed: %s", error)
 
         self._starting = False
         self.local_api_token = None
@@ -1392,12 +1432,14 @@ class UnityMCPManager:
         reason_lines = []
         if unity_status == UnityMCPStatus.RUNNING:
             try:
-                errors = bridge_compile_errors(editor_log_path())
+                log = editor_log_path()
+                errors = (bridge_compile_errors(log, workspace=self.active_workspace) if self.active_workspace
+                          else bridge_compile_errors(log))
                 if errors:
                     reason_code = "bridge_compile_failed"
                     reason_lines = errors
                 elif self._package_waits_for_compile():
-                    errors = project_compile_errors(editor_log_path())
+                    errors = project_compile_errors(log, workspace=self.active_workspace)
                     if errors:
                         reason_code = "project_compile_failed"
                         reason_lines = errors
@@ -1426,7 +1468,7 @@ class UnityMCPManager:
 
     async def write_autoconnect_when_ready(self, workspace_path: str, timeout: int = 60,
                                            generation: Optional[int] = None,
-                                           bring_forward: bool = True) -> bool:
+                                           bring_forward: bool = True, scoped_focus: bool = False) -> bool:
         """
         Server /health cevap verene kadar bekler, sonra autoconnect scriptini yazar.
         Bu sayede Unity plugin'i bağlanmaya çalıştığında server zaten hazırdır.
@@ -1437,6 +1479,8 @@ class UnityMCPManager:
             return False
         for _ in range(timeout * 2):
             await asyncio.sleep(0.5)
+            if generation is not None and generation != self.generation:
+                return False
             if self.is_running() and await self.check_health():
                 await asyncio.sleep(1)  # Port açık ama HTTP handler tam init olmamış olabilir
                 # A disable or project switch must not be undone by an older readiness task.
@@ -1448,7 +1492,10 @@ class UnityMCPManager:
                     return False
                 self._write_autoconnect_settings(workspace_path, auto_start=True)
                 if bring_forward:
-                    _bring_editor_forward(workspace_path)
+                    if scoped_focus:
+                        await asyncio.to_thread(focus_editor, workspace_path)
+                    else:
+                        _bring_editor_forward(workspace_path)
                 logger.info("[UnityMCP] Server hazır — autoconnect scripti yazıldı.")
                 return True
         logger.warning("[UnityMCP] Server %ds içinde hazır olmadı, autoconnect scripti yazılmadı.", timeout)

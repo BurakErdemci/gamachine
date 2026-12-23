@@ -10,7 +10,9 @@ import os
 import pytest
 
 from tests.unity_boundary import FakeProcess, unity_os  # noqa: F401
+from unity_ai_mcp import mcp_port_guard as guard
 from unity_ai_mcp import unity_mcp_manager as um
+from unity_ai_mcp.mcp_port_guard import terminate_port_listeners
 
 
 class _Calls:
@@ -159,6 +161,31 @@ def test_surviving_server_behind_dead_wrapper_is_not_restarted(sup):
     boundary.port_holder = "ours"
     run(manager.supervise_once())
     assert calls["start"] == 0
+
+
+def test_restart_clears_a_verified_stale_listener(sup, monkeypatch):
+    manager, calls, boundary = sup
+    boundary.port_holder = "ours"
+    boundary.healthy = False
+    stale_pid, created = 4_000_110, 100
+    command = (f'uvx --from "{manager.server_dir}" mcp-for-unity --transport http '
+               f'--http-url http://127.0.0.1:{manager.mcp_port} --project-scoped-tools')
+    monkeypatch.setattr(guard, "terminate_port_listeners", terminate_port_listeners)
+    monkeypatch.setattr(guard, "list_listening_pids", lambda port: [stale_pid] if boundary.port_holder else [])
+    monkeypatch.setattr(guard, "query_process", lambda pid: guard.ProcessInfo(pid, 1, command))
+    monkeypatch.setattr(guard, "process_creation_time", {stale_pid: created}.get)
+    killed = []
+
+    def terminate(pid, stamp):
+        killed.append((pid, stamp))
+        boundary.port_holder = None
+        return True
+
+    monkeypatch.setattr(guard, "_terminate", terminate)
+    run(manager.supervise_once())
+
+    assert killed == [(stale_pid, created)]
+    assert calls["start"] == 1
 
 
 def test_toggle_resets_counter(sup):
@@ -345,14 +372,14 @@ def test_workspace_switch_resets_supervision(sup, monkeypatch, tmp_path):
     from routes import mcp_routes, workspace_routes
     from tools import unity_mcp_tools
     from unity_ai_mcp import unity_project_presence
-    manager, _, _ = sup
+    manager, _, boundary = sup
     old = _unity_project(tmp_path / "old")
     new = _unity_project(tmp_path / "new")
     manager.active_workspace = old
     manager._gave_up = True
     manager._restart_times = [um.time.monotonic()] * 3
     seen = []
-    server = manager.process
+    server = manager.process = boundary.process()
 
     def terminate():
         seen.append(manager._gave_up)

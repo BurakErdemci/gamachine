@@ -97,13 +97,13 @@ def test_stop_resets_all_tracked_projects_and_clears_tracking(manager, tmp_path,
     assert manager._autoconnect_workspaces == {str(p) for p in projects}
     process = Mock()
     manager.process = process
-    monkeypatch.setattr(mcp_port_guard, "collect_owned_listeners", Mock(return_value=set()))
+    process.poll.return_value = None
     cleanup = Mock(return_value=Mock(killed=[], refused=[]))
     monkeypatch.setattr(mcp_port_guard, "terminate_port_listeners", cleanup)
     manager.stop_server()
     process.terminate.assert_called_once_with()
     process.wait.assert_called_once_with(timeout=5)
-    cleanup.assert_called_once_with(manager.mcp_port, owned_pids=set())
+    cleanup.assert_not_called()
     assert all(OFF in (project / SCRIPT).read_text(encoding="utf-8") for project in projects)
     assert manager._autoconnect_workspaces == set()
     reset = Mock()
