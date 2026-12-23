@@ -3,10 +3,10 @@ import { useAppearance, ZOOM_FACTORS } from '../../lib/appearance';
 import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { addressToUrl, displayAddress } from '../../lib/browserAddress';
-import { cleanHistory, isMacPlatform, shortcutLabel, suggest, suggestedSites, tabShortcutOf, type HistoryItem } from '../../lib/browserSuggest';
+import { cleanHistory, isMacPlatform, shortcutLabel, suggest, tabShortcutOf, type HistoryItem } from '../../lib/browserSuggest';
 import { addNotesFromEvent, addPageChip, BROWSER_NOTES_CHANNEL, isAnnotateShortcut } from '../../lib/browserNotes';
 import { BrowserTabs, SuggestionList, type BrowserTab } from './BrowserTabs';
-import { NewTabPanel } from './newtab/NewTabPanel';
+import { BrowserStart } from './BrowserStart';
 import { isRemotePage, watchRemoteStatus } from '../../lib/remote/transport';
 import { ipcOf } from '../../lib/ipc';
 
@@ -17,6 +17,8 @@ export const BROWSER_REMOTE_FRAME_CHANNEL = 'browser-remote-frame';
 
 export interface BrowserState {
   active: boolean;
+  /** Main has not answered for this chat yet: nothing is drawn, so the start page never flashes before a live one. */
+  unread?: boolean;
   conversationId: number | null;
   url: string;
   title: string;
@@ -100,8 +102,8 @@ function toState(raw: any): BrowserState {
 export function useBrowserLive(conversationId: number | null): BrowserState {
   const [state, setState] = useState<BrowserState>(EMPTY);
   useEffect(() => {
-    setState(EMPTY);
     const ipc = ipcOf();
+    setState(ipc && conversationId != null ? { ...EMPTY, unread: true } : EMPTY);
     if (!ipc || conversationId == null) return;
     let alive = true;
     let seen = 0;
@@ -109,8 +111,8 @@ export function useBrowserLive(conversationId: number | null): BrowserState {
       const mine = seen;
       // The web remote may not read the panel's every-tab status; `status` answers with the agent's page.
       Promise.resolve(ipc.invoke?.(BROWSER_CHANNEL, { op: isRemotePage() ? 'status' : 'panel-status', conversationId }))
-        .then((raw: any) => { if (alive && seen === mine && raw && !raw.error) setState(toState(raw)); })
-        .catch(() => {});
+        .then((raw: any) => { if (alive && seen === mine) setState(raw && !raw.error ? toState(raw) : was => (was.unread ? EMPTY : was)); })
+        .catch(() => { if (alive) setState(was => (was.unread ? EMPTY : was)); });
     };
     read();
     const unwatch = isRemotePage() ? watchRemoteStatus(status => { if (status === 'ready') read(); }) : undefined;
@@ -166,7 +168,7 @@ const STOP_ICON = <svg className="bp-stop-ic" viewBox="0 0 12 12" aria-hidden="t
  * has no page yet (the Suggested grid shows instead). It shows the tabs of the chat open in the
  * UI (`conversationId`); every op names that chat.
  */
-export function BrowserPanel({ visible, conversationId, running, onStop, onNeedChat, full = false, onToggleFull, chatOpen = true, onToggleChat }: {
+export function BrowserPanel({ visible, conversationId, running, onStop, onNeedChat, full = false, onToggleFull, chatOpen = true, onToggleChat, unityVersion = null }: {
   visible: boolean;
   conversationId: number | null;
   /** The chat on screen has a turn in flight. */
@@ -181,6 +183,8 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
   /** Full screen only: the floating chat over the page is open; its toolbar toggle shows only with a handler. */
   chatOpen?: boolean;
   onToggleChat?: () => void;
+  /** The open project's Unity, for the documentation on the start page. */
+  unityVersion?: string | null;
 }) {
   const { t, lang } = useLang();
   const { appearance } = useAppearance();
@@ -195,7 +199,6 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
   const [stopFailed, setStopFailed] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
-  const [openUrl, setOpenUrl] = useState('');
   // The omnibox: rows appear once the user types, over the remembered pages.
   const [typed, setTyped] = useState(false);
   const [row, setRow] = useState(-1);
@@ -327,7 +330,6 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
   useEffect(() => {
     if (stop === 'sent' && !running) setStop('stopped');
   }, [stop, running]);
-  useEffect(() => { setOpenUrl(''); }, [conversationId]);
 
   // Only the newest request may fill the list: a slow older reply must not bring back a deleted site.
   const historySeq = useRef(0);
@@ -337,7 +339,7 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
       if (mine === historySeq.current) setHistory(cleanHistory(r?.entries));
     });
   }, []);
-  const emptyView = !state.active || blank;
+  const emptyView = (!state.active && !state.unread) || blank;
   useEffect(() => { if (!remote && visible && emptyView) loadHistory(); }, [remote, visible, emptyView, loadHistory]);
   // Settings deleted history or a site: refresh what an already-mounted empty tab suggests.
   useEffect(() => {
@@ -465,6 +467,8 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
     return () => window.removeEventListener('keydown', onKey, true);
   }, [visible, state.active, mac, toggleAnnotate]);
 
+  // A notice is one line; a press shows all of it. It stood five lines tall over the page before.
+  const [unfolded, setUnfolded] = useState(false);
   const agentShown = state.tabs.find(tab => tab.id === state.activeTabId)?.agent === true;
   const listId = 'bp-suggest';
   const markLabel = t('bp.markHint', { kisayol: shortcutLabel('Shift+E', mac) });
@@ -484,8 +488,12 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
   // The chat and full-screen toggles end the toolbar, or sit at the top of the empty view.
   const endTools = <>{chatToggle}{fullToggle}</>;
 
+  const notice = { className: 'bp-notice', role: 'status', tabIndex: 0, 'data-open': unfolded || undefined, onClick: () => setUnfolded(v => !v),
+    onKeyDown: (e: React.KeyboardEvent) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setUnfolded(v => !v); } } } as const;
+
   return (
-    <section className="bp-panel" data-state={state.active ? 'active' : 'idle'} data-full={full ? 'true' : undefined} aria-label={t('ws.tabBrowser')} onKeyDown={remote ? undefined : onShortcut}>
+    <section className="bp-panel" data-state={state.active ? 'active' : 'idle'} data-blank={!remote && emptyView ? '' : undefined} data-full={full ? 'true' : undefined} aria-label={t('ws.tabBrowser')} onKeyDown={remote ? undefined : onShortcut}>
+      <div className="bp-bars">
       {!remote && state.tabs.length > 0 && (
         <BrowserTabs tabs={state.tabs} activeId={state.activeTabId} mac={mac}
           onSelect={tabId => send('select', { tabId })} onClose={tabId => send('close-tab', { tabId })} onNew={() => void openTab()} />
@@ -511,6 +519,7 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
             {state.loading && <span className="bp-sr" role="status">{t('bp.loading')}</span>}
             {rows.length > 0 && <SuggestionList id={listId} items={rows} active={row} onPick={pick} />}
           </div>
+          <span className="bp-tools">
           {!remote && <button type="button" className="bp-tool bp-mark" onClick={toggleAnnotate} aria-pressed={state.annotating}
             aria-label={markLabel} title={markLabel}>{MARK_ICON}<span className="bp-label">{t('bp.mark')}</span></button>}
           {!remote && <button type="button" className="bp-tool bp-ask" onClick={askAboutPage}
@@ -519,19 +528,21 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
             {STOP_ICON}<span className="bp-label">{t(stop === 'busy' || stop === 'sent' ? 'bp.stopping' : stop === 'stopped' ? 'bp.stopped' : 'bp.stop')}</span>
           </button>
           {!remote && endTools}
+          </span>
         </header>
       )}
+      </div>
       {stopFailed && <p className="bp-stop-failed" role="alert">{t('bp.stopFailed')}</p>}
       {state.blockedOrigins && (
-        <p role="status" className="bp-notice">
+        <p {...notice}>
           {t('bp.blockedOrigins', { origins: stripBidi(state.blockedOrigins) })}
         </p>
       )}
       {!remote && state.promptUnavailable && (
-        <p role="status" className="bp-notice">{t('bp.promptUnavailable')}</p>
+        <p {...notice}>{t('bp.promptUnavailable')}</p>
       )}
       {!remote && state.pageMessage && (
-        <div role="status" className="bp-notice bp-page-message" title={state.pageMessage.kind}>
+        <div {...notice} className="bp-notice bp-page-message" title={state.pageMessage.kind}>
           {t('bp.pageMessage')} #{state.pageMessage.tabId} ({state.pageMessage.kind}) · {state.pageMessage.message}
         </div>
       )}
@@ -559,28 +570,12 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
         {remote && state.active && (remoteFrame
           ? <img className="bp-remote-frame" data-testid="bp-remote-frame" src={remoteFrame} alt={state.title || t('ws.tabBrowser')} draggable={false} />
           : <span className="bp-remote-waiting">{t('bp.remoteWaiting')}</span>)}
-        {!state.active && (
-          <div className="bp-idle">
-            {!remote && (fullToggle || chatToggle) && <div className="bp-idle-tools">{endTools}</div>}
-            <p className="bp-idle-title">{t('bp.idle')}</p>
-            {!remote && (
-              <div className="bp-open">
-                <input className="bp-address" type="text" value={openUrl} placeholder={t('bp.addressHint')}
-                  aria-label={t('bp.address')} spellCheck={false}
-                  onChange={e => setOpenUrl(e.target.value)}
-                  onKeyDown={e => {
-                    if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-                    e.preventDefault();
-                    void openFromIdle(openUrl);
-                  }} />
-                <button type="button" className="bp-open-go"
-                  onClick={() => void openFromIdle(openUrl)}>{t('bp.open')}</button>
-              </div>
-            )}
-          </div>
-        )}
+        {!state.active && !state.unread && remote && <div className="bp-idle"><p className="bp-idle-title">{t('bp.idle')}</p></div>}
+        {!remote && !state.active && !state.unread && (fullToggle || chatToggle) && <div className="bp-idle-tools">{endTools}</div>}
         {!remote && emptyView && (
-          <NewTabPanel sites={suggestedSites(history)} onPick={url => (state.active ? send('navigate', { url }) : void openTab(url))} />
+          <BrowserStart chat={conversationId} history={history} unityVersion={unityVersion} visible={visible} idle={!state.active}
+            onOpen={text => { if (!state.active) void openFromIdle(text); else submit(text); }}
+            onPick={url => (state.active ? send('navigate', { url }) : void openTab(url))} />
         )}
       </div>
       {remote && <p className="bp-remote-note">{t('bp.remoteViewOnly')}</p>}

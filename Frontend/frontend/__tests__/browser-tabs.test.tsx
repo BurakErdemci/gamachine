@@ -231,24 +231,25 @@ describe('BrowserPanel omnibox', () => {
 })
 
 describe('BrowserPanel empty tab', () => {
-  it('shows the Suggested grid of the most visited sites and keeps the native view hidden', async () => {
+  it('shows the most visited sites and keeps the native view hidden', async () => {
     entries = [item('https://a.example/x', 'A one', 1, 100), item('https://a.example/y', 'A two', 4, 200), item('https://b.example/', 'B', 3, 150)]
     await mount()
     push(live({ tabs: [tab(1, { agent: true }), tab(2, { url: '', title: '' })], activeTabId: 2 }))
-    expect(await screen.findByText(tr['nt.arena.title'])).toBeTruthy()
+    expect(await screen.findByText(tr['bs.sites'])).toBeTruthy()
     const tiles = await screen.findAllByRole('button', { name: /example/ })
-    expect(tiles.map(t => t.querySelector('.nt-name')!.textContent)).toEqual(['a.example', 'b.example'])
+    expect(tiles.map(t => t.title)).toEqual(['a.example', 'b.example'])
     await waitFor(() => expect(calls('visible').at(-1)).toEqual({ op: 'visible', conversationId: 3, visible: false }))
     fireEvent.click(tiles[0])
     expect(calls('navigate')).toEqual([{ op: 'navigate', conversationId: 3, url: 'https://a.example/y' }])
   })
 
-  it('says so when there is no history yet, and shows the grid again once a page loads and is left', async () => {
+  it('offers the Unity documentation when there is no history yet, and is gone once a page loads', async () => {
     await mount()
     push(live({ tabs: [tab(1, { url: 'about:blank', title: '', agent: true })], activeTabId: 1 }))
-    expect(await screen.findByText(tr['nt.arena.empty'])).toBeTruthy()
+    expect(await screen.findByRole('button', { name: new RegExp(tr['bs.manual']) })).toBeTruthy()
+    expect(screen.queryByText(tr['bs.sites'])).toBeNull()
     push(live({ tabs: [tab(1, { agent: true })], activeTabId: 1 }))
-    expect(document.querySelector('[data-nt]')).toBeNull()
+    expect(document.querySelector('[data-testid=browser-start]')).toBeNull()
     await waitFor(() => expect(calls('visible').at(-1)).toEqual({ op: 'visible', conversationId: 3, visible: true }))
   })
 

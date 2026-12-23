@@ -1,9 +1,6 @@
 /* Agent browser: the right panel's "Tarayıcı" tab. The page is a native view laid over .bp-view,
    so the placeholder only reserves the space. Same tokens as the computer live panel. */
 
-/* What an empty tab shows in place of the page, one layout per theme (components/home/newtab). */
-@import './newtab.css';
-
 .workspace[data-tab="tarayici"] .ws-pane[data-pane="tarayici"] { display: flex; }
 
 .bp-panel { display: flex; flex: 1; flex-direction: column; gap: 6px; padding: 8px 8px 10px; min-height: 100%; box-sizing: border-box; color: var(--ink); }

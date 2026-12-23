@@ -9,6 +9,8 @@ export function addressToUrl(input: string): string | null {
   const text = input.trim();
   if (!text) return null;
   if (/^https?:\/\//i.test(text)) return text;
+  // A server on this computer, as it is written in a terminal: "localhost:5173". It was searched for on the web.
+  if (/^(?:localhost|127\.0\.0\.1)(?::\d{1,5})?(?:[/?#]|$)/i.test(text)) return `http://${text}`;
   // "github.com", "docs.unity3d.com/Manual": a dotted name without spaces, ending in letters.
   if (!/\s/.test(text) && HOST_LIKE.test(text) && /\.\p{L}{2,}(:\d+)?([/?#]|$)/u.test(text)) return `https://${text}`;
   return SEARCH_URL + encodeURIComponent(text);
