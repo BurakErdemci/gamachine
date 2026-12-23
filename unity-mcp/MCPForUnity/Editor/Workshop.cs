@@ -112,20 +112,30 @@ namespace MCPForUnity.Editor
         {
             var options = new EnumerationOptions
             {
-                RecurseSubdirectories = true,
                 IgnoreInaccessible = true,
-                AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System,
+                AttributesToSkip = FileAttributes.Hidden | FileAttributes.System,
             };
-            foreach (string path in Directory.EnumerateFiles(Application.dataPath, "*.cs", options))
+
+            // Bound link traversal even when a junction leads back to an ancestor.
+            string Search(DirectoryInfo folder, int links)
             {
-                string assetPath = Path.GetRelativePath(project, path).Replace('\\', '/');
-                if (assetPath.Split('/').Any(part => part.StartsWith(".", StringComparison.Ordinal) ||
-                                                    part.EndsWith("~", StringComparison.Ordinal)))
-                    continue;
-                if (DeclaresTemplate(File.ReadAllText(path), name)) return assetPath;
+                foreach (var file in folder.EnumerateFiles("*.cs", options))
+                    if (!file.Name.StartsWith(".", StringComparison.Ordinal) && DeclaresTemplate(File.ReadAllText(file.FullName), name))
+                        return Path.GetRelativePath(project, file.FullName).Replace('\\', '/');
+
+                foreach (var child in folder.EnumerateDirectories("*", options))
+                {
+                    if (child.Name.StartsWith(".", StringComparison.Ordinal) || child.Name.EndsWith("~", StringComparison.Ordinal))
+                        continue;
+                    int traversed = links + ((child.Attributes & FileAttributes.ReparsePoint) != 0 ? 1 : 0);
+                    if (traversed > 8) continue;
+                    string existing = Search(child, traversed);
+                    if (existing != null) return existing;
+                }
+                return null;
             }
 
-            return null;
+            return Search(new DirectoryInfo(Application.dataPath), 0);
         }
 
         private const string SceneExample = @"return SceneProgram.Run(""Assets/Rink.prefab"", level =>
