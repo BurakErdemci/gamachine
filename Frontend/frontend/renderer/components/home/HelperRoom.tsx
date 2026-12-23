@@ -25,7 +25,8 @@ const LiveTail: React.FC<{ helper: Helper; asking?: ReadonlySet<number>; fetched
     const last = p?.last_steps ?? [];
     return last.map((s, i) => ({ id: `h${helper.agent_id}-${done - last.length + i}`, tool: s.tool, summary: s.target ?? '', success: s.ok !== false }));
   }, [done, p?.last_steps?.length, helper.agent_id]); // eslint-disable-line react-hooks/exhaustive-deps
-  const said = stripBidi(p?.last_said ?? '').trim();
+  // A cut piece of an unfinished answer: its marks would show bare, so they go instead of being rendered.
+  const said = stripBidi(p?.last_said ?? '').replace(/\*\*|`/g, '').replace(/^\s*(?:[-*]|#{1,6})\s+/, '').trim();
   return <>
     {(said || steps.length > 0) && (
       <article className="msg msg-ai hroom-live" data-role="assistant">
