@@ -16,6 +16,7 @@ These Unity MCP tools let the agent play the game it built. Core and playtest gr
 - game_hooks: read state hooks and call action hooks the game exposes with [GameHook("name")]; an autopilot hook returns the frame's input, or true while it requests movement directly.
 - run_playtest: runs *.playtest.json scenario files, each in a fresh play session. For side-by-side helper tests use fixtures=[...] and read the side-by-side playtest note first.
 - manage_input: queues keyboard, mouse, gamepad and UI input into Input System virtual devices; no window focus needed. Call describe first: only game code on the new Input System sees these events; legacy UnityEngine.Input does not (only ui_click works there).
+- To write the hooks, a bot or a repeatable run, read unity-game-hooks. For a film with sound, read unity-gameplay-film.
 - A bot proves the game works, not that it is fun.
 
 Sources: docs/unity-mcp.md, Backend/app/agent_guide.py, unity-mcp/manifest.json.

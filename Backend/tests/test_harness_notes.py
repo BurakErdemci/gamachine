@@ -50,7 +50,7 @@ def test_harness_tools_are_registered_on_both_surfaces():
 
 def test_note_files_have_valid_front_matter_and_are_short():
     files = sorted(harness_notes.NOTES_DIR.glob("*.md"))
-    assert 15 <= len(files) <= 40
+    assert 15 <= len(files) <= 45
     assert {path.stem for path in files} == set(harness_notes.notes()), "a note file did not parse"
     for path in files:
         text = path.read_text(encoding="utf-8")
@@ -346,6 +346,21 @@ def test_notes_state_the_balanced_write_card_rule_and_the_harness_sources():
 def test_search_meets_inflected_turkish_words(query, expected):
     ids = [item["id"] for item in harness_notes.search(query, limit=2)]
     assert any(note_id.startswith(expected) for note_id in ids), (query, ids)
+
+
+# The first four are searches agents typed during long Unity runs, before these notes existed.
+@pytest.mark.parametrize("query,expected", [
+    ("SceneProgram şablonu editör programı prefab", "unity-scene-program"),
+    ("GameHook autopilot hook return format", "unity-game-hooks"),
+    ("autopilot kancası girdi biçimi play_step mouse delta", "unity-game-hooks"),
+    ("video kaydı ses film oynanış", "unity-gameplay-film"),
+    ("sahneyi kodla kur", "unity-scene-program"),
+    ("record a trailer", "unity-gameplay-film"),
+    ("bot oyunu oynasın", "unity-game-hooks"),
+])
+def test_unity_searches_reach_the_answering_note(query, expected):
+    ids = [item["id"] for item in harness_notes.search(query, limit=2)]
+    assert expected in ids, (query, ids)
 
 
 def test_search_prefers_the_exact_word_and_rejects_non_strings():

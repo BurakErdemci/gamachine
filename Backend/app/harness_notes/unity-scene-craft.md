@@ -50,6 +50,7 @@ This is a way of working that has produced good scenes; take what serves the tas
 - Stop when the idea reads without explanation and new random views show nothing you would fix first. For a direction only the person can choose, show a picture early.
 
 ## Leaving it
+- unity-scene-program shows how one program builds a place again without losing the person's edits.
 - Save the scene and the project. Tell the person which program builds the place, that their edits on the instance stay, where the numbers are, and what you could not judge, such as sound or how the controls feel in the hand.
 - Leave the hooks and instruments you made, with a line on how to use them. The next agent starts from there.
 

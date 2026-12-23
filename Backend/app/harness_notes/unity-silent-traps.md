@@ -30,7 +30,7 @@ Read `no_effect` in the capture first: it catches several of them. A quick test 
 - **A Burst job is suddenly slow.** One `bool` in a struct made Burst refuse the job; the plain version ran instead and only the log said so. With an int the step went from 15 ms to 2.4 ms, for a finer cloth. Read the log after adding a job.
 - **Work put off with `EditorApplication.delayCall` never starts.** In an editor in the background nothing ran it for minutes. Call the work directly in execute_code; it may take up to 235 s. Split longer work into several calls.
 - **`a ?? b` returns a destroyed or missing object.** `??` does not use Unity's own idea of null. Write `a ? a : b`.
-- **A recorded film has no sound.** `AudioRenderer` reported that it had started in a player build and then gave only zero samples. Measure the level of the file. That agent mixed the sound itself.
+- **A recorded film has no sound.** `AudioRenderer` reported that it had started in a player build and then gave only zero samples. Measure the level of the file. That agent mixed the sound itself. In the editor it does give sound: see unity-gameplay-film.
 - **The frame time is bad for no reason.** Four of seven measurements were spoiled by other programs on the machine: the slowest 1 % read 24.8 fps, and 94.1 on the same build minutes later. When play_run says `trust: false`, measure again.
 
 ## What is kept and what is not
