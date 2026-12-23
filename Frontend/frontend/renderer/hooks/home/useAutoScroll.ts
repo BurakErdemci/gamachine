@@ -56,8 +56,14 @@ interface Room {
   asked: number;
   /** The empty box at the end of the thread. */
   box: HTMLElement | null;
+  /** Nothing has filled it: the timer, then the frame, that gives it back. */
+  waits: number;
+  frame: number;
 }
-const NO_ROOM: Room = { until: 0, given: 0, asked: 0, box: null };
+const NO_ROOM: Room = { until: 0, given: 0, asked: 0, box: null, waits: 0, frame: 0 };
+/** Room that nothing has begun to fill for this long is given back: the last words come down to the end of the view, at the reading pace. */
+const ROOM_WAITS_MS = 1200;
+const stopRoom = (room: Room) => { clearTimeout(room.waits); cancelAnimationFrame(room.frame); room.waits = 0; room.frame = 0; };
 /** A fold that was announced starts within this time. */
 const FOLD_STARTS_MS = 700;
 
@@ -199,6 +205,10 @@ export const useAutoScroll = ({ glide = false }: { glide?: boolean } = {}): Auto
     // The list is as tall as before: filled again, or the fold has not begun yet.
     if (content >= room.until && (room.given || performance.now() - room.asked > FOLD_STARTS_MS)) room.until = 0;
     if (give === room.given) return;
+    if (!room.frame) {
+      clearTimeout(room.waits);
+      room.waits = give ? window.setTimeout(() => giveBack.current(thread, list), ROOM_WAITS_MS) : 0;
+    }
     const top = lastTopRef.current?.el === thread ? Math.max(lastTopRef.current.top, thread.scrollTop) : thread.scrollTop;
     room.given = give;
     room.box.style.height = `${give}px`;
@@ -209,9 +219,31 @@ export const useAutoScroll = ({ glide = false }: { glide?: boolean } = {}): Auto
   const stopRef = useRef<AbortController | null>(null);
   const dropRoom = useCallback(() => {
     const { box } = roomRef.current;
+    stopRoom(roomRef.current);
     if (box) box.style.height = '0px';
     roomRef.current = { ...NO_ROOM, box };
   }, []);
+
+  const giveBack = useRef((_thread: HTMLElement, _list: HTMLElement) => {});
+  giveBack.current = (thread, list) => {
+    const room = roomRef.current;
+    const from = room.given;
+    if (!from) return;
+    if (calm()) { dropRoom(); return; }
+    const start = performance.now();
+    const ms = 120 + 1.5 * from / GLIDE_PX_PER_MS;
+    const step = (now: number) => {
+      room.frame = 0;
+      if (roomRef.current !== room || !room.given) return;
+      const p = Math.min(1, Math.max(0, now - start) / ms);
+      if (p === 1) { dropRoom(); thread.dispatchEvent(new Event(FOLLOWED)); return; }
+      room.frame = requestAnimationFrame(step);
+      // Soft at both ends. Words that come in meanwhile take their part of it as before.
+      room.until = Math.min(room.until, list.offsetHeight + from * (1 - p * p * (3 - 2 * p)));
+      keepRoom(thread, list);
+    };
+    room.frame = requestAnimationFrame(step);
+  };
 
   /**
    * Follows growth that is not a new message: an image that finishes loading, a
@@ -235,6 +267,7 @@ export const useAutoScroll = ({ glide = false }: { glide?: boolean } = {}): Auto
       followerRef.current = new Follower(thread, () => pinnedRef.current, () => keepRoom(thread, target as HTMLElement));
       thread.dataset.follow = pinnedRef.current ? 'on' : 'off';
     }
+    stopRoom(roomRef.current);
     roomRef.current.box?.remove();
     roomRef.current = { ...NO_ROOM };
     if (thread) {
@@ -285,6 +318,7 @@ export const useAutoScroll = ({ glide = false }: { glide?: boolean } = {}): Auto
     growthRef.current = null;
     stopRef.current?.abort();
     followerRef.current?.stop();
+    stopRoom(roomRef.current);
     roomRef.current.box?.remove();
   }, []);
 

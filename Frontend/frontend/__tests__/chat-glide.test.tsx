@@ -36,7 +36,7 @@ const layout = () => {
 }
 /** New height, as the browser does it: clamp, then the observers. */
 const resize = (to: number) => act(() => { list = to; top = Math.min(top, Math.max(0, total() - VIEW)); grown.forEach(f => f()) })
-const frame = () => act(() => { now += 16.7; const run = frames; frames = []; run.forEach(f => f(now)); fireEvent.scroll(screen.getByTestId('thread')) })
+const frame = () => act(() => { now += 16.7; const run = frames; frames = []; run.forEach(f => f(now)); top = Math.min(top, Math.max(0, total() - VIEW)); fireEvent.scroll(screen.getByTestId('thread')) })
 const travel = (n = 200) => { const steps: number[] = []; for (let i = 0; i < n && frames.length; i++) { const before = top; frame(); steps.push(top - before) } return steps }
 
 beforeEach(() => {
@@ -132,6 +132,23 @@ describe('the chat glides', () => {
     resize(1060); travel()
     expect(room()).toBe(0)
     expect(top).toBe(460)
+  })
+
+  it('room that nothing fills is given back: the last words come down to the end without a jump', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      opened()
+      act(() => { holdRoom(screen.getByTestId('card')) })
+      resize(760)
+      act(() => { vi.advanceTimersByTime(1000) })
+      expect([top, room()]).toEqual([400, 240])
+      act(() => { vi.advanceTimersByTime(300) })
+      const steps = travel()
+      expect([top, room()]).toEqual([160, 0])
+      expect(Math.max(...steps.map(Math.abs))).toBeLessThanOrEqual(12)
+      expect(Math.max(...steps)).toBeLessThanOrEqual(0)
+      expect(screen.getByTestId('pinned').textContent).toBe('true')
+    } finally { vi.useRealTimers() }
   })
 
   it('what stands at the end is told as soon as the view is put back', () => {
