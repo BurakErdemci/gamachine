@@ -66,7 +66,7 @@ export interface HelpersApi {
   /** When the last list arrived (ms): the strip adds the time since then to running counters. */
   fetchedAt: number;
   refresh: () => Promise<void>;
-  stop: (agentId: string) => Promise<void>;
+  stop: (agentId: string) => Promise<boolean>;
   stopAll: () => Promise<boolean>;
   say: SayHelper;
   stale: boolean;
@@ -234,13 +234,15 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
   }, [live, hasHelpers, stale, pollMs, refresh]);
 
   const stop = useCallback(async (agentId: string) => {
-    if (!API) return;
+    if (!API) return false;
     fence();
+    let ok = true;
     try {
       await http.post(`${API}/subagents/stop`, { conversation_id: convRef.current, agent_id: helperIdParam(agentId) }, headers);
-    } catch { /* the next read shows the truth */ }
+    } catch { ok = false; }
     fence();
     await refresh();
+    return ok;
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [API, http, token, refresh]);
 

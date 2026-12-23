@@ -164,7 +164,9 @@ export const HelperWork: React.FC<{ helper: Helper; doing: Doing; log?: CrewLog;
   const { t } = useLang();
   const running = helper.status === 'running';
   const name = stripBidi(helper.name);
-  const steps = log?.steps.length ? log.steps : running ? [] : stored.steps.map(s => ({ tool: s.tool, args: s.args, target: s.summary, ok: s.success }));
+  const steps = running || stored.chat === null
+    ? log?.steps ?? []
+    : stored.steps.map(s => ({ tool: s.tool, args: s.args, target: s.summary, ok: s.success }));
   const pictures = (helper.pictures ?? []).map(p => p.path);
   // Why its workplace could not be opened is the one thing to know then.
   const why = stripBidi(helper.progress?.phase === 'lane_failed' ? helper.progress.lane?.reason ?? '' : '');
