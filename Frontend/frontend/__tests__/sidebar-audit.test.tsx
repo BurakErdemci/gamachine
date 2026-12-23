@@ -94,16 +94,17 @@ describe('rename input keeps its row in place', () => {
 // 4.1.0: the row of a chat with helpers says how many; a chat the fuse held reads "Paused"
 // and carries the same waiting mark as an approval.
 describe('helpers on the chat row', () => {
-  it('"Running · 3 helpers" under a running chat', () => {
-    render(<Sidebar {...props({ convStatus: { 2: 'running' }, helperInfo: { 2: { count: 3 } } })} />)
-    expect(screen.getByTestId('conv-sub-2').textContent).toMatch(/· 3 /)
+  // Their number moved from this line to their own one under the row (crew-branches.test.tsx).
+  it('a running chat says only that it runs', () => {
+    render(<Sidebar {...props({ convStatus: { 2: 'running' } })} />)
+    expect(screen.getByTestId('conv-sub-2').textContent).toBe('Çalışıyor')
   })
 
   it('a held chat is an active task that reads Paused, with the waiting mark', () => {
-    render(<Sidebar {...props({ helperInfo: { 2: { count: 12, paused: true } } })} />)
+    render(<Sidebar {...props({ pausedChat: 2 })} />)
     const row = screen.getByTestId('conv-row-2')
     expect(row.className).toContain('chat-quest')
-    expect(screen.getByTestId('conv-sub-2').textContent).toMatch(/12/)
+    expect(screen.getByTestId('conv-sub-2').textContent).toBe('Durdu')
     expect(row.querySelector('.badge')).toBeTruthy()
   })
 })

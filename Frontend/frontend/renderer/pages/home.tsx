@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import Head from 'next/head';
 import dynamic from 'next/dynamic';
 import axios from 'axios';
@@ -58,7 +58,12 @@ import { CLI_GROUPS, activeProviderKey } from '../components/home/providerGroups
 import { useSideChat, sideQuote } from '../hooks/home/useSideChat';
 import { useAIConfig, connectUnityMcp, type UnityLauncher } from '../hooks/home/useAIConfig';
 import { useMCPApproval } from '../hooks/home/useMCPApproval';
-import { useHelpers, helperNudge } from '../hooks/home/useHelpers';
+import { readingPlace, toReadingPlace, type ReadingPlace } from '../lib/readingPlace';
+import { useHelpers, helperNudge, type Helper } from '../hooks/home/useHelpers';
+import { useCrewTree } from '../hooks/home/useCrewTree';
+import { HelperRoom } from '../components/home/HelperRoom';
+import { withCrew } from '../lib/crewTree';
+import { addDecision } from '../lib/decisions';
 import { useTurnQueue } from '../hooks/home/useTurnQueue';
 import { HelperStrip } from '../components/home/HelperStrip';
 import { HelperPane, HelperTabLabel } from '../components/home/HelperPane';
@@ -224,8 +229,14 @@ export default function Home() {
     onOwnersChange: chat.setBridgeGates,
   });
 
+  // The helpers of all chats, for the branches in the chat list.
+  const { store: crew, working: crewWorking } = useCrewTree({
+    API, token: auth.user?.sessionToken, chat: chat.activeConvId, status: chat.convStatus, chats: chat.conversations.length,
+  });
+  const chatStatus = useMemo(() => withCrew(chat.convStatus, crewWorking), [chat.convStatus, crewWorking]);
   // Re-read helpers at turn boundaries and when messages land, and signal when the parent can resume one.
   const helpers = useHelpers({
+    onList: (id, list) => { crew.own(id); crew.put(id, list); },
     API, conversationId: chat.activeConvId, token: auth.user?.sessionToken,
     nudge: helperNudge(chat),
   });
@@ -242,6 +253,19 @@ export default function Home() {
   const [openHelperId, setOpenHelperId] = useState<string | null>(null);
   useEffect(() => { setOpenHelperId(null); }, [chat.activeConvId]);
   const openHelper = helpers.helpers.find(h => h.agent_id === openHelperId) ?? null;
+  // A branch of the chat list opens its helper's conversation in the middle, in place of the main chat's.
+  const [room, setRoom] = useState<{ chat: number; agent: string } | null>(null);
+  useEffect(() => { setRoom(r => (r && r.chat === chat.activeConvId ? r : null)); }, [chat.activeConvId]);
+  const roomHelper = room && room.chat === chat.activeConvId
+    ? helpers.helpers.find(h => h.agent_id === room.agent) ?? crew.get(room.chat).find(h => h.agent_id === room.agent) ?? null : null;
+  const openBranch = (h: Helper) => {
+    const parent = chat.conversations.find(c => c.id === h.parent_conv);
+    if (!parent || chat.editingId) return;
+    setProfileOpen(false); closeGuide();
+    if (!roomHelper) readAt.current = parent.id === chat.activeConvId && !chatScroll.isPinned ? readingPlace(threadRef.current) : null;
+    setRoom({ chat: parent.id, agent: h.agent_id });
+    if (chat.activeConvId !== parent.id) void chat.selectConversation(parent);
+  };
 
   // API URL'yi window'a set et — ChatPanel ve diğer bileşenler erişebilsin
   useEffect(() => { if (API) (window as any).__API__ = API; }, [API]);
@@ -684,6 +708,19 @@ export default function Home() {
     setHasUnreadBelow(false);
   }, [mcp.activeGate, chat.pendingCommand, chat.pendingQuestion, fs.pendingDelete, chatScroll.scrollToBottom]);
 
+  // Back from a helper's conversation: the main chat stands where it was read, unless a card waits at its end.
+  const readAt = useRef<ReadingPlace | null>(null);
+  const inRoom = !!roomHelper;
+  const wasInRoom = useRef(false);
+  useLayoutEffect(() => {
+    const back = wasInRoom.current && !inRoom;
+    wasInRoom.current = inRoom;
+    if (!back) return;
+    const at = readAt.current;
+    if (at && !mcp.activeGate && threadRef.current) toReadingPlace(threadRef.current, at);
+    else chatScroll.scrollToBottom('auto');
+  }, [inRoom]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // Reaching the bottom by hand clears the badge and re-arms following on its
   // own — the user does not have to press the button to get auto-scroll back.
   useEffect(() => {
@@ -782,7 +819,7 @@ export default function Home() {
     trayGates: mcp.unknownGates,
     bridgeSynced: mcp.synced,
     screenCardOpen,
-    onOpenConversation: (conv) => { chat.selectConversation(conv); },
+    onOpenConversation: (conv) => { setRoom(null); chat.selectConversation(conv); },
   });
   // Finished on-screen turns refresh the profile to detect unlocks and level-ups.
   const turnDone = useTurnDone(chat.attention, chat.activeConvId, cardOnScreen({
@@ -983,8 +1020,11 @@ export default function Home() {
     ctx: guideCtx, host: guideHost, userName: me.name, saveName: me.saveName, appVersion: APP_VERSION,
     frameReady: !!fs.workspacePath && backendReady && !auth.isLoading,
   });
+  // The tour points at the main chat's own controls.
+  useEffect(() => { if (guide.tour) setRoom(null); }, [guide.tour]);
   const { closeGuide, dismiss: dismissGuide } = guide;
   const revealNotificationChat = () => {
+    setRoom(null);
     closeSettings();
     closeProfile();
     closeGuide();
@@ -1213,6 +1253,22 @@ export default function Home() {
     helpers: helpers.helpers, askingHelpers: helperAsking, pick: { provider: ai.aiConfig.provider_type, model: ai.aiConfig.model_name }, onOpenHelper: showHelper,
     fuse: fuseShown ? { onContinue: helpers.continueTurns, tripped: !!helpers.fuse?.tripped, held: helpers.fuse?.held ?? 0 } : null,
   };
+  // A helper's card in its own conversation (HelperRoom): the same card, and the main chat keeps the decision.
+  const roomAnswer = chat.messages.findLast(m => m.role === 'assistant');
+  const roomCardProps: React.ComponentProps<typeof McpApprovalCards> = {
+    gate: mcp.activeGate, workspaceMismatch: mcp.gateWorkspaceMismatch, openWorkspacePath: mcp.openWorkspacePath, onResolved: mcp.resolveActiveGate,
+    onApproveCommand: chat.approveCommand, onAnswerQuestion: chat.answerQuestion,
+    apiBase: API, sessionToken: auth.user?.sessionToken ?? '', showToast: showToast as any, refreshFileTree: fs.refreshFileTree,
+    pendingGenFiles: fs.pendingGenFiles, setPendingGenFiles: fs.setPendingGenFiles, pendingDelete: fs.pendingDelete, setPendingDelete: fs.setPendingDelete,
+    pendingCommand: chat.pendingCommand, setPendingCommand: chat.setPendingCommand, pendingFix: chat.pendingFix, setPendingFix: chat.setPendingFix,
+    setDiffFile, onOpenFile: openInPanel, setCode: fs.setCode, phonePaired,
+    target: roomAnswer && { id: roomAnswer.id },
+    onDecided: (key, verdict, what, more) => {
+      if (!roomAnswer) return false;
+      addDecision(roomAnswer.id, { key, verdict, what, ...more, at: roomAnswer.content.length, steps: roomAnswer.tool_calls?.filter(s => s.success !== undefined).length ?? 0 });
+      return true;
+    },
+  };
   // Past the last message "next" is the jump-to-latest (re-arms auto-follow too).
   const stepMessage = (direction: ChatNavDirection) => stepChatMessage(threadRef.current, direction, () => {
     chatScroll.scrollToBottom(); setHasUnreadBelow(false);
@@ -1346,7 +1402,7 @@ export default function Home() {
           onRevealChat={revealNotificationChat}
           drafts={phoneDrafts}
           covered={ai.showSettings || profileOpen || guide.guideOpen}
-          conversations={chat.conversations} activeConvId={chat.activeConvId} convStatus={chat.convStatus}
+          conversations={chat.conversations} activeConvId={chat.activeConvId} convStatus={chatStatus}
           unknownGates={mcp.unknownGates.length}
           projectName={projectName}
           onSwitchProject={fs.closeWorkspace}
@@ -1448,10 +1504,10 @@ export default function Home() {
       <Sidebar
         isSidebarOpen={isSidebarOpen}
         conversations={chat.conversations} activeConvId={chat.activeConvId} convStatus={chat.convStatus}
-        helperInfo={chat.activeConvId != null && (helpers.helpers.length > 0 || fuseShown)
-          ? { [chat.activeConvId]: { count: helpers.helpers.length, paused: fuseShown } } : undefined}
+        crew={crew} crewWorking={crewWorking} crewAsking={helperAsking} openHelperId={roomHelper?.agent_id ?? null} onOpenBranch={openBranch}
+        pausedChat={fuseShown ? chat.activeConvId : null}
         // Picking a chat (even the one already open) or starting one leaves the profile.
-        selectConversation={(...a: Parameters<typeof chat.selectConversation>) => { setProfileOpen(false); closeGuide(); return chat.selectConversation(...a); }}
+        selectConversation={(...a: Parameters<typeof chat.selectConversation>) => { setProfileOpen(false); closeGuide(); setRoom(null); return chat.selectConversation(...a); }}
         createNewConversation={(...a: Parameters<typeof chat.createNewConversation>) => { setProfileOpen(false); closeGuide(); return chat.createNewConversation(...a); }}
         deleteConversation={chat.deleteConversation}
         editingId={chat.editingId} setEditingId={chat.setEditingId} tempTitle={chat.tempTitle} setTempTitle={chat.setTempTitle} saveRename={chat.saveRename}
@@ -1571,7 +1627,7 @@ export default function Home() {
           </div>
         )}
 
-        {!chatEmpty && (
+        {!chatEmpty && !roomHelper && (
           <ThreadHeader
             conversation={activeConversation}
             projectName={projectName}
@@ -1591,11 +1647,11 @@ export default function Home() {
         )}
 
         {/* Branch tabs keep their own (shell-toned) bar until they are ported. */}
-        <div className="thread-tabs">
+        <div className="thread-tabs" hidden={!!roomHelper}>
           <ChatTabs
             conversations={chat.conversations}
             activeConvId={chat.activeConvId}
-            convStatus={chat.convStatus}
+            convStatus={chatStatus}
             branchBlocked={branchBlocked}
             onSelect={chat.selectConversation}
             onBranch={chat.branchConversation}
@@ -1612,9 +1668,28 @@ export default function Home() {
         {/* The scroll listener sits on `.thread`, the element that actually scrolls (measured
             before the swap: ChatPanel's own root never overflows, so a handler there would
             never fire). The empty new chat takes the thread's place. */}
-        <LiveWorkContext.Provider value={liveWork}>{threadWrap(<ChatPanel {...chatPanelProps} mcpWorkspaceCheckPending={mcp.gateWorkspaceCheckPending} />)}</LiveWorkContext.Provider>
+        {roomHelper ? (
+          <HelperRoom
+            key={roomHelper.chat_id} API={API} helper={roomHelper} parentId={chat.activeConvId} parentTitle={activeConversation?.title ?? ''}
+            parentWaits={chat.activeConvId != null && chat.convStatus[chat.activeConvId] === 'awaiting' && !helperAsking.has(roomHelper.chat_id)}
+            asking={helperAsking} fetchedAt={helpers.fetchedAt} workspacePath={fs.savedWorkspacePath}
+            approval={mcp.activeGate?.helper?.chatId === roomHelper.chat_id ? (
+              <McpApprovalCards {...roomCardProps} workspaceCheckPending={mcp.gateWorkspaceCheckPending} />
+            ) : undefined}
+            onAskApproval={() => { void mcp.poll(roomHelper.chat_id); }}
+            onBack={() => setRoom(null)}
+            onWrite={() => {
+              setRoom(null);
+              const start = t('tree.draft', { name: stripBidi(roomHelper.name) });
+              requestAnimationFrame(() => composerPickers.current?.editDraft(now => (now.trim() ? now : start)));
+            }}
+            onStop={id => { void helpers.stop(id); }}
+          />
+        ) : (
+          <LiveWorkContext.Provider value={liveWork}>{threadWrap(<ChatPanel {...chatPanelProps} mcpWorkspaceCheckPending={mcp.gateWorkspaceCheckPending} />)}</LiveWorkContext.Provider>
+        )}
 
-        <div className="composer-wrap" data-guide="composer">
+        <div className="composer-wrap" data-guide="composer" hidden={!!roomHelper}>
           <SessionReportPanel
             open={reportsOpen}
             onClose={() => setReportsOpen(false)}
