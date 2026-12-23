@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using MCPForUnity.Editor.Helpers;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -98,22 +99,28 @@ namespace MCPForUnity.Editor.Tools
 
             Undo.RecordObject(mat, "Set Material Property");
 
-            if (value is JObject instruction && (instruction.ContainsKey("find") || instruction.ContainsKey("method")))
-            {
-                var texture = ObjectResolver.Resolve(instruction, typeof(Texture)) as Texture;
-                if (texture != null && MaterialOps.TrySetTexture(mat, property, texture))
-                {
-                    MaterialOps.ValidateKeywords(mat, new[] { property });
-                    EditorUtility.SetDirty(mat);
-                    return new SuccessResponse($"Set texture property {property} on {mat.name}");
-                }
-            }
+            JObject rejection;
+            bool applied;
+            if (value is JObject instruction && (instruction.ContainsKey("find") || instruction.ContainsKey("method"))
+                && ObjectResolver.Resolve(instruction, typeof(Texture)) is Texture texture)
+                applied = MaterialOps.TrySetTexture(mat, property, texture, out rejection);
+            else
+                applied = MaterialOps.TrySetShaderProperty(mat, property, value, UnityJsonSerializer.Instance, out rejection);
 
-            if (!MaterialOps.TrySetShaderProperty(mat, property, value, UnityJsonSerializer.Instance))
-                return new ErrorResponse($"Failed to set property '{property}'. Value format is invalid or the texture could not be resolved.");
+            if (!applied)
+                return PropertyDidNotApply(property, rejection);
 
             EditorUtility.SetDirty(mat);
             return new SuccessResponse($"Set property {property} on {mat.name}");
+        }
+
+        private static ErrorResponse PropertyDidNotApply(string property, JObject rejection)
+        {
+            string reason = rejection.Value<string>("reason");
+            string message = reason == "value_did_not_stick"
+                ? $"Property '{property}' did not retain the requested value."
+                : $"Failed to set property '{property}'. Value format is invalid or the texture could not be resolved.";
+            return new ErrorResponse(message, new { not_applied = new JArray(rejection) });
         }
 
         private static object SetMaterialColor(JObject @params)
@@ -136,10 +143,12 @@ namespace MCPForUnity.Editor.Tools
                 return new ErrorResponse(material.HasProperty(property)
                     ? $"Property '{property}' does not accept a color." : MaterialOps.MissingPropertyMessage(material, property));
 
+            int queue = material.renderQueue;
             Undo.RecordObject(material, "Set Material Color");
-            if (!MaterialOps.TrySetShaderProperty(material, property, color, UnityJsonSerializer.Instance))
-                return new ErrorResponse($"Invalid color format for '{property}'.");
+            if (!MaterialOps.TrySetShaderProperty(material, property, color, UnityJsonSerializer.Instance, out var rejection))
+                return PropertyDidNotApply(property, rejection);
 
+            if (material.renderQueue != queue) material.renderQueue = queue;
             EditorUtility.SetDirty(material);
             return new SuccessResponse($"Set color on {property}");
         }
@@ -236,83 +245,40 @@ namespace MCPForUnity.Editor.Tools
                 return new ErrorResponse($"GameObject {go.name} has no Renderer component");
             }
 
-            RendererHelpers.EnsureMaterial(renderer);
+            if (renderer.sharedMaterial == null) RendererHelpers.EnsureMaterial(renderer);
+            var shared = renderer.sharedMaterials;
+            if (slot < 0 || slot >= shared.Length)
+                return new ErrorResponse($"Slot {slot} out of bounds (count: {shared.Length})");
+            if (mode == "create_unique")
+                return CreateUniqueAndAssign(renderer, go, color, slot);
+
+            var material = shared[slot];
+            if (material == null) return new ErrorResponse($"No material in slot {slot}");
+            bool baseColor = material.HasColor("_BaseColor");
+            bool builtinColor = material.HasColor("_Color");
+            if (!baseColor && !builtinColor)
+                return new ErrorResponse(MaterialOps.MissingPropertyMessage(material, "_BaseColor"));
 
             if (mode == "property_block")
             {
-                if (slot < 0 || slot >= renderer.sharedMaterials.Length)
-                {
-                    return new ErrorResponse($"Slot {slot} out of bounds (count: {renderer.sharedMaterials.Length})");
-                }
-
-                MaterialPropertyBlock block = new MaterialPropertyBlock();
+                var block = new MaterialPropertyBlock();
                 renderer.GetPropertyBlock(block, slot);
-
-                if (renderer.sharedMaterials[slot] != null)
-                {
-                    Material mat = renderer.sharedMaterials[slot];
-                    bool wroteAnyProperty = false;
-                    if (mat.HasProperty("_BaseColor"))
-                    {
-                        block.SetColor("_BaseColor", color);
-                        wroteAnyProperty = true;
-                    }
-                    if (mat.HasProperty("_Color"))
-                    {
-                        block.SetColor("_Color", color);
-                        wroteAnyProperty = true;
-                    }
-                    if (!wroteAnyProperty)
-                    {
-                        block.SetColor("_BaseColor", color);
-                        block.SetColor("_Color", color);
-                    }
-                }
-                else
-                {
-                    block.SetColor("_BaseColor", color);
-                    block.SetColor("_Color", color);
-                }
-
+                if (baseColor) block.SetColor("_BaseColor", color);
+                if (builtinColor) block.SetColor("_Color", color);
                 renderer.SetPropertyBlock(block, slot);
                 EditorUtility.SetDirty(renderer);
                 return new SuccessResponse($"Set renderer color (PropertyBlock) on slot {slot}");
             }
-            else if (mode == "shared")
+            if (mode == "shared" || mode == "instance")
             {
-                if (slot >= 0 && slot < renderer.sharedMaterials.Length)
-                {
-                    Material mat = renderer.sharedMaterials[slot];
-                    if (mat == null)
-                    {
-                        return new ErrorResponse($"No material in slot {slot}");
-                    }
-                    Undo.RecordObject(mat, "Set Material Color");
-                    SetColorProperties(mat, color);
-                    EditorUtility.SetDirty(mat);
-                    return new SuccessResponse("Set shared material color");
-                }
-                return new ErrorResponse("Invalid slot");
-            }
-            else if (mode == "instance")
-            {
-                if (slot >= 0 && slot < renderer.materials.Length)
-                {
-                    Material mat = renderer.materials[slot];
-                    if (mat == null)
-                    {
-                        return new ErrorResponse($"No material in slot {slot}");
-                    }
-                    // Note: Undo cannot fully revert material instantiation
-                    Undo.RecordObject(mat, "Set Instance Material Color");
-                    SetColorProperties(mat, color);
-                    return new SuccessResponse("Set instance material color", new { warning = "Material instance created; Undo cannot fully revert instantiation." });
-                }
-                return new ErrorResponse("Invalid slot");
-            }
-            else if (mode == "create_unique")
-            {
-                return CreateUniqueAndAssign(renderer, go, color, slot);
+                bool instance = mode == "instance";
+                if (instance) material = renderer.materials[slot];
+                Undo.RecordObject(material, "Set Material Color");
+                SetColorProperties(material, color);
+                EditorUtility.SetDirty(material);
+                return instance
+                    ? new SuccessResponse("Set instance material color", new { warning = "Material instance created; Undo cannot fully revert instantiation." })
+                    : new SuccessResponse("Set shared material color");
             }
 
             return new ErrorResponse($"Unknown mode: {mode}");
@@ -334,24 +300,20 @@ namespace MCPForUnity.Editor.Tools
             }
         }
 
-        private static void SetColorProperties(Material mat, Color color)
+        private static bool SetColorProperties(Material material, Color color)
         {
             bool wrote = false;
-            if (mat.HasProperty("_BaseColor"))
+            if (material.HasColor("_BaseColor"))
             {
-                mat.SetColor("_BaseColor", color);
+                material.SetColor("_BaseColor", color);
                 wrote = true;
             }
-            if (mat.HasProperty("_Color"))
+            if (material.HasColor("_Color"))
             {
-                mat.SetColor("_Color", color);
+                material.SetColor("_Color", color);
                 wrote = true;
             }
-            if (!wrote)
-            {
-                mat.SetColor("_BaseColor", color);
-                mat.SetColor("_Color", color);
-            }
+            return wrote;
         }
 
         private static object CreateUniqueAndAssign(Renderer renderer, GameObject go, Color color, int slot)
@@ -383,7 +345,8 @@ namespace MCPForUnity.Editor.Tools
             {
                 // Material already exists (e.g. retry) — update its color and re-assign
                 Undo.RecordObject(existing, "Update unique material color");
-                SetColorProperties(existing, color);
+                if (!SetColorProperties(existing, color))
+                    return new ErrorResponse(MaterialOps.MissingPropertyMessage(existing, "_BaseColor"));
                 EditorUtility.SetDirty(existing);
             }
             else
@@ -395,7 +358,12 @@ namespace MCPForUnity.Editor.Tools
                 }
 
                 existing = new Material(shader);
-                SetColorProperties(existing, color);
+                if (!SetColorProperties(existing, color))
+                {
+                    string message = MaterialOps.MissingPropertyMessage(existing, "_BaseColor");
+                    UnityEngine.Object.DestroyImmediate(existing);
+                    return new ErrorResponse(message);
+                }
                 AssetDatabase.CreateAsset(existing, matPath);
             }
 
@@ -567,7 +535,9 @@ namespace MCPForUnity.Editor.Tools
                 return new ErrorResponse($"Invalid path '{materialPath}'. Path must be within Assets/ folder.");
             }
 
-            Shader shader = RenderPipelineUtility.ResolveShader(shaderName);
+            Shader shader = MaterialOps.FindRequestedShader(shaderName);
+            var fallback = shader == null ? MaterialOps.MissingShader(shaderName) : null;
+            shader ??= RenderPipelineUtility.ResolveShader(null);
             if (shader == null)
             {
                 return new ErrorResponse($"Could not find shader: {shaderName}");
@@ -585,47 +555,31 @@ namespace MCPForUnity.Editor.Tools
             {
                 material = new Material(shader);
 
-                // Apply color param during creation (keeps Python tool signature and C# implementation consistent).
-                // If "properties" already contains a color property, let properties win.
-                bool shouldApplyColor = false;
-                if (colorToken != null)
-                {
-                    if (properties == null)
-                    {
-                        shouldApplyColor = true;
-                    }
-                    else if (!string.IsNullOrEmpty(colorProperty))
-                    {
-                        // If colorProperty is specified, only check that specific property.
-                        shouldApplyColor = !properties.ContainsKey(colorProperty);
-                    }
-                    else
-                    {
-                        // If colorProperty is not specified, check fallback properties.
-                        shouldApplyColor = !properties.ContainsKey("_BaseColor") && !properties.ContainsKey("_Color");
-                    }
-                }
-
                 var requestedProperties = properties ?? new JObject();
-                if (shouldApplyColor)
+                if (colorToken != null && requestedProperties.GetValue("color", StringComparison.OrdinalIgnoreCase) == null)
                 {
-                    requestedProperties = (JObject)requestedProperties.DeepClone();
                     string target = string.IsNullOrEmpty(colorProperty)
                         ? MaterialOps.GetMainColorPropertyName(material) : colorProperty;
-                    if (!requestedProperties.ContainsKey(target)) requestedProperties.Add(target, colorToken.DeepClone());
+                    if (!requestedProperties.Properties().Any(entry =>
+                        MaterialOps.ResolvePropertyName(material, entry.Name) == MaterialOps.ResolvePropertyName(material, target)))
+                    {
+                        requestedProperties = (JObject)requestedProperties.DeepClone();
+                        requestedProperties.Add(target, colorToken.DeepClone());
+                    }
                 }
 
                 bool applied = MaterialOps.ApplyProperties(material, requestedProperties,
-                    UnityJsonSerializer.Instance, out var notApplied);
-                if (!applied && notApplied.Count > 0)
+                    UnityJsonSerializer.Instance, out var notApplied, () =>
+                    {
+                        AssetDatabase.CreateAsset(material, materialPath);
+                        shouldDestroyMaterial = false; // The AssetDatabase owns the material.
+                        MaterialOps.Save(material);
+                    });
+                if (!applied && shouldDestroyMaterial && notApplied.Count > 0)
                     return new ErrorResponse("material_properties_not_applied", "No material properties were applied.",
                         new { not_applied = notApplied });
 
-                AssetDatabase.CreateAsset(material, materialPath);
-                shouldDestroyMaterial = false; // material is now owned by the AssetDatabase
-                EditorUtility.SetDirty(material);
-                AssetDatabase.SaveAssetIfDirty(material);
-
+                if (fallback != null) notApplied.AddFirst(fallback);
                 string message = $"Created material at {materialPath} with shader {material.shader.name}.";
                 return notApplied.Count == 0
                     ? new SuccessResponse(message)

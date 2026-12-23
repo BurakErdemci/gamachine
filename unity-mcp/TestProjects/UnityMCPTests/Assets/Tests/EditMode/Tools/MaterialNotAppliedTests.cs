@@ -1,10 +1,12 @@
 using System;
 using System.Reflection;
+using System.Linq;
 using MCPForUnity.Editor.Helpers;
 using MCPForUnity.Editor.Tools;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using UnityEditor;
+using UnityEngine;
 
 namespace MCPForUnityTests.Editor.Tools
 {
@@ -36,6 +38,7 @@ namespace MCPForUnityTests.Editor.Tools
             };
             var result = Reply(viaMaterialTool ? ManageMaterial.HandleCommand(args) : ManageAsset.HandleCommand(args));
             IsPartial(result);
+            Assert.That(AssetDatabase.LoadAssetAtPath<Material>(path).GetFloat("_Metallic"), Is.EqualTo(0.42f));
         }
 
         [Test]
@@ -50,6 +53,7 @@ namespace MCPForUnityTests.Editor.Tools
                 },
             };
             IsPartial(Reply(ManageAsset.HandleCommand(args)));
+            Assert.That(AssetDatabase.LoadAssetAtPath<Material>(path).GetFloat("_Metallic"), Is.EqualTo(0.42f));
             ((JObject)args["properties"]).Remove("_Metallic");
             var result = Reply(ManageAsset.HandleCommand(args));
             Assert.That(result.Value<bool>("success"), Is.False, result.ToString());
@@ -94,6 +98,74 @@ namespace MCPForUnityTests.Editor.Tools
                 TestContext.Out.WriteLine($"{UnityEngine.Application.unityVersion}: {mat.shader.name} shader GUI validation invoked = {validated}");
             }
             finally { UnityEngine.Object.DestroyImmediate(sample); }
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void DirectPropertyWinsAndValidationPreservesValues(bool directFirst)
+        {
+            Create();
+            var props = new JObject
+            {
+                ["_ZWrite"] = 0, ["_EmissionColor"] = new JArray(2, 0, 0, 1),
+            };
+            var legacy = new JProperty("float", new JObject { ["name"] = "_Metallic", ["value"] = 0.25f });
+            if (directFirst) { props.Add("_Metallic", 0.75f); props.Add(legacy); }
+            else { props.Add(legacy); props.Add("_Metallic", 0.75f); }
+            var response = Reply(ManageAsset.HandleCommand(new JObject
+            {
+                ["action"] = "modify", ["path"] = path, ["properties"] = props,
+            }));
+            Assert.That(response.Value<bool>("success"), Is.True, response.ToString());
+            var material = AssetDatabase.LoadAssetAtPath<Material>(path);
+            Assert.That(material.GetFloat("_Metallic"), Is.EqualTo(0.75f), response.ToString());
+            Assert.That(material.GetColor("_EmissionColor").r, Is.EqualTo(2f).Within(0.0001f), response.ToString());
+            Assert.That(material.IsKeywordEnabled("_EMISSION"), Is.True);
+            var rejection = response["data"]?["not_applied"]?.First;
+            if (material.GetFloat("_ZWrite") == 0f)
+                Assert.That(rejection, Is.Null, response.ToString());
+            else
+            {
+                Assert.That(rejection?["property"]?.Value<string>(), Is.EqualTo("_ZWrite"), response.ToString());
+                Assert.That(rejection?["reason"]?.Value<string>(), Is.EqualTo("value_did_not_stick"));
+            }
+        }
+
+        [Test]
+        public void CreateReportsBlendValuesThatUnityChangesDuringSave()
+        {
+            var response = Reply(ManageMaterial.HandleCommand(new JObject
+            {
+                ["action"] = "create", ["materialPath"] = path, ["shader"] = shader,
+                ["properties"] = new JObject { ["_SrcBlend"] = 5, ["_DstBlend"] = 10, ["_ZWrite"] = 0 },
+            }));
+            var material = AssetDatabase.LoadAssetAtPath<Material>(path);
+            Assert.That(material, Is.Not.Null, response.ToString());
+            foreach (var property in new[] { ("_SrcBlend", 5f), ("_DstBlend", 10f), ("_ZWrite", 0f) })
+            {
+                bool kept = material.GetFloat(property.Item1) == property.Item2;
+                var rejected = response["data"]?["not_applied"] as JArray;
+                Assert.That(rejected?.OfType<JObject>().Any(item => item.Value<string>("property") == property.Item1
+                    && item.Value<string>("reason") == "value_did_not_stick") ?? false, Is.EqualTo(!kept), response.ToString());
+            }
+            // The material exists, so a failure here would make the caller create it again.
+            Assert.That(response.Value<bool>("success"), Is.True, response.ToString());
+        }
+
+        [Test]
+        public void ExplicitUnknownShaderLeavesExistingShaderInPlace()
+        {
+            Create();
+            var material = AssetDatabase.LoadAssetAtPath<Material>(path);
+            var original = material.shader;
+            const string missing = "Tests/ThisShaderIsMissing";
+            var response = Reply(ManageAsset.HandleCommand(new JObject
+            {
+                ["action"] = "modify", ["path"] = path, ["properties"] = new JObject { ["shader"] = missing },
+            }));
+            Assert.That(response.Value<bool>("success"), Is.False);
+            Assert.That(response["data"]?["not_applied"]?[0]?["requested"]?.Value<string>(), Is.EqualTo(missing));
+            Assert.That(material.shader, Is.SameAs(original));
         }
 
         private void Create()

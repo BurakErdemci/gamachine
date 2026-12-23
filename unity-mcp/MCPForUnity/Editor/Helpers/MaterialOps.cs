@@ -20,41 +20,93 @@ namespace MCPForUnity.Editor.Helpers
                 "CreateShaderGUI", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
                 null, new[] { typeof(string) }, null);
 
+        private static readonly string[] LegacyProperties = { "color", "float", "texture" };
+        private static readonly HashSet<string> ShaderAliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "lit", "default", "default_lit", "standard", "unlit", "urp_lit", "built_in_lit"
+        };
+
+        internal static Shader FindRequestedShader(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return null;
+            name = name.Trim();
+            return ShaderAliases.Contains(name) ? RenderPipelineUtility.ResolveShader(name) : Shader.Find(name);
+        }
+
+        internal static JObject MissingShader(string name) =>
+            new JObject { ["property"] = "shader", ["reason"] = "missing_shader", ["requested"] = name };
+
         public static bool ApplyProperties(Material mat, JObject properties, JsonSerializer serializer) =>
             ApplyProperties(mat, properties, serializer, out _);
 
         public static bool ApplyProperties(Material mat, JObject properties, JsonSerializer serializer,
-            out JArray notApplied)
+            out JArray notApplied, Action persist = null)
         {
             var rejected = new JArray();
             notApplied = rejected;
             if (mat == null || properties == null) return false;
 
-            var applied = new HashSet<string>(StringComparer.Ordinal);
+            var applied = new Dictionary<string, (string Requested, object Value)>(StringComparer.Ordinal);
             var shader = properties.GetValue("shader", StringComparison.OrdinalIgnoreCase);
-            bool shaderApplied = false;
+            Shader appliedShader = null;
             if (shader != null)
             {
-                var resolved = shader.Type == JTokenType.String && !string.IsNullOrWhiteSpace(shader.ToString())
-                    ? RenderPipelineUtility.ResolveShader(shader.ToString())
-                    : null;
+                var name = shader.Type == JTokenType.String ? shader.Value<string>() : null;
+                var resolved = FindRequestedShader(name);
                 if (resolved == null)
-                    rejected.Add(BadValue("shader"));
+                    rejected.Add(string.IsNullOrWhiteSpace(name) ? BadValue("shader") : MissingShader(name));
                 else
                 {
                     if (mat.shader != resolved) mat.shader = resolved;
-                    shaderApplied = true;
+                    appliedShader = resolved;
                 }
             }
 
-            foreach (var entry in properties.Properties())
+            int entryFailures = 0;
+            var direct = properties.Properties().Where(entry =>
+                !string.Equals(entry.Name, "shader", StringComparison.OrdinalIgnoreCase)
+                && !LegacyProperties.Contains(entry.Name, StringComparer.OrdinalIgnoreCase));
+            foreach (var key in LegacyProperties)
+            {
+                var entry = properties.Property(key, StringComparison.OrdinalIgnoreCase);
+                if (entry != null) Apply(entry);
+            }
+            foreach (var entry in direct) Apply(entry);
+
+            if (applied.Count != 0)
+            {
+                ValidateKeywords(mat, applied.Keys);
+                foreach (var entry in applied) KeepValue(mat, entry.Key, entry.Value.Value);
+            }
+
+            // Creating or saving a material can run Unity's import-time material validation.
+            if (persist != null && (appliedShader != null || applied.Count != 0 || rejected.Count == 0))
+            {
+                persist();
+                bool restored = false;
+                foreach (var entry in applied)
+                {
+                    if (mat.HasProperty(entry.Key) && !ValueMatches(mat, entry.Key, entry.Value.Value))
+                        restored |= KeepValue(mat, entry.Key, entry.Value.Value);
+                }
+                if (restored) Save(mat);
+            }
+            foreach (var entry in applied)
+            {
+                if (mat.HasProperty(entry.Key) && ValueMatches(mat, entry.Key, entry.Value.Value)) continue;
+                rejected.Add(ValueDidNotStick(entry.Value.Requested));
+                entryFailures++;
+            }
+            bool shaderApplied = appliedShader != null && mat.shader == appliedShader;
+            if (appliedShader != null && !shaderApplied) rejected.Add(ValueDidNotStick("shader"));
+            return shaderApplied || applied.Count > entryFailures;
+
+            void Apply(JProperty entry)
             {
                 string name = entry.Name;
                 JToken value = entry.Value;
                 switch (entry.Name.ToLowerInvariant())
                 {
-                    case "shader":
-                        continue;
                     case "color":
                         if (value is JObject color && color.ContainsKey("value"))
                         {
@@ -80,14 +132,17 @@ namespace MCPForUnity.Editor.Helpers
                     rejected.Add(BadValue(entry.Name));
                 else if (!mat.HasProperty(property))
                     rejected.Add(MissingProperty(mat, name));
-                else if (TrySetValue(mat, property, value, serializer))
-                    applied.Add(property);
+                else if (TrySetValue(mat, property, value, serializer, out var expected))
+                    applied[property] = (name, expected);
                 else
                     rejected.Add(BadValue(name));
             }
+        }
 
-            if (shaderApplied || applied.Count != 0) ValidateKeywords(mat, applied, shaderApplied);
-            return shaderApplied || applied.Count != 0;
+        internal static void Save(Material material)
+        {
+            EditorUtility.SetDirty(material);
+            AssetDatabase.SaveAssetIfDirty(material);
         }
 
         internal static JObject MissingProperty(Material material, string property)
@@ -186,15 +241,77 @@ namespace MCPForUnity.Editor.Helpers
             return "_Color";
         }
 
-        public static bool TrySetShaderProperty(Material material, string propertyName, JToken value, JsonSerializer serializer)
+        public static bool TrySetShaderProperty(Material material, string propertyName, JToken value, JsonSerializer serializer) =>
+            TrySetShaderProperty(material, propertyName, value, serializer, out _);
+
+        internal static bool TrySetShaderProperty(Material material, string property, JToken value, JsonSerializer serializer,
+            out JObject rejection)
         {
-            if (!TrySetValue(material, propertyName, value, serializer)) return false;
-            ValidateKeywords(material, new[] { propertyName });
-            return true;
+            if (!TrySetValue(material, property, value, serializer, out var expected))
+            {
+                rejection = BadValue(property);
+                return false;
+            }
+            return FinishProperty(material, property, expected, out rejection);
         }
 
-        private static bool TrySetValue(Material material, string property, JToken value, JsonSerializer serializer)
+        internal static bool TrySetTexture(Material material, string property, Texture texture, out JObject rejection)
         {
+            if (!AcceptsTexture(material, property, texture))
+            {
+                rejection = BadValue(property);
+                return false;
+            }
+            material.SetTexture(property, texture);
+            return FinishProperty(material, property, texture, out rejection);
+        }
+
+        private static bool FinishProperty(Material material, string property, object expected, out JObject rejection)
+        {
+            ValidateKeywords(material, new[] { property });
+            rejection = KeepValue(material, property, expected) ? null : ValueDidNotStick(property);
+            return rejection == null;
+        }
+
+        private static JObject ValueDidNotStick(string property) =>
+            new JObject { ["property"] = property, ["reason"] = "value_did_not_stick" };
+
+        private static bool KeepValue(Material material, string property, object expected)
+        {
+            if (!material.HasProperty(property)) return false;
+            if (ValueMatches(material, property, expected)) return true;
+            WriteValue(material, property, expected);
+            return ValueMatches(material, property, expected);
+        }
+
+        private static bool ValueMatches(Material material, string property, object expected)
+        {
+            switch (expected)
+            {
+                case Color color: return material.GetColor(property) == color;
+                case Vector4 vector: return material.GetVector(property).Equals(vector);
+                case float number: return material.GetFloat(property).Equals(number);
+                case int integer: return material.GetInteger(property) == integer;
+                default: return material.GetTexture(property) == (Texture)expected;
+            }
+        }
+
+        private static void WriteValue(Material material, string property, object value)
+        {
+            switch (value)
+            {
+                case Color color: material.SetColor(property, color); break;
+                case Vector4 vector: material.SetVector(property, vector); break;
+                case float number: material.SetFloat(property, number); break;
+                case int integer: material.SetInteger(property, integer); break;
+                default: material.SetTexture(property, (Texture)value); break;
+            }
+        }
+
+        private static bool TrySetValue(Material material, string property, JToken value, JsonSerializer serializer,
+            out object expected)
+        {
+            expected = null;
             if (material == null || string.IsNullOrEmpty(property) || value == null) return false;
             var shader = material.shader;
             int index = shader != null ? shader.FindPropertyIndex(property) : -1;
@@ -216,8 +333,8 @@ namespace MCPForUnity.Editor.Helpers
                         var color = ParseColor(value, serializer);
                         if (!IsFinite(color.r) || !IsFinite(color.g) || !IsFinite(color.b) || !IsFinite(color.a))
                             return false;
-                        material.SetColor(property, color);
-                        return true;
+                        expected = color;
+                        break;
                     case ShaderPropertyType.Vector:
                         if (!(value is JArray) && !(value is JObject)) return false;
                         var vector = value is JArray array && array.Count == 2
@@ -227,34 +344,38 @@ namespace MCPForUnity.Editor.Helpers
                                 : value.ToObject<Vector4>(serializer);
                         if (!IsFinite(vector.x) || !IsFinite(vector.y) || !IsFinite(vector.z) || !IsFinite(vector.w))
                             return false;
-                        material.SetVector(property, vector);
-                        return true;
+                        expected = vector;
+                        break;
                     case ShaderPropertyType.Float:
                     case ShaderPropertyType.Range:
                         if (value.Type != JTokenType.Integer && value.Type != JTokenType.Float && value.Type != JTokenType.Boolean)
                             return false;
                         float number = value.Type == JTokenType.Boolean ? (value.Value<bool>() ? 1f : 0f) : value.Value<float>();
                         if (!IsFinite(number)) return false;
-                        material.SetFloat(property, number);
-                        return true;
+                        expected = number;
+                        break;
                     case ShaderPropertyType.Int:
                         if (value.Type != JTokenType.Integer && value.Type != JTokenType.Boolean) return false;
-                        material.SetInteger(property, value.Type == JTokenType.Boolean ? (value.Value<bool>() ? 1 : 0) : value.Value<int>());
-                        return true;
+                        expected = value.Type == JTokenType.Boolean ? (value.Value<bool>() ? 1 : 0) : value.Value<int>();
+                        break;
                     case ShaderPropertyType.Texture:
                         Texture texture = null;
-                        if (value.Type == JTokenType.String && value.ToString().Contains("/"))
+                        if (value.Type == JTokenType.String)
                         {
                             string path = AssetPathUtility.SanitizeAssetPath(value.ToString());
-                            texture = AssetDatabase.LoadAssetAtPath<Texture>(path);
+                            if (path != null) texture = AssetDatabase.LoadAssetAtPath<Texture>(path);
                         }
                         else if (value is JObject)
                             texture = value.ToObject<Texture>(serializer);
                         if (texture == null && value.Type != JTokenType.Null) return false;
-                        return TrySetTexture(material, property, texture);
+                        if (!AcceptsTexture(material, property, texture)) return false;
+                        expected = texture;
+                        break;
                     default:
                         return false;
                 }
+                WriteValue(material, property, expected);
+                return true;
             }
             catch (Exception)
             {
@@ -262,17 +383,13 @@ namespace MCPForUnity.Editor.Helpers
             }
         }
 
-        internal static bool TrySetTexture(Material material, string property, Texture texture)
+        private static bool AcceptsTexture(Material material, string property, Texture texture)
         {
             if (!material.HasTexture(property)) return false;
-            if (texture != null)
-            {
-                int index = material.shader.FindPropertyIndex(property);
-                var dimension = material.shader.GetPropertyTextureDimension(index);
-                if (dimension != TextureDimension.Any && dimension != texture.dimension) return false;
-            }
-            material.SetTexture(property, texture);
-            return true;
+            if (texture == null) return true;
+            int index = material.shader.FindPropertyIndex(property);
+            var dimension = material.shader.GetPropertyTextureDimension(index);
+            return dimension == TextureDimension.Any || dimension == texture.dimension;
         }
 
         private static bool IsFinite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
@@ -299,37 +416,89 @@ namespace MCPForUnity.Editor.Helpers
             return shader.keywordSpace.FindKeyword(keyword).isValid ? keyword : null;
         }
 
-        internal static void ValidateKeywords(Material material, IEnumerable<string> properties, bool shaderChanged = false)
+        private static readonly string[] Maps = { "_BumpMap", "_MetallicGlossMap", "_OcclusionMap", "_ParallaxMap" };
+
+        internal static void FindInactiveLitProperties(Material material, List<(string Cause, string Detail)> issues)
+        {
+            issues.Clear();
+            var shader = material.shader;
+            if (material.HasColor("_EmissionColor") && KeywordOff(material, "_EMISSION"))
+            {
+                var emission = material.GetColor("_EmissionColor");
+                if (emission.maxColorComponent > 0f)
+                    issues.Add(("_EMISSION", "has emission colour set but _EMISSION is off, so enable _EMISSION."));
+            }
+
+            bool urp = IsUrpLit(shader);
+            foreach (string map in Maps)
+            {
+                if (urp && map == "_MetallicGlossMap" && material.GetFloat("_WorkflowMode") < 0.5f) continue;
+                string strength = map == "_BumpMap" ? "_BumpScale"
+                    : map == "_OcclusionMap" ? "_OcclusionStrength"
+                    : map == "_ParallaxMap" ? "_Parallax" : null;
+                if (strength != null && material.HasFloat(strength) && material.GetFloat(strength) == 0f) continue;
+                string keyword = MaterialOps.TextureKeyword(shader, map);
+                if (keyword != null && material.HasTexture(map) && material.GetTexture(map) != null && KeywordOff(material, keyword))
+                    issues.Add((keyword, $"has {map} assigned but {keyword} is off, so enable {keyword}."));
+            }
+
+            string color = urp ? "_BaseColor" : "_Color";
+            string surface = urp ? "_Surface" : "_Mode";
+            if (material.HasColor(color) && material.HasFloat(surface) && material.GetFloat(surface) == 0f
+                && !material.IsKeywordEnabled("_ALPHATEST_ON")
+                && !material.IsKeywordEnabled("_SURFACE_TYPE_TRANSPARENT")
+                && !material.IsKeywordEnabled("_ALPHABLEND_ON")
+                && !material.IsKeywordEnabled("_ALPHAPREMULTIPLY_ON")
+                && !(material.HasFloat("_AlphaClip") && material.GetFloat("_AlphaClip") > 0f)
+                && material.GetColor(color).a < 1f)
+                issues.Add(("opaqueAlpha", "has base colour alpha below 1 on an opaque surface, so use Transparent to show opacity."));
+        }
+
+        private static bool KeywordOff(Material material, string name)
+        {
+            var keyword = material.shader.keywordSpace.FindKeyword(name);
+            return keyword.isValid && !material.IsKeywordEnabled(keyword)
+                && (!keyword.isOverridable || !Shader.IsKeywordEnabled(name));
+        }
+
+        private static bool IsEmissionProperty(string property) => property == "_EmissionColor" || property == "_EmissionMap";
+
+        private static void ValidateKeywords(Material material, IEnumerable<string> properties)
         {
             var shader = material.shader;
-            if (shader == null) return;
-            bool lit = IsStandard(shader) || IsUrpLit(shader);
-            bool emissionChanged = lit && properties.Any(property => property == "_EmissionColor" || property == "_EmissionMap");
+            bool urp = IsUrpLit(shader);
+            if (!urp && !IsStandard(shader)) return;
+            if (!properties.Any(property => IsEmissionProperty(property) || TextureKeyword(shader, property) != null
+                || (urp ? property == "_Surface" || property == "_AlphaClip" || property == "_WorkflowMode"
+                    : property == "_Mode" || property == "_DetailNormalMap" || property == "_SpecGlossMap")))
+                return;
+            bool emissionChanged = properties.Any(IsEmissionProperty);
             if (emissionChanged && material.HasColor("_EmissionColor"))
             {
                 // Setting a non-black colour is equivalent to enabling Emission in the Inspector.
                 // Retain the choice of realtime or baked global illumination.
                 var flags = material.globalIlluminationFlags;
                 if (material.GetColor("_EmissionColor").maxColorComponent > 0f)
+                {
                     flags &= ~MaterialGlobalIlluminationFlags.EmissiveIsBlack;
+                    // The Lit Inspector defaults newly enabled emission to Baked GI.
+                    if ((flags & MaterialGlobalIlluminationFlags.AnyEmissive) == 0)
+                        flags |= MaterialGlobalIlluminationFlags.BakedEmissive;
+                }
                 else
                     flags |= MaterialGlobalIlluminationFlags.EmissiveIsBlack;
                 material.globalIlluminationFlags = flags;
             }
 
             bool validated = TryValidateInspector(material);
-            if (!lit) return;
             if (emissionChanged && material.HasColor("_EmissionColor"))
             {
                 // Some Inspector versions keep the previous toggle when the change bypasses OnGUI.
                 SetKeyword(material, "_EMISSION", material.GetColor("_EmissionColor").maxColorComponent > 0f);
             }
 
-            IEnumerable<string> changed = shaderChanged
-                ? new[] { "_EmissionColor", "_BumpMap", "_MetallicGlossMap", "_OcclusionMap", "_ParallaxMap" }
-                : properties;
             if (validated) return;
-            foreach (string property in changed)
+            foreach (string property in properties)
             {
                 if (property == "_EmissionColor" || property == "_EmissionMap")
                 {

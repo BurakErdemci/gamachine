@@ -200,30 +200,35 @@ namespace MCPForUnity.Editor.Tools
                 }
                 else if (lowerAssetType == "material")
                 {
-                    var requested = properties?["shader"]?.ToString();
-                    Shader shader = RenderPipelineUtility.ResolveShader(requested);
+                    var shaderProperty = properties?.Property("shader", StringComparison.OrdinalIgnoreCase);
+                    var requested = shaderProperty?.Value.Type == JTokenType.String ? shaderProperty.Value.Value<string>() : null;
+                    Shader shader = MaterialOps.FindRequestedShader(requested);
+                    var fallback = shaderProperty != null && shader == null
+                        ? MaterialOps.MissingShader(shaderProperty.Value.ToString()) : null;
+                    shader ??= RenderPipelineUtility.ResolveShader(null);
                     if (shader == null)
                         return new ErrorResponse($"Could not find a project-compatible shader (requested: '{requested ?? "none"}'). Consider installing URP/HDRP or provide an explicit shader path.");
 
                     var mat = new Material(shader);
-                    if (properties != null)
+                    bool created = false;
+                    try
                     {
-                        JObject propertiesForApply = properties;
-                        if (propertiesForApply["shader"] != null)
-                        {
-                            propertiesForApply = (JObject)properties.DeepClone();
-                            propertiesForApply.Remove("shader");
-                        }
-
-                        if (propertiesForApply.HasValues
-                            && !MaterialOps.ApplyProperties(mat, propertiesForApply, UnityJsonSerializer.Instance, out notApplied)
-                            && notApplied.Count > 0)
-                        {
-                            UnityEngine.Object.DestroyImmediate(mat);
-                            return NoMaterialPropertiesApplied(notApplied);
-                        }
+                        var materialProperties = properties == null ? new JObject() : (JObject)properties.DeepClone();
+                        if (shaderProperty != null) materialProperties.Remove(shaderProperty.Name);
+                        bool applied = MaterialOps.ApplyProperties(mat, materialProperties, UnityJsonSerializer.Instance,
+                            out notApplied, () =>
+                            {
+                                AssetDatabase.CreateAsset(mat, fullPath);
+                                created = true;
+                                MaterialOps.Save(mat);
+                            });
+                        if (!applied && !created && notApplied.Count > 0) return NoMaterialPropertiesApplied(notApplied);
+                        if (fallback != null) notApplied.AddFirst(fallback);
                     }
-                    AssetDatabase.CreateAsset(mat, fullPath);
+                    finally
+                    {
+                        if (!created) UnityEngine.Object.DestroyImmediate(mat);
+                    }
                     newAsset = mat;
                 }
                 else if (lowerAssetType == "physicsmaterial")
@@ -271,7 +276,10 @@ namespace MCPForUnity.Editor.Tools
                 if (newAsset is Material) AssetDatabase.SaveAssetIfDirty(newAsset);
                 else AssetDatabase.SaveAssets();
                 // AssetDatabase.Refresh(); // CreateAsset often handles refresh
-                return AssetWriteResponse($"Asset '{fullPath}' created successfully.", fullPath, notApplied);
+                string message = newAsset is Material createdMaterial
+                    ? $"Asset '{fullPath}' created with shader {createdMaterial.shader.name}."
+                    : $"Asset '{fullPath}' created successfully.";
+                return AssetWriteResponse(message, fullPath, notApplied);
             }
             catch (Exception e)
             {
@@ -422,9 +430,10 @@ namespace MCPForUnity.Editor.Tools
                 {
                     // Apply properties directly to the material. If this modifies, it sets modified=true.
                     // Use |= in case the asset was already marked modified by previous logic (though unlikely here)
-                    modified = MaterialOps.ApplyProperties(material, properties, UnityJsonSerializer.Instance, out notApplied);
-                    if (!modified && notApplied.Count > 0)
+                    if (!MaterialOps.ApplyProperties(material, properties, UnityJsonSerializer.Instance,
+                        out notApplied, () => MaterialOps.Save(material)))
                         return NoMaterialPropertiesApplied(notApplied);
+                    return AssetWriteResponse($"Asset '{fullPath}' modified successfully.", fullPath, notApplied);
                 }
                 // Example: Modifying a ScriptableObject (Use manage_scriptable_object instead!)
                 else if (asset is ScriptableObject so)
@@ -471,8 +480,7 @@ namespace MCPForUnity.Editor.Tools
                     // Mark the asset as dirty (important for prefabs/SOs) so Unity knows to save it.
                     EditorUtility.SetDirty(asset);
                     // Save all modified assets to disk.
-                    if (asset is Material) AssetDatabase.SaveAssetIfDirty(asset);
-                    else AssetDatabase.SaveAssets();
+                    AssetDatabase.SaveAssets();
                     // Refresh might be needed in some edge cases, but SaveAssets usually covers it.
                     // AssetDatabase.Refresh();
                     return AssetWriteResponse($"Asset '{fullPath}' modified successfully.", fullPath, notApplied);
