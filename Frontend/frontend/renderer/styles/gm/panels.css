@@ -250,10 +250,8 @@ button.dk-row:hover { background: var(--paper-sunk); }
 :root[data-theme] .ed-head .ed-tab { flex: 0 1 auto; min-width: 0; height: 100%; padding: 0 12px; gap: 7px; border: 0; background: none; font-family: var(--font-body); font-size: 13px; }
 :root[data-theme] .ed-head .ed-tab > span:first-child { overflow: hidden; text-overflow: ellipsis; }
 :root[data-theme] .ed-head .ed-tab[aria-selected="true"] { background: var(--ed-bg); box-shadow: inset 0 2px 0 var(--ed-tab-mark); }
-@container ws (max-width: 520px) {
-  :root[data-theme] .ed-head .ed-save > span { display: none; }
-  .ed-sub > .ed-kind { display: none; }
-}
+@container ws (max-width: 520px) { :root[data-theme] .ed-head .ed-save > span { display: none; } }
+@container ws (max-width: 440px) { .ed-sub > .ed-kind { display: none; } }
 @container ws (max-width: 400px) { .ed-step > .num { display: none; } }
 /* only what changed: the folded rest is one quiet line. Monaco says "145 hidden lines" in English only; the sign is enough */
 .ws-code .diff-hidden-lines .center { background: var(--ed-head-bg) !important; box-shadow: none !important; color: var(--ed-dim) !important; font-size: 0 !important; }
