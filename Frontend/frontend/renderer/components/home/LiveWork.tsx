@@ -395,41 +395,90 @@ const Page: React.FC<{ work: Work; frame: WorkFrame; alt: string }> = ({ work, f
   );
 };
 
-const GROW_MS = 340;
-/** Lets the picture travel from the card to the place it takes in the panel. */
-function grow(from: DOMRect, frame: WorkFrame): void {
+const FLY_MS = 320;
+/** How long the picture waits on its place for the page that takes over from it. */
+const LAND_MS = 700;
+const HANDOVER_MS = 260;
+const PLACES = '.work-pane-stage, .live-side:not([hidden]) .bp-view, .live-side:not([hidden]) .cul-screen';
+
+/** The page as the panel is about to draw it: taller than the card's picture, with the same top. */
+async function paneFrame(work: Work, place: () => DOMRect | null): Promise<string | null> {
+  if (work.surface !== 'browser' || work.helper) return null;
+  for (let tries = 0; tries < 8; tries++) {
+    const to = place();
+    const raw = to && await ask(BROWSER, { op: 'card-still', conversationId: work.source, large: true });
+    if (raw?.private || raw?.held) return null;
+    // Main lays the page out for the panel a moment after the panel has said how large it is.
+    if (raw?.frame && Math.abs(raw.height / raw.width - to!.height / to!.width) < 0.02) return raw.frame;
+    await new Promise(done => setTimeout(done, 50));
+  }
+  return null;
+}
+
+/**
+ * Takes the picture from the card to the place its page has in the panel. It keeps its proportions and is only ever drawn
+ * inside the panel: it comes in from the panel's edge and never lies over the text of the chat. It lands on the top of the
+ * page at exactly the page's width, and gives way once the page itself stands there.
+ */
+function grow(from: DOMRect, frame: WorkFrame, work: Work): void {
   if (calm()) return;
   const ghost = document.createElement('div');
   ghost.className = 'work-ghost';
-  // The page itself is a native view that is laid over everything in the window; it waits while a dialog
-  // stands over its place (BrowserPanel's OVERLAY_SELECTOR), so the picture arrives before the page takes over.
+  // The page itself is a native view laid over everything in the window; it waits while a dialog stands over its
+  // place (BrowserPanel's OVERLAY_SELECTOR). Until the panel is there this one stands over the whole window, empty.
   ghost.setAttribute('role', 'dialog');
   ghost.setAttribute('aria-hidden', 'true');
-  const img = document.createElement('img');
-  img.src = frame.src;
-  img.alt = '';
-  ghost.appendChild(img);
-  const place = (r: DOMRect) => ({ left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
-  Object.assign(ghost.style, place(from));
+  const picture = (src: string) => {
+    const img = document.createElement('img');
+    img.src = src;
+    img.alt = '';
+    return img;
+  };
+  const sheet = document.createElement('div');
+  sheet.appendChild(picture(frame.src));
+  sheet.hidden = true;
+  ghost.appendChild(sheet);
   document.body.appendChild(ghost);
+
+  const place = () => [...document.querySelectorAll(PLACES)].find(el => { const r = el.getBoundingClientRect(); return r.width > 40 && r.height > 40; });
   let start = 0;
   let waited = 0;
-  // The panel itself is still sliding in: the place is read again for every step, so the picture lands on it.
+  let whole = work.surface !== 'browser' || !!work.helper;
+  void paneFrame(work, () => place()?.getBoundingClientRect() ?? null).then(async src => {
+    if (src) {
+      const img = picture(src);
+      try { await img.decode(); } catch { /* the first picture stays */ }
+      // The same top, going on below it. Only what the page keeps at its lower edge (a cookie bar) changes place.
+      if (ghost.isConnected) sheet.appendChild(img).animate([{ opacity: 0 }, { opacity: 1 }], 120);
+    }
+    whole = true;
+  });
+  const land = () => {
+    // The page may take its place now. It is painted over this picture; only then does the picture go.
+    ghost.removeAttribute('role');
+    ghost.classList.add('is-landed');
+    setTimeout(() => ghost.remove(), HANDOVER_MS);
+  };
+  // The panel may still be changing its width: the place is read again for every step, so the picture lands on it.
   const step = (at: number) => {
-    const to = [...document.querySelectorAll('.work-pane-stage, .live-side:not([hidden]) .bp-view, .live-side:not([hidden]) .cul-screen')]
-      .map(el => el.getBoundingClientRect()).find(r => r.width > 40 && r.height > 40);
-    if (!to) { if (waited++ < 20) requestAnimationFrame(step); else ghost.remove(); return; }
+    const el = place();
+    if (!el) { if (waited++ < 30) requestAnimationFrame(step); else ghost.remove(); return; }
     start ||= at;
-    const p = Math.min(1, (at - start) / GROW_MS);
+    const to = el.getBoundingClientRect();
+    const room = (el.closest('.app-right') ?? el).getBoundingClientRect();
+    const p = Math.min(1, (at - start) / FLY_MS);
     const e = 1 - (1 - p) ** 3;
     const mix = (x: number, y: number) => x + (y - x) * e;
-    Object.assign(ghost.style, place(new DOMRect(mix(from.left, to.left), mix(from.top, to.top), mix(from.width, to.width), mix(from.height, to.height))));
-    if (p < 1) { requestAnimationFrame(step); return; }
-    ghost.removeAttribute('role');
-    const out = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 140, delay: 60, fill: 'forwards' });
-    out.onfinish = out.oncancel = () => ghost.remove();
+    Object.assign(ghost.style, { left: `${room.left}px`, top: `${room.top}px`, right: 'auto', bottom: 'auto', width: `${room.width}px`, height: `${room.height}px` });
+    sheet.hidden = false;
+    sheet.style.width = `${mix(from.width, to.width)}px`;
+    // On its place it ends where the page ends.
+    sheet.style.maxHeight = `${mix(room.height * 2, to.height)}px`;
+    sheet.style.transform = `translate(${mix(from.left, to.left) - room.left}px, ${mix(from.top, to.top) - room.top}px)`;
+    if (p < 1 || (!whole && at - start < FLY_MS + LAND_MS)) requestAnimationFrame(step);
+    else land();
   };
-  requestAnimationFrame(() => requestAnimationFrame(step));
+  requestAnimationFrame(step);
 }
 
 const STOP = <svg viewBox="0 0 12 12" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="1" /></svg>;
@@ -509,7 +558,7 @@ const WorkCard: React.FC<{ id: string; asLine?: boolean }> = ({ id, asLine }) =>
   ].filter(Boolean);
   const open = () => {
     const from = stage.current?.getBoundingClientRect();
-    if (from && frame && !shownInPanel) grow(from, frame);
+    if (from && frame && !shownInPanel) grow(from, frame, work);
     api.open(work);
   };
   // What is over opens as the picture it left; the page may be somewhere else by now.
