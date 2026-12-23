@@ -131,6 +131,8 @@ code.decided-what { font-size: 13px; color: var(--ink); }
 .play-title { font-family: var(--font-title); font-size: 20px; line-height: 28px; font-weight: 600; color: var(--ink); text-wrap: balance; }
 .play:not([data-full]) .play-title { font-family: var(--font-body); font-size: 14px; line-height: 22px; font-weight: 400; color: var(--ink-dim); }
 .play-small { font-size: 13px; line-height: 20px; color: var(--ink-dim); }
+/* a number never leaves its unit: the line breaks between facts */
+.play-fact { white-space: nowrap; }
 /* one line stays one line: where it is narrow the facts give way first, then the title */
 .play:not([data-full]) :is(.play-title, .play-small) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .play:not([data-full]) .play-small { flex-shrink: 1000; }

@@ -276,7 +276,7 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
     !busy && !played && facts.finished ? t('play.long') : null,
     facts.errors === 0 && !running && !missingRuns && !missingScenarios ? t('play.clean') : facts.errors ? t('play.errors', { n: facts.errors }) : null,
     !busy && missingRuns && !headlineReportsMissingRuns(facts) && !runsUnseen(facts) ? t('play.cut', { k: played, n: facts.asked }) : null,
-  ].filter(Boolean).join(' · ');
+  ].filter((fact): fact is string => !!fact);
   const motionCount = facts.motionFaults.reduce((total, fault) => total + fault.count, 0);
   const motionKinds = [...new Set(facts.motionFaults.map(fault => fault.kind))];
   const motionLabels = motionKinds.map(kind => t(`play.motion.${kind}`)).join(', ');
@@ -291,7 +291,11 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
             <span className="tag-cut">{t(busy ? 'play.tagNow' : 'play.tag')}</span>
             <p className="play-title" role="status">{title}</p>
             <Pips facts={facts} busy={busy} />
-            {(small || running) && <p className="play-small num">{small}{running && <>{small && ' · '}<Since id={running} /></>}</p>}
+            {(small.length > 0 || running) && (
+              <p className="play-small num">
+                {[...small, ...(running ? [<Since key="since" id={running} />] : [])].map((fact, i) => <React.Fragment key={i}>{i > 0 && ' · '}<span className="play-fact">{fact}</span></React.Fragment>)}
+              </p>
+            )}
             {motionCount > 0 && (
               <p className="play-small" title={motionDetail}>
                 {t(motionCount === 1 ? 'play.motionOne' : 'play.motionMany', { n: motionCount, kinds: motionLabels })}
