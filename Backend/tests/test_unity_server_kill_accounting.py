@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -286,9 +287,10 @@ def test_port_guard_kill_is_accounted(mgr, table, monkeypatch):
     assert diag_records("kill_accounting")[-1]["mcp_in_targets"] is True
 
 
-def test_stop_server_terminate_and_kill_are_accounted(mgr, table):
+def test_stop_server_terminate_and_kill_are_accounted(mgr, table, monkeypatch):
     manager, boundary = mgr
-    seen = []
+    seen, swept = [], []
+    monkeypatch.setattr("process_tree._kill_pids_sync", swept.extend)
     server = manager.process
     server.terminate = lambda: seen.append(("terminate", sites_so_far()))  # never exits: wait times out
 
@@ -307,6 +309,7 @@ def test_stop_server_terminate_and_kill_are_accounted(mgr, table):
     assert seen == [("terminate", ["unity_mcp_manager.stop_server.terminate"]),
                     ("kill", ["unity_mcp_manager.stop_server.terminate", "unity_mcp_manager.stop_server.kill"])]
     assert diag_records("kill_accounting")[0]["mcp_in_targets"] is True
+    assert swept == [5000]  # the server under uvx, which no listener query names here
 
 
 def test_recent_kills_drop_records_older_than_the_window(mgr, table):
@@ -337,3 +340,21 @@ def test_note_kill_never_raises_into_the_kill_path(mgr, table, monkeypatch, brok
     process_tree.note_kill("direct", pids)
     if broken != "pids":
         assert len(boundary.seen) == 2  # both kills still fired
+
+
+def test_a_stop_right_after_the_start_takes_the_unborn_server_with_it(monkeypatch):
+    """The port has no listener yet, so only the process tree knows the server uvx has just spawned."""
+    from unity_ai_mcp import mcp_port_guard
+    manager = um.UnityMCPManager()
+    manager.process = SimpleNamespace(pid=4_100_001, terminate=lambda: None, wait=lambda timeout: 0)
+    reads = iter([[4_100_002], [4_100_002, 4_100_003]])
+    killed = []
+    monkeypatch.setattr(um, "unity_mcp_disabled", lambda: False)
+    monkeypatch.setattr(process_tree, "note_kill", lambda *a: None)
+    monkeypatch.setattr(process_tree, "collect_descendants", lambda pid: next(reads))
+    monkeypatch.setattr(process_tree, "_kill_pids_sync", killed.extend)
+    monkeypatch.setattr(mcp_port_guard, "collect_owned_listeners", lambda port: set())
+    monkeypatch.setattr(mcp_port_guard, "terminate_port_listeners",
+                        lambda port, owned_pids: SimpleNamespace(killed=[], refused=[], message=""))
+    manager.stop_server()
+    assert killed == [4_100_002, 4_100_003]

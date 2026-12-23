@@ -74,7 +74,7 @@ describe('Unity bridge compile reason', () => {
     </LangContext.Provider>)
     const popup = screen.getByRole('alert')
     expect(popup.querySelector('b')?.textContent).toBe(lang === 'tr'
-      ? 'Unity köprü paketi derlenemedi.' : 'The Unity bridge package failed to compile.')
+      ? 'Unity, Gamachine paketini derleyemedi.' : 'Unity could not compile the Gamachine package.')
     expect(popup.textContent).toContain(diagnostic.reasonLines[0])
   })
 })

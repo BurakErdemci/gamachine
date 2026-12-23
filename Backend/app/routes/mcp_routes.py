@@ -10,7 +10,7 @@ import time
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
 from pydantic import BaseModel
 from typing import Optional
-from unity_ai_mcp.unity_mcp_manager import unity_mcp_disabled, unity_mcp_manager
+from unity_ai_mcp.unity_mcp_manager import _PACKAGE_DIR, focus_editor, unity_mcp_disabled, unity_mcp_manager
 from unity_ai_mcp import unity_project_presence
 from auth_utils import _check_token
 from spawn_env import build_spawn_env
@@ -140,6 +140,41 @@ def editor_loading(workspace_path) -> Optional[dict]:
     return None
 
 
+def other_open_projects(workspace_path) -> list:
+    """Names of the projects open in other Unity editors, from the cached process table (an editor
+    started without -projectPath cannot be named and is left out)."""
+    names = set()
+    try:
+        for command, _ in _unity_editors():
+            if unity_project_presence._is_import_worker(command):
+                continue
+            paths = _project_paths(command)
+            if paths and not any(unity_project_presence._same_dir(path, workspace_path) for path in paths):
+                names.add(os.path.basename(os.path.normpath(paths[0])))
+    except Exception:
+        return []
+    return sorted(names)
+
+
+def project_facts(workspace_path) -> dict:
+    """What the connection card needs to know about the project folder itself; plain file checks."""
+    def has(*parts):
+        return os.path.isdir(os.path.join(workspace_path, *parts))
+    return {
+        "unity_project": has("Assets") and has("ProjectSettings"),
+        "package_present": has(*_PACKAGE_DIR),
+        "opened_before": has("Library"),
+    }
+
+
+def editor_state(workspace_path) -> str:
+    """open | opening | closed for this project's editor, measured now (reads the process table)."""
+    if unity_project_presence.editor_pid(workspace_path) is not None:
+        return "open"
+    refresh_process_table()
+    return "closed" if editor_loading(workspace_path) is None else "opening"
+
+
 def project_mismatch_detail(workspace_path) -> Optional[str]:
     """unity_project_presence.mcp_mismatch_detail, saying "still opening" while this project's editor loads."""
     detail = unity_project_presence.mcp_mismatch_detail(workspace_path)
@@ -149,10 +184,21 @@ def project_mismatch_detail(workspace_path) -> Optional[str]:
     return f"Unity bu projeyi hâlâ açıyor: {name}. Açılması bitince tekrar dene."
 
 
+# uvx downloads the server's dependencies on a computer's first start, which can outlast a minute.
+_SERVER_READY_TIMEOUT_S = 600
+
+
+class MCPFocusRequest(BaseModel):
+    workspace_path: str
+
+
 class MCPToggleRequest(BaseModel):
     enabled: bool
     workspace_path: Optional[str] = None
     language: Optional[str] = None
+    # The caller opens the editor itself (or asks the user to): the package and the server are made
+    # ready first, so Unity finds both on its first load and links up without a second press.
+    wait_for_editor: bool = False
 
 
 @router.post("/unity/toggle")
@@ -160,7 +206,7 @@ async def toggle_unity_mcp(req: MCPToggleRequest, background_tasks: BackgroundTa
                            x_ui_lang: str | None = Header(default=None, alias="X-UI-Lang")):
     """
     Unity MCP sunucusunu başlatır veya durdurur.
-    Toggle ON için Unity Editor'ün açık olması ZORUNLUDUR.
+    Toggle ON için Unity Editor'ün açık olması ZORUNLUDUR (`wait_for_editor` hariç).
     """
     _check_token(x_session_token)
     if req.workspace_path:
@@ -168,32 +214,38 @@ async def toggle_unity_mcp(req: MCPToggleRequest, background_tasks: BackgroundTa
     async with unity_mcp_manager.mcp_lock:
         unity_mcp_manager.reset_supervision()
         if req.enabled:
-            return await start_mcp_for(req.workspace_path, background_tasks, req.language or x_ui_lang)
+            return await start_mcp_for(req.workspace_path, background_tasks, req.language or x_ui_lang,
+                                       wait_for_editor=req.wait_for_editor)
         return stop_mcp(req.workspace_path)
 
 
-async def start_mcp_for(workspace_path, background_tasks, language=None):
+async def start_mcp_for(workspace_path, background_tasks, language=None, wait_for_editor=False):
     if unity_mcp_disabled():
         # start_server refuses under the switch with no last_error, which surfaced as a bare 500.
         raise HTTPException(status_code=409,
                             detail="Unity MCP is disabled for this backend (GAMACHINE_NO_UNITY_MCP).")
     if language in ("tr", "en"):
         unity_mcp_manager.language = language
+    wait_for_editor = wait_for_editor and bool(workspace_path)
+    facts = {}
+    if wait_for_editor:
+        facts = {"editor": await asyncio.to_thread(editor_state, workspace_path),
+                 "package_added": not project_facts(workspace_path)["package_present"]}
     # Unity açık değilse hemen hata dön
-    if not unity_mcp_manager.is_unity_running():
+    if not wait_for_editor and not unity_mcp_manager.is_unity_running():
         raise HTTPException(
             status_code=409,
             detail="Unity Editor açık değil. Lütfen önce Unity'yi açın."
         )
 
-    if workspace_path:
+    if workspace_path and not wait_for_editor:
         detail = await asyncio.to_thread(project_mismatch_detail, workspace_path)
         if detail is not None:
             raise HTTPException(status_code=409, detail=detail)
 
     if unity_mcp_manager.is_running():
         status = await unity_mcp_manager.get_status()
-        return {"status": "already_running", **status}
+        return {"status": "already_running", **status, **facts}
 
     success = unity_mcp_manager.start_server(reason="toggle_on")
     if not success:
@@ -224,13 +276,17 @@ async def start_mcp_for(workspace_path, background_tasks, language=None):
             reason = unity_mcp_manager.last_install_error or "Gamachine could not install the Unity package."
             stop_mcp()
             raise HTTPException(status_code=409, detail=reason)
+        # An editor that was not open yet loads the settings by itself; raising its window minutes
+        # after the press would only take the user's focus away.
+        waiting = {"timeout": _SERVER_READY_TIMEOUT_S, "bring_forward": facts["editor"] == "open"} if facts else {}
         background_tasks.add_task(unity_mcp_manager.write_autoconnect_when_ready,
-                                  workspace_path, generation=generation)
+                                  workspace_path, generation=generation, **waiting)
 
     return {
         "status": "started",
         "port": unity_mcp_manager.mcp_port,
         "package_installed": package_installed,
+        **facts,
     }
 
 
@@ -261,13 +317,25 @@ async def get_unity_mcp_status(workspace: Optional[str] = None, x_session_token:
         asyncio.create_task(load_unity_tools_async())
 
     if workspace:
+        status.update(await asyncio.to_thread(project_facts, workspace))
         status["editor_open"] = await asyncio.to_thread(unity_project_presence.editor_pid, workspace) is not None
         loading = None if status["editor_open"] else editor_loading(workspace)
+        others = [] if status["editor_open"] else other_open_projects(workspace)
+        if others:
+            status["other_projects"] = others
         if loading is not None:
             status["editor_loading"] = True
             if loading["seconds"] is not None:
                 status["editor_loading_s"] = loading["seconds"]
     return status
+
+
+@router.post("/unity/focus")
+async def focus_unity_editor(req: MCPFocusRequest, x_session_token: str = Header(alias="X-Session-Token", default="")):
+    """Raises the window of this project's editor; only the user's own button calls it."""
+    _check_token(x_session_token)
+    require_saved_workspace_when_remote(req.workspace_path, x_session_token)
+    return {"focused": await asyncio.to_thread(focus_editor, req.workspace_path)}
 
 
 @router.get("/unity/console")

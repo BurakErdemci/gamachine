@@ -2,6 +2,8 @@ import React, { useEffect, useId, useRef, useState } from 'react';
 
 import { useLang, type LangContextValue } from '../../lib/i18n';
 import type { UnityMCPDialog, UnityMCPStatus } from '../../hooks/home/useAIConfig';
+import { journeyIsQuiet, unityJourney, type JourneyAction, type UnityAttempt } from '../../lib/unityJourney';
+import { JourneyClock, UnityJourneyCard, elapsedClock } from './UnityJourneyCard';
 
 type Anahtar = Parameters<LangContextValue['t']>[0];
 
@@ -112,17 +114,17 @@ interface UnityMcpToggleProps {
   projectKey?: string;
   /** When this project's editor started while it has not opened the project yet (NaN = time unknown). */
   editorLoadingSince?: number | null;
+  /** The press being carried out; its card hangs under the switch until the connection stands. */
+  attempt?: UnityAttempt | null;
+  onCancel?: () => void;
+  onAction?: (action: JourneyAction) => void;
 }
+
+/** A quiet press names its wait only when it outlasts this. */
+export const QUIET_CHIP_MS = 1500;
 
 /** After a launch resolves the editor takes a while to appear; a second click in that window would spawn a second one. */
 export const LAUNCH_COOLDOWN_MS = 60000;
-
-/** m:ss, or h:mm:ss past an hour. */
-export const elapsedClock = (ms: number) => {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  const mmss = `${Math.floor(s / 60) % 60}:${String(s % 60).padStart(2, '0')}`;
-  return s >= 3600 ? `${Math.floor(s / 3600)}:${mmss.padStart(5, '0')}` : mmss;
-};
 
 const PlugGlyph = () => (
   <svg className="ic us-plug" viewBox="0 0 20 20" aria-hidden="true">
@@ -160,6 +162,9 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
   onLaunchUnity,
   projectKey,
   editorLoadingSince = null,
+  attempt = null,
+  onCancel,
+  onAction,
 }) => {
   const { t } = useLang();
   const [launching, setLaunching] = useState(false);
@@ -197,8 +202,30 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
     const id = setInterval(() => tick(n => n + 1), 1000);
     return () => clearInterval(id);
   }, [loadingSince]);
-  const showLaunch = !!onLaunchUnity && editorOpen === false && shown !== 'connected' && !launched && loadingSince === null;
-  const state = STATE[shown];
+  const journey = attempt ? unityJourney(attempt, {
+    status, editorOpen, loadingSince: editorLoadingSince, dialog, reasonCode, reasonLines,
+    project: targetProject ?? '', now: Date.now(),
+  }) : null;
+  useEffect(() => {
+    if (!attempt) return;
+    // The time limits of the journey pass between two polls too.
+    const id = setInterval(() => tick(n => n + 1), 1000);
+    return () => clearInterval(id);
+  }, [attempt]);
+  // The card folds when the user goes on working and opens once more for each new thing he is needed for.
+  const quiet = !!attempt && !!journey && journeyIsQuiet(attempt, journey);
+  const [wide, setWide] = useState<boolean | null>(null);
+  const [foldedNeed, setFoldedNeed] = useState<string | null>(null);
+  const cardOpen = !!journey && (journey.tone === 'need' ? foldedNeed !== journey.title : wide ?? !quiet);
+  const [pressedAt, setPressedAt] = useState(0);
+  useEffect(() => { setPressedAt(Date.now()); setWide(null); setFoldedNeed(null); }, [attempt?.id]);
+  const showChip = !!journey && !cardOpen && journey.tone !== 'done' && (!quiet || Date.now() - pressedAt >= QUIET_CHIP_MS);
+  const chipRef = useRef<HTMLButtonElement>(null);
+  const fold = (open: boolean) => { setWide(open); setFoldedNeed(!open && journey?.tone === 'need' ? journey.title : null); };
+  const live = !!attempt && (attempt.sent || toggling);
+  const showLaunch = !attempt && status !== 'blocked' && !!onLaunchUnity && editorOpen === false && shown !== 'connected' && !launched && loadingSince === null;
+  // The press answers at once: the knob goes over while the request is still on its way.
+  const state = STATE[live && (status === 'off' || status === 'blocked') ? 'starting' : shown];
   // The supervisor gave up restarting our own server: the port is free, so "Blocked" (port taken) is the wrong word.
   const gaveUp = status === 'blocked' && reasonCode === 'supervisor_gave_up';
   const waiting = shown === 'starting' || shown === 'running';
@@ -220,7 +247,7 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
   const linked = useUnityLinkPulse(shown);
   const compileFailed = shown === 'running' && reasonCode === 'bridge_compile_failed';
   const sebep = status === 'blocked' ? reason : compileFailed ? reasonLines.join('\n') : null;
-  const showReason = status === 'blocked' || compileFailed;
+  const showReason = !attempt && (status === 'blocked' || compileFailed);
   const title: Anahtar = gaveUp ? 'home.unityGaveUp' : state.title;
 
   // The reason opens by itself when the block arrives (the old strip showed it without a click,
@@ -241,13 +268,32 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
     };
   }, [whyOpen]);
 
+  useEffect(() => {
+    if (!cardOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (bayRef.current && !bayRef.current.contains(e.target as Node)) fold(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || !bayRef.current?.contains(document.activeElement)) return;
+      e.preventDefault();
+      fold(false);
+      requestAnimationFrame(() => chipRef.current?.focus());
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }); // `fold` closes over the message on screen
+
   // The bay may shrink, but `.unity { min-width: min-content }` in shell.css keeps its
   // own content minimum; its labels give way through the `topbar` container queries.
   const cls = ['unity', '!shrink', linked ? 'is-linked' : '', showReason ? 'has-reason' : '', whyOpen && showReason ? 'why-open' : '']
     .filter(Boolean).join(' ');
 
   return (
-    <div ref={bayRef} className={cls} data-unity={state.visual} data-status={shown} data-testid="unity-bay" data-guide="unity-switch">
+    <div ref={bayRef} className={cls} data-unity={state.visual} data-status={shown} data-steps={journey && journey.tone !== 'done' ? journey.step : undefined} data-testid="unity-bay" data-guide="unity-switch">
       <button
         className="unity-switch"
         data-guide="unity-light"
@@ -255,13 +301,13 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
         role="switch"
         // Checked = clicking turns it off. `blocked` is not: a click there retries the start
         // (useAIConfig treats off and blocked alike), so it reads as off to assistive tech.
-        aria-checked={status !== 'off' && status !== 'blocked'}
+        aria-checked={live || (status !== 'off' && status !== 'blocked')}
         aria-describedby={showReason ? `${stateId} ${whyId}` : stateId}
-        title={t(title)}
-        onClick={onToggle}
+        title={live && status !== 'connected' ? t('uj.cancelHint') : t(title)}
+        onClick={live && status !== 'connected' && onCancel ? onCancel : () => onToggle()}
         // `blocked` stays PRESSABLE: after the user closes the conflicting server, this button
         // is their only way to retry.
-        disabled={toggling || status === 'starting'}
+        disabled={!attempt && (toggling || status === 'starting')}
       >
         <span className="sr-only">{t('unity.switchLabel')}</span>
         <span className="us-track" aria-hidden="true">
@@ -277,7 +323,7 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
         {state.visual === 'on' && projectName && (
           <span className="unity-path min-w-0 max-w-[220px] truncate" title={projectName}>{projectName}</span>
         )}
-        {hint && !showReason && <span className="unity-hint" data-testid={hint === 'unity.hintLoading' ? 'unity-loading' : undefined}>{hintText}</span>}
+        {hint && !showReason && !attempt && <span className="unity-hint" data-testid={hint === 'unity.hintLoading' ? 'unity-loading' : undefined}>{hintText}</span>}
         {showReason && (
           <button
             className="unity-why-btn"
@@ -301,7 +347,23 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
           {t('unity.launch')}
         </button>
       )}
-      {(showReason || error) && (
+      {showChip && journey && (
+        <button ref={chipRef} type="button" className="uj-chip" data-tone={journey.tone} data-testid="unity-journey-chip"
+          aria-expanded={false} title={t('uj.showAll')} onClick={() => fold(true)}>
+          <span className="uj-chip-t">{t(journey.tone === 'need' ? 'uj.chipNeed'
+            : journey.step === 0 ? 'uj.chipGo' : journey.step === 1 ? 'uj.chipOpening' : 'uj.chipLink')}</span>
+          {journey.tone === 'go' && journey.since !== null && <JourneyClock since={journey.since} />}
+          <svg className="ic ic-sm" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 7.5L10 12l4.5-4.5" /></svg>
+        </button>
+      )}
+      {cardOpen && journey && attempt && (
+        <UnityJourneyCard id={`${ids}-journey`} journey={journey} packageAdded={attempt.firstTime && attempt.sent}
+          onAction={action => onAction?.(action)}
+          onCancel={() => { onCancel?.(); bayRef.current?.querySelector<HTMLElement>('.unity-switch')?.focus(); }}
+          onFold={() => { fold(false); requestAnimationFrame(() => chipRef.current?.focus()); }} />
+      )}
+      {/* The card already carries a refused press; the reason of a block may be the same sentence. */}
+      {(showReason || (error && !attempt)) && (
         // Both can be up at once (a toggle on a blocked port gets a 500), so they stack in one
         // column under the bay instead of covering each other.
         <span className="unity-pops">
@@ -311,10 +373,15 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
             <span className="unity-why" id={whyId} role="alert">
               <b>{t(compileFailed ? 'unity.compileWhyTitle' : gaveUp ? 'unity.gaveUpWhyTitle' : 'unity.whyTitle')}</b>{' '}
               {/* No nowrap: the reason carries a process name and PID, so it is long. */}
-              {status === 'blocked' ? (gaveUp ? t(title) : sebep || t(title)) : <span className="unity-compile-lines">{sebep}</span>}
+              {status === 'blocked' ? (gaveUp ? t('uj.gaveUpBody') : sebep || t(title)) : <span className="unity-compile-lines">{sebep}</span>}
+              {status === 'blocked' && (
+                <button type="button" className="btn btn-primary uj-act" data-testid="unity-retry" disabled={toggling} onClick={() => onToggle()}>
+                  {t('uj.actRetry')}
+                </button>
+              )}
             </span>
           )}
-          {error && <span className="unity-err" role="alert">{error}</span>}
+          {error && !attempt && error !== reason && <span className="unity-err" role="alert">{error}</span>}
         </span>
       )}
     </div>

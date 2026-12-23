@@ -35,7 +35,8 @@ import { ProjectFiles } from '../components/home/FileTree';
 import { ControlPanel, ThinkingLevel, EffortCaps } from '../components/home/ControlPanel';
 import { SessionReportPanel } from '../components/home/SessionReportPanel';
 import { UnityMcpToggle } from '../components/home/UnityMcpToggle';
-import { launchWithToast, installFromLaunchToast } from '../lib/hub';
+import { hubFailureText, launchProject, launchWithToast, installFromLaunchToast } from '../lib/hub';
+import type { JourneyAction } from '../lib/unityJourney';
 import { confirmDialog } from '../components/ui/ConfirmDialog';
 import { isRemotePage } from '../lib/remote/transport';
 import { remoteSession } from '../lib/remote/bootstrap';
@@ -55,7 +56,7 @@ import { CliDoctorContext, useCliDoctor } from '../hooks/home/useCliDoctor';
 import { GROUP_USAGE_FAMILY } from '../lib/usageLimits';
 import { CLI_GROUPS, activeProviderKey } from '../components/home/providerGroups';
 import { useSideChat, sideQuote } from '../hooks/home/useSideChat';
-import { useAIConfig, connectUnityMcp } from '../hooks/home/useAIConfig';
+import { useAIConfig, connectUnityMcp, type UnityLauncher } from '../hooks/home/useAIConfig';
 import { useMCPApproval } from '../hooks/home/useMCPApproval';
 import { useHelpers, helperNudge } from '../hooks/home/useHelpers';
 import { useTurnQueue } from '../hooks/home/useTurnQueue';
@@ -162,7 +163,8 @@ export default function Home() {
   const auth = useAuth(API, backendReady);
   const me = useDisplayName(API, !auth.isLoading);
   const fs = useFileSystem(API, auth.user, showToast as any);
-  const ai = useAIConfig(API, auth.user, showToast as any, fs.workspacePath);
+  const unityLauncher = useRef<UnityLauncher | null>(null);
+  const ai = useAIConfig(API, auth.user, showToast as any, fs.workspacePath, unityLauncher);
   const hasAutoLoadedRef = useRef(false);
   
   const chat = useChat(
@@ -396,6 +398,21 @@ export default function Home() {
         return launchWithToast(fs.workspacePath, undefined, showToast, t, installFromTopBar(fs.workspacePath));
       }
     : undefined;
+  // The switch's own launch tells its story on the card, so it brings no toasts.
+  unityLauncher.current = launchWorkspaceUnity ? async () => {
+    const res = await launchProject(fs.workspacePath);
+    return res.opened ? { opened: true } : { opened: false, message: hubFailureText(res, t),
+      installVersion: res.code === 'editorMissing' && res.params?.version ? String(res.params.version) : undefined };
+  } : null;
+  const onUnityAction = async (action: JourneyAction) => {
+    const problem = ai.unityAttempt?.problem;
+    if (action === 'focus') void ai.focusUnity();
+    else if (action === 'launch') ai.openUnityForAttempt();
+    else if (action === 'install' && problem?.kind === 'launch' && problem.installVersion) installFromTopBar(fs.workspacePath)(problem.installVersion);
+    else if (action === 'project') {
+      if (!fs.isDirty || await confirmDialog(t('sidebar.switchProjectDirty'), t('sidebar.switchProjectConfirm'), t('confirm.cancel'))) fs.closeWorkspace();
+    } else if (action === 'beside' || action === 'retry') void ai.toggleUnityMcp({ beside: action === 'beside' });
+  };
   // Announce state to non-React consumers before they render translated text.
   // Storage alone cannot represent the initial English hydration state.
   // boyamadan önce bir toast üretilirse o da doğru dilde olmalı.
@@ -1481,6 +1498,9 @@ export default function Home() {
             onLaunchUnity={launchWorkspaceUnity}
             projectKey={fs.workspacePath ?? ''}
             editorLoadingSince={ai.unityEditorLoadingSince}
+            attempt={ai.unityAttempt}
+            onCancel={ai.cancelUnityAttempt}
+            onAction={onUnityAction}
           />
           {/* Not in the mockup: the sidebar toggle. The editor's controls that shared this spot (the
               terminal button, the open file's name / save / close) moved into the workspace: the

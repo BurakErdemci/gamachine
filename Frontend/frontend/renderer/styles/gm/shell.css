@@ -420,12 +420,102 @@
   display: flex; flex-direction: column; gap: 8px; pointer-events: none;
 }
 .unity-pops > * { pointer-events: auto; }
-.unity-pops > .unity-why { position: static; width: auto; }
+/* a reason that stays wears the same sheet as the way to the connection */
+.unity-pops > .unity-why {
+  position: relative; top: auto; left: auto; isolation: isolate; width: 420px; max-width: calc(100cqw - 24px); padding: 18px 20px 20px;
+  background: none; border: 0; box-shadow: var(--uj-shade, var(--shadow-card)); font-size: 14px; line-height: 20px; overflow-wrap: anywhere;
+}
+.unity-pops > .unity-why b { display: block; margin-bottom: 4px; font-family: var(--font-title); font-size: 18px; line-height: 24px; }
+.unity-pops .uj-act { display: flex; margin: 16px 0 0 auto; }
 .unity-err {
   padding: 10px 14px; background: var(--menu-bg); border: var(--line-w) solid var(--us-alert);
   border-radius: var(--radius-lg); box-shadow: var(--shadow-card);
   font-size: 13px; line-height: 1.5; color: var(--shell-text);
 }
+
+/* ---------- the way to the connection (UnityJourneyCard): the switch in slow motion ----------
+   Hangs under the switch while a press is being carried out. The rail is the switch's own track, plug
+   and slanted strokes over three legs; the plug stands at the leg that is running. Steel = done or
+   running, the alert colour = your turn, the live colour = connected and nothing before that. */
+.uj {
+  position: absolute; isolation: isolate; top: calc(100% + 8px); left: 12px; z-index: 46; width: 420px; max-width: calc(100cqw - 24px);
+  padding: 20px 20px 16px; color: var(--shell-text); font-size: 14px; line-height: 20px;
+  border-radius: var(--radius-lg); box-shadow: var(--uj-shade, var(--shadow-card));
+  transform-origin: 60px 0; animation: uj-in 240ms var(--g-ease-enter) both;
+}
+/* edge and face are two sheets, so the cut corner keeps its edge line */
+:is(.uj, .unity-pops > .unity-why)::before, :is(.uj, .unity-pops > .unity-why)::after { content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit; clip-path: var(--clip-md); background: var(--menu-line); }
+:is(.uj, .unity-pops > .unity-why)::after { inset: var(--line-w); background: var(--menu-bg); }
+:root[data-theme="arena"] :is(.uj, .unity-pops > .unity-why) { --uj-shade: none; filter: drop-shadow(3px 3px 0 #12151F); border-radius: 0; }
+@keyframes uj-in { from { opacity: 0; transform: translateY(-8px); } }
+.uj[data-tone="done"] { animation: uj-out 280ms var(--g-ease-exit, ease-in) 2320ms forwards; }
+@keyframes uj-out { to { opacity: 0; transform: translateY(-10px) scale(.96); } }
+
+.uj-rail {
+  position: relative; display: grid; grid-template-columns: repeat(3, 1fr); align-items: center; height: var(--uj-h);
+  padding: 0 4px; background: var(--us-track); border-radius: var(--us-radius); clip-path: var(--us-clip);
+  box-shadow: inset 0 0 0 1px var(--us-edge), var(--us-track-shade);
+}
+.uj-leg { display: flex; justify-content: space-between; align-items: center; padding: 0 9px; height: 100%; }
+.uj-leg i { width: 5px; height: 18px; background: var(--us-led-off); transform: skewX(var(--seg-skew)); transition: background-color 200ms var(--g-ease-move); }
+.uj-leg[data-leg="done"] i { background: var(--shell-text-dim); }
+.uj-way[data-tone="go"] .uj-leg[data-leg="now"] i { background: var(--shell-text); opacity: .22; animation: uj-run 1680ms linear calc(var(--m) * 120ms) infinite; }
+@keyframes uj-run { 0% { opacity: .22; } 12% { opacity: 1; } 55%, 100% { opacity: .22; } }
+.uj-way[data-tone="need"] .uj-leg[data-leg="now"] i { background: var(--us-alert); }
+.uj-way[data-tone="done"] .uj-leg i { background: var(--us-on); transition-delay: calc(var(--n) * 14ms); }
+.uj-knob {
+  position: absolute; top: 4px; left: 4px; display: grid; place-items: center; width: var(--uj-kw); height: calc(var(--uj-h) - 8px);
+  background: var(--us-knob); color: var(--us-knob-ink); box-shadow: 0 0 0 6px var(--us-track), var(--us-knob-shade);
+  border-radius: var(--us-knob-radius); clip-path: var(--us-knob-clip);
+  transform: translateX(var(--uj-x)); transition: transform 560ms var(--g-ease-move), background-color 200ms var(--g-ease-move) 300ms, color 200ms 300ms;
+}
+.uj-knob .ic { width: 20px; height: 20px; stroke-width: 1.8; }
+.uj-way { container: ujway / inline-size; --uj-h: 46px; --uj-kw: 50px; }
+/* round knobs stay round */
+:is([data-theme="sade"], [data-theme="atolye"], [data-theme="ozel"]) .uj-way { --uj-kw: 38px; }
+.uj-way[data-step="0"] { --uj-x: 0px; }
+.uj-way[data-step="1"] { --uj-x: calc((100cqw - 8px) / 3); }
+.uj-way[data-step="2"] { --uj-x: calc((100cqw - 8px) / 3 * 2); }
+.uj-way[data-step="3"] { --uj-x: calc(100cqw - 8px - var(--uj-kw)); }
+.uj-way[data-tone="need"] .uj-knob { background: var(--us-alert); color: var(--accent-ink); }
+.uj-way[data-tone="done"] .uj-knob { background: var(--us-on); color: var(--us-on-ink); }
+.uj-legs { display: grid; grid-template-columns: repeat(3, 1fr); margin: 6px 0 0; padding: 0 4px; list-style: none; font-size: var(--fs-meta); line-height: 16px; color: var(--shell-text-dim); }
+.uj-legs li { padding-left: 2px; }
+.uj-legs li[data-leg="next"] { opacity: .7; }
+.uj-legs li[data-leg="now"] { color: var(--shell-text); }
+
+.uj-say { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-top: 18px; }
+.uj-title { margin: 0; font-family: var(--font-title); font-size: 18px; line-height: 24px; font-weight: 600; text-wrap: balance; }
+.uj-body { margin: 4px 0 0; color: var(--shell-text-dim); text-wrap: pretty; }
+.uj-clock { flex: none; font-variant-numeric: tabular-nums; color: var(--shell-text-dim); }
+.uj-lines { margin-top: 10px; padding: 8px 12px; background: var(--us-track); color: var(--shell-text-dim); font-size: 13px; line-height: 20px; overflow-wrap: anywhere; max-height: 128px; overflow-y: auto; }
+.uj-lines p { margin: 0; }
+.uj-lines[data-code] { font-family: var(--font-mono); font-size: 12px; }
+.uj-note { display: flex; gap: 8px; margin: 14px 0 0; padding-top: 12px; border-top: 1px solid var(--shell-line); font-size: 13px; line-height: 18px; color: var(--shell-text-dim); }
+.uj-note .ic { flex: none; margin-top: 1px; }
+.uj-foot { display: flex; align-items: center; gap: 6px; margin: 16px -6px 0 0; min-height: 36px; }
+.uj-quit { margin-right: auto; padding: 6px 0; font-size: 13px; color: var(--shell-text-dim); text-decoration: underline dotted; text-underline-offset: 4px; }
+.uj-quit:hover { color: var(--shell-text); }
+/* no capitals (the class rule outranks .btn in thread.css): Turkish casing turns the product's name into "UNİTY" */
+:is(.uj, .unity-why) .uj-act { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-family: var(--font-body); font-size: 14px; text-transform: none; letter-spacing: 0;
+  background: var(--us-alert); color: var(--accent-ink); box-shadow: none; }
+:is(.uj, .unity-why) .uj-act:hover { filter: brightness(1.08); }
+.uj-fold { flex: none; display: grid; place-items: center; width: 32px; height: 32px; color: var(--shell-text-dim); border-radius: var(--radius-md); }
+.uj-fold:hover { color: var(--shell-text); background: var(--shell-bg-active); }
+
+/* folded: one quiet control where "Open Unity" stands when nothing is running */
+.uj-chip {
+  display: inline-flex; align-items: center; gap: 8px; flex: none; margin-left: auto; height: 32px; padding: 0 8px 0 12px;
+  font-size: 13px; line-height: 20px; white-space: nowrap; color: var(--shell-text); background: var(--shell-bg-active);
+  border-radius: var(--radius-md); clip-path: var(--clip-sm);
+}
+.uj-chip:hover { background: var(--shell-line); }
+.uj-chip[data-tone="need"] { background: var(--us-alert); color: var(--accent-ink); font-weight: 600; }
+.uj-chip:focus-visible, .uj .btn:focus-visible { outline-offset: -3px; }
+/* the state word is the one thing here that may not be cut */
+@container topbar (min-width: 621px) { .unity:has(.uj-chip) .unity-read { min-width: max-content; } }
+/* the switch's own three strokes count the finished steps, in steel; colour comes only with the link */
+.unity[data-steps="1"] .us-leds i:nth-child(-n+1), .unity[data-steps="2"] .us-leds i:nth-child(-n+2) { background: var(--shell-text-dim); }
 
 /* At 620px, Unity labels, LEDs, the model name and mode label give way first;
    at 440px, the context gauge and chevrons follow. State stays visible through
