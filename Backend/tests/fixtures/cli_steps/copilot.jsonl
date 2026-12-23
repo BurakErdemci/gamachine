@@ -1,0 +1,17 @@
+{"type":"assistant.message","data":{"messageId":"56cc55a6-c740-4fe4-a440-ed61a49bc0a7","content":"","toolRequests":[{"toolCallId":"call_KEO7D01Ctuq4GQuPM1X2AWxY","name":"view","arguments":{"path":"<scratch>\\cp"},"type":"function","toolTitle":"Viewing file","intentionSummary":"view the file at <scratch>\\cp."},{"toolCallId":"call_zbNhN6Ltj6LtQfdOJJad84kF","name":"glob","arguments":{"pattern":"a.txt","paths":"<scratch>\\cp"},"type":"function","toolTitle":"Finding files","intentionSummary":"a.txt"}]}}
+{"type":"tool.execution_start","data":{"toolCallId":"call_KEO7D01Ctuq4GQuPM1X2AWxY","toolName":"view","arguments":{"path":"<scratch>\\cp"}}}
+{"type":"tool.execution_start","data":{"toolCallId":"call_zbNhN6Ltj6LtQfdOJJad84kF","toolName":"glob","arguments":{"pattern":"a.txt","paths":"<scratch>\\cp"}}}
+{"type":"tool.execution_complete","data":{"toolCallId":"call_KEO7D01Ctuq4GQuPM1X2AWxY","success":true,"result":{"content":"\ndiff --git a/<scratch>/cp b/<scratch>/cp\ncreate file mode 100644\nindex 0000000..0000000\n--- a/dev/null\n+++ b/<scratch>/cp\n@@ -1,0 +1,0 @@\n\n"}}}
+{"type":"tool.execution_complete","data":{"toolCallId":"call_zbNhN6Ltj6LtQfdOJJad84kF","success":true,"result":{"content":"No files matched the pattern."}}}
+{"type":"assistant.message","data":{"messageId":"b987693d-6722-4876-b57a-06446d366f38","content":"","toolRequests":[{"toolCallId":"custom_call_wHyebgc6JNl9CFEYmGIcLtUc","name":"apply_patch","arguments":"*** Begin Patch\n*** Add File: <scratch>\\cp\\a.txt\n+hi\n*** End Patch\n","type":"custom","toolTitle":"Applying patch"}]}}
+{"type":"tool.execution_start","data":{"toolCallId":"custom_call_wHyebgc6JNl9CFEYmGIcLtUc","toolName":"apply_patch","arguments":"*** Begin Patch\n*** Add File: <scratch>\\cp\\a.txt\n+hi\n*** End Patch\n"}}
+{"type":"tool.execution_complete","data":{"toolCallId":"custom_call_wHyebgc6JNl9CFEYmGIcLtUc","success":true,"result":{"content":"Added 1 file(s): <scratch>\\cp\\a.txt"}}}
+{"type":"assistant.message","data":{"messageId":"0ea2eb66-5235-4484-9814-bd0b1c690957","content":"","toolRequests":[{"toolCallId":"call_5gk3jR1EMKWcAoIz4OqDToak","name":"view","arguments":{"path":"<scratch>\\cp\\a.txt"},"type":"function","toolTitle":"Viewing file","intentionSummary":"view the file at <scratch>\\cp\\a.txt."}]}}
+{"type":"tool.execution_start","data":{"toolCallId":"call_5gk3jR1EMKWcAoIz4OqDToak","toolName":"view","arguments":{"path":"<scratch>\\cp\\a.txt"}}}
+{"type":"tool.execution_complete","data":{"toolCallId":"call_5gk3jR1EMKWcAoIz4OqDToak","success":true,"result":{"content":"hi\r\n"}}}
+{"type":"assistant.message","data":{"messageId":"dfea80f4-022e-4802-89be-2dafcb4a004a","content":"","toolRequests":[{"toolCallId":"call_jnekj7wkoo390LO4JqVaabGB","name":"probe-play_step","arguments":{"frames":1},"type":"function","toolTitle":"play_step","mcpServerName":"probe","mcpToolName":"play_step"}]}}
+{"type":"tool.execution_start","data":{"toolCallId":"call_jnekj7wkoo390LO4JqVaabGB","toolName":"probe-play_step","mcpServerName":"probe","mcpToolName":"play_step","arguments":{"frames":1}}}
+{"type":"tool.execution_complete","data":{"toolCallId":"call_jnekj7wkoo390LO4JqVaabGB","success":true,"result":{"content":"{\"success\":true,\"frames\":1}"}}}
+{"type":"assistant.message_delta","data":{"messageId":"2e9b113b-c99b-4cd2-a94c-ff2e136b4535","deltaContent":"done"}}
+{"type":"assistant.message","data":{"messageId":"2e9b113b-c99b-4cd2-a94c-ff2e136b4535","content":"done","toolRequests":[]}}
+{"type":"result","sessionId":"ff0f1ad0-2f53-474b-9f2d-2112856e8406","exitCode":0}

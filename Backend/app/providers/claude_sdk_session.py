@@ -995,6 +995,25 @@ def _trim_args(inp: dict, cap: int = 1200) -> dict:
     return out
 
 
+def _tool_result_event(name: str, tool_id: Optional[str], ok: bool, text: str) -> dict:
+    """Build the result chip, finding play captures before cutting its output."""
+    whole = text.strip()
+    output = whole
+    if len(whole) > 3000:
+        output = whole[:3000] + "\n… [çıktı kırpıldı]"
+    first_line = output.splitlines()[0][:120] if output else ("tamam" if ok else "hata")
+    return {
+        "type": "tool_result",
+        "tool": "Subagent" if name in ("Task", "Agent") else name,
+        "tool_id": tool_id,
+        "success": ok,
+        "summary": first_line,
+        "output": output,
+        # The newest pictures stand at the end, which is what the cut takes away.
+        **({"captures": captures_in_text(whole)} if len(whole) > 3000 and is_play_tool(name) else {}),
+    }
+
+
 def _tool_result_text(block) -> str:
     """ToolResultBlock.content → düz metin (str | [{'type':'text',...}] | TextBlock listesi)."""
     c = getattr(block, "content", None)
@@ -2555,22 +2574,9 @@ class ClaudeSDKSession:
                 self._open_scripts.pop(getattr(b, "tool_use_id", ""), None)
                 if not name or name in _NOISE_TOOLS or name in _PLAN_TOOLS:
                     continue
-                whole = (_tool_result_text(b) or "").strip()
-                txt = whole
-                if len(txt) > 3000:
-                    txt = txt[:3000] + "\n… [çıktı kırpıldı]"
-                ok = not bool(getattr(b, "is_error", False))
-                first_line = txt.splitlines()[0][:120] if txt else ("tamam" if ok else "hata")
-                await self._emit({
-                    "type": "tool_result",
-                    "tool": "Subagent" if name in ("Task", "Agent") else name,
-                    "tool_id": getattr(b, "tool_use_id", None),
-                    "success": ok,
-                    "summary": first_line,
-                    "output": txt,
-                    # The newest pictures stand at the end, which is what the cut takes away.
-                    **({"captures": captures_in_text(whole)} if len(whole) > 3000 and is_play_tool(name) else {}),
-                })
+                await self._emit(_tool_result_event(
+                    name, getattr(b, "tool_use_id", None), not bool(getattr(b, "is_error", False)),
+                    _tool_result_text(b) or ""))
             return
 
         if isinstance(msg, ResultMessage):

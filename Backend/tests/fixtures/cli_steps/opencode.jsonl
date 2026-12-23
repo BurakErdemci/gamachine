@@ -1,0 +1,12 @@
+{"type":"step_start","sessionID":"ses_d5d8e1929ffeshm2Mf0Z128M0D","part":{"type":"step-start"}}
+{"type":"tool_use","sessionID":"ses_d5d8e1929ffeshm2Mf0Z128M0D","part":{"type":"tool","tool":"write","callID":"4cbdf653-2639-43f8-9144-7aa7c4732385","state":{"status":"completed","input":{"filePath":"<scratch>\\oc\\a.txt","content":"hi"},"output":"Wrote file successfully.","title":"Users\\<user>\\AppData\\Local\\Temp\\claude\\0bf260df06774217\\8955b82c-a8b7-4f4a-91ea-e875a4cd1e42\\scratchpad\\oc\\a.txt"}}}
+{"type":"step_finish","sessionID":"ses_d5d8e1929ffeshm2Mf0Z128M0D","part":{"type":"step-finish","reason":"tool-calls","tokens":{"total":25960,"input":25603,"output":77,"reasoning":280,"cache":{"write":0,"read":0}}}}
+{"type":"step_start","sessionID":"ses_d5d8e1929ffeshm2Mf0Z128M0D","part":{"type":"step-start"}}
+{"type":"tool_use","sessionID":"ses_d5d8e1929ffeshm2Mf0Z128M0D","part":{"type":"tool","tool":"read","callID":"9fe66d36-41a0-43b2-a8fb-3f9719395014","state":{"status":"completed","input":{"filePath":"<scratch>\\oc\\a.txt"},"output":"<path><scratch>\\oc\\a.txt</path>\n<type>file</type>\n<content>\n1: hi\n\n(End of file - total 1 lines)\n</content>","title":"Users\\<user>\\AppData\\Local\\Temp\\claude\\0bf260df06774217\\8955b82c-a8b7-4f4a-91ea-e875a4cd1e42\\scratchpad\\oc\\a.txt"}}}
+{"type":"step_finish","sessionID":"ses_d5d8e1929ffeshm2Mf0Z128M0D","part":{"type":"step-finish","reason":"tool-calls","tokens":{"total":25771,"input":93,"output":72,"reasoning":6,"cache":{"write":0,"read":25600}}}}
+{"type":"step_start","sessionID":"ses_d5d8e1929ffeshm2Mf0Z128M0D","part":{"type":"step-start"}}
+{"type":"tool_use","sessionID":"ses_d5d8e1929ffeshm2Mf0Z128M0D","part":{"type":"tool","tool":"probe_play_step","callID":"037d3dec-3013-41f9-9e42-cbe933448bbc","state":{"status":"completed","input":{"frames":1},"output":"{\"success\": true, \"frames\": 1}","title":""}}}
+{"type":"step_finish","sessionID":"ses_d5d8e1929ffeshm2Mf0Z128M0D","part":{"type":"step-finish","reason":"tool-calls","tokens":{"total":25876,"input":261,"output":15,"reasoning":0,"cache":{"write":0,"read":25600}}}}
+{"type":"step_start","sessionID":"ses_d5d8e1929ffeshm2Mf0Z128M0D","part":{"type":"step-start"}}
+{"type":"text","sessionID":"ses_d5d8e1929ffeshm2Mf0Z128M0D","part":{"type":"text","text":"done"}}
+{"type":"step_finish","sessionID":"ses_d5d8e1929ffeshm2Mf0Z128M0D","part":{"type":"step-finish","reason":"stop","tokens":{"total":25932,"input":301,"output":12,"reasoning":19,"cache":{"write":0,"read":25600}}}}

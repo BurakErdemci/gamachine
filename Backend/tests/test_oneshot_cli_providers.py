@@ -193,6 +193,7 @@ class TestEventParsing(unittest.TestCase):
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(script)
             with _mock_unity_mcp(), \
+                 patch("providers.opencode_provider.opencode_context_window", return_value=200_000), \
                  patch.object(type(provider), "_build_cmd", lambda self, *a, **k: [sys.executable, script_path]), \
                  patch.object(type(provider), "_write_mcp_config", lambda self, ws: ""):
                 async def collect():
@@ -217,8 +218,8 @@ class TestEventParsing(unittest.TestCase):
         lines = [
             json.dumps({"type": "system", "subtype": "init", "session_id": sid, "model": "Auto"}),
             json.dumps({"type": "thinking", "subtype": "delta", "text": "düşünüyor...", "session_id": sid}),
-            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "TAM"}]}, "session_id": sid}),
-            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "AM-1"}]}, "session_id": sid}),
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "TAM"}]}, "session_id": sid, "timestamp_ms": 1}),
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "AM-1"}]}, "session_id": sid, "timestamp_ms": 2}),
             # Cursor'ın tam-metin tekrar event'i (dedup edilmeli):
             json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "TAMAM-1"}]}, "session_id": sid}),
             json.dumps({"type": "result", "subtype": "success", "result": "TAMAM-1", "session_id": sid}),
@@ -274,8 +275,9 @@ class TestEventParsing(unittest.TestCase):
         sid = "ses_0a49b7dfbffe84bVZY1idV7JmY"
         lines = [
             json.dumps({"type": "step_start", "sessionID": sid, "part": {"type": "step-start"}}),
-            json.dumps({"type": "tool_use", "sessionID": sid, "part": {"type": "tool", "tool": "bash",
-                        "state": {"status": "completed", "title": "Write-Output \"hi\"", "output": "hi\r\n"}}}),
+            json.dumps({"type": "tool_use", "sessionID": sid, "part": {"type": "tool", "tool": "bash", "callID": "call-bash",
+                        "state": {"status": "completed", "input": {"command": "Write-Output \"hi\""},
+                                  "title": "Write-Output \"hi\"", "output": "hi\r\n"}}}),
             json.dumps({"type": "text", "sessionID": sid, "part": {"type": "text", "text": "hi"}}),
             json.dumps({"type": "step_finish", "sessionID": sid, "part": {"reason": "stop",
                         "tokens": {"total": 8234, "input": 71, "output": 4}}}),
@@ -285,8 +287,13 @@ class TestEventParsing(unittest.TestCase):
         self.assertEqual(metas[0]["session_id"], sid)
         deltas = "".join(e["text"] for e in evs if e["type"] == "delta")
         self.assertEqual(deltas, "hi")
-        hints = [e["text"] for e in evs if e["type"] == "thinking"]
-        self.assertTrue(any("bash" in h for h in hints))
+        self.assertEqual([e["type"] for e in evs], [
+            "session_meta", "tool_call", "tool_result", "delta", "final"])
+        self.assertEqual(evs[1], {"type": "tool_call", "tool": "Bash", "tool_id": "call-bash",
+                                  "arguments": {"command": 'Write-Output "hi"'},
+                                  "summary": 'Write-Output "hi"'})
+        self.assertEqual(evs[2], {"type": "tool_result", "tool": "Bash", "tool_id": "call-bash",
+                                  "success": True, "summary": "hi", "output": "hi"})
 
     def test_opencode_large_unity_screenshot_event_exceeds_default_asyncio_limit(self):
         """Unity screenshot gibi 64 KiB üstü tek JSONL event bridge'i düşürmemeli."""
@@ -302,6 +309,7 @@ class TestEventParsing(unittest.TestCase):
                 "part": {
                     "type": "tool",
                     "tool": "unityMCP_manage_camera",
+                    "callID": "call-camera",
                     "state": {
                         "status": "completed",
                         "title": "screenshot",
@@ -324,11 +332,13 @@ class TestEventParsing(unittest.TestCase):
             for e in evs
             if e["type"] == "error"
         ))
-        self.assertTrue(any(
-            "unityMCP_manage_camera" in e.get("text", "")
-            for e in evs
-            if e["type"] == "thinking"
-        ))
+        self.assertEqual([e["type"] for e in evs], [
+            "session_meta", "tool_call", "tool_result", "delta", "final"])
+        self.assertEqual(evs[1]["tool"], "mcp__unityMCP__manage_camera")
+        self.assertEqual(evs[2]["tool_id"], "call-camera")
+        self.assertTrue(evs[2]["success"])
+        self.assertTrue(evs[2]["output"].startswith(large_screenshot[:3000]))
+        self.assertIn("çıktı kırpıldı", evs[2]["output"])
         deltas = "".join(e["text"] for e in evs if e["type"] == "delta")
         self.assertEqual(deltas, "Kart görünürlüğü doğrulandı.")
 

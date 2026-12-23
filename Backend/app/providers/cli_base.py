@@ -12,6 +12,8 @@ from typing import Dict, Any, Optional, List, AsyncGenerator
 
 from providers.agy_model_ids import normalize_model
 from .base import AIProvider, ThinkingResult, _strip_ansi
+from .cli_tool_events import CLIToolEvents
+from .text_blocks import block_break
 
 logger = logging.getLogger(__name__)
 
@@ -512,7 +514,8 @@ class BaseCLIProvider(AIProvider):
         """Subclass'lar kendi MCP kayıt mantığını override eder."""
         pass
 
-    def _stream_json_events(self, ev: Any, text_so_far: str) -> Optional[List[Dict[str, Any]]]:
+    def _stream_json_events(self, ev: Any, text_so_far: str,
+                            tools: CLIToolEvents) -> Optional[List[Dict[str, Any]]]:
         """Events for one parsed stdout JSON line of a CLI whose stream format is
         its own; None hands the line to the shared parser in analyze_code."""
         return None
@@ -680,7 +683,8 @@ class BaseCLIProvider(AIProvider):
             from agentic import subagents
             from .oneshot_cli import CLI_KEYS
             cid = getattr(self, "_conversation_id", None)
-            one_shot_helper = env_family(self.binary_name) in CLI_KEYS and subagents.is_child(cid)
+            cli = env_family(self.binary_name)
+            one_shot_helper = cli in CLI_KEYS and subagents.is_child(cid)
             # Güvenlik ağı: seçili workspace klasörü silinmiş/taşınmış olabilir.
             # Bu durumda .mcp.json yazımı FileNotFoundError ile çöküp sohbeti
             # sessizce boş bırakıyordu — kullanıcıya net mesaj ver, çakma.
@@ -722,7 +726,7 @@ class BaseCLIProvider(AIProvider):
             # `_conversation_id` is set only by the chat runner; side calls
             # (summaries, probes) have none and their children stay unowned.
             _env = build_spawn_env(
-                family=env_family(self.binary_name),
+                family=cli,
                 overrides={"NO_COLOR": "1", "TERM": "xterm-256color",
                            "COLUMNS": "220", "LINES": "50",
                            **conversation_env(getattr(self, "_conversation_id", None)),
@@ -873,7 +877,20 @@ class BaseCLIProvider(AIProvider):
             # Yeni CLI'lar (cursor/copilot/opencode) için parser durumu:
             _sess_meta_sent = False          # resume anahtarı bir kez yield edilir
             _copilot_streamed = set()        # delta'sı akıtılan messageId'ler (dedup)
-            _is_cursor = self.binary_name.startswith("cursor-")
+            _is_cursor = cli == "cursor"
+            tools = CLIToolEvents(cli)
+            cursor_partial: list[str] = []
+            tool_boundary = False
+
+            def append_delta(text: str) -> dict:
+                nonlocal full_text, tool_boundary
+                if tool_boundary and text:
+                    if full_text:
+                        leading_newlines = text[:len(text) - len(text.lstrip("\n"))]
+                        text = block_break(full_text[-2:] + leading_newlines) + text
+                    tool_boundary = False
+                full_text += text
+                return {"type": "delta", "text": text}
 
             while True:
                 try:
@@ -955,25 +972,39 @@ class BaseCLIProvider(AIProvider):
                         ev = _json.loads(raw)
                         # A CLI with its own stream format parses it itself;
                         # None means "not mine", fall through to the shared branches.
-                        _own_events = self._stream_json_events(ev, full_text)
+                        _own_events = self._stream_json_events(ev, full_text, tools)
                         if _own_events is not None:
                             for _own in _own_events:
-                                if (ev.get("role") == "assistant" and
-                                        _own.get("type") in ("delta", "thinking", "tool_call")):
+                                kind = _own["type"]
+                                if ev.get("role") == "assistant" and kind in (
+                                    "delta", "thinking", "tool_call",
+                                ):
                                     accepted()
-                                if _own.get("type") == "delta":
-                                    full_text += _own.get("text", "")
+                                if kind == "delta":
+                                    _own = append_delta(_own["text"])
+                                elif kind in ("tool_call", "tool_result"):
+                                    tool_boundary = True
                                 yield _own
                             continue
+                        if not isinstance(ev, dict):
+                            continue
                         ev_type = ev.get("type", "")
+                        if not isinstance(ev_type, str):
+                            continue
+                        tool_steps = tools.parse(ev)
+                        message = ev.get("message")
+                        part = ev.get("part")
+                        data = ev.get("data")
                         if not ev.get("is_error") and not ev.get("error") and (
-                            (ev_type == "assistant" and (ev.get("message") or {}).get("content"))
-                            or (ev_type in ("assistant.message_delta", "assistant.message",
-                                            "assistant.reasoning_delta") and ev.get("data"))
-                            or (ev_type == "text" and (ev.get("part") or {}).get("text"))
-                            or (ev_type == "thinking" and ev.get("text"))
-                            or ev_type in ("tool_use", "tool_call", "tool.started", "tool.requested")
-                            or (ev_type == "result" and ev.get("subtype") == "success")
+                            tool_steps or (tool_steps is None and (
+                                (ev_type == "assistant" and isinstance(message, dict) and message.get("content"))
+                                or (ev_type in ("assistant.message_delta", "assistant.message",
+                                                "assistant.reasoning_delta") and ev.get("data"))
+                                or (ev_type == "text" and isinstance(part, dict) and part.get("text"))
+                                or (ev_type == "thinking" and ev.get("text"))
+                                or ev_type in ("tool_use", "tool_call", "tool.started", "tool.requested")
+                                or (ev_type == "result" and ev.get("subtype") == "success")
+                            ))
                         ):
                             accepted()
 
@@ -985,17 +1016,44 @@ class BaseCLIProvider(AIProvider):
                                 _sess_meta_sent = True
                                 yield {"type": "session_meta", "session_id": str(_sid)}
 
-                        # ── Claude stream-json ──────────────────────────────
+                        if tool_steps is not None:
+                            if tool_steps:
+                                tool_boundary = True
+                                cursor_partial.clear()
+                            for step in tool_steps:
+                                yield step
+                            continue
+
+                        # ── Claude / Cursor stream-json ─────────────────────────
                         if ev_type == "assistant":
-                            for block in ev.get("message", {}).get("content", []):
+                            blocks = message.get("content") if isinstance(message, dict) else None
+                            if not isinstance(blocks, list):
+                                continue
+                            partial = _is_cursor and "timestamp_ms" in ev and "model_call_id" not in ev
+                            skip = 0
+                            if _is_cursor and not partial and cursor_partial:
+                                # The snapshots re-send this model step, not the entire turn.
+                                snapshot = "".join(block["text"] for block in blocks
+                                                   if isinstance(block, dict) and block.get("type") == "text"
+                                                   and isinstance(block.get("text"), str))
+                                if snapshot:
+                                    streamed = "".join(cursor_partial)
+                                    if snapshot.startswith(streamed):
+                                        skip = len(streamed)
+                                    cursor_partial.clear()
+                            for block in blocks:
+                                if not isinstance(block, dict):
+                                    continue
                                 btype = block.get("type", "")
                                 if btype == "thinking":
-                                    t = block.get("thinking", "").strip()
-                                    if t:
-                                        yield {"type": "thinking", "text": t}
+                                    t = block.get("thinking")
+                                    if isinstance(t, str) and t.strip():
+                                        yield {"type": "thinking", "text": t.strip()}
                                 elif btype == "tool_use":
                                     name = block.get("name", "")
                                     inp = block.get("input", {})
+                                    if not isinstance(inp, dict):
+                                        continue
                                     hint = f"🔧 `{name}`"
                                     if "path" in inp:
                                         hint += f" → `{inp['path']}`"
@@ -1003,15 +1061,16 @@ class BaseCLIProvider(AIProvider):
                                         hint += f" → `{inp['action']}`"
                                     yield {"type": "thinking", "text": hint}
                                 elif btype == "text":
-                                    t = block.get("text", "")
-                                    # Cursor --stream-partial-output: parçalı delta'ların ardından
-                                    # AYNI metnin tam halini tekrar yollar → biriken metinle birebir
-                                    # aynıysa mükerrer basma.
-                                    if _is_cursor and t and t == full_text:
+                                    t = block.get("text")
+                                    if not isinstance(t, str) or not t:
                                         continue
+                                    if partial:
+                                        cursor_partial.append(t)
+                                    elif skip:
+                                        consumed = min(skip, len(t))
+                                        t, skip = t[consumed:], skip - consumed
                                     if t:
-                                        full_text += t
-                                        yield {"type": "delta", "text": t}
+                                        yield append_delta(t)
                         elif ev_type == "tool":
                             content = ev.get("content", "")
                             result_text = content[:200] if isinstance(content, str) else ""
@@ -1025,34 +1084,37 @@ class BaseCLIProvider(AIProvider):
                         # ── Cursor stream-json: thinking ayrı top-level event ──
                         elif ev_type == "thinking":
                             if ev.get("subtype") == "delta":
-                                t = ev.get("text", "")
-                                if t:
+                                t = ev.get("text")
+                                if isinstance(t, str) and t:
                                     yield {"type": "thinking", "text": t}
 
                         # ── Copilot JSONL (assistant.* / tool.*) ────────────
-                        elif ev_type == "assistant.message_delta":
-                            _d = ev.get("data", {})
-                            t = _d.get("deltaContent", "")
-                            if t:
-                                _copilot_streamed.add(_d.get("messageId", ""))
-                                full_text += t
-                                yield {"type": "delta", "text": t}
-                        elif ev_type == "assistant.reasoning_delta":
-                            t = ev.get("data", {}).get("deltaContent", "")
-                            if t:
-                                yield {"type": "thinking", "text": t}
+                        elif ev_type in ("assistant.message_delta", "assistant.reasoning_delta"):
+                            t = data.get("deltaContent") if isinstance(data, dict) else None
+                            if isinstance(t, str) and t:
+                                if ev_type == "assistant.reasoning_delta":
+                                    yield {"type": "thinking", "text": t}
+                                else:
+                                    message_id = data.get("messageId", "")
+                                    if isinstance(message_id, str):
+                                        _copilot_streamed.add(message_id)
+                                    yield append_delta(t)
                         elif ev_type == "assistant.message":
-                            _d = ev.get("data", {})
-                            t = _d.get("content", "")
+                            if not isinstance(data, dict):
+                                continue
+                            t = data.get("content")
+                            message_id = data.get("messageId", "")
                             # delta'ları zaten akıttıysak tam metni tekrar basma
-                            if t and _d.get("messageId", "") not in _copilot_streamed:
-                                full_text += t
-                                yield {"type": "delta", "text": t}
-                            for _tr in (_d.get("toolRequests") or []):
-                                _tn = _tr.get("name", _tr.get("toolName", "")) if isinstance(_tr, dict) else ""
-                                if _tn:
-                                    yield {"type": "thinking", "text": f"🔧 `{_tn}`"}
-                        elif ev_type.startswith("tool."):
+                            if isinstance(t, str) and t and (
+                                not isinstance(message_id, str) or message_id not in _copilot_streamed
+                            ):
+                                yield append_delta(t)
+                            if cli != "copilot":
+                                for _tr in (data.get("toolRequests") or []):
+                                    _tn = _tr.get("name", _tr.get("toolName", "")) if isinstance(_tr, dict) else ""
+                                    if _tn:
+                                        yield {"type": "thinking", "text": f"🔧 `{_tn}`"}
+                        elif ev_type.startswith("tool.") and cli != "copilot":
                             _d = ev.get("data", {})
                             _tn = _d.get("toolName", _d.get("name", ""))
                             if ev_type.endswith(("started", "requested")) and _tn:
@@ -1064,10 +1126,9 @@ class BaseCLIProvider(AIProvider):
 
                         # ── OpenCode --format json (text / tool_use / step_*) ──
                         elif ev_type == "text":
-                            t = (ev.get("part") or {}).get("text", "")
-                            if t:
-                                full_text += t
-                                yield {"type": "delta", "text": t}
+                            t = part.get("text") if isinstance(part, dict) else None
+                            if isinstance(t, str) and t:
+                                yield append_delta(t)
                         elif ev_type == "tool_use":
                             _part = ev.get("part") or {}
                             _tn = _part.get("tool", "")
