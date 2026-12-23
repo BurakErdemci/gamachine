@@ -656,7 +656,8 @@ export default function Home() {
   const liveWork = useLiveWork({
     chat: chat.activeConvId, user: auth.user?.id, answer: chat.messages.findLast(m => m.role === 'assistant'), helpers: helpers.helpers,
     side: ws.open && ws.tab === 'canli' && liveAny ? liveView : null, reveal: revealLive,
-    onStop: chat.stopMessage, onStopHelper: helpers.stop, onOpenHelper: useCallback(h => showHelper({ agentId: h.agent_id }), [showHelper]),
+    onStop: chat.stopMessage, onStopHelper: useCallback(async id => { await helpers.stop(id); }, [helpers.stop]),
+    onOpenHelper: useCallback(h => showHelper({ agentId: h.agent_id }), [showHelper]),
   });
   const [projectProblems, setProjectProblems] = useState<Record<string, any[]>>({});
   // Chat'te '/' autocomplete için Claude Code slash komutları + skill'ler (backend'den)
@@ -1310,7 +1311,7 @@ export default function Home() {
     helpers: helpers.helpers, askingHelpers: helperAsking, pick: { provider: ai.aiConfig.provider_type, model: ai.aiConfig.model_name }, onOpenHelper: showHelper,
     crew: phone ? null : {
       fetchedAt: helpers.fetchedAt, opened: crewOpen, onClosed: closeCrew, onRobots: setRobots,
-      onStop: id => { void helpers.stop(id); }, onStopAll: helpers.stopAll, onClear: () => { void helpers.dismissFinished(); },
+      onStop: helpers.stop, onStopAll: helpers.stopAll, onClear: () => { void helpers.dismissFinished(); },
       onSay: helpers.say, stale: helpers.stale,
       onBringCard: id => { void mcp.poll(id); },
       onTalk: agent => { if (chat.activeConvId != null) { readAt.current = chatScroll.isPinned ? null : readingPlace(threadRef.current); setRoom({ chat: chat.activeConvId, agent, fromCrew: true }); } },

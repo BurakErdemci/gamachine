@@ -267,7 +267,7 @@ interface ChatPanelProps {
   /** What the full-screen crew view needs beyond the chat (components/crew). Without it a pressed robot opens the helper's conversation. */
   crew?: {
     fetchedAt: number;
-    onStop: (agentId: string) => void;
+    onStop: React.ComponentProps<typeof CrewScreen>['onStop'];
     onStopAll: () => void | Promise<boolean>;
     onSay?: SayHelper;
     stale?: boolean;

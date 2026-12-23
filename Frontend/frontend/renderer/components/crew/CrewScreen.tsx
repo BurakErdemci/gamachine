@@ -56,7 +56,7 @@ export interface CrewScreenProps {
   /** The main agent waits for an answer on a card that stands in one of its messages. */
   cardInChat?: boolean;
   onBringCard?: (chatId: number) => void;
-  onStop: (agentId: string) => void;
+  onStop: (agentId: string) => void | boolean | Promise<void | boolean>;
   onStopAll: () => void | boolean | Promise<void | boolean>;
   onClear: () => void;
   onSend: (text: string) => unknown;
@@ -182,6 +182,7 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
   const big = useRef<HTMLDivElement>(null);
   const [picked, setPicked] = useState(props.first);
   const [stopping, setStopping] = useState<ReadonlySet<string>>(new Set());
+  const [batchStopping, setBatchStopping] = useState<ReadonlyMap<string, { key: string }>>(new Map());
   const [doings, setDoings] = useState<ReadonlyMap<string, Doing>>(new Map());
   /** Somebody else was called to the front since the screen opened. */
   const [moved, setMoved] = useState(false);
@@ -214,19 +215,28 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
   useEffect(() => {
     if (stopBatch.current && stopBatch.current.key !== stopKey) stopBatch.current = null;
   }, [stopKey]);
+  const stopOne = async (agentId: string) => {
+    setStopping(was => new Set(was).add(agentId));
+    try {
+      if (await props.onStop(agentId) !== false) return;
+    } catch { /* An unsuccessful request can be retried. */ }
+    setStopping(was => {
+      const next = new Set(was);
+      next.delete(agentId);
+      return next;
+    });
+  };
   const stopAll = async () => {
     if (stopBatch.current?.key === stopKey) return;
     const request = { key: stopKey };
     stopBatch.current = request;
     const ids = crew.filter(h => h.status === 'running').map(h => h.agent_id);
-    setStopping(new Set(ids));
+    setBatchStopping(new Map(ids.map(id => [id, request])));
     try {
       if (await props.onStopAll() !== false) return;
     } catch { /* An unsuccessful batch can be retried. */ }
-    if (stopBatch.current === request) {
-      stopBatch.current = null;
-      setStopping(was => new Set([...was].filter(id => !ids.includes(id))));
-    }
+    if (stopBatch.current === request) stopBatch.current = null;
+    setBatchStopping(was => new Map([...was].filter(([, batch]) => batch !== request)));
   };
   const asks = phase === 'ask';
 
@@ -454,7 +464,18 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
   useEffect(() => { if (wantsCard !== null && !cardHere) props.onBringCard?.(wantsCard); }, [wantsCard, cardHere]); // eslint-disable-line react-hooks/exhaustive-deps
   // A decided card takes the focus with it.
   useEffect(() => { if (!cardHere && document.activeElement === document.body) root.current?.focus({ preventScroll: true }); }, [cardHere]);
-  useEffect(() => { setStopping(was => { const left = [...was].filter(id => helpers.some(h => h.agent_id === id && h.status === 'running')); return left.length === was.size ? was : new Set(left); }); }, [helpers]);
+  useEffect(() => {
+    const live = new Set(helpers.filter(h => h.status === 'running').map(h => h.agent_id));
+    setStopping(was => {
+      const left = [...was].filter(id => live.has(id));
+      return left.length === was.size ? was : new Set(left);
+    });
+    setBatchStopping(was => {
+      const left = [...was].filter(([id]) => live.has(id));
+      return left.length === was.size ? was : new Map(left);
+    });
+  }, [helpers]);
+  const helperStopping = helper != null && (stopping.has(helper.agent_id) || batchStopping.has(helper.agent_id));
 
   const seconds = helper ? logs.get(helper.chat_id)?.seconds ?? helper.progress?.elapsed_s ?? null : null;
   const stale = props.stale || crew.some(h => h.stale);
@@ -518,8 +539,8 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
             : <Write key={LEAD} chat={chat} busy={busyLead} onSend={props.onSend} onSent={from => hand(from.getBoundingClientRect(), LEAD, '#F1EEE6')} />}
           {helper && <button type="button" className="cs-act" onClick={() => leave(() => props.onTalk(helper.agent_id), true)}>{t('crewView.talk')}</button>}
           {helper?.status === 'running' && (
-            <button type="button" className="cs-act" data-testid="crew-stop" disabled={stopping.has(helper.agent_id)} onClick={() => { setStopping(new Set(stopping).add(helper.agent_id)); props.onStop(helper.agent_id); }}>
-              <StopIc />{t(stopping.has(helper.agent_id) ? 'crewView.stopping' : 'helper.stop')}
+            <button type="button" className="cs-act" data-testid="crew-stop" disabled={helperStopping} onClick={() => { void stopOne(helper.agent_id); }}>
+              <StopIc />{t(helperStopping ? 'crewView.stopping' : 'helper.stop')}
             </button>
           )}
         </footer>

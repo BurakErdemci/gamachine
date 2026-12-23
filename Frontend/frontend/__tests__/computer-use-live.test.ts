@@ -1,7 +1,7 @@
 import { EventEmitter } from 'events'
 import path from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ComputerLive, HALT_SHORTCUT, IDLE_MS, pickWindow, type ComputerLiveDeps } from '../main/helpers/computer-use-live'
+import { ComputerLive, HALT_SHORTCUT, IDLE_MS, pickWindow, PLATE_OUT_MS, FRONT_MS, type ComputerLiveDeps } from '../main/helpers/computer-use-live'
 
 const READ_ONLY = new Set(['get_window_state', 'list_windows'])
 const SOCKET = '/private/cua/d-1.sock'
@@ -18,7 +18,7 @@ function activeBody(over: Record<string, unknown> = {}, target: Record<string, u
 const INACTIVE = { active: false, conversation_id: null, started_at: null, last: null, target: null }
 
 function fixture(options: { platform?: string; saved?: string; panel?: boolean } = {}) {
-  const state = { activity: INACTIVE as any, windows: null as any, mainVisible: false, hold: false, holdList: false, held: [] as Array<() => void> }
+  const state = { activity: INACTIVE as any, windows: null as any, hold: false, holdList: false, held: [] as Array<() => void> }
   const rpc: any[] = []
   const children: any[] = []
   const host = { running: true, socketPath: SOCKET as string | null, driverPath: () => '/app/cua/cua-driver',
@@ -62,7 +62,9 @@ function fixture(options: { platform?: string; saved?: string; panel?: boolean }
     win.options = opts
     win.destroyed = false
     win.isDestroyed = () => win.destroyed
-    win.webContents = { send: vi.fn() }
+    win.webContents = { send: vi.fn(), on: vi.fn() }
+    win.setBounds = vi.fn()
+    win.setContentProtection = vi.fn()
     win.close = vi.fn(() => { win.destroyed = true; win.emit('closed') })
     win.showInactive = vi.fn()
     win.getPosition = () => [400, 300]
@@ -83,8 +85,8 @@ function fixture(options: { platform?: string; saved?: string; panel?: boolean }
     userData: '/user', spawn: spawn as any,
     windows: () => [main, ...indicators.filter(w => !w.destroyed)],
     newIndicator, loadIndicator: vi.fn(async () => {}), preload: '/app/preload.js',
-    workAreas: () => ({ primary: { x: 0, y: 25, width: 1440, height: 875 }, all: [{ x: 0, y: 25, width: 1440, height: 875 }] }),
-    shortcut, fs, focusMain: vi.fn(), mainVisible: () => state.mainVisible, now: () => Date.now(), setTimeout, clearTimeout, log, onHalt,
+    screens: () => { const primary = { id: 1, bounds: { x: 0, y: 25, width: 1440, height: 875 }, workArea: { x: 0, y: 25, width: 1440, height: 875 } }; return { primary, all: [primary] } },
+    shortcut, fs, focusMain: vi.fn(), now: () => Date.now(), setTimeout, clearTimeout, log, onHalt,
   }
   const live = new ComputerLive(deps)
   // Most cases watch the Computer tab at its higher frame rate.
@@ -102,7 +104,7 @@ describe('computer-use-live: idle', () => {
     const f = fixture()
     f.live.beginPolling()
     await vi.advanceTimersByTimeAsync(3100)
-    expect(f.http.request).toHaveBeenCalledTimes(4)
+    expect(f.http.request).toHaveBeenCalledTimes(7)
     expect(f.http.request.mock.calls[0][0]).toMatchObject({
       method: 'get', url: 'http://127.0.0.1:9/computer-use/activity', headers: { 'X-Session-Token': 'app-token-secret' },
     })
@@ -128,7 +130,7 @@ describe('computer-use-live: idle', () => {
     f.http.request.mockRejectedValue(new Error('backend down'))
     f.live.beginPolling()
     await vi.advanceTimersByTimeAsync(2100)
-    expect(f.http.request).toHaveBeenCalledTimes(3)
+    expect(f.http.request).toHaveBeenCalledTimes(5)
     expect(f.indicators).toHaveLength(0)
     f.live.shutdown()
   })
@@ -143,7 +145,7 @@ describe('computer-use-live: active', () => {
     expect(f.indicators).toHaveLength(1)
     expect(f.indicators[0].options).toMatchObject({
       frame: false, transparent: true, alwaysOnTop: true, skipTaskbar: true, show: false, type: 'panel',
-      x: 1440 - 440 - 16, y: 25 + 16, width: 440, height: 320, webPreferences: { preload: '/app/preload.js' },
+      x: (1440 - 620) / 2, y: 25 + 10, width: 620, height: 64, webPreferences: { preload: '/app/preload.js' },
     })
     expect(f.indicators[0].setVisibleOnAllWorkspaces).toHaveBeenCalledWith(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
     f.indicators[0].emit('ready-to-show')
@@ -237,7 +239,7 @@ describe('computer-use-live: active', () => {
     const names = f.windowCalls().map(c => c.params.name)
     expect(names[0]).toBe('list_windows')
     expect(names.filter(n => n === 'list_windows')).toHaveLength(1)
-    expect(f.windowCalls()[1].params.arguments).toMatchObject({ pid: 4242, window_id: 9 })
+    expect(f.windowCalls()[1].params.arguments).toMatchObject({ pid: 4242, window_id: 8 })
     f.live.shutdown()
   })
 
@@ -343,6 +345,10 @@ describe('computer-use-live: halt and ops', () => {
     await vi.advanceTimersByTimeAsync(500)
     expect(await f.live.invoke({ op: 'halt' })).toEqual({ halted: true })
     expect(f.host.invoke).toHaveBeenCalledWith({ op: 'halt', conversationId: 7 })
+    // The page is told first and fades; then its window goes.
+    expect(f.indicators[0].webContents.send.mock.calls.at(-1)[1]).toMatchObject({ active: false })
+    expect(f.indicators[0].close).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(PLATE_OUT_MS)
     expect(f.indicators[0].close).toHaveBeenCalled()
     expect(f.children[0].kill).toHaveBeenCalled()
     // The backend still reports the pre-halt action for a while: it must not bring the indicator back.
@@ -385,6 +391,7 @@ describe('computer-use-live: halt and ops', () => {
     expect(await f.live.invoke({ op: 'halted', conversationId: 8 })).toEqual({ halted: true })
     expect(f.indicators[0].close).not.toHaveBeenCalled()
     expect(await f.live.invoke({ op: 'halted', conversationId: 7 })).toEqual({ halted: true })
+    await vi.advanceTimersByTimeAsync(PLATE_OUT_MS)
     expect(f.indicators[0].close).toHaveBeenCalled()
     expect(f.host.invoke).not.toHaveBeenCalled()
     expect(f.onHalt).toHaveBeenCalledTimes(2)
@@ -421,42 +428,56 @@ describe('computer-use-live: halt and ops', () => {
   })
 })
 
-describe('computer-use-live: indicator position', () => {
-  it('falls back when the old tag fits but the preview would extend below the display', async () => {
-    const f = fixture({ saved: JSON.stringify({ x: 100, y: 700 }) })
+describe('computer-use-live: where the plate stands', () => {
+  it('opens at the top centre when nothing was saved, or what was saved cannot be read', async () => {
+    for (const saved of [undefined, 'nonsense', JSON.stringify({ x: 5000, y: 200 })]) {
+      const f = fixture({ saved, platform: 'win32' })
+      f.state.activity = activeBody()
+      await f.live.tick()
+      expect(f.indicators[0].options).toMatchObject({ x: 410, y: 35, width: 620, height: 64, type: 'toolbar', focusable: false })
+      f.live.shutdown()
+    }
+  })
+
+  it('stands where the user dragged it, always whole on the screen, and saves the distance from the top centre', async () => {
+    const f = fixture({ saved: JSON.stringify({ dx: -200, dy: 90 }) })
     f.state.activity = activeBody()
     await f.live.tick()
-    expect(f.indicators[0].options).toMatchObject({ x: 984, y: 41, height: 320 })
-    f.live.shutdown()
-  })
-
-  it('reuses a saved spot that is still on a display and saves where it is moved', async () => {
-    const f = fixture({ saved: JSON.stringify({ x: 100, y: 200 }) })
-    f.state.activity = activeBody()
-    f.live.beginPolling()
-    await vi.advanceTimersByTimeAsync(10)
-    expect(f.indicators[0].options).toMatchObject({ x: 100, y: 200 })
+    expect(f.indicators[0].options).toMatchObject({ x: 210, y: 115 })
     f.indicators[0].emit('moved')
-    expect(f.fs.writeFileSync).toHaveBeenCalledWith(path.join('/user', 'computer-live-indicator.json'), JSON.stringify({ x: 400, y: 300 }), { mode: 0o600 })
+    expect(f.fs.writeFileSync).toHaveBeenCalledWith(path.join('/user', 'computer-live-plate.json'),
+      JSON.stringify({ dx: -10, dy: 275, preview: false, frame: true }), { mode: 0o600 })
+    // Put there by us, not by a hand: nothing to save.
+    f.fs.writeFileSync.mockClear()
+    f.indicators[0].emit('moved')
+    expect(f.fs.writeFileSync).not.toHaveBeenCalled()
     f.live.shutdown()
+    const g = fixture({ saved: JSON.stringify({ dx: 9000, dy: 9000 }) })
+    g.state.activity = activeBody()
+    await g.live.tick()
+    expect(g.indicators[0].options).toMatchObject({ x: 820, y: 836 })
+    g.live.shutdown()
   })
 
-  it('falls back to the top-right corner when the saved spot is off every display', async () => {
-    const f = fixture({ saved: JSON.stringify({ x: 5000, y: 200 }), platform: 'win32' })
+  it('opens a new plate when its page dies: Stop is never missing', async () => {
+    const f = fixture()
     f.state.activity = activeBody()
     f.live.beginPolling()
     await vi.advanceTimersByTimeAsync(10)
-    expect(f.indicators[0].options).toMatchObject({ x: 984, y: 41 })
-    expect(f.indicators[0].options).not.toHaveProperty('type')
+    const died = f.indicators[0].webContents.on.mock.calls.find(([e]: any) => e === 'render-process-gone')[1]
+    died()
+    expect(f.indicators[0].close).toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(600)
+    expect(f.indicators).toHaveLength(2)
     f.live.shutdown()
   })
 })
 
 describe('pickWindow', () => {
-  it('prefers on-screen windows, then the lowest z_index, and reads structured content too', () => {
+  it('prefers on-screen windows, then the highest z_index, and reads structured content too', () => {
     expect(pickWindow({ structuredContent: { windows: [
       { window_id: 1, pid: 5, z_index: 0, is_on_screen: false }, { window_id: 2, pid: 5, z_index: 4 }, { window_id: 3, pid: 5, z_index: 1 },
-    ] } }, 5)).toBe(3)
+    ] } }, 5)).toBe(2)
     expect(pickWindow({ content: [{ type: 'text', text: '[{"window_id": 4, "pid": 6}]' }] }, 5)).toBeNull()
     expect(pickWindow({ content: [{ type: 'text', text: 'not json' }] }, 5)).toBeNull()
     expect(pickWindow(null, 5)).toBeNull()
@@ -464,12 +485,16 @@ describe('pickWindow', () => {
 })
 
 describe('frame capture follows the Computer tab and indicator', () => {
-  it('captures ~2 fps for the indicator alone, then ~8 fps for the visible tab', async () => {
+  it('captures ~2 fps for the plate with its picture unfolded, then ~8 fps for the visible tab', async () => {
     const f = fixture({ panel: false })
     f.state.activity = activeBody()
     f.live.beginPolling()
-    await vi.advanceTimersByTimeAsync(10)
+    await vi.advanceTimersByTimeAsync(1000)
     expect(f.indicators).toHaveLength(1)
+    // Folded, as it comes: no pictures are taken at all.
+    expect(f.frames()).toHaveLength(0)
+    expect(await f.live.invoke({ op: 'plate-preview', visible: true })).toEqual({ preview: true })
+    expect(f.indicators[0].setBounds).toHaveBeenLastCalledWith({ x: 410, y: 35, width: 620, height: 384 })
     const before = f.frames().length
     await vi.advanceTimersByTimeAsync(1000)
     const indicatorRate = f.frames().length - before
@@ -486,26 +511,17 @@ describe('frame capture follows the Computer tab and indicator', () => {
     f.live.shutdown()
   })
 
-  it('starts capture when the indicator opens and stops when main becomes visible without the tab', async () => {
-    const f = fixture({ panel: false })
-    f.state.mainVisible = true
+  it('stops the pictures when the plate folds, and remembers that it was open', async () => {
+    const f = fixture({ panel: false, saved: JSON.stringify({ dx: 0, dy: 10, preview: true }) })
     f.state.activity = activeBody()
-    await f.live.tick()
+    f.live.beginPolling()
     await vi.advanceTimersByTimeAsync(1000)
-    expect(f.spawn).not.toHaveBeenCalled()
-
-    f.state.mainVisible = false
-    f.live.mainVisibilityChanged()
-    await vi.advanceTimersByTimeAsync(1000)
+    expect(f.indicators[0].options.height).toBe(384)
     expect(f.frames().length).toBeGreaterThan(0)
-    f.state.mainVisible = true
-    f.live.mainVisibilityChanged()
-    expect(f.indicators[0].close).toHaveBeenCalledOnce()
+    await f.live.invoke({ op: 'plate-preview', visible: false })
     expect(f.children[0].kill).toHaveBeenCalledWith('SIGTERM')
-    const before = f.frames().length
     const calls = f.windowCalls().length
     await vi.advanceTimersByTimeAsync(1500)
-    expect(f.frames()).toHaveLength(before)
     expect(f.windowCalls()).toHaveLength(calls)
     f.live.shutdown()
   })
@@ -537,6 +553,7 @@ describe('computer-use-live: halt failure', () => {
 
     expect(await f.live.invoke({ op: 'halt' })).toEqual({ halted: true })
     expect(f.live.status()).toMatchObject({ active: false, haltError: false })
+    await vi.advanceTimersByTimeAsync(PLATE_OUT_MS)
     expect(f.indicators[0].close).toHaveBeenCalled()
     expect(f.shortcut.unregister).toHaveBeenCalledWith(HALT_SHORTCUT)
     f.live.shutdown()
@@ -679,6 +696,264 @@ describe('computer-use-live: stale capture reply', () => {
     f.state.held.shift()!()
     await vi.advanceTimersByTimeAsync(0)
     expect(f.frames().filter(([, p]: any) => p.conversationId === 8)).toHaveLength(0)
+    f.live.shutdown()
+  })
+})
+
+describe('computer-use-live: the light frame', () => {
+  const LEFT = { id: 1, bounds: { x: -1920, y: 0, width: 1920, height: 1080 }, workArea: { x: -1920, y: 0, width: 1920, height: 1032 } }
+  const RIGHT = { id: 2, bounds: { x: 0, y: 0, width: 2560, height: 1440 }, workArea: { x: 0, y: 0, width: 2560, height: 1392 } }
+  const listing = (rows: any[]) => ({ structuredContent: { windows: rows } })
+  const app = (over: any = {}) => ({ window_id: 55, pid: 4242, z_index: 3, is_on_screen: true, minimized: false, app_name: 'x.exe', bounds: { x: 100, y: 100, width: 800, height: 600 }, ...over })
+  const WINDOW = { kind: 'window', rect: { x: 96, y: 96, width: 808, height: 608 }, above: 55 }
+  const SCREEN = { kind: 'screen', rect: RIGHT.bounds, above: null }
+
+  function framed(options: { saved?: string } = {}) {
+    const f = fixture({ panel: false, ...options })
+    const frame: any = { place: null, still: false, set: vi.fn((p: any) => { frame.place = p }), beat: vi.fn(), raise: vi.fn(),
+      end: vi.fn(() => { frame.place = null }), dispose: vi.fn(() => { frame.place = null }) }
+    const screens = { all: [LEFT, RIGHT] }
+    let own: any = null
+    Object.assign(f.deps, { frame, screens: () => ({ primary: RIGHT, all: screens.all }), mainInFront: () => own })
+    f.state.windows = listing([app()])
+    /** The agent does something now. */
+    const act = (over: any = {}, target: any = {}) => {
+      const body = activeBody({}, target)
+      f.state.activity = { ...body, last: { ...body.last, ...target, ...over } }
+    }
+    const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms)
+    return { ...f, frame, screens, act, pass, own: (r: any) => { own = r; f.live.mainWindowChanged() } }
+  }
+
+  it('lies around the window while the agent works in the background, and answers each new action once', async () => {
+    const f = framed()
+    f.act()
+    f.live.beginPolling()
+    await f.pass(1000)
+    expect(f.frame.place).toEqual(WINDOW)
+    expect(f.live.status()).toMatchObject({ front: false })
+    expect(f.frame.beat).not.toHaveBeenCalled()
+    f.act({ tool: 'computer_type_text' })
+    await f.pass(1000)
+    expect(f.frame.beat).toHaveBeenCalledTimes(1)
+    // Looking at a window is no action on it.
+    f.act({ tool: 'computer_window_state' })
+    await f.pass(1000)
+    expect(f.frame.beat).toHaveBeenCalledTimes(1)
+    f.live.shutdown()
+  })
+
+  it('takes the whole screen as soon as the agent has the mouse, and gives it back a while after', async () => {
+    const f = framed()
+    f.act()
+    f.live.beginPolling()
+    await f.pass(1000)
+    f.act({ foreground: true })
+    await f.pass(600)
+    expect(f.frame.place).toEqual(SCREEN)
+    expect(f.live.status()).toMatchObject({ front: true })
+    await f.pass(FRONT_MS - 1500)
+    expect(f.frame.place).toEqual(SCREEN)
+    await f.pass(2500)
+    expect(f.frame.place).toEqual(WINDOW)
+    f.live.shutdown()
+  })
+
+  it('does not flicker between steps: one place through half a minute of work with long thoughts', async () => {
+    const f = framed()
+    f.act()
+    f.live.beginPolling()
+    await f.pass(1000)
+    f.frame.set.mockClear()
+    for (const wait of [300, 2000, 7000, 9000, 400, 12_000]) { f.act(); await f.pass(wait) }
+    for (const [place] of f.frame.set.mock.calls) expect(place).toEqual(WINDOW)
+    expect(f.frame.end).not.toHaveBeenCalled()
+    expect(f.indicators).toHaveLength(1)
+    f.live.shutdown()
+  })
+
+  it('stays where it is for two seconds when two agents take turns', async () => {
+    const f = framed()
+    f.state.windows = listing([app(), app({ window_id: 77, pid: 9, bounds: { x: -1500, y: 100, width: 500, height: 500 } })])
+    f.act()
+    f.live.beginPolling()
+    await f.pass(1000)
+    const places: any[] = []
+    for (let i = 0; i < 12; i++) {
+      f.act({}, i % 2 ? {} : { pid: 9, window_id: 77 })
+      await f.pass(500)
+      const at = f.frame.place?.above
+      if (places.at(-1) !== at) places.push(at)
+    }
+    expect(places.length).toBeLessThanOrEqual(4)
+    expect(places).not.toContain(undefined)
+    f.live.shutdown()
+  })
+
+  it('steps aside while the window is dragged and comes back where it rests', async () => {
+    const f = framed()
+    f.act()
+    f.live.beginPolling()
+    await f.pass(1000)
+    f.state.windows = listing([app({ bounds: { x: 300, y: 200, width: 800, height: 600 } })])
+    f.act()
+    await f.pass(750)
+    expect(f.frame.set).toHaveBeenCalledWith(null)
+    await f.pass(600)
+    expect(f.frame.place).toMatchObject({ rect: { x: 296, y: 196 } })
+    f.live.shutdown()
+  })
+
+  it('has no frame round a minimized window; the plate stays', async () => {
+    const f = framed()
+    f.state.windows = listing([app({ minimized: true })])
+    f.act()
+    f.live.beginPolling()
+    await f.pass(1500)
+    expect(f.frame.place).toBeNull()
+    expect(f.indicators).toHaveLength(1)
+    f.live.shutdown()
+  })
+
+  it('goes at the end of the turn, on Stop and when the driver stops', async () => {
+    for (const over of ['turn', 'stop', 'driver']) {
+      const f = framed()
+      f.act()
+      f.live.beginPolling()
+      await f.pass(1000)
+      if (over === 'turn') f.state.activity = { ...INACTIVE, ended: true }
+      if (over === 'stop') await f.live.invoke({ op: 'halt' })
+      if (over === 'driver') f.host.running = false
+      await f.pass(500 + PLATE_OUT_MS)
+      expect(f.frame.end).toHaveBeenCalled()
+      expect(f.indicators[0].close).toHaveBeenCalled()
+      const calls = f.windowCalls().length
+      await f.pass(5000)
+      expect(f.windowCalls()).toHaveLength(calls)
+      f.live.shutdown()
+    }
+  })
+
+  it('leaves nothing behind when the app closes: at once, without a fade', async () => {
+    const f = framed()
+    f.act()
+    f.live.beginPolling()
+    await f.pass(1000)
+    f.live.shutdown(true)
+    expect(f.frame.dispose).toHaveBeenCalled()
+    expect(f.indicators[0].close).toHaveBeenCalled()
+    f.frame.set.mockClear()
+    await f.pass(10_000)
+    expect(f.frame.set).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('off in the settings: no frame, the same plate, and the choice is kept', async () => {
+    const f = framed()
+    f.act()
+    f.live.beginPolling()
+    await f.pass(1000)
+    expect(await f.live.invoke({ op: 'frame-on', visible: false })).toEqual({ frameOn: false })
+    expect(f.frame.place).toBeNull()
+    expect(f.live.status()).toMatchObject({ frameOn: false })
+    expect(JSON.parse((f.fs.writeFileSync.mock.lastCall as any)[1])).toMatchObject({ frame: false })
+    f.act({ foreground: true })
+    await f.pass(2000)
+    expect(f.frame.place).toBeNull()
+    expect(f.indicators).toHaveLength(1)
+    expect(f.indicators[0].close).not.toHaveBeenCalled()
+    f.live.shutdown()
+    const again = framed({ saved: JSON.stringify({ dx: 0, dy: 10, frame: false }) })
+    again.act()
+    again.live.beginPolling()
+    await again.pass(1500)
+    expect(again.frame.place).toBeNull()
+    expect(again.indicators).toHaveLength(1)
+    again.live.shutdown()
+  })
+
+  it('follows the work to its screen, and gives a full-screen game its screen back', async () => {
+    const f = framed()
+    f.state.windows = listing([app({ bounds: { x: -1500, y: 100, width: 500, height: 500 } })])
+    f.act()
+    f.live.beginPolling()
+    await f.pass(1000)
+    expect(f.indicators[0].setBounds).toHaveBeenLastCalledWith({ x: -1270, y: 10, width: 620, height: 64 })
+    const game = { window_id: 1, pid: 6, z_index: 9, is_on_screen: true, app_name: 'game.exe', bounds: LEFT.bounds }
+    f.state.windows = listing([game, app({ bounds: { x: -1500, y: 100, width: 500, height: 500 } })])
+    await f.pass(3500)
+    expect(f.frame.place).toBeNull()
+    expect(f.indicators[0].setBounds).toHaveBeenLastCalledWith({ x: 970, y: 10, width: 620, height: 64 })
+    f.live.shutdown()
+  })
+
+  it('is small and in place on a single screen with a full-screen game', async () => {
+    const f = framed()
+    f.screens.all = [RIGHT]
+    f.state.windows = listing([{ window_id: 1, pid: 6, z_index: 9, is_on_screen: true, app_name: 'game.exe', bounds: RIGHT.bounds }, app()])
+    f.act()
+    f.live.beginPolling()
+    await f.pass(1000)
+    expect(f.frame.place).toBeNull()
+    expect(f.live.status()).toMatchObject({ plate: { form: 'small' } })
+    expect(f.indicators[0].setBounds).toHaveBeenLastCalledWith({ x: 1234, y: 10, width: 92, height: 44 })
+    f.live.shutdown()
+  })
+
+  it('makes room over the app’s own window in front, which shows the work itself', async () => {
+    const f = framed()
+    f.act()
+    f.live.beginPolling()
+    await f.pass(1000)
+    f.own(RIGHT.workArea)
+    expect(f.live.status()).toMatchObject({ plate: { form: 'small' } })
+    f.own(null)
+    expect(f.live.status()).toMatchObject({ plate: { form: 'full' } })
+    f.live.shutdown()
+  })
+
+  it('draws nothing for a locked PC, comes back after it, and measures again when a screen goes', async () => {
+    const f = framed()
+    f.act()
+    f.live.beginPolling()
+    await f.pass(1000)
+    f.live.screenLocked(true)
+    expect(f.frame.place).toBeNull()
+    expect(f.indicators[0].close).toHaveBeenCalled()
+    f.act({ foreground: true })
+    await f.pass(2000)
+    expect(f.frame.place).toBeNull()
+    expect(f.indicators).toHaveLength(1)
+    f.live.screenLocked(false)
+    await f.pass(1000)
+    expect(f.frame.place).not.toBeNull()
+    expect(f.indicators).toHaveLength(2)
+    f.screens.all = [RIGHT]
+    f.live.screensChanged()
+    expect(f.frame.dispose).toHaveBeenCalledTimes(2)
+    await f.pass(600)
+    expect(f.frame.place).not.toBeNull()
+    f.live.shutdown()
+  })
+
+  it('protects the plate from capture only where that hides it', async () => {
+    for (const hide of [true, false]) {
+      const f = framed()
+      Object.assign(f.deps, { hideFromCapture: hide })
+      f.act()
+      f.live.beginPolling()
+      await f.pass(10)
+      expect(f.indicators[0].setContentProtection).toHaveBeenCalledTimes(hide ? 1 : 0)
+      f.live.shutdown()
+    }
+  })
+
+  it('passes on who is at the computer', async () => {
+    const f = framed()
+    f.act()
+    f.state.activity.who = { provider: 'subscription', model: 'gpt-6.2-sol', helper: 'Kapı ressamı' }
+    await f.live.tick()
+    expect(f.live.status()).toMatchObject({ who: { provider: 'subscription', model: 'gpt-6.2-sol', helper: 'Kapı ressamı' } })
     f.live.shutdown()
   })
 })
