@@ -103,6 +103,66 @@ describe('pictures for the live card', () => {
     f.card.watch(null)
   })
 
+  it('takes no picture while a frame of the page does not answer, and none is lost to a frame that is gone', async () => {
+    const f = setup()
+    const main: any = {}
+    const frame = { url: 'https://pay.example/', detached: false, executeJavaScript: () => new Promise(r => setTimeout(() => r(true), 1500)) }
+    f.wc.mainFrame = Object.assign(main, { framesInSubtree: [main, frame] })
+    f.card.watch(7)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(f.frames()).toHaveLength(0)
+    frame.detached = true
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(f.frames()).toHaveLength(1)
+    f.card.watch(null)
+  })
+
+  it('starts no capture once the user has taken the tab, one at a time for every chat, and none with the window minimised', async () => {
+    const f = setup()
+    let running = 0, most = 0
+    f.wc.capturePage = vi.fn(() => { most = Math.max(most, ++running); return new Promise(r => setTimeout(() => { running--; r(image('x')) }, 300)) })
+    f.card.watch(7)
+    await vi.advanceTimersByTimeAsync(10)
+    const waiting = [f.card.still(7), f.card.still(7), f.card.still(7)]
+    await vi.advanceTimersByTimeAsync(400)
+    f.state.held = true
+    await vi.advanceTimersByTimeAsync(2000)
+    await Promise.all(waiting)
+    expect(f.wc.capturePage).toHaveBeenCalledTimes(2)
+    expect(most).toBe(1)
+    f.state.held = false
+    f.state.visible = false
+    await f.card.still(7)
+    expect(f.wc.capturePage).toHaveBeenCalledTimes(2)
+    f.card.watch(null)
+  })
+
+  it('does not ask a page again while its last capture never came back, and does when it has', async () => {
+    const f = setup()
+    let back!: (value: unknown) => void
+    f.wc.capturePage = vi.fn(() => new Promise(r => { back = r }))
+    const first = f.card.still(7)
+    await vi.advanceTimersByTimeAsync(16_000)
+    await first
+    const second = f.card.still(7)
+    await vi.advanceTimersByTimeAsync(16_000)
+    await second
+    expect(f.wc.capturePage).toHaveBeenCalledTimes(1)
+    back(image('late'))
+    await vi.advanceTimersByTimeAsync(10)
+    f.wc.capturePage = vi.fn(async () => image('new'))
+    expect((await f.card.still(7))?.frame).toBeTruthy()
+  })
+
+  it('keeps its pace when the page reports something all the time', async () => {
+    const f = setup()
+    f.wc.capturePage = vi.fn(() => new Promise(r => setTimeout(() => r(image('x')), 50)))
+    f.card.watch(7)
+    for (let t = 0; t < 3000; t += 40) { f.card.poke(7); await vi.advanceTimersByTimeAsync(40) }
+    f.card.watch(null)
+    expect(f.wc.capturePage.mock.calls.length).toBeLessThanOrEqual(10)
+  })
+
   it('is no channel a paired phone may listen to', () => {
     expect(remoteEventAllowed(BROWSER_CARD_CHANNEL)).toBe(false)
   })
@@ -126,5 +186,16 @@ describe('FIELD_CHECK', () => {
     expect(asks('<input autocomplete="one-time-code">')).toBe(true)
     expect(asks('<input type="email" name="newsletter">')).toBe(false)
     expect(asks('<input type="password" data-hidden="1">')).toBe(false)
+  })
+
+  it('knows a card number of any section, a password that is being shown, and fields inside a component', () => {
+    expect(asks('<input autocomplete="billing cc-number">')).toBe(true)
+    expect(asks('<input type="text" autocomplete="current-password">')).toBe(true)
+    expect(asks('<div id="host"></div>')).toBe(false)
+    const input = document.createElement('input')
+    input.type = 'password'
+    input.getClientRects = () => [{}] as unknown as DOMRectList
+    document.getElementById('host')!.attachShadow({ mode: 'open' }).appendChild(input)
+    expect((0, eval)(FIELD_CHECK)).toBe(true)
   })
 })

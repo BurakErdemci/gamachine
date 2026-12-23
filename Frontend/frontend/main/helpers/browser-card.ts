@@ -1,4 +1,4 @@
-import type { NativeImage, WebContents, WebFrameMain } from 'electron'
+import type { NativeImage, Rectangle, WebContents, WebFrameMain } from 'electron'
 
 /**
  * Pictures of a chat's agent tab for the live card in the chat (renderer/components/home/LiveWork.tsx).
@@ -14,7 +14,7 @@ export const BROWSER_CARD_CHANNEL = 'browser-card-frame'
 export const CARD_FAST_MS = 350
 export const CARD_REST_MS = 2_000
 const TIMEOUT_MS = 4_000
-/** A capture that never settles is given up after this long; until then no second one starts. */
+/** A capture that never settles stops holding up the other pages after this long; its own page is not captured again until it settles. */
 const CEILING_MS = 15_000
 const CARD_SIDE = 800
 const PANE_SIDE = 1440
@@ -40,7 +40,14 @@ export interface CardFrame {
 }
 
 /** The agent's page of one chat, or null when it has none it has worked in. */
-export interface CardPage { wc: WebContents; shown: boolean; held: boolean; generation: number }
+export interface CardPage {
+  wc: WebContents
+  shown: boolean
+  held: boolean
+  generation: number
+  /** The part of the view the page is drawn in, when it is drawn smaller than its layout (fitPage in browser-host.ts). */
+  crop?: Rectangle
+}
 
 export interface BrowserCardDeps {
   page(conversationId: number): CardPage | null
@@ -64,11 +71,13 @@ export function privateAddress(raw: string): boolean {
   return PRIVATE_HOST.test(url.hostname) || url.pathname.split('/').some(part => PRIVATE_SEGMENT.test(part))
 }
 
+const PRIVATE_FIELDS = ['input[type=password]', ...['username', 'one-time-code', 'current-password', 'new-password'].map(name => `[autocomplete~="${name}" i]`), '[autocomplete*="cc-" i]'].join(',')
 /**
  * Asked inside a page and its frames; only `true` or `false` leaves them. A username field counts: many sign-ins
- * ask for the account name first and for the password on the next page.
+ * ask for the account name first and for the password on the next page. A revealed password is a text field that only
+ * its `autocomplete` gives away. Fields inside open shadow roots are looked for too.
  */
-export const FIELD_CHECK = `!![...document.querySelectorAll('input[type=password],input[autocomplete~="username"],input[autocomplete~="one-time-code"],input[autocomplete^="cc-"]')].some(e=>e.getClientRects().length)`
+export const FIELD_CHECK = `(function asks(root){return [...root.querySelectorAll('${PRIVATE_FIELDS}')].some(e=>e.getClientRects().length)||[...root.querySelectorAll('*')].some(e=>e.shadowRoot&&asks(e.shadowRoot))})(document)`
 
 export class BrowserCard {
   private chat: number | null = null
@@ -77,6 +86,8 @@ export class BrowserCard {
   private wait = CARD_FAST_MS
   private busy = false
   private again = false
+  /** When the last look began: page events make the next one sooner, never closer than CARD_FAST_MS. */
+  private looked = 0
   /** What the renderer has: the same picture is not sent twice. */
   private sent = ''
 
@@ -99,7 +110,12 @@ export class BrowserCard {
     this.wait = CARD_FAST_MS
     if (this.busy) { this.again = true; return }
     this.stopTimer()
-    this.timer = this.deps.later(() => { this.timer = null; void this.tick() }, 0)
+    this.next(0)
+  }
+
+  private next(wait: number): void {
+    const gap = Math.max(0, this.looked + CARD_FAST_MS - Date.now())
+    this.timer = this.deps.later(() => { this.timer = null; void this.tick() }, Math.max(wait, gap))
   }
 
   /** The agent is about to act on an element: where it is on the page. Never waited for, never fails the step. */
@@ -118,7 +134,7 @@ export class BrowserCard {
 
   /** One picture for the end of the work, also when the panel showed the page all along. */
   async still(conversationId: number, large = false): Promise<CardFrame | null> {
-    const taken = await this.take(conversationId, large ? PANE_SIDE : CARD_SIDE)
+    const taken = this.deps.windowVisible() ? await this.take(conversationId, large ? PANE_SIDE : CARD_SIDE) : null
     return taken === 'failed' ? null : taken
   }
 
@@ -138,6 +154,7 @@ export class BrowserCard {
     if (chat === null || this.busy) return
     this.busy = true
     this.again = false
+    this.looked = Date.now()
     try {
       const taken = this.deps.windowVisible() ? await this.take(chat, this.side) : null
       if (chat === this.chat && taken && taken !== 'failed') {
@@ -153,10 +170,12 @@ export class BrowserCard {
     }
     if (this.chat === null || this.timer) return
     if (this.again) this.wait = CARD_FAST_MS
-    this.timer = this.deps.later(() => { this.timer = null; void this.tick() }, this.again ? 0 : this.wait)
+    this.next(this.again ? 0 : this.wait)
   }
 
   private inFlight: Promise<unknown> | null = null
+  /** Pages whose capture never came back. */
+  private readonly stuck = new WeakSet<WebContents>()
 
   private async take(conversationId: number, side: number): Promise<CardFrame | null | 'failed'> {
     const page = this.deps.page(conversationId)
@@ -167,12 +186,17 @@ export class BrowserCard {
     if (/^(about:blank)?$/.test(wc.getURL())) return null
     const before = await this.isPrivate(conversationId, wc, false)
     if (before !== false) return before === 'unsure' ? 'failed' : { ...at(), private: true }
-    if (this.inFlight) await this.inFlight
-    const image = await this.capture(wc, page.shown)
-    if (!image || wc.isDestroyed()) return 'failed'
-    // The page may have moved on while it was drawn: what was captured is judged by the page it was, or thrown away.
-    const now = this.deps.page(conversationId)
-    if (!now || now.wc !== wc || now.generation !== page.generation || now.held) return 'failed'
+    while (this.inFlight) await this.inFlight
+    // The user may have taken the tab, or the page moved on, while the look above waited: read again, then start at once.
+    const same = () => {
+      const now = this.deps.page(conversationId)
+      return now && now.wc === wc && now.generation === page.generation && !now.held && !wc.isDestroyed() ? now : null
+    }
+    const ready = same()
+    if (!ready || this.stuck.has(wc) || !this.deps.windowVisible()) return 'failed'
+    const image = await this.capture(ready)
+    // What was captured is judged by the page it was, or thrown away.
+    if (!image || !same()) return 'failed'
     const after = await this.isPrivate(conversationId, wc, true)
     if (after !== false) return after === 'unsure' ? 'failed' : { ...at(), private: true }
     const { width, height } = image.getSize()
@@ -182,12 +206,13 @@ export class BrowserCard {
     return { ...at(), frame: `data:image/jpeg;base64,${small.toJPEG(QUALITY).toString('base64')}`, width: size.width, height: size.height }
   }
 
-  private async capture(wc: WebContents, shown: boolean): Promise<NativeImage | null> {
+  private async capture({ wc, shown, crop }: CardPage): Promise<NativeImage | null> {
     let timer: ReturnType<typeof setTimeout> | undefined
     let ceiling: ReturnType<typeof setTimeout> | undefined
     try {
-      const native = shown ? wc.capturePage() : wc.capturePage(undefined, { stayHidden: true })
-      const settled = Promise.race([native.catch(() => null), new Promise<null>(resolve => { ceiling = this.deps.later(() => resolve(null), CEILING_MS) })])
+      const native = shown ? wc.capturePage(crop) : wc.capturePage(crop, { stayHidden: true })
+      const done = native.catch(() => null).then(() => { this.stuck.delete(wc) })
+      const settled = Promise.race([done, new Promise<void>(resolve => { ceiling = this.deps.later(() => { this.stuck.add(wc); resolve() }, CEILING_MS) })])
         .finally(() => { this.deps.clear(ceiling); if (this.inFlight === settled) this.inFlight = null })
       this.inFlight = settled
       const image = await Promise.race([native, new Promise<null>(resolve => { timer = this.deps.later(() => resolve(null), TIMEOUT_MS) })])
@@ -211,9 +236,11 @@ export class BrowserCard {
     } catch { return 'unsure' }
     if (!deep) return false
     let frames: WebFrameMain[] = []
-    try { frames = (wc.mainFrame?.framesInSubtree ?? []).filter(frame => frame !== wc.mainFrame).slice(0, 40) } catch { return 'unsure' }
-    const answers = await Promise.all(frames.map(frame => this.inTime(frame.executeJavaScript(FIELD_CHECK)).catch(() => false)))
-    return answers.some(answer => answer === true)
+    try { frames = (wc.mainFrame?.framesInSubtree ?? []).filter(frame => frame !== wc.mainFrame) } catch { return 'unsure' }
+    // A frame that does not answer may be the sign-in form still loading; one that is gone or empty shows nothing.
+    const gone = (frame: WebFrameMain) => { try { return frame.detached || frame.url === '' || frame.url === 'about:blank' } catch { return true } }
+    const answers = await Promise.all(frames.map(frame => this.inTime(frame.executeJavaScript(FIELD_CHECK)).catch(() => (gone(frame) ? false : 'unsure'))))
+    return answers.some(answer => answer === true) || (answers.every(answer => answer === false) ? false : 'unsure')
   }
 
   private inTime<T>(work: Promise<T>): Promise<T> {
