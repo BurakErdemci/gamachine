@@ -189,7 +189,8 @@ function scriptErrors({ reply, tools, handed }: ScriptPlay, progress: ToolCallEn
   const calls = reply?.calls ?? [];
   const ran = calls.filter(c => /^(?:play_run|run_playtest)$/.test(c.tool)).length;
   const out: (number | null)[] = [];
-  if (calls.some(c => PLAY.test(c.tool) && c.status !== 'ok')) out.push(null);
+  // A shortened list may leave out a run, or a step that failed.
+  if (reply?.shortened || calls.some(c => PLAY.test(c.tool) && c.status !== 'ok')) out.push(null);
   // The backend counts what play_step says on the way; the reply itself does not hold it.
   if (tools.includes('play_step')) out.push(progress?.errors ?? null);
   // One play_run whose reply was handed on is read like a direct one. Of any other nobody said.

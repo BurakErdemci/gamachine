@@ -76,6 +76,7 @@ describe('a program that plays', () => {
     expect(errors('1 play_step ok; 2 play_run ok', clean)).toBeNull()
     expect(errors('1 play_step ok; 2 run_playtest ok', clean)).toBeNull()
     expect(errors('1 play_step ok; 2 play_step error (no scene)', clean)).toBeNull()
+    expect(errors('1 play_step ok … (list shortened; full list in the file below) … 80 play_step ok', clean)).toBeNull()
     // Another call's clean count does not speak for the program.
     expect(errors('1-2 play_step ok (2)', undefined, step('mcp__unityMCP__play_step', {}, '{"success":true,"data":{"frames_stepped":5,"errors":0}}'))).toBeNull()
     render(<ToolGroup tools={[script('', calls('1 play_step ok; 2 play_run ok'), { progress: clean })]} />)
