@@ -1,15 +1,14 @@
 ---
 title: How do run_command, bash, run_terminal_command and execute_shell_command work?
-keywords: terminal, komut, kabuk, çalıştır, shell, bash, command, run, git, onay, timeout
+keywords: terminal, komut, kabuk, çalıştır, shell, bash, command, run, git, onay, timeout, safe auto, arka plan
 covers: run_command, bash, run_terminal_command, execute_shell_command
 ---
-These tools run one terminal command in the workspace. run_command is the API-loop name; bash, run_terminal_command and execute_shell_command are three names for the same tool on CLI providers.
+The API loop uses run_command. CLI sessions with unityai get bash, run_terminal_command and execute_shell_command, which share one handler.
 
-- Safe, read-only commands run directly (as an argv, without a shell). Any other command shows an approval card; an approved raw string runs through the shell exactly as the user saw it.
-- A command that tries to write a file (redirects, python -c open().write, printf > path) is routed to the diff card as a file write, and an empty file is refused.
-- A command that touches a protected Unity file (.meta, YAML asset) is refused first, in every mode (see unity-file-rule).
-- API loop result: stdout, stderr, exit_code and a summary. A command that printed anything counts as success even with a non-zero code, so read exit_code. Over 300 seconds it times out.
-- Whether a card appears depends on the approval mode (see approval-modes).
-- Read-only runs refuse run_command.
+- Recognized read-only commands run as arguments without a shell. Other commands run as a shell string if allowed. Safe Auto asks for critical commands. Auto skips the approval card.
+- The CLI handler routes recognized file writes to the file-write gate. It refuses empty content and protected secret files.
+- Shell calls that trigger the protected Unity file rule are refused in every mode. See unity-file-rule and approval-modes.
+- API foreground results include stdout, stderr and exit_code. Output can make success true even with a nonzero exit code, so check exit_code. Foreground calls time out after 300 seconds.
+- API run_command can start a background job. See background-job-tools. Read-only runs refuse shell commands.
 
-Sources: Backend/app/tools/file_tools.py (run_command), Backend/app/unity_ai_mcp/tools/bash_tool.py, Backend/app/agentic/shell_exec.py, docs/security.md.
+Sources: Backend/app/tools/file_tools.py, Backend/app/unity_ai_mcp/tools/bash_tool.py, Backend/app/agentic/shell_exec.py, Backend/app/agentic/agent_runner.py, Backend/app/tools/tool_registry.py.

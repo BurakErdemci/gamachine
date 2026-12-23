@@ -1,13 +1,12 @@
 ---
 title: How do web_fetch and todo_write work?
-keywords: web, sayfa, oku, adres, url, yapılacaklar, görev listesi, plan, fetch, page, todo, tasks
+keywords: web, sayfa, oku, adres, url, yapılacaklar, görev listesi, plan, fetch, page, todo, tasks, redirect, yönlendirme
 covers: web_fetch, todo_write
 ---
-web_fetch(url, max_chars) reads one public web page and returns it as plain text (HTML converted, long pages truncated with a note).
+These tools are built into the API loop.
 
-- Only http and https; loopback, Gamachine's own ports, private networks, link-local and metadata addresses are refused, also after a redirect. No cookies or logins are sent. Binary files are refused.
-- It reads a page; it does not search. Searching is available only where the provider has its own search tool.
-
-todo_write(items) keeps this chat's task list: each item has content and a status (pending, in_progress, completed), at most one in_progress. The tool returns the whole list; send the full updated list each time.
+- web_fetch(url, max_chars) reads a public HTTP(S) page as text. HTML is converted to text. The default limit is 20,000 characters, up to 200,000. The result notes truncation.
+- Loopback, Gamachine ports, private network addresses, link-local and metadata addresses are refused, including after redirects. The tool sends no login cookies and refuses binary files. For search, use a search tool your provider offers or browser_search if enabled.
+- todo_write(items) replaces the chat's in-memory task list and returns it. Send the full list of up to 200 items, each with content and status: pending, in_progress, or completed. At most one can be in_progress.
 
 Sources: Backend/app/agentic/web_fetch.py, Backend/app/agentic/todo_list.py, Backend/app/browser_use/policy.py, Backend/app/tools/tool_registry.py.

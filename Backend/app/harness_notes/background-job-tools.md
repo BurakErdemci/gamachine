@@ -1,14 +1,13 @@
 ---
 title: How do background commands (run_command background=true, job_status, job_output, job_stop) work?
-keywords: arka plan, iş, komut, uzun, sunucu, background, job, long-running, server, output, stop
+keywords: arka plan, iş, komut, uzun, sunucu, background, job, long-running, server, output, stop, job id, çalışan işlem
 covers: job_status, job_output, job_stop
 ---
-In the API loop, run_command with background=true starts the command and returns a job id at once instead of waiting; the same approval rules as a normal run_command apply.
+In the API loop, run_command with background=true starts a job and returns a job_id. The usual shell approvals and hard blocks still apply.
 
-- job_status(job_id): running, or exited with its exit code, or stopped.
-- job_output(job_id, tail_chars): the last part of its combined stdout/stderr (the job keeps the last 256 KiB).
-- job_stop(job_id): ends the job and everything it started.
-- At most 8 jobs run at once per chat; jobs are visible only in the chat that started them.
-- A Stop or a compaction of the chat does not end background jobs; only job_stop (or the job finishing) does.
+- job_status(job_id) returns running, exited, or stopped, with the exit code when available.
+- job_output(job_id, tail=4000) returns combined stdout and stderr from the job's last 256 KiB. You can request up to 50,000 characters.
+- job_stop(job_id) stops the job's process tree. Ordinary chat Stop and compaction leave jobs running. Deleting the chat stops its jobs.
+- A chat can run up to eight jobs at once. The tools only see jobs that belong to the chat.
 
-Sources: Backend/app/agentic/shell_jobs.py, Backend/app/agentic/shell_exec.py (start_background), Backend/app/tools/tool_registry.py.
+Sources: Backend/app/agentic/shell_jobs.py, Backend/app/agentic/shell_exec.py, Backend/app/tools/tool_registry.py, Backend/app/routes/conversation_routes.py.

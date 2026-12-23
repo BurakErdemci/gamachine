@@ -1,16 +1,13 @@
 ---
 title: What are harness_search, harness_read and harness_status and how do I use them?
-keywords: araç, özellik, sınır, not, arama, durum, harness, tools, features, limits, notes, search, status, help
+keywords: araç, özellik, sınır, not, arama, durum, yardım, harness, tools, features, limits, notes, search, status, help
 covers: harness_search, harness_read, harness_status
 ---
-harness_search, harness_read and harness_status let you look up facts about Gamachine itself instead of guessing.
+- harness_search(query) finds notes by Turkish or English words and tool names. Read the returned id, title, and summary.
+- harness_read(note_id) returns the note's full text. An unknown id returns an error. The API reply also includes known_ids.
+- harness_status() reports live settings and enabled_tools. Unknown fields are null. It includes no keys or tokens.
+- The API runner reports provider, model, language, read_only, approval_mode, computer_use_enabled, browser_use_enabled, connectors_ready, and unity_mcp when available. Its tool list is for the run.
+- In MCP these tools are on unityai or, for Claude, gamachine in writable chats and gamachineHarness in read-only chats. MCP status shows that server's tools. Provider, model, language, and read_only are null there. agy side turns do not get these tools.
+- These tools only read. Use harness_search before answering questions about Gamachine's tools, settings, or limits.
 
-- harness_search(query): finds short notes by Turkish or English words, or by an exact tool name. It returns note ids, titles and a one-line summary.
-- harness_read(note_id): returns the full text of one note. An unknown id returns an error that lists the known ids.
-- harness_status(): returns live state as JSON: provider, model, language, read_only, approval_mode, computer_use_enabled, browser_use_enabled, unity_mcp (off, blocked, starting, running or connected) and the tool names offered to this run. A field the tool cannot know is null; it never contains keys or tokens.
-- All three only read; they change nothing.
-- The API / Ollama loop offers these as built-in tools. CLI chats use unityai or, for Claude, gamachine (gamachineHarness in read-only sessions). agy side turns do not get them.
-- In an MCP process, provider, model, language and read_only are null. enabled_tools lists that server's tools. Approval mode, computer and browser switches and the Unity state are read from the backend.
-- The system prompt carries one line telling you to call harness_search before answering questions about your own tools, features, settings or limits.
-
-Sources: Backend/app/harness_notes.py, Backend/app/tools/tool_registry.py, Backend/app/unity_ai_mcp/server.py, Backend/app/unity_ai_mcp/harness_server.py, Backend/app/agentic/agent_runner.py (_run_claude_session), Backend/app/providers/claude_sdk_session.py, Backend/app/agent_guide.py.
+Sources: Backend/app/harness_notes.py, Backend/app/tools/tool_registry.py, Backend/app/unity_ai_mcp/server.py, Backend/app/unity_ai_mcp/harness_server.py, Backend/app/agentic/agent_runner.py, Backend/app/agent_guide.py.

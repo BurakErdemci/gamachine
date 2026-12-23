@@ -1,15 +1,15 @@
 ---
 title: How do browser_tabs and browser_use_tab work, and which tab can the agent reach?
-keywords: sekme, sekmeler, tarayıcı sekmesi, açık sayfa, tab, tabs, use tab, switch tab, agent tab, user control, kullanıcı kullanıyor
+keywords: sekme, sekmeler, tarayıcı sekmesi, açık sayfa, tab, tabs, use tab, switch tab, agent tab, user control, kullanıcı kullanıyor, busy
 covers: browser_tabs, browser_use_tab
 ---
-A chat owns several browser tabs, but exactly one is the agent tab, and it is the only page the browser tools can act on.
+Browser page tools act on one agent tab per chat.
 
-- browser_tabs: lists this chat's own tabs (id, title, url, active, agent, userTouched). Only the agent tab shows its full url; other tabs show just their site and title. Another chat's tabs never appear.
-- browser_use_tab(tab_id): makes one of this chat's tabs the agent tab; the user's view does not change. Take a new browser_snapshot afterwards. Call browser_tabs first when the user refers to a page that may already be open.
-- Refused: a tab the user used since their last message (user_control), an unknown or other-chat id (no_tab), a tab busy with a running command (busy).
-- When the user clicks or types in the agent tab, the browser answers user_control: do not call browser tools again this turn, tell the user you will continue after their next message. The user's next message releases it.
-- A switch counts as a page change: grants and open cards for the old page are dropped.
-- Per chat at most 8 tabs; creating more fails with too_many_tabs.
+- browser_tabs lists the chat's tabs with id, title, url, active, agent, and userTouched. Other tabs show an origin and title. The agent tab can show the full URL.
+- browser_use_tab(tab_id) changes the agent tab without switching the user's visible tab. Call browser_tabs to find the target, then take a fresh browser_snapshot after switching.
+- An unknown or other-chat id returns no_tab. If the current agent tab is executing a command, changing tabs returns busy. A tab the user has interacted with can return user_control.
+- On user_control, tell the user and leave the browser alone until their next message.
+- Switching tabs drops old page grants and cards. A paused download keeps its own card.
+- There are at most eight live tabs across chats. Opening another can evict an unused tab or return too_many_tabs.
 
-Sources: docs/agent-browser.md, Backend/app/browser_use/server.py.
+Sources: Backend/app/browser_use/server.py, Frontend/frontend/main/helpers/browser-host.ts, Backend/app/routes/conversation_routes.py.

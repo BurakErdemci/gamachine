@@ -1,15 +1,14 @@
 ---
 title: Why was my write to a .meta, scene or prefab file refused?
-keywords: meta, sahne, prefab, yaml, reddedildi, yasak, unity dosya kuralı, refused, scene, material, guid, raw text
-covers: 
+keywords: meta, sahne, prefab, yaml, reddedildi, yasak, unity dosya kuralı, refused, scene, material, guid, raw text, asset move
+covers:
 ---
-Inside a Unity project (a folder with Assets/ and ProjectSettings/) agents may not touch two kinds of files with file tools or the shell.
+Unity owns .meta files and serialized assets in projects with Assets/ and ProjectSettings/.
 
-- .meta files: no write, create, delete, move or rename. A lost or duplicated .meta breaks the asset GUID and every reference to it.
-- Unity YAML assets (.unity, .prefab, .asset, .mat, .controller, .anim, .physicMaterial ...): no raw-text write, and no raw delete or move.
-- This is a rule, not an approval card. It is checked before the approval mode, so auto and balanced both refuse. Outside a Unity project nothing is refused.
-- What to use instead: the Unity MCP tools (manage_asset for move, rename and delete; manage_scene; manage_prefabs; manage_material ...). They make Unity write the file and move the .meta with it.
-- Shell commands are checked by a heuristic: direct forms are caught, indirect ones (variables, scripts, python -c) can slip through. execute_code and execute_menu_item cannot be checked.
-- The Unity MCP server refuses any call that would write a .meta file, before any card.
+- File and shell guards refuse writing, creating, deleting, moving, or renaming a .meta file. Losing one can break the asset's GUID and references.
+- Do not write scenes, prefabs, materials, or other Unity YAML assets as raw text. Do not remove or move them through raw file operations.
+- The guard runs before approval. Auto and Safe Auto both refuse protected operations.
+- Use a Unity tool on the asset itself. Use manage_asset to move, rename, or delete it so Unity handles its .meta. Use manage_scene, manage_prefabs, or manage_material to make supported edits.
+- The Unity MCP gate also refuses explicit writes to .meta files.
 
-Sources: docs/security.md section 5, docs/unity-mcp.md, Backend/app/unity_file_guard.py.
+Sources: Backend/app/unity_file_guard.py, unity-mcp/Server/src/services/protection_rules.py, docs/security.md, unity-mcp/Server/src/services/tools/manage_asset.py.

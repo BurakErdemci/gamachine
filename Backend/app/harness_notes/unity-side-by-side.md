@@ -1,13 +1,13 @@
 ---
 title: How do helpers run side-by-side Unity playtests in one editor?
-keywords: side-by-side, parallel, helper, prefab, fixtures, PlaytestCase, run_playtest, isolation, paralel, yan yana, yardımcı, test
+keywords: side-by-side, parallel, helper, prefab, fixtures, PlaytestCase, run_playtest, isolation, paralel, yan yana, yardımcı, test, sequential, local physics
 covers: run_playtest
 ---
-Give each helper a self-contained test prefab. The main agent or a helper submits 1–10 ready prefab paths in one run_playtest call. Separate calls do not join a batch.
+Give each helper a self-contained test prefab. Pass 1–10 ready prefab paths in one run_playtest(fixtures=[...]) call. Separate calls do not join the batch.
 
 ## Write the fixture
 
-Put exactly one enabled MCPForUnity.Runtime.Playtest.PlaytestCase subclass on the active prefab root. Keep the tested objects under it. Example for a falling body and a floor under the same root (assign body in the Inspector).
+Put exactly one enabled MCPForUnity.Runtime.Playtest.PlaytestCase subclass on the active prefab root. Keep the test objects under it. Assign body in the Inspector for this example.
 
 ```csharp
 using MCPForUnity.Runtime.Playtest;
@@ -16,6 +16,7 @@ using UnityEngine;
 public sealed class LandingCase : PlaytestCase
 {
     public Transform body;
+
     protected override void Step()
     {
         if (Steps == 100)
@@ -24,20 +25,16 @@ public sealed class LandingCase : PlaytestCase
 }
 ```
 
-- Use instance fields, local references and root-relative measurements. Step runs once per fixed tick, starting at Steps == 1. Call Finish(pass, message) on every outcome. Never hide FixedUpdate. Update, LateUpdate and On callbacks force a solo run, even on children. An On-prefixed helper returning a value type or string can share if its code passes the same checks. Bound loops and finish well inside 60 real seconds.
-- Each parallel test owns a scene with local 2D and 3D physics. Query gameObject.scene.GetPhysicsScene() or GetPhysicsScene2D(). The runner simulates them. Avoid static Physics/Physics2D queries. Pre-place objects under the root. Dynamic spawning needs a solo run and parenting to the fixture.
-- Apply these rules to all children and game scripts. No global searches, Camera.main, shared assets or mutable statics, singletons, global GameHooks, input, Random, global clocks, timeScale, gravity, scene changes, file writes or persistent objects. Use the existing JSON or play_session tools for full-game hooks, captures and input.
+- Use instance fields, local references, and root-relative measurements. Step starts at Steps == 1. Call Finish(pass, message) for every outcome. Do not hide FixedUpdate. Bound loops so the Unity main thread stays responsive. Each Play session has a 60-second watchdog.
+- Parallel fixtures have separate scenes and local 2D and 3D physics. Use gameObject.scene.GetPhysicsScene() or GetPhysicsScene2D(). Pre-place objects under the fixture root.
+- The isolation checks include children and inspect compiled code and serialized references. Global state, shared asset references, global physics, or unsupported behaviour can force a solo run. Use play_session for full-game input and play_capture for captures.
 
-## Submit and read
+## Run the batch
 
-After changes are in the same project, refresh and check compile_status. Use edit mode with one saved clean scene, scene and domain reload enabled, no Prefab Mode or Play Mode Start Scene. Leave the editor alone until the batch ends.
+Refresh and confirm compile_status is clean. Start in edit mode with one saved scene, scene and domain reload enabled, and no Prefab Mode or Play Mode Start Scene. Leave the editor alone until the batch finishes.
 
-```json
-{"fixtures":["Assets/Playtests/Landing.prefab","Assets/Playtests/Door.prefab"]}
-```
+Pass fixtures such as ["Assets/Playtests/Landing.prefab", "Assets/Playtests/Door.prefab"]. Omit path, glob, and seed_override. Add sequential=true for a solo baseline. If the start reply times out, call action=status with the reported job_id and use results only if the ID matches.
 
-Use run_playtest with that argument object. Omit path, glob and seed_override. Add "sequential": true for a baseline. If Gamachine times out, pass the reported job_id with action=status. The ID identifies the request even if acceptance is unknown. Unity keeps only the latest job. Trust results only when data.job_id matches the original request. Older servers assign their own ID, so a timeout without an ID leaves the outcome unknown.
-
-Match data.results by zero-based index, including repeated paths. Check passed, message, steps, mode and solo_reason. The runner checks compiled behaviours and references before grouping. Unknown calls and unsupported components run solo in fresh Play sessions. A shared error or stall discards group verdicts and retries each alone. Invalid fixtures fail individually. This is for trusted project code. The watchdog requires a responsive Unity main thread.
+Match data.results by index, even for repeated paths. Read passed, message, steps, mode, and solo_reason when present. A shared failure discards the shared verdicts and reruns each fixture alone. Invalid fixtures fail individually.
 
 Sources: unity-mcp/MCPForUnity/Runtime/Playtest/PlaytestCase.cs, unity-mcp/MCPForUnity/Editor/Tools/Playtest/FixtureRules.cs, unity-mcp/MCPForUnity/Editor/Tools/Playtest/FixtureRunner.cs, unity-mcp/Server/src/services/tools/run_playtest.py.

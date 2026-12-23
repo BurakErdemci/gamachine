@@ -1,22 +1,16 @@
 ---
 title: Which Unity tools find and change scenes, GameObjects, components, prefabs and the editor?
-keywords: sahne, nesne, gameobject, bileşen, prefab, editör, kamera, arayüz, scene, component, hierarchy, camera, ui toolkit, play mode, undo
+keywords: sahne, nesne, gameobject, bileşen, prefab, editör, kamera, arayüz, scene, component, hierarchy, camera, ui toolkit, play mode, undo, scene visit, ortak editör
 covers: manage_scene, find_gameobjects, manage_gameobject, manage_components, manage_prefabs, manage_editor, manage_camera, manage_ui, scene_visit
 ---
-These tools require a Unity MCP connection. Scene and object commands usually act on what is open in the Editor.
+- find_gameobjects finds objects and returns instance IDs. match_mode accepts exact, contains, or prefix.
+- manage_scene loads, saves, and inspects scenes and supports templates and additive loading. Save open scene changes before a scene operation that requires it, with the user's consent for their changes.
+- Use manage_gameobject for objects, manage_components with action=set_property for component fields, and manage_prefabs for prefab instances and Prefab Mode.
+- manage_editor controls play mode and undo or redo. undo_action uses a previous action_id while that action is still the most recent undo step. File changes may be partly undoable or irreversible.
+- manage_camera controls cameras, including Cinemachine when installed. manage_ui handles UI Toolkit and requires the ui group or /mcp/full.
+- Scene, object, component, prefab and find calls refresh a project changed outside the editor. Approval depends on the action and mode. See approval-modes.
 
-- find_gameobjects: find objects by criteria; use the returned instance IDs. match_mode exact, contains or prefix.
-- manage_scene: load, save, hierarchy query, multi-scene editing, templates, validation. Save open scenes before code or menu items that rebuild scenes, or an unsaved-scene dialog blocks Unity.
-- manage_gameobject, manage_components (action set_property), manage_prefabs: create, modify, parent, delete, instantiate, unpack.
-- manage_editor: editor state, play mode, preferences, undo and redo; undo_action reverts one agent action by its action_id while it is still the latest undo step.
-- manage_camera: cameras including Cinemachine; manage_ui: UI Toolkit (UXML, USS, UIDocument).
-- manage_scene, find_gameobjects, manage_gameobject, manage_components and manage_prefabs first refresh a project changed outside the Editor. In balanced mode only their critical actions (deletes, removes, moves, renames and the others the tool ledger marks critical) open a card; auto mode shows none (see approval-modes).
-- manage_ui is in the opt-in ui group, so it is listed only when that group is enabled or on /mcp/full.
-- Every mutating call is one named Unity undo step; file operations are not fully undoable.
-
-Use `scene_visit` to edit your assigned scene while other helpers work in the same editor. Send all steps together. Unity saves only the target, restores the user's open scenes, and returns a picture to review before your next visit.
-
-Example `scene_visit` arguments that create a marker and inspect the resulting hierarchy:
+Use scene_visit for your assigned scene in the shared editor. Send up to 60 ordered steps. A successful edit saves only the target and restores the open scenes. It requests a PNG by default.
 
 ```json
 {
@@ -29,7 +23,7 @@ Example `scene_visit` arguments that create a marker and inspect the resulting h
 }
 ```
 
-- For a shared scene, `copy` it to your own target, edit the copy, and `publish` it back. A `conflict` leaves both scenes intact.
-- Use `data.kind` to choose your next action. For `busy`, wait and retry. For `user_unsaved`, ask the user about the listed scenes. For `bad_step`, fix the step at `data.index` before retrying.
+- For a shared scene, copy it to your own target, edit the copy, then publish. A conflict keeps both.
+- Check data.kind. On busy, wait. On user_unsaved, ask the user about the listed scenes. On bad_step, fix the step at data.index. For a lost reply, check action=status with the request_id before sending another edit.
 
-Sources: unity-mcp/manifest.json, docs/unity-mcp.md, docs/security.md, Backend/app/agent_guide.py.
+Sources: unity-mcp/manifest.json, unity-mcp/Server/src/services/tools/manage_editor.py, unity-mcp/Server/src/services/tools/scene_visit.py, unity-mcp/MCPForUnity/Editor/Tools/SceneVisit/SceneVisitCommand.cs, Backend/app/agent_guide.py.
