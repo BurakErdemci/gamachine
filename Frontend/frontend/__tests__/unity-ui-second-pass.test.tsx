@@ -86,7 +86,7 @@ describe('Unity give-up text and label', () => {
     expect(bay.querySelector('.unity-word')!.textContent).not.toBe(translations.tr['unity.wordBlocked'])
     const why = bay.querySelector('.unity-why')!.textContent!
     expect(why).toContain(translations.tr['unity.gaveUpWhyTitle'])
-    expect(why).toContain(translations.tr['home.unityGaveUp'])
+    expect(why).toContain(translations.tr['uj.gaveUpBody'])
   })
 
   it('a taken port keeps "Blocked" and the backend\'s reason', () => {

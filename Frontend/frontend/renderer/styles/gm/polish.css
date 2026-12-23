@@ -141,6 +141,13 @@
   & .unity-hint { font-size: 12px; line-height: 16px; color: var(--ink-faint); }
   & .unity[data-unity="off"] .unity-hint { grid-row: 2; grid-column: 1 / -1; }
   & .unity[data-unity="off"] .unity-hint::before { content: none; }
+  /* connected: the project's name follows the word on the same line */
+  & .unity[data-unity="on"] .unity-read { grid-template-columns: max-content max-content minmax(0, auto) minmax(0, auto); }
+  & .unity[data-unity="on"] .unity-path { grid-row: 1; grid-column: 3; font-family: var(--font-body); font-size: 14px; line-height: 20px; }
+  & .unity[data-unity="on"] .unity-path::before { margin: 0 6px 0 0; }
+  & .unity[data-unity="on"] .unity-hint { grid-row: 1; grid-column: 4; }
+  & .uj-way[data-tone="go"] .uj-knob { color: var(--shell-text); }
+  & .unity .unity-why-btn { grid-row: 1; grid-column: 3; margin-left: 4px; }
   & .unity > button.underline { margin-left: auto; text-decoration: none; padding: 6px 12px; font-size: 13px; line-height: 20px; color: var(--shell-text); background: var(--shell-bg-active); clip-path: var(--clip-sm); }
   & .unity > button.underline:hover { background: var(--shell-line); }
   & .topbar .pick { border-color: transparent; background: none; height: 36px; border-radius: 2px; }
