@@ -168,6 +168,40 @@ namespace MCPForUnityTests.Editor.Tools
             Assert.That(material.shader, Is.SameAs(original));
         }
 
+        [Test]
+        public void CreateUniqueLeavesAnotherObjectsMaterialAlone()
+        {
+            var wall = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            string made = null, first = null;
+            try
+            {
+                wall.name = "NotAppliedWall";
+                var request = new JObject
+                {
+                    ["action"] = "set_renderer_color", ["target"] = "NotAppliedWall", ["mode"] = "create_unique",
+                    ["color"] = new JArray(1, 0, 0, 1),
+                };
+                first = Reply(ManageMaterial.HandleCommand(request))["data"].Value<string>("materialPath");
+                var owned = AssetDatabase.LoadAssetAtPath<Material>(first);
+                request["color"] = new JArray(0, 0, 1, 1);
+                Assert.That(Reply(ManageMaterial.HandleCommand(request))["data"].Value<string>("materialPath"), Is.EqualTo(first));
+                Assert.That(owned.color, Is.EqualTo(Color.blue));
+
+                // A later session can give a new object the ID in this file name.
+                wall.GetComponent<Renderer>().sharedMaterial = null;
+                request["color"] = new JArray(0, 1, 0, 1);
+                made = Reply(ManageMaterial.HandleCommand(request))["data"].Value<string>("materialPath");
+                Assert.That(made, Is.Not.EqualTo(first));
+                Assert.That(owned.color, Is.EqualTo(Color.blue));
+                Assert.That(wall.GetComponent<Renderer>().sharedMaterial.color, Is.EqualTo(Color.green));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(wall);
+                foreach (var file in new[] { first, made }) if (file != null) AssetDatabase.DeleteAsset(file);
+            }
+        }
+
         private void Create()
         {
             var result = Reply(ManageMaterial.HandleCommand(new JObject

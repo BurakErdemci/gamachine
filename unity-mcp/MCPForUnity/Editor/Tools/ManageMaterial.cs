@@ -341,9 +341,15 @@ namespace MCPForUnity.Editor.Tools
             EnsureAssetFolderExists(materialFolder);
 
             Material existing = AssetDatabase.LoadAssetAtPath<Material>(matPath);
+            if (existing != null && Array.IndexOf(renderer.sharedMaterials, existing) < 0)
+            {
+                // Unity reuses instance IDs in later sessions, so the file may belong to another object.
+                matPath = AssetDatabase.GenerateUniqueAssetPath(matPath);
+                existing = null;
+            }
             if (existing != null)
             {
-                // Material already exists (e.g. retry) — update its color and re-assign
+                // This object already has its own material (e.g. retry) — update its color and re-assign
                 Undo.RecordObject(existing, "Update unique material color");
                 if (!SetColorProperties(existing, color))
                     return new ErrorResponse(MaterialOps.MissingPropertyMessage(existing, "_BaseColor"));
