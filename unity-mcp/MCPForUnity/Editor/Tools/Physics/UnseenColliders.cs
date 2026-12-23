@@ -8,7 +8,7 @@ namespace MCPForUnity.Editor.Tools.Physics
 {
     internal static class UnseenColliders
     {
-        private const float Tolerance = 0.5f;
+        internal const float Tolerance = 0.5f;
 
         internal static bool IsDrawn(Renderer renderer)
         {
