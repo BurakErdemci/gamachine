@@ -114,6 +114,11 @@
 .dk-cap > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dk-cap > .dk-link { flex: none; }
 
+/* at half width the picture would push the files half a screen down: it keeps its size, its words stand beside it */
+@container ws (min-width: 460px) and (max-width: 599.9px) {
+  .dk-shot { display: grid; grid-template-columns: 300px minmax(0, 1fr); column-gap: 16px; align-items: end; }
+  .dk-cap { flex-direction: column; align-items: flex-start; gap: 0; margin: 0 0 4px; }
+}
 /* a wide panel sets the picture beside the files instead of blowing it up over them */
 @container ws (min-width: 600px) {
   .workspace[data-tab="dosyalar"] .ws-pane[data-pane="dosyalar"] { display: grid; grid-template-columns: minmax(260px, 5fr) 7fr; align-content: start; }
@@ -191,8 +196,23 @@ button.dk-row:hover { background: var(--paper-sunk); }
 .ws-code .dk-empty .dk-word { color: var(--ed-type); }
 .ws-code .dk-empty .dk-bars i { background: var(--ed-type); }
 
+/* ---------- Önizleme: the picture is the pane ---------- */
+:root[data-theme] .ws-preview { padding: 0; gap: 0; }
+.pv-head { background: none; color: var(--ink); border-bottom-color: var(--paper-line); }
+.pv-head :is(.ed-sub, .ed-btn) { color: var(--ink-faint); }
+.pv-head .ed-btn:hover { color: var(--ink); background: var(--paper-sunk); }
+:root[data-theme] .workspace .pv-view { gap: 0; }
+:root[data-theme] .workspace .pv-stage { border: 0; border-radius: 0; box-shadow: none; }
+.workspace .pv-img > img { padding: 16px; box-sizing: border-box; }
+.workspace .pv-img.is-actual > img { padding: 0; }
+/* the head has the name and the line below the size: neither is said twice */
+.workspace :is(.pv-size, .pv-meta > .pv-name) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); padding: 0; }
+.workspace .pv-meta { min-height: 38px; padding: 0 8px 0 20px; border-top: var(--line-w) solid var(--paper-line); }
+.workspace .pv-bar { padding: 8px 12px 8px 20px; border-top: var(--line-w) solid var(--paper-line); }
+:root[data-theme] .workspace .pv-fit { box-shadow: none; font-weight: 400; font-size: 13px; }
+
 /* every frame of the chat */
-.dk-reel { margin: -12px -16px -14px; padding: 20px 20px 24px; flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+.dk-reel { padding: 20px 20px 24px; flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
 .dk-reel ol { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; margin-top: 6px; }
 .dk-reel .dk-pic { clip-path: var(--clip-sm); }
 .dk-reel li:first-child { grid-column: 1 / -1; }

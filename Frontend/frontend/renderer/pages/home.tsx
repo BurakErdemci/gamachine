@@ -1871,6 +1871,7 @@ export default function Home() {
             ),
             onizleme: (
               <PreviewPane
+                workspacePath={fs.workspacePath} onBack={() => setWsTab('dosyalar')}
                 file={fs.previewFile}
                 kind={previewRoute == null ? null : previewRoute === 'image' || previewRoute === 'blocked-image' ? 'image' : 'model'}
                 onClose={fs.closePreview}

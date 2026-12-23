@@ -238,7 +238,6 @@ export const KodPane: React.FC<KodPaneProps> = ({
   const reviewing = shown === 'file' && !!review?.on && !!change && change.source !== 'new';
   const about = shown === 'diff' && dPath ? dPath : file;
   const size = shown === 'diff' ? delta : change && (reviewing || change.source === 'new') ? sizeOf(change.before, change.after) : review?.file?.size ?? null;
-  const kind = about && KIND_KEY[extOf(about.name)];
   const by = shown === 'file' ? review?.file?.by : undefined;
 
   return (
@@ -269,8 +268,9 @@ export const KodPane: React.FC<KodPaneProps> = ({
                 )}
                 {shown === 'diff' && <span className="ed-kind">{t(fresh ? 'ws.kindNew' : 'ws.kindChange')}</span>}
                 {shown === 'file' && change && (reviewing || change.source === 'new') && <span className="ed-kind">{t(`review.${change.source}`)}</span>}
+                {shown === 'file' && !change && KIND_KEY[extOf(about.name)] && <span className="ed-kind">{t(KIND_KEY[extOf(about.name)])}</span>}
                 {by && <span className="ed-by"><StillRobot cast={by.cast} />{stripBidi(by.name)}</span>}
-                <span className="ed-dir"><bdi>{about.dir.replace(/\/$/, '') || (kind ? t(kind) : './')}</bdi></span>
+                <span className="ed-dir"><bdi>{about.dir.replace(/\/$/, '') || workspacePath?.split(/[\\/]/).filter(Boolean).pop()}</bdi></span>
               </span>
             </div>
           )}
@@ -351,26 +351,32 @@ interface PreviewPaneProps {
   viewer: React.ReactNode;
   /** What stands here while nothing is open. */
   empty?: React.ReactNode;
+  workspacePath?: string | null;
+  /** Back to where the files are listed. */
+  onBack?: () => void;
 }
 
 /** Önizleme (mockup `.ws-preview`): what kind of preview, then the app's real viewer. */
-export const PreviewPane: React.FC<PreviewPaneProps> = ({ file, kind, onClose, viewer, empty }) => {
+export const PreviewPane: React.FC<PreviewPaneProps> = ({ file, kind, onClose, viewer, empty, workspacePath = null, onBack }) => {
   const { t } = useLang();
   if (!file || !kind) return empty ? <>{empty}</> : <div className="ws-empty"><p>{t('ws.previewEmpty')}</p></div>;
   return (
     <>
-      <div className="pv-switch" role="tablist" aria-label={t('ws.previewKind')}>
-        <span className="pv-pick" role="tab" aria-selected="true">
-          <Ic className="ic ic-sm">{kind === 'image' ? FT_ICON.image : FT_ICON.cube}</Ic>
-          {t(kind === 'image' ? 'ws.previewImage' : 'ws.previewModel')}
-        </span>
-        <button type="button" className="icon-btn" aria-label={t('ws.previewClose')} title={t('ws.previewClose')} onClick={onClose}>
-          <Ic>{X_ICON}</Ic>
-        </button>
+      {/* The same head as the Kod tab: what it is, where it lies, the way back and out. */}
+      <div className="ed-head pv-head">
+        {onBack && (
+          <button type="button" className="ed-btn" aria-label={t('review.back')} title={t('review.back')} onClick={onBack}><Ic><path d="M12 5l-5 5 5 5" /></Ic></button>
+        )}
+        <div className="ed-id" title={file.path}>
+          <span className="ed-name"><span>{file.name}</span></span>
+          <span className="ed-sub">
+            <span className="ed-kind">{t(kind === 'image' ? 'ws.previewImage' : 'ws.previewModel')}</span>
+            <span className="ed-dir"><bdi>{splitPath(file.path, workspacePath).dir.replace(/\/$/, '')}</bdi></span>
+          </span>
+        </div>
+        <button type="button" className="ed-btn" aria-label={t('ws.previewClose')} title={t('ws.previewClose')} onClick={onClose}><Ic>{X_ICON}</Ic></button>
       </div>
       {viewer}
-      {/* The image panel writes its own meta line (size, bytes, fit); a model gets its name here. */}
-      {kind === 'model' && <p className="pv-meta"><span className="pv-name">{file.name}</span></p>}
     </>
   );
 };
