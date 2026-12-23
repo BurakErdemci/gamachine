@@ -32,7 +32,7 @@ from package_lock import MCP_PACKAGE_NAME as _PACKAGE_NAME
 from spawn_env import build_spawn_env
 from .mcp_identity import Occupant, ServerIdentity, probe_port_identity
 from . import unity_project_presence
-from .editor_log import bridge_compile_errors, editor_log_path
+from .editor_log import bridge_compile_errors, editor_log_path, project_compile_errors
 
 logger = logging.getLogger(__name__)
 
@@ -288,6 +288,54 @@ def _bring_editor_forward(project_path: str) -> None:
             logger.debug("[UnityMCP] Editor activation failed for %s.", bundle)
     except Exception:
         logger.debug("[UnityMCP] Could not bring the editor forward.", exc_info=True)
+
+
+def focus_editor(project_path: str) -> bool:
+    """Raise this project's editor window because the user asked for it; True when it is in front."""
+    if sys.platform == "darwin":
+        _bring_editor_forward(project_path)
+        return True
+    pid = unity_project_presence.editor_pid(project_path)
+    if sys.platform != "win32" or pid is None:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
+        for name in ("IsWindowVisible", "IsIconic", "SetForegroundWindow"):
+            getattr(user32, name).argtypes = [wintypes.HWND]
+        user32.GetWindow.argtypes, user32.GetWindow.restype = [wintypes.HWND, wintypes.UINT], wintypes.HWND
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetLastActivePopup.argtypes, user32.GetLastActivePopup.restype = [wintypes.HWND], wintypes.HWND
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        found = []
+
+        def visit(hwnd, _lparam):
+            owner = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            # GW_OWNER = 4: the main window is the titled, visible one nobody owns.
+            if (owner.value == pid and user32.IsWindowVisible(hwnd) and not user32.GetWindow(hwnd, 4)
+                    and user32.GetWindowTextLengthW(hwnd)):
+                found.append(hwnd)
+            return not found
+
+        user32.EnumWindows(callback_type(visit), 0)
+        if not found:
+            return False
+        if user32.IsIconic(found[0]):
+            user32.ShowWindow(found[0], 9)  # SW_RESTORE
+        # A waiting dialog is what must be answered: raise it, not the disabled window behind it.
+        target = user32.GetLastActivePopup(found[0]) or found[0]
+        user32.SetForegroundWindow(target)
+        # Windows may refuse and only flash the taskbar button; report what is really in front.
+        return user32.GetForegroundWindow() == target
+    except Exception:
+        logger.debug("[UnityMCP] Could not raise the editor window.", exc_info=True)
+        return False
 
 
 def unity_mcp_disabled() -> bool:
@@ -1348,6 +1396,11 @@ class UnityMCPManager:
                 if errors:
                     reason_code = "bridge_compile_failed"
                     reason_lines = errors
+                elif self._package_waits_for_compile():
+                    errors = project_compile_errors(editor_log_path())
+                    if errors:
+                        reason_code = "project_compile_failed"
+                        reason_lines = errors
             except Exception:
                 logger.debug("[UnityMCP] Could not read bridge compile errors.", exc_info=True)
         result = {
@@ -1362,10 +1415,18 @@ class UnityMCPManager:
         self._last_good_status = dict(result)
         return result
 
+    def _package_waits_for_compile(self) -> bool:
+        """The editor has our package folder but has not compiled it yet. Unity loads no new assembly
+        while any script has an error, so until this is over the user's own errors hold the link."""
+        workspace = self.active_workspace
+        return bool(workspace) and os.path.isdir(os.path.join(workspace, *_PACKAGE_DIR)) and not os.path.isfile(
+            os.path.join(workspace, "Library", "ScriptAssemblies", "MCPForUnity.Editor.dll"))
+
     # ─── Unity Paket Kurulumu ────────────────────────────────────────────────
 
     async def write_autoconnect_when_ready(self, workspace_path: str, timeout: int = 60,
-                                           generation: Optional[int] = None) -> bool:
+                                           generation: Optional[int] = None,
+                                           bring_forward: bool = True) -> bool:
         """
         Server /health cevap verene kadar bekler, sonra autoconnect scriptini yazar.
         Bu sayede Unity plugin'i bağlanmaya çalıştığında server zaten hazırdır.
@@ -1386,7 +1447,8 @@ class UnityMCPManager:
                 ):
                     return False
                 self._write_autoconnect_settings(workspace_path, auto_start=True)
-                _bring_editor_forward(workspace_path)
+                if bring_forward:
+                    _bring_editor_forward(workspace_path)
                 logger.info("[UnityMCP] Server hazır — autoconnect scripti yazıldı.")
                 return True
         logger.warning("[UnityMCP] Server %ds içinde hazır olmadı, autoconnect scripti yazılmadı.", timeout)

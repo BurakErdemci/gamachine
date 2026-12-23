@@ -22,8 +22,20 @@ def editor_log_path(platform: str | None = None, env=None, home=None) -> str | N
         return None
 
 
+_BRIDGE_FOLDERS = {"MCPForUnity", "com.coplaydev.unity-mcp"}
+
+
 def bridge_compile_errors(path: str, limit: int = 5) -> list[str]:
     """Return distinct bridge errors from the latest compile in a bounded tail."""
+    return _compile_errors(path, limit, lambda folders: bool(_BRIDGE_FOLDERS.intersection(folders)))
+
+
+def project_compile_errors(path: str, limit: int = 5) -> list[str]:
+    """Return distinct errors of the project's own scripts (Assets/) from the latest compile."""
+    return _compile_errors(path, limit, lambda folders: folders[:1] == ["Assets"])
+
+
+def _compile_errors(path: str, limit: int, wanted) -> list[str]:
     try:
         if not path or limit <= 0:
             return []
@@ -47,7 +59,7 @@ def bridge_compile_errors(path: str, limit: int = 5) -> list[str]:
             if not match:
                 continue
             components = re.split(r"[/\\]", match.group(1))
-            if not {"MCPForUnity", "com.coplaydev.unity-mcp"}.intersection(components[:-1]):
+            if not wanted(components[:-1]):
                 continue
             shortened = f"{components[-1]}({match.group(2)}): {match.group(3)}"
             if shortened not in seen:
