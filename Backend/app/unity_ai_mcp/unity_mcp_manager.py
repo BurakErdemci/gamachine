@@ -884,8 +884,9 @@ class UnityMCPManager:
         stopped_pid = self.process.pid if self.process else None
         killed_pids: list = []
         if self.process:
-            from process_tree import note_kill
+            from process_tree import _kill_pids_sync, collect_descendants, note_kill
             note_kill("unity_mcp_manager.stop_server.terminate", [stopped_pid])
+            tree = collect_descendants(stopped_pid)
             self.process.terminate()
             try:
                 self.process.wait(timeout=5)
@@ -893,6 +894,10 @@ class UnityMCPManager:
                 note_kill("unity_mcp_manager.stop_server.kill", [stopped_pid])
                 self.process.kill()
             self.process = None
+            # A stop right after a start finds no listener yet, so the port sweep below misses the server
+            # uvx has just spawned; it then came up with nobody owning it (measured 23 Dec 2026).
+            # The second read catches a child born during the terminate: Windows keeps the dead parent's id.
+            _kill_pids_sync([pid for pid in dict.fromkeys(tree + collect_descendants(stopped_pid)) if pid not in owned_pids])
 
         # `had_own_process` şartı is_running()'e ek: sunucumuzu biz başlattıysak
         # /health bir an cevap vermese bile torun süreci sızdırmadan kapatmalıyız.
