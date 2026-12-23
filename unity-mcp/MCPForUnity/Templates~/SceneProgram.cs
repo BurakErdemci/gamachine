@@ -250,6 +250,18 @@ public sealed class SceneProgram {
         } finally { SceneManager.SetActiveScene(active); }
     }
 
+    // An asset that was deleted and made again at the same path has the same ID, so nothing differs to save.
+    // The loaded prefab and its instances still point at the deleted one until the prefab is imported again.
+    void Reconnect() {
+        HashSet<Object> Assets(GameObject from) => EditorUtility.CollectDependencies(new Object[] { from })
+            .Where(item => item && GetAssetPath(item).StartsWith("Assets/") && GetAssetPath(item) != path).ToHashSet();
+        var lost = Assets(root);
+        lost.ExceptWith(Assets(LoadAssetAtPath<GameObject>(path)));
+        if (lost.Count == 0) return;
+        ImportAsset(path, ImportAssetOptions.ForceUpdate);
+        notes.Add("Reconnected to remade assets: " + string.Join(", ", lost.Select(item => item.name).Take(8)));
+    }
+
     IEnumerable<SerializedProperty> Links(SerializedObject serialized) {
         using var field = serialized.GetIterator();
         var visited = new HashSet<long>();
@@ -323,6 +335,7 @@ public sealed class SceneProgram {
         var changed = requested.Keys.Intersect(nodes.Keys).Where(name => before[name] != State(nodes[name])).ToList();
         Save(made.Count + changed.Count + removed.Count > 0 || liveNodes.Any(node => node && !objectsBefore.Contains(node))
             || !File.Exists(path), changed);
+        Reconnect();
         if (place) {
             var placed = (GameObject)InstantiatePrefab(LoadAssetAtPath<GameObject>(path));
             Undo.RegisterCreatedObjectUndo(placed, "Place level");

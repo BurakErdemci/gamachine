@@ -372,6 +372,44 @@ namespace MCPForUnityTests.Editor.Tools
         }
 
         [UnityTest, Order(-1)]
+        public IEnumerator SceneProgramReconnectsAMaterialDeletedAndMadeAgain()
+        {
+            Assembly assembly = null;
+            yield return CompileTemplates(result => assembly = result);
+            var program = assembly.GetType("SceneProgram", throwOnError: true);
+            AssetDatabase.CreateFolder("Assets", Path.GetFileName(folder));
+            EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            try
+            {
+                string prefab = folder + "/Remade.prefab", paint = folder + "/Paint.mat";
+                Material Make()
+                {
+                    var made = new Material(Shader.Find("Hidden/InternalErrorShader"));
+                    AssetDatabase.CreateAsset(made, paint);
+                    return made;
+                }
+                var material = Make();
+                void Build(object level, GameObject panel) =>
+                    Need<MeshRenderer>(program, level, Put(program, level, "Wall", panel)).sharedMaterial = material;
+                Run(program, prefab, Build);
+                var wall = EditorSceneManager.GetActiveScene().GetRootGameObjects().Single()
+                    .transform.Find("Panel/Wall").GetComponent<MeshRenderer>();
+                Assert.That(Run(program, prefab, Build), Does.Not.Contain("Reconnected"));
+
+                File.Delete(paint);
+                File.Delete(paint + ".meta");
+                AssetDatabase.Refresh();
+                material = Make();
+                Assert.That(Run(program, prefab, Build), Does.Contain("Reconnected to remade assets: Paint"));
+                Assert.That(wall.sharedMaterial, Is.EqualTo(material));
+            }
+            finally
+            {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            }
+        }
+
+        [UnityTest, Order(-1)]
         public IEnumerator SceneProgramKeepsAReferencedSunAndRefusesToRestoreWithoutIt()
         {
             Assembly assembly = null;
