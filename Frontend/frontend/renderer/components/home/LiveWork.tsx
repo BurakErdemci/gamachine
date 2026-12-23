@@ -7,13 +7,14 @@ import { isRemotePage } from '../../lib/remote/transport';
 import type { FlowPiece } from '../../lib/answerFlow';
 import type { LiveSide } from '../../lib/workspacePanel';
 import type { Helper } from '../../hooks/home/useHelpers';
-import { goingOn, hostOf, keepsComputerPicture, liveWork, surfaceOf, useAllWork, useSeenWork, useWork, type Work, type WorkFrame, type WorkSurface } from '../../lib/liveWork';
+import { actOf, goingOn, hostOf, keepsComputerPicture, liveWork, MOVED_ON_CHARS, saysWhat, surfaceOf, useAllWork, useSeenWork, useSignal, useWork, type Work, type WorkFrame, type WorkSurface } from '../../lib/liveWork';
 import { actionKey, haltKeys } from './ComputerLivePanel';
 import { HelperLogo } from './HelperStrip';
 import { spokenTime } from './PlaytestCard';
 import { ZoomableImage } from './ZoomableImage';
 import { toolKind } from './ToolBlock';
 import type { Message } from './types';
+import { ipcOf } from '../../lib/ipc';
 
 /**
  * The agent in the browser or at the computer, live in the chat at the point of the answer where it went
@@ -24,7 +25,6 @@ const BROWSER = 'browser-live';
 const BROWSER_FRAME = 'browser-card-frame';
 const COMPUTER = 'computer-use-live';
 
-const ipcOf = (): any => (typeof window !== 'undefined' ? (window as any).ipc : null);
 /** Pictures exist only in the desktop app's own window; anywhere else the chat keeps its text rows. */
 const onDesktop = () => !!ipcOf()?.on && !isRemotePage();
 const ask = (channel: string, req: Record<string, unknown>): Promise<any> => {
@@ -83,7 +83,24 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
   const heard = useRef(new Map<number, number>());
 
   useEffect(() => { liveWork.clear(); setWatching(null); }, [user]);
-  useEffect(() => { setWatching(null); }, [chat]);
+  useEffect(() => {
+    setWatching(null);
+    // Only the chat on screen says when its agent leaves the page or the desktop. Once it is left, its stretch is over
+    // here: no time is counted that nobody watched, and no picture of the desktop is kept because of it.
+    return () => liveWork.all().forEach(w => { if (w.source === chat && !w.helper) liveWork.change(w.id, { going: false }); });
+  }, [chat]);
+  // The stored answer takes the place of the streamed one under another id: the cards go with it.
+  const newest = useRef<{ chat: number | null; id: Message['id'] | undefined }>({ chat, id: answer?.id });
+  useEffect(() => {
+    const was = newest.current;
+    newest.current = { chat, id: answer?.id };
+    if (!answer || was.chat !== chat || was.id === answer.id || !(Number(was.id) >= 1e12) || Number(answer.id) >= 1e12) return;
+    liveWork.all().forEach(w => {
+      if (w.answer !== was.id && w.anchor !== `m${was.id}`) return;
+      const kept = answer.tool_calls?.some(s => s.id === w.anchor);
+      liveWork.change(w.id, { ...(w.answer === was.id ? { answer: answer.id } : {}), ...(kept ? {} : { anchor: `m${answer.id}` }) });
+    });
+  }, [chat, answer]);
   useEffect(() => {
     const read = () => setPageShown(document.visibilityState !== 'hidden');
     read();
@@ -98,14 +115,31 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
       if (!raw || typeof raw.conversationId !== 'number' || !Array.isArray(raw.tabs)) return;
       const agent = raw.tabs.find((tab: any) => tab?.agent);
       const { chat: open, helpers: list } = now.current;
-      if (raw.conversationId === open) setInFront({ chat: open!, agent: agent?.id ?? null, front: raw.activeTabId ?? null });
+      if (raw.conversationId === open) {
+        const next = { chat: open!, agent: agent?.id ?? null, front: raw.activeTabId ?? null };
+        setInFront(was => (was && was.chat === next.chat && was.agent === next.agent && was.front === next.front ? was : next));
+      }
       if (!agent) return;
+      liveWork.signal('browser', raw.conversationId, raw.agentOp ?? null, typeof raw.agentOp === 'string');
       const helper = list.find(h => h.chat_id === raw.conversationId);
       if (helper && agent.url && agent.url !== 'about:blank') { heard.current.set(helper.chat_id, Date.now()); helperAt('browser', helper); }
+      const work = helper && liveWork.newest('browser', helper.chat_id);
+      if (work && typeof raw.agentOp === 'string') liveWork.change(work.id, { act: raw.agentOp });
       liveWork.page(raw.conversationId, agent.url, agent.title);
     };
+    let desktopOf: number | null = null;
     const computer = (raw: any) => {
+      if (raw?.active === false) {
+        if (desktopOf !== null) liveWork.signal('computer', desktopOf, null, false);
+        desktopOf = null;
+        // The chat on screen ends its own with its answer; nobody else would end these.
+        liveWork.all().forEach(w => { if (w.surface === 'computer' && (w.helper || w.source !== now.current.chat)) liveWork.change(w.id, { going: false }); });
+        return;
+      }
       if (raw?.active !== true || typeof raw.conversationId !== 'number') return;
+      if (desktopOf !== null && desktopOf !== raw.conversationId) liveWork.signal('computer', desktopOf, null, false);
+      desktopOf = raw.conversationId;
+      liveWork.signal('computer', raw.conversationId, raw.last?.tool ?? null, true, raw.last?.at);
       const helper = now.current.helpers.find(h => h.chat_id === raw.conversationId);
       if (helper) helperAt('computer', helper);
       const w = liveWork.newest('computer', raw.conversationId);
@@ -114,7 +148,8 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
       liveWork.change(w.id, { shown: true, title: String(name), act: raw.last?.tool ?? w.act });
       if (typeof raw.frame !== 'string' || !raw.frame.startsWith('data:image/')) return;
       const img = new Image();
-      img.onload = () => liveWork.change(w.id, { frame: { src: raw.frame, w: img.naturalWidth, h: img.naturalHeight, at: Date.now() } });
+      // By the time it is decoded the work may be over, and with it the reason to show the desktop.
+      img.onload = () => { if (liveWork.get(w.id)?.going) liveWork.change(w.id, { frame: { src: raw.frame, w: img.naturalWidth, h: img.naturalHeight, at: Date.now() } }); };
       img.src = raw.frame;
     };
     const offs = [ipc.on(BROWSER, page), ipc.on(BROWSER_FRAME, (raw: any) => liveWork.picture(raw)), ipc.on(COMPUTER, computer)];
@@ -155,10 +190,10 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
       const h = helpers.find(x => x.agent_id === w.helper!.agent_id);
       if (!h) return;
       const step = h.progress?.phase === 'running_tool' ? h.progress.step?.tool : undefined;
-      const at = !!step && surfaceOf(step) === w.surface;
+      const at = (!!step && surfaceOf({ tool: step }) === w.surface) || !!liveWork.signalOf(w.surface, h.chat_id)?.busy;
       const since = Date.now() - (heard.current.get(h.chat_id) ?? w.since);
       const going = h.status === 'running' && (at || since < IDLE_HELPER_MS);
-      liveWork.change(w.id, { helper: h, going, ...(at ? { act: step! } : {}) });
+      liveWork.change(w.id, { helper: h, going, ...(step && surfaceOf({ tool: step }) === w.surface ? { act: actOf({ tool: step }) } : {}) });
     });
   }, [helpers]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -189,12 +224,13 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
     leave: () => setWatching(null),
     stop: async w => {
       if (w.surface === 'computer') {
-        const r = await ask(COMPUTER, { op: 'halt' });
+        const r = await ask(COMPUTER, { op: 'halt', conversationId: w.source });
         if (r?.halted !== true) throw new Error('halt failed');
         return;
       }
       // As the panel's own Stop: the page stops at once, then the turn that drives it.
-      await Promise.all([ask(BROWSER, { op: 'halt', conversationId: w.source }), w.helper ? onStopHelper(w.helper.agent_id) : onStop()]);
+      const [r] = await Promise.all([ask(BROWSER, { op: 'halt', conversationId: w.source }), w.helper ? onStopHelper(w.helper.agent_id) : onStop()]);
+      if (r?.halted !== true) throw new Error('halt failed');
     },
     openHelper: onOpenHelper,
   }), [chat, side, watching, inFront, reveal, onStop, onStopHelper, onOpenHelper]);
@@ -231,29 +267,47 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
  */
 export const OwnWork: React.FC<{ msg: Message; flow: FlowPiece[]; live: boolean }> = ({ msg, flow, live }) => {
   const api = useContext(LiveWorkContext);
+  const all = useAllWork();
   const chat = api?.chat ?? null;
+  const signals = { browser: useSignal('browser', chat), computer: useSignal('computer', chat) };
+  // Main's last word on each surface, and where the answer stood when it came.
+  const heard = useRef<{ chat: number | null; at: Partial<Record<WorkSurface, { n: number; own: boolean; steps: number; text: number }>> }>({ chat, at: {} });
   useEffect(() => {
     if (chat === null || !onDesktop()) return;
+    if (heard.current.chat !== chat) heard.current = { chat, at: {} };
     const steps = msg.tool_calls ?? [];
+    const text = msg.content.length;
     for (const surface of ['browser', 'computer'] as const) {
-      const mine = steps.filter(s => s.id && surfaceOf(s.tool) === surface);
-      if (!mine.length) continue;
-      const id = `${surface}:${mine[0].id}`;
-      const going = live && goingOn(steps, msg.content.length, surface);
-      if (!liveWork.get(id)) {
+      // That an agent is at a page or a window is known from main, which carries its steps out: some agents name a step
+      // only after their own way, or not at all. The names tell more where they are there: which step, and when it moved on.
+      const signal = signals[surface];
+      const was = heard.current.at[surface] ??= { n: (signal?.n ?? 0) - (signal?.busy ? 1 : 0), own: false, steps: 0, text: 0 };
+      if (live && signal && signal.n > was.n) Object.assign(was, { n: signal.n, own: true, steps: steps.length, text });
+      const isMine = (s: (typeof steps)[number]) => !!s.id && surfaceOf(s) === surface;
+      const mine = steps.filter(isMine);
+      const atIt = was.own && text - was.text < MOVED_ON_CHARS && steps.slice(was.steps).every(s => !saysWhat(s) || surfaceOf(s) === surface);
+      const going = live && (goingOn(steps, text, surface) || atIt);
+      const known = [...liveWork.all().values()].find(w => w.surface === surface && !w.helper && w.source === chat && (w.answer === msg.id || mine.some(s => w.id === `${surface}:${s.id}`)));
+      const id = known?.id ?? `${surface}:${mine[0]?.id ?? `m${msg.id}`}`;
+      const unnamed = [...steps].reverse().find(s => s.id && !saysWhat(s))?.id;
+      if (!known) {
         if (!going) continue;
-        liveWork.begin({ id, surface, source: chat, helper: null, anchor: mine[0].id! });
+        liveWork.begin({ id, surface, source: chat, helper: null, answer: msg.id, anchor: mine[0]?.id ?? unnamed ?? `m${msg.id}` });
         if (surface === 'browser') void ask(BROWSER, { op: 'status', conversationId: chat }).then(raw => { if (raw?.active) liveWork.page(chat, raw.url, raw.title); });
       }
-      const act = mine[mine.length - 1].tool;
-      if (surface === 'browser') liveWork.change(id, { act });
+      const act = was.own && signal ? signal.op : mine.length ? actOf(mine[mine.length - 1]) : null;
+      if (surface === 'browser' && act) liveWork.change(id, { act });
       liveWork.change(id, { going });
-      const stretch = [...flow].reverse().find(p => p.kind === 'steps' && p.steps.some(s => s.id && surfaceOf(s.tool) === surface));
-      const first = stretch?.kind === 'steps' ? stretch.steps.find(s => s.id && surfaceOf(s.tool) === surface)?.id : undefined;
-      if (going && first && !liveWork.isSeen(id)) liveWork.change(id, { anchor: first });
+      const stretch = [...flow].reverse().find(p => p.kind === 'steps' && p.steps.some(isMine));
+      const first = stretch?.kind === 'steps' ? stretch.steps.find(isMine)?.id : undefined;
+      const anchor = liveWork.get(id)!.anchor;
+      const lost = !mine.length ? anchor === `m${msg.id}` && unnamed : !steps.some(s => s.id === anchor && surfaceOf(s) === surface) && first;
+      if (lost) liveWork.change(id, { anchor: lost });
+      else if (going && first && !liveWork.isSeen(id)) liveWork.change(id, { anchor: first });
     }
   });
-  return null;
+  // No step to stand at: the end of the answer.
+  return <>{[...all.values()].filter(w => w.shown && !w.helper && w.source === chat && w.anchor === `m${msg.id}`).map(w => <WorkCard key={w.id} id={w.id} />)}</>;
 };
 
 /** The cards that stand at these steps, around the row that lists them. */
@@ -284,7 +338,7 @@ const ACT: Record<string, TKey> = {
   search: 'work.act.search', snapshot: 'work.act.read', screenshot: 'work.act.look', click: 'work.act.click',
   fill: 'work.act.fill', select: 'work.act.fill', press: 'work.act.key', scroll: 'work.act.scroll',
 };
-const HAS_TARGET = /_(?:click|fill|select)$/;
+const HAS_TARGET = /(?:^|_)(?:click|fill|select)$/;
 const TARGET_MS = 2600;
 const DWELL_MS = 700;
 
@@ -341,41 +395,98 @@ const Page: React.FC<{ work: Work; frame: WorkFrame; alt: string }> = ({ work, f
   );
 };
 
-const GROW_MS = 340;
-/** Lets the picture travel from the card to the place it takes in the panel. */
-function grow(from: DOMRect, frame: WorkFrame): void {
+const FLY_MS = 320;
+/** How long the picture waits on its place for the page that takes over from it. */
+const LAND_MS = 700;
+const HANDOVER_MS = 260;
+const PLACES = '.work-pane-stage, .live-side:not([hidden]) .bp-view, .live-side:not([hidden]) .cul-screen';
+
+/** The page as the panel is about to draw it: taller than the card's picture, with the same top. */
+async function paneFrame(work: Work, place: () => DOMRect | null): Promise<string | null> {
+  if (work.surface !== 'browser' || work.helper) return null;
+  for (let tries = 0; tries < 8; tries++) {
+    const to = place();
+    const raw = to && await ask(BROWSER, { op: 'card-still', conversationId: work.source, large: true });
+    if (raw?.private || raw?.held) return null;
+    // Main lays the page out for the panel a moment after the panel has said how large it is.
+    if (raw?.frame && Math.abs(raw.height / raw.width - to!.height / to!.width) < 0.02) return raw.frame;
+    await new Promise(done => setTimeout(done, 50));
+  }
+  return null;
+}
+
+/**
+ * Takes the picture from the card to the place its page has in the panel. It keeps its proportions and is only ever drawn
+ * inside the panel: it comes in from the panel's edge and never lies over the text of the chat. It lands on the top of the
+ * page at exactly the page's width, and gives way once the page itself stands there.
+ */
+function grow(from: DOMRect, frame: WorkFrame, work: Work): void {
   if (calm()) return;
   const ghost = document.createElement('div');
   ghost.className = 'work-ghost';
-  // The page itself is a native view that is laid over everything in the window; it waits while a dialog
-  // stands over its place (BrowserPanel's OVERLAY_SELECTOR), so the picture arrives before the page takes over.
+  // The page itself is a native view laid over everything in the window; it waits while a dialog stands over its
+  // place (BrowserPanel's OVERLAY_SELECTOR). Until the panel is there this one stands over the whole window, empty.
   ghost.setAttribute('role', 'dialog');
   ghost.setAttribute('aria-hidden', 'true');
-  const img = document.createElement('img');
-  img.src = frame.src;
-  img.alt = '';
-  ghost.appendChild(img);
-  const place = (r: DOMRect) => ({ left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
-  Object.assign(ghost.style, place(from));
+  const picture = (src: string) => {
+    const img = document.createElement('img');
+    img.src = src;
+    img.alt = '';
+    return img;
+  };
+  const sheet = document.createElement('div');
+  sheet.appendChild(picture(frame.src));
+  sheet.hidden = true;
+  ghost.appendChild(sheet);
   document.body.appendChild(ghost);
+
+  const place = () => [...document.querySelectorAll(PLACES)].find(el => { const r = el.getBoundingClientRect(); return r.width > 40 && r.height > 40; });
   let start = 0;
   let waited = 0;
-  // The panel itself is still sliding in: the place is read again for every step, so the picture lands on it.
+  let whole = work.surface !== 'browser' || !!work.helper;
+  void paneFrame(work, () => place()?.getBoundingClientRect() ?? null).then(async src => {
+    if (src) {
+      const img = picture(src);
+      try { await img.decode(); } catch { /* the first picture stays */ }
+      if (ghost.isConnected) {
+        // The same top, going on below it: it is drawn on downwards behind the first picture. That one only fades out
+        // because of what the page keeps at its lower edge (a cookie bar), which has another place now.
+        const first = sheet.lastElementChild!;
+        const seen = first.getBoundingClientRect().height;
+        sheet.prepend(img);
+        const below = Math.max(0, 1 - seen / (img.getBoundingClientRect().height || seen)) * 100;
+        img.animate([{ clipPath: `inset(0 0 ${below}% 0)` }, { clipPath: 'inset(0)' }], { duration: 120, easing: 'ease-out' });
+        first.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 120, fill: 'forwards' });
+      }
+    }
+    whole = true;
+  });
+  const land = () => {
+    // The page may take its place now. It is painted over this picture; only then does the picture go.
+    ghost.removeAttribute('role');
+    ghost.classList.add('is-landed');
+    setTimeout(() => ghost.remove(), HANDOVER_MS);
+  };
+  // The panel may still be changing its width: the place is read again for every step, so the picture lands on it.
   const step = (at: number) => {
-    const to = [...document.querySelectorAll('.work-pane-stage, .live-side:not([hidden]) .bp-view, .live-side:not([hidden]) .cul-screen')]
-      .map(el => el.getBoundingClientRect()).find(r => r.width > 40 && r.height > 40);
-    if (!to) { if (waited++ < 20) requestAnimationFrame(step); else ghost.remove(); return; }
+    const el = place();
+    if (!el) { if (waited++ < 30) requestAnimationFrame(step); else ghost.remove(); return; }
     start ||= at;
-    const p = Math.min(1, (at - start) / GROW_MS);
+    const to = el.getBoundingClientRect();
+    const room = (el.closest('.app-right') ?? el).getBoundingClientRect();
+    const p = Math.min(1, (at - start) / FLY_MS);
     const e = 1 - (1 - p) ** 3;
     const mix = (x: number, y: number) => x + (y - x) * e;
-    Object.assign(ghost.style, place(new DOMRect(mix(from.left, to.left), mix(from.top, to.top), mix(from.width, to.width), mix(from.height, to.height))));
-    if (p < 1) { requestAnimationFrame(step); return; }
-    ghost.removeAttribute('role');
-    const out = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 140, delay: 60, fill: 'forwards' });
-    out.onfinish = out.oncancel = () => ghost.remove();
+    Object.assign(ghost.style, { left: `${room.left}px`, top: `${room.top}px`, right: 'auto', bottom: 'auto', width: `${room.width}px`, height: `${room.height}px` });
+    sheet.hidden = false;
+    sheet.style.width = `${mix(from.width, to.width)}px`;
+    // On its place it ends where the page ends.
+    sheet.style.maxHeight = `${mix(room.height * 2, to.height)}px`;
+    sheet.style.transform = `translate(${mix(from.left, to.left) - room.left}px, ${mix(from.top, to.top) - room.top}px)`;
+    if (p < 1 || (!whole && at - start < FLY_MS + LAND_MS)) requestAnimationFrame(step);
+    else land();
   };
-  requestAnimationFrame(() => requestAnimationFrame(step));
+  requestAnimationFrame(step);
 }
 
 const STOP = <svg viewBox="0 0 12 12" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="1" /></svg>;
@@ -440,7 +551,7 @@ const WorkCard: React.FC<{ id: string; asLine?: boolean }> = ({ id, asLine }) =>
     glideHeight(el, before, now);
   }, [line]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const verb = work?.act ? (work.surface === 'computer' ? actionKey(work.act.slice(work.act.lastIndexOf('__') + 1).replace(/^_/, '')) : ACT[work.act.replace(/^.*browser_/, '')]) : undefined;
+  const verb = work?.act ? (work.surface === 'computer' ? actionKey(work.act.replace(/^.*__/, '')) : ACT[work.act.replace(/^.*browser_/, '')]) : undefined;
   const aimedAt = work?.act && HAS_TARGET.test(work.act) ? stripBidi(work.target?.name ?? '') : '';
   const does = useDwell(!work?.going ? '' : work.held ? t('bp.userControlShort') : [verb ? t(verb) : '', aimedAt].filter(Boolean).join(' · '));
   if (!work || !api) return null;
@@ -455,7 +566,7 @@ const WorkCard: React.FC<{ id: string; asLine?: boolean }> = ({ id, asLine }) =>
   ].filter(Boolean);
   const open = () => {
     const from = stage.current?.getBoundingClientRect();
-    if (from && frame && !shownInPanel) grow(from, frame);
+    if (from && frame && !shownInPanel) grow(from, frame, work);
     api.open(work);
   };
   // What is over opens as the picture it left; the page may be somewhere else by now.

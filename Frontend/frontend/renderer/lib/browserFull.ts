@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isMacPlatform } from './browserSuggest';
+import { ipcOf } from './ipc';
 
 type KeyLike = Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'shiftKey' | 'altKey'>;
 
@@ -19,7 +20,6 @@ const MODAL = '[aria-modal="true"], [role="dialog"], [role="alertdialog"]';
 // Kept-mounted popups sit in the DOM with `hidden` while closed; only an open one counts.
 const hasOpenModal = () => [...document.querySelectorAll(MODAL)].some(el => !el.closest('[hidden], [aria-hidden="true"]'));
 
-const ipcOf = (): any => (typeof window !== 'undefined' ? (window as any).ipc : null);
 const live = (req: Record<string, unknown>) => {
   void Promise.resolve(ipcOf()?.invoke?.('browser-live', req)).catch(() => undefined);
 };

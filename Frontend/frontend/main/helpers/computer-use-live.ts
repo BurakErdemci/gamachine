@@ -393,7 +393,10 @@ export class ComputerLive {
         this.updateCapture()
         return { cardVisible: visible }
       case 'halt':
-        return this.halt()
+        // A card in the chat names its own chat: by now another chat's agent may have the computer.
+        if (conversationId === undefined || conversationId === this.conversationId) return this.halt()
+        if (!isInt(conversationId) || conversationId <= 0) break
+        return this.haltOnce(conversationId)
       case 'halted':
         // The panel already called the host's halt itself; only forget the run here.
         if (!isInt(conversationId)) break
@@ -416,6 +419,10 @@ export class ComputerLive {
     this.deps.onHalt?.()
     const conversationId = this.conversationId
     if (conversationId === null) return Promise.resolve({ error: 'Computer use is not active.' })
+    return this.haltOnce(conversationId)
+  }
+
+  private haltOnce(conversationId: number): Promise<unknown> {
     // Presses for the same conversation while its halt is in flight share one answer.
     const existing = this.haltInFlight.get(conversationId)
     if (existing) return existing

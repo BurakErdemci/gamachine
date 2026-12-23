@@ -118,6 +118,10 @@ const CAPTURE_TIMEOUT_MS = 4_000
 const REMOTE_FRAME_GAP_MS = 1_000
 /** The size of a hidden page before the panel has ever been measured. */
 const UNSEEN_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 }
+/** The agent's page while no panel shows it. The width is also the least it is ever laid out at (fitPage). */
+const PAGE = { width: 1024, height: 640 }
+/** A panel narrower than this is on its way in or out: the page is not laid out for it. */
+const LEAST_PANE_WIDTH = 240
 // A remote capture whose native promise never settles is given up after this long, so a hung tab cannot
 // freeze the picture for good (well above CAPTURE_TIMEOUT_MS; a different chat is never blocked meanwhile).
 const REMOTE_FRAME_CEILING_MS = 15_000
@@ -331,6 +335,8 @@ export interface BrowserLivePayload {
   downloads?: Omit<DownloadView, 'host' | 'reason'>[]
   pageMessage?: PageMessage
   promptUnavailable?: true
+  /** What the agent is doing in its tab right now; left out between its steps. */
+  agentOp?: string
 }
 
 type PageMessage = {
@@ -364,6 +370,18 @@ function promptScript(binding: string): string {
 
 type Reply = { ok: boolean; error?: string; url: string; title: string; [key: string]: unknown }
 type LoadResult = { ok: true } | { ok: false; error: string }
+
+/**
+ * How the agent's page is laid out in a pane (null: no panel shows it). It keeps a desktop width everywhere and is drawn
+ * smaller where the pane is narrower: at the pane's own width a desktop page turned into its phone version, in the middle
+ * of the agent's work, and stayed so for the card in the chat after the panel closed.
+ */
+export function fitPage(pane: { width: number; height: number } | null): { width: number; height: number; scale: number } {
+  if (!pane) return { ...PAGE, scale: 1 }
+  const width = Math.max(PAGE.width, pane.width)
+  const scale = pane.width / width
+  return { width, height: Math.max(1, Math.round(pane.height / scale)), scale }
+}
 
 // Runs inside the isolated world, so it must be plain browser JavaScript. The world's
 // globals survive between calls on one document and vanish with it, which is what
@@ -879,6 +897,10 @@ function toRect(value: unknown): { x: number; y: number; width: number; height: 
     ? { x: r.x as number, y: r.y as number, width: r.width as number, height: r.height as number } : null
 }
 
+function scaled(rect: Box, by: number): Box {
+  return { x: rect.x * by, y: rect.y * by, width: rect.width * by, height: rect.height * by }
+}
+
 function toViewport(value: unknown): { width: number; height: number } {
   const r = value && typeof value === 'object' ? value as Record<string, unknown> : {}
   const side = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0)
@@ -1173,6 +1195,16 @@ interface Tab {
   busy: number
   /** When the last agent command on this tab ended; null if none ran. */
   lastAgentCommandAt: number | null
+  /** The agent has begun to work in it: from then on its page keeps the desktop layout (fit). */
+  agentUsed: boolean
+  /** The agent has done something in it itself: only then is the page the agent's to show in the chat, not the user's own. */
+  agentActed: boolean
+  /** The command running in it. */
+  doing: string | null
+  /** A page has been committed and its process lives: only then may the debugger be told a layout (fit). */
+  alive: boolean
+  /** The layout the page has now; null: the view's own size. */
+  fit: { width: number; height: number; scale: number } | null
   /** When the user last navigated, reloaded or went back/forward in this tab from the panel; null if never. */
   lastUserNavigationAt: number | null
   lastUsed: number
@@ -1229,6 +1261,8 @@ export class BrowserHost {
   private readonly haltChat = new Map<number, number>()
   private hardened = false
   private visibleId: number | null = null
+  /** The chat the panel stands open on: also while its page is hidden under a dialog. */
+  private openId: number | null = null
   /** Chats the agent has acted in. Outlives the tab on evict and clear so a Stop still reaches the backend halt; close (a deleted chat) drops it. */
   private readonly actedIn = new Set<number>()
   /** True while clear-browsing-data or site-remove is awaited: no tab may be created or navigated meanwhile. */
@@ -1264,9 +1298,8 @@ export class BrowserHost {
   private readonly card = new BrowserCard({
     page: (id) => {
       const tab = this.agentTab(id)
-      // A tab the user opened that became the agent's counts from the agent's first step in it.
-      if (!tab || (tab.lastAgentCommandAt === null && tab.busy === 0)) return null
-      return { wc: tab.view.webContents, shown: this.isShown(tab), held: tab.userControl, generation: tab.navGen }
+      if (!tab?.agentActed) return null
+      return { wc: tab.view.webContents, shown: this.isShown(tab), held: tab.userControl, generation: tab.navGen, crop: this.crop(tab) }
     },
     ask: (id, fn, args) => {
       const tab = this.agentTab(id)
@@ -1429,7 +1462,7 @@ export class BrowserHost {
       let image = ''
       let timedOut = false
       if (tab) {
-        const capture = await this.captureRaw(tab.view.webContents, this.isShown(tab))
+        const capture = await this.captureRaw(tab.view.webContents, this.isShown(tab), this.crop(tab))
         native = capture.native
         image = capture.image
         timedOut = capture.timedOut
@@ -1943,12 +1976,15 @@ export class BrowserHost {
     let markGone = () => {}
     const gone = new Promise<void>((resolve) => { markGone = resolve })
     const tab: Tab = { id: ++this.nextTabId, conversationId, agent, view, favicon: '', snapshotId: '', loadWaiter: null,
-      popupBlocked: [], userControl: false, lastGesture: null, userTouched: false, annotating: false, overlay: null, pick: null, notes: [], pinSeq: 0, frameSeq: 0, navGen: 0, waiting: 0, refreshing: false, refreshTimer: null, shows: null, faviconSeq: 0, target: null, hops: new Map(), hostNav: null, hopGen: 0, fileRoots: null, fileRootsByUrl: new Map(), gone, markGone, expected: [], busy: 0, lastAgentCommandAt: null, lastUserNavigationAt: null, lastUsed: 0 }
+      popupBlocked: [], userControl: false, lastGesture: null, userTouched: false, annotating: false, overlay: null, pick: null, notes: [], pinSeq: 0, frameSeq: 0, navGen: 0, waiting: 0, refreshing: false, refreshTimer: null, shows: null, faviconSeq: 0, target: null, hops: new Map(), hostNav: null, hopGen: 0, fileRoots: null, fileRootsByUrl: new Map(), gone, markGone, expected: [], busy: 0, lastAgentCommandAt: null, agentUsed: agent, agentActed: agent, doing: null, alive: false, fit: null, lastUserNavigationAt: null, lastUsed: 0 }
     this.wire(tab)
     if (agent) this.handleAgentDialogs(tab)
     win.contentView.addChildView(view)
     // Until the panel has been measured once a hidden page would have no size at all: nothing to lay out, nothing to draw.
-    view.setBounds(this.bounds.width > 0 && this.bounds.height > 0 ? this.bounds : UNSEEN_BOUNDS)
+    // The agent's starts at its own width; `fit` then adds the missing row once the first page is there. A page that never
+    // changes its size while hidden has no surface in Electron 34, so without it the first picture could not be taken.
+    const measured = this.bounds.width > 0 && this.bounds.height > 0
+    view.setBounds(agent && this.openId !== conversationId ? { x: 0, y: 0, width: PAGE.width, height: PAGE.height - 1 } : measured ? this.bounds : UNSEEN_BOUNDS)
     this.tabs.set(tab.id, tab)
     if (!this.selectedTab(conversationId)) this.selected.set(conversationId, tab.id)
     this.layout()
@@ -1964,7 +2000,7 @@ export class BrowserHost {
   private evict(): boolean {
     let oldest: Tab | null = null
     for (const tab of this.tabs.values()) {
-      if (tab.conversationId !== this.visibleId && !tab.userControl && tab.busy === 0 && (!oldest || tab.lastUsed < oldest.lastUsed)) oldest = tab
+      if (tab.conversationId !== this.visibleId && tab.conversationId !== this.openId && !tab.userControl && tab.busy === 0 && (!oldest || tab.lastUsed < oldest.lastUsed)) oldest = tab
     }
     if (oldest) this.closeTab(oldest)
     return oldest !== null
@@ -2036,6 +2072,7 @@ export class BrowserHost {
       wc.off('will-prevent-unload', leave)
       client?.off?.('message', onMessage)
       client?.off?.('detach', unavailable)
+      tab.fit = null
       if (!attached) return
       attached = false
       // If detach fails, explicitly remove the hooks before this becomes a user tab.
@@ -2048,6 +2085,7 @@ export class BrowserHost {
         }
         if (scriptId) void remove('Page.removeScriptToEvaluateOnNewDocument', { identifier: scriptId })
         void remove('Runtime.removeBinding', { name: binding })
+        void remove('Emulation.clearDeviceMetricsOverride', {})
       }
       try {
         for (const frame of wc.mainFrame.framesInSubtree) {
@@ -2059,6 +2097,7 @@ export class BrowserHost {
     tab.dialogs = dialogs
     const unavailable = () => {
       if (tab.dialogs !== dialogs || !this.isLive(tab)) return
+      if (!client?.isAttached?.()) tab.fit = null
       dialogs.promptUnavailable = true
       this.emitLive(tab.conversationId)
     }
@@ -2166,6 +2205,8 @@ export class BrowserHost {
     })
     wc.on('destroyed', () => this.retireOpener(tab))
     wc.on('render-process-gone', () => {
+      tab.alive = false
+      tab.fit = null
       this.retireOpener(tab)
       this.settleLoad(tab, { ok: false, error: 'page_crashed' })
     })
@@ -2178,6 +2219,7 @@ export class BrowserHost {
     wc.on('did-navigate', (_event, url) => {
       tab.target = null
       if (this.tabs.get(tab.id) !== tab) return
+      if (!tab.alive) { tab.alive = true; this.fit(tab) }
       // Only a committed document replaces the old one. Hash changes and cancelled loads keep its notice.
       tab.fileBlock = undefined
       // Carry unread refusals forward for this agent, leaving late callbacks on the old document's queue.
@@ -2306,6 +2348,7 @@ export class BrowserHost {
       old.dialogs?.restore()
     }
     next.agent = true
+    next.agentUsed = next.agentActed = false
     this.handleAgentDialogs(next, pending)
     next.expected = []
   }
@@ -2427,8 +2470,9 @@ export class BrowserHost {
     this.emitLive(tab.conversationId)
   }
 
-  private show(conversationId: number | null): void {
+  private show(conversationId: number | null, openId = conversationId): void {
     this.visibleId = conversationId
+    this.openId = openId
     this.layout()
   }
 
@@ -2437,10 +2481,52 @@ export class BrowserHost {
     const shown = this.visibleId === null ? undefined : this.selected.get(this.visibleId)
     for (const tab of this.tabs.values()) {
       const visible = tab.id === shown
-      if (visible) tab.view.setBounds(this.bounds)
+      if (visible || this.isOpen(tab)) tab.view.setBounds(this.bounds)
+      this.fit(tab)
       tab.view.setVisible(visible)
     }
     this.syncAnnotate()
+  }
+
+  /** The panel stands open on this tab, also while something in the window covers its page. */
+  private isOpen(tab: Tab): boolean {
+    return this.openId === tab.conversationId && this.selected.get(tab.conversationId) === tab.id
+  }
+
+  /**
+   * Gives the agent's page its layout (fitPage). By the debugger's metrics override, measured in Electron 34 against the
+   * two other ways: `setZoomFactor` belongs to the site and would zoom the user's own tab on it, and
+   * `enableDeviceEmulation` is lost on every navigation, so each page first laid itself out at the pane's width. Clicks,
+   * wheel, selection, drop-downs and frames of other sites land where they are seen. While the user holds the tab it stays:
+   * the page must not move under the click that took it. The override outlives navigations, but asking for it while the tab
+   * has no living page takes the whole app down (a null view in Chromium, measured): hence `alive`.
+   */
+  private fit(tab: Tab): void {
+    const client = tab.view.webContents.debugger
+    if (!this.keepsWidth(tab) || !tab.alive || tab.view.webContents.isCrashed?.()) return
+    const open = this.isOpen(tab)
+    if (open && this.bounds.width < LEAST_PANE_WIDTH) return
+    const next = fitPage(open ? this.bounds : null)
+    const was = tab.fit
+    if (was && was.width === next.width && was.height === next.height && was.scale === next.scale) return
+    tab.fit = next
+    client.sendCommand('Emulation.setDeviceMetricsOverride', { width: next.width, height: next.height, scale: next.scale, deviceScaleFactor: 0, mobile: false })
+      .catch(() => { if (tab.fit === next) tab.fit = null })
+  }
+
+  /** The agent works in it, and its layout can be told; without the debugger it is as wide as the panel, like any tab. */
+  private keepsWidth(tab: Tab): boolean {
+    return tab.agent && tab.agentUsed && tab.view.webContents.debugger?.isAttached?.() === true
+  }
+
+  /** Panel pixels for one CSS pixel of the tab's page. */
+  private scaleOf(tab: Tab): number {
+    return tab.fit?.scale ?? 1
+  }
+
+  /** The part of a capture that holds the page: a page drawn smaller leaves the rest of its layout size blank. */
+  private crop(tab: Tab): Rectangle | undefined {
+    return this.scaleOf(tab) < 1 ? { x: 0, y: 0, width: this.bounds.width, height: this.bounds.height } : undefined
   }
 
   // ---- annotate mode ----
@@ -2537,7 +2623,7 @@ export class BrowserHost {
         const frame = toFrame(await this.page(tab, 'frame', {}))
         if (!current() || !frame) return null
         if (!withImage) return accept(frame, '')
-        const image = await this.captureImage(wc, this.isShown(tab))
+        const image = await this.captureImage(wc, this.isShown(tab), this.crop(tab))
         if (!current() || !image) return null
         const mark = await this.page(tab, 'mark', {})
         if (!current()) return null
@@ -2596,10 +2682,11 @@ export class BrowserHost {
     const was = frozen(tab.shows)
     const now = frozen(look)
     tab.shows = look
-    const boxes = look ? look.frame.elements.map(({ box, id, kind }) => ({ ...box, id, kind })) : []
+    const by = this.scaleOf(tab)
+    const boxes = look ? look.frame.elements.map(({ box, id, kind }) => ({ ...scaled(box, by), id, kind })) : []
     const drawn = [this.overlayCall(tab, `window.__boxes(${JSON.stringify(boxes)},${JSON.stringify(look ? look.frame.scroll : [0, 0])})`), this.pushPins(tab)]
     if (was?.frame !== now?.frame || was?.rect !== now?.rect) {
-      drawn.push(this.overlayCall(tab, `window.__freeze(${JSON.stringify(now ? now.frame.image : null)},${JSON.stringify(now ? now.rect : null)})`))
+      drawn.push(this.overlayCall(tab, `window.__freeze(${JSON.stringify(now ? now.frame.image : null)},${JSON.stringify(now?.rect ? scaled(now.rect, by) : null)})`))
     }
     return Promise.all(drawn)
   }
@@ -2607,8 +2694,9 @@ export class BrowserHost {
   /** The overlay's pins: the tab's notes made in the document it shows, where they are at its scroll (viewport CSS px). */
   private pushPins(tab: Tab): Promise<unknown> {
     const look = tab.shows
+    const by = this.scaleOf(tab)
     const pins = look ? tab.notes.filter((one) => one.docId === look.frame.docId)
-      .map((one) => ({ n: one.note.n, x: one.docRect.x - look.frame.scroll[0], y: one.docRect.y - look.frame.scroll[1] })) : []
+      .map((one) => ({ n: one.note.n, x: (one.docRect.x - look.frame.scroll[0]) * by, y: (one.docRect.y - look.frame.scroll[1]) * by })) : []
     return this.overlayCall(tab, `window.__pins(${JSON.stringify(pins)})`)
   }
 
@@ -2688,8 +2776,16 @@ export class BrowserHost {
   /** What the overlay reported: a click, a drag or a wheel (Esc is the host's own, escape()). */
   private onOverlayMessage(tab: Tab, message: Record<string, unknown>): void {
     if (!tab.annotating || this.tabs.get(tab.id) !== tab) return
-    if (message.t === 'pick' || message.t === 'area') void this.pickAt(tab, message)
+    if (message.t === 'pick' || message.t === 'area') void this.pickAt(tab, this.onPage(tab, message))
     else if (message.t === 'wheel') this.forwardWheel(tab, message)
+  }
+
+  /** The overlay is drawn in panel pixels; the page's own boxes are in its CSS pixels. */
+  private onPage(tab: Tab, message: Record<string, unknown>): Record<string, unknown> {
+    const by = 1 / this.scaleOf(tab)
+    const of = (v: unknown) => (typeof v === 'number' ? v * by : v)
+    const rect = toRect(message.rect)
+    return { ...message, ...(rect ? { rect: scaled(rect, by) } : { x: of(message.x), y: of(message.y) }) }
   }
 
   /** The page scrolls under the overlay as if the wheel had been turned over it; its boxes are read again just after. */
@@ -2780,7 +2876,7 @@ export class BrowserHost {
     if (!win || win.isDestroyed() || tab.pick !== pick || !this.annotatingVisible().includes(tab)) return
     // The box of this tab's earlier pick goes. A target outside the panel has nothing to sit next to: the box stays hidden with its draft.
     this.hideBox()
-    if (!targetShown(pick.rect, this.bounds) || !noteBoxWidth(this.bounds)) return
+    if (!targetShown(scaled(pick.rect, this.scaleOf(tab)), this.bounds) || !noteBoxWidth(this.bounds)) return
     let box: AppView
     try { box = this.ensureBox() } catch { return }
     const token = ++this.boxSeq
@@ -2823,7 +2919,8 @@ export class BrowserHost {
     if (!this.noteBox) return
     const width = noteBoxWidth(this.bounds)
     if (!width) { this.hideBox(); return }
-    this.noteBox.view.setBounds(placeNoteBox(this.boxRect, this.bounds, { width, height: this.boxHeight }))
+    const rect = scaled(this.boxRect, this.boxTab ? this.scaleOf(this.boxTab) : 1)
+    this.noteBox.view.setBounds(placeNoteBox(rect, this.bounds, { width, height: this.boxHeight }))
   }
 
   /** The box goes; the pick and its draft stay on the tab. */
@@ -2915,21 +3012,21 @@ export class BrowserHost {
    * One capture of a view as a JPEG data URL, the longer side at most MAX_CAPTURE_SIDE; '' when it is empty, fails or
    * hangs. A view that is not on screen is captured where it is (stayHidden), never brought forward.
    */
-  private async captureImage(wc: WebContents, shown: boolean): Promise<string> {
-    return (await this.captureRaw(wc, shown)).image
+  private async captureImage(wc: WebContents, shown: boolean, crop?: Rectangle): Promise<string> {
+    return (await this.captureRaw(wc, shown, crop)).image
   }
 
   /**
    * captureImage's work, also reporting whether the JS timeout won and handing back the native promise: the remote
    * loop keeps its busy flag until that promise settles, so a timed-out capture cannot overlap the next one.
    */
-  private async captureRaw(wc: WebContents, shown: boolean): Promise<{ image: string; timedOut: boolean; native: Promise<NativeImage> | null }> {
+  private async captureRaw(wc: WebContents, shown: boolean, crop?: Rectangle): Promise<{ image: string; timedOut: boolean; native: Promise<NativeImage> | null }> {
     let timer: ReturnType<typeof setTimeout> | undefined
     const TIMED_OUT = Symbol('capture_timeout')
     let native: Promise<NativeImage> | null = null
     const timeout = new Promise<typeof TIMED_OUT>((resolve) => { timer = this.later(() => resolve(TIMED_OUT), CAPTURE_TIMEOUT_MS) })
     try {
-      native = shown ? wc.capturePage() : wc.capturePage(undefined, { stayHidden: true })
+      native = shown ? wc.capturePage(crop) : wc.capturePage(crop, { stayHidden: true })
       const image = await Promise.race([native, timeout])
       if (image === TIMED_OUT) return { image: '', timedOut: true, native }
       if (image.isEmpty()) return { image: '', timedOut: false, native }
@@ -3196,6 +3293,7 @@ export class BrowserHost {
       title: wc ? wc.getTitle() : '',
       loading: wc ? wc.isLoading() : false,
       userControl: agent?.userControl ?? false,
+      ...(agent?.doing ? { agentOp: agent.doing } : {}),
       ...(agent?.dialogs?.notice ? { pageMessage: agent.dialogs.notice } : {}),
       ...(agent?.dialogs?.promptUnavailable ? { promptUnavailable: true as const } : {}),
       tabs: tabs.map((tab) => ({ id: tab.id, url: tab.view.webContents.getURL(), title: tab.view.webContents.getTitle(),
@@ -3428,7 +3526,10 @@ export class BrowserHost {
         const before = this.bounds
         this.bounds = { x: Math.round((b.x as number) * zoom), y: Math.round((b.y as number) * zoom),
           width: Math.round((b.width as number) * zoom), height: Math.round((b.height as number) * zoom) }
-        for (const tab of this.tabsOf(conversationId)) tab.view.setBounds(this.bounds)
+        for (const tab of this.tabsOf(conversationId)) {
+          if (this.isOpen(tab) || !this.keepsWidth(tab)) tab.view.setBounds(this.bounds)
+          this.fit(tab)
+        }
         // The panel moved or resized (full screen, a side panel): the overlays follow, the box is placed again and the boxes read again.
         if (before.x !== this.bounds.x || before.y !== this.bounds.y || before.width !== this.bounds.width || before.height !== this.bounds.height) {
           this.hideBox()
@@ -3437,15 +3538,18 @@ export class BrowserHost {
         return { bounds: this.bounds }
       }
       case 'visible':
-        if (typeof visible !== 'boolean') break
+      {
+        // `open`: hidden only because something stands over the page; it keeps its place and its layout under it.
+        const { open } = req as { open?: unknown }
+        if (typeof visible !== 'boolean' || (open !== undefined && typeof open !== 'boolean')) break
         if (visible) {
           const tab = this.selectedTab(conversationId)
           if (tab) this.touch(tab)
           this.show(conversationId)
-        } else if (this.visibleId === conversationId) {
-          this.show(null)
-        }
+        } else if (open) this.show(null, conversationId)
+        else if (this.visibleId === conversationId || this.openId === conversationId) this.show(null)
         return { visible }
+      }
       // The web remote's Tarayıcı panel is on screen (desktopRunner.ts turns its `panel-visible` into this): frames of the agent tab flow while it is.
       case 'remote-panel-visible':
         if (typeof visible !== 'boolean' || (id !== undefined && !positiveInt(id)) || (visible && !positiveInt(id))) break
@@ -3458,7 +3562,7 @@ export class BrowserHost {
         return { visible }
       case 'card-still':
         if (!positiveInt(id)) break
-        return this.card.still(conversationId)
+        return this.card.still(conversationId, (req as { large?: unknown }).large === true)
       // The renderer's full-screen state, for Esc pressed in the native views (escape()).
       case 'full':
         if (typeof on !== 'boolean') break
@@ -3870,12 +3974,17 @@ export class BrowserHost {
       return { ok: false, error: error instanceof Error ? error.message : 'no_window', url: '', title: '' }
     }
     this.actedIn.add(id)
-    this.emitLive(id)
     const wc = tab.view.webContents
     const epoch = this.haltEpoch(id)
     let reply: Reply
     const halted = () => this.haltEpoch(id) !== epoch
     tab.busy++
+    // `describe` is the gateway's own look, not a step of the agent.
+    if (cmd.op !== 'describe') {
+      tab.doing = cmd.op
+      if (!tab.agentUsed) { tab.agentUsed = true; this.fit(tab) }
+    }
+    this.emitLive(id)
     try {
       const result = await this.run(tab, cmd.op, cmd.args && typeof cmd.args === 'object' ? cmd.args : {}, halted)
       // Give an immediate attachment a chance to use the initiating click's approval. A slow one
@@ -3896,8 +4005,10 @@ export class BrowserHost {
       reply = { ok: false, error: halted() ? 'halted' : error instanceof Error ? error.message : String(error), ...this.base(wc) }
     } finally {
       tab.busy--
+      tab.doing = null
       tab.lastAgentCommandAt = this.now()
     }
+    if (reply.ok && cmd.op !== 'describe' && tab.agent) tab.agentActed = true
     const block = tab.fileBlock
     if (reply.ok && block && block.reported < Math.min(FILE_ORIGIN_LIMIT, block.origins.length) && ['navigate', 'back', 'forward', 'reload', 'snapshot'].includes(cmd.op)) {
       reply.notice = `Local file pages cannot load resources from the internet. Blocked: ${block.origins.slice(block.reported).join(', ')}`
@@ -4070,7 +4181,7 @@ export class BrowserHost {
         return {}
       }
       case 'screenshot': {
-        let image: NativeImage = await wc.capturePage(undefined, { stayHidden: true })
+        let image: NativeImage = await wc.capturePage(this.crop(tab), { stayHidden: true })
         if (image.isEmpty()) return { error: 'empty_capture' }
         const { width, height } = image.getSize()
         if (args.full === true) {
