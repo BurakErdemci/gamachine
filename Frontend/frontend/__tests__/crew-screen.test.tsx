@@ -193,6 +193,15 @@ describe('what it sees', () => {
     expect([liveWork.isSeen('b1'), liveWork.isSeen('b2')]).toEqual([false, true])
     liveWork.clear()
   })
+  it('finished work without a kept picture promises none', () => {
+    liveWork.begin({ id: 'b3', surface: 'computer', source: 41, helper: null, anchor: 'a' })
+    act(() => liveWork.change('b3', { shown: true, going: false, frame: null, title: 'mspaint' }))
+    render(<CrewScreen {...props({ helpers: [helper(1), helper(2)] })} />)
+    expect(screen.queryByTestId('crew-sight')).toBeNull()
+    act(() => liveWork.change('b3', { going: true }))
+    expect(screen.getByTestId('crew-sight')).toBeTruthy()
+    liveWork.clear()
+  })
 })
 
 describe('somebody asks', () => {

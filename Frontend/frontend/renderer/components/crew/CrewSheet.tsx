@@ -96,7 +96,8 @@ export const Sight: React.FC<{ name: string; chat: number | null; pictures: stri
   const work = useScreenOf(chat);
   const newest = useNewestPicture(pictures, workspacePath);
   const [show, dialog] = useLightbox(workspacePath);
-  const page = work && (work.going || !newest) ? work : null;
+  // Finished work whose picture was not kept has nothing coming: an empty screen would promise one.
+  const page = work && (work.going || (!newest && work.frame?.src)) ? work : null;
   const src = page ? page.frame?.src : newest?.url;
   // What was drawn before stays under the new one until that has come up.
   const under = useRef<string>();
