@@ -29,20 +29,14 @@ export function castOf(provider?: string | null, model?: string | null): Cast {
 }
 
 const order = (h: Pick<Helper, 'agent_id'>) => Number(h.agent_id);
-/**
- * The number on the forehead: only from the second robot of a kind on, the chat's own agent counted first.
- * So a robot that is already on the page never changes its face because another one came.
- */
-export function numbersOf(lead: Cast | null, helpers: Pick<Helper, 'agent_id' | 'provider_type' | 'model_name'>[]): Map<string, number | undefined> {
-  const seen = new Map<Cast, number>(lead ? [[lead, 1]] : []);
-  const out = new Map<string, number | undefined>();
+/** The number on a robot: only where the helpers have more than one of its kind, each of them then has its own. */
+export function numbersOf(helpers: Pick<Helper, 'agent_id' | 'provider_type' | 'model_name'>[]): Map<string, number | undefined> {
+  const kinds = new Map<Cast, string[]>();
   for (const h of [...helpers].sort((a, b) => (order(a) - order(b)) || 0)) {
     const cast = castOf(h.provider_type, h.model_name);
-    const n = (seen.get(cast) ?? 0) + 1;
-    seen.set(cast, n);
-    out.set(h.agent_id, n > 1 ? n : undefined);
+    kinds.set(cast, [...(kinds.get(cast) ?? []), h.agent_id]);
   }
-  return out;
+  return new Map([...kinds.values()].flatMap(ids => ids.map((id, i): [string, number | undefined] => [id, ids.length > 1 ? i + 1 : undefined])));
 }
 
 // ---- what ----

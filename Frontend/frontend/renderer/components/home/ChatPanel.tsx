@@ -562,7 +562,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               // "Started on its own" line when the parent went on because of it.
               <HelperResultCard
                 content={msg.content}
-                no={numbersOf(leadCast, (helpers ?? []).filter(h => !h.dismissed)).get(parseHelperResult(msg.content)?.agentId ?? '')}
+                no={numbersOf((helpers ?? []).filter(h => !h.dismissed)).get(parseHelperResult(msg.content)?.agentId ?? '')}
                 helper={helpers?.find(h => h.agent_id === parseHelperResult(msg.content)?.agentId) ?? null}
                 latest={!messages.slice(msgIdx + 1).some(m => isHelperResult(m) && parseHelperResult(m.content)?.agentId === parseHelperResult(msg.content)?.agentId)}
                 workspacePath={workspacePath}
@@ -931,7 +931,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         />
 
         {/* The helpers at work. Pressing one opens its conversation today; the full-screen crew view will open from here. */}
-        <HelperWatch key={`crew${activeConvId}`} helpers={helpers} lead={leadCast} asking={askingHelpers} workspacePath={workspacePath} onHere={setCrewHere} onOpen={h => onOpenHelper?.({ agentId: h.agent_id })} />
+        <HelperWatch key={`crew${activeConvId}`} helpers={helpers} asking={askingHelpers} workspacePath={workspacePath} onHere={setCrewHere} onOpen={h => onOpenHelper?.({ agentId: h.agent_id })} />
 
         {/* One line for the whole turn, always at the end: a counter that moves proves the turn is alive ("is it stuck?"). */}
         {leadStand && (

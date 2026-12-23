@@ -148,7 +148,7 @@ const Member: React.FC<{
  * out its real work, what that is in a few words, and over the one that plays the game as it saw it last.
  * One that is done carries its result down to the agent and its place closes.
  */
-export const HelperWatch: React.FC<{ helpers?: Helper[]; lead?: Cast | null; asking?: ReadonlySet<number>; workspacePath?: string | null; onOpen?: (h: Helper) => void; /** Somebody of the crew is still on the page, also after the work is over. */ onHere?: (on: boolean) => void }> = ({ helpers = [], lead = null, asking, workspacePath, onOpen, onHere }) => {
+export const HelperWatch: React.FC<{ helpers?: Helper[]; asking?: ReadonlySet<number>; workspacePath?: string | null; onOpen?: (h: Helper) => void; /** Somebody of the crew is still on the page, also after the work is over. */ onHere?: (on: boolean) => void }> = ({ helpers = [], asking, workspacePath, onOpen, onHere }) => {
   const [, redraw] = useReducer((n: number) => n + 1, 0);
   // Who is on the page: everybody at work, and those who finished before our eyes until they have left.
   const here = useRef(new Map<string, Helper>()).current;
@@ -157,7 +157,7 @@ export const HelperWatch: React.FC<{ helpers?: Helper[]; lead?: Cast | null; ask
   for (const [id, h] of listed) if (h.status === 'running' || here.has(id)) here.set(id, h);
   const crew = [...here.values()].sort((a, b) => Number(a.agent_id) - Number(b.agent_id) || 0);
   const pictured = new Set(crew.filter(h => h.pictures?.length).slice(0, WATCH_MOST).map(h => h.agent_id));
-  const numbers = numbersOf(lead, [...listed.values()]);
+  const numbers = numbersOf([...listed.values()]);
   // In the same frame its room is kept in: the thread is never a cell shorter in between.
   const gone = useRef((id: string) => { here.delete(id); flushSync(redraw); }).current;
   const anybody = crew.length > 0;

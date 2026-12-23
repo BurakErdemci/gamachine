@@ -42,11 +42,14 @@ describe('the drawing', () => {
   it('every robot is its own and shows one look, one mouth and at most one thing at a time', () => {
     expect(new Set(CASTS.map(c => stillRobot(c))).size).toBe(CASTS.length)
     for (const cast of CASTS) for (const full of [false, true]) {
-      const { container, unmount } = render(<Robot cast={cast} phase="write" full={full} no={2} />)
+      const { container, unmount, rerender } = render(<Robot cast={cast} phase="write" full={full} no={2} />)
       const el = container.querySelector<HTMLElement>('.rb')!
       expect([el.dataset.eyes, el.dataset.mouth, el.dataset.held]).toEqual(['busy', 'small', 'keys'])
       expect(el.getAttribute('aria-hidden')).toBe('true')
       expect(el.querySelector('text')?.textContent).toBe('2')
+      rerender(<Robot cast={cast} phase="write" full={full} />)
+      expect(container.querySelector('.rb')).toBe(el)
+      expect(el.querySelector<SVGGElement>('.rb-no')!.style.display).toBe('none')
       expect(el.querySelectorAll('[id]')).toHaveLength(0)
       unmount()
     }
@@ -114,10 +117,10 @@ describe('the helpers', () => {
   })
   it('the name read aloud says which program it is, and pressing it opens its conversation', () => {
     const onOpen = vi.fn()
-    render(<HelperWatch lead="codex" helpers={[helper(1), helper(2, { model_name: 'claude-opus-5-6' })]} onOpen={onOpen} />)
+    render(<HelperWatch helpers={[helper(1), helper(2, { model_name: 'claude-opus-5-6' }), helper(3)]} onOpen={onOpen} />)
     const [a, b] = screen.getAllByRole('button')
     const said = (el: Element) => el.querySelector('.crew-words')!.textContent
-    expect(said(a)).toBe(`h1 · Codex 2: ${cevir('now.think')}`)
+    expect(said(a)).toBe(`h1 · Codex 1: ${cevir('now.think')}`)
     expect(said(b)).toBe(`h2 · Claude Code: ${cevir('now.think')}`)
     fireEvent.click(b)
     expect(onOpen.mock.calls[0][0].agent_id).toBe('2')
