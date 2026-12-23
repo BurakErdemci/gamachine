@@ -2503,7 +2503,7 @@ export class BrowserHost {
    */
   private fit(tab: Tab): void {
     const client = tab.view.webContents.debugger
-    if (!tab.agent || !tab.agentUsed || !tab.alive || tab.view.webContents.isCrashed?.() || !client?.isAttached?.()) return
+    if (!this.keepsWidth(tab) || !tab.alive || tab.view.webContents.isCrashed?.()) return
     const open = this.isOpen(tab)
     if (open && this.bounds.width < LEAST_PANE_WIDTH) return
     const next = fitPage(open ? this.bounds : null)
@@ -2512,6 +2512,11 @@ export class BrowserHost {
     tab.fit = next
     client.sendCommand('Emulation.setDeviceMetricsOverride', { width: next.width, height: next.height, scale: next.scale, deviceScaleFactor: 0, mobile: false })
       .catch(() => { if (tab.fit === next) tab.fit = null })
+  }
+
+  /** The agent works in it, and its layout can be told; without the debugger it is as wide as the panel, like any tab. */
+  private keepsWidth(tab: Tab): boolean {
+    return tab.agent && tab.agentUsed && tab.view.webContents.debugger?.isAttached?.() === true
   }
 
   /** Panel pixels for one CSS pixel of the tab's page. */
@@ -3522,7 +3527,7 @@ export class BrowserHost {
         this.bounds = { x: Math.round((b.x as number) * zoom), y: Math.round((b.y as number) * zoom),
           width: Math.round((b.width as number) * zoom), height: Math.round((b.height as number) * zoom) }
         for (const tab of this.tabsOf(conversationId)) {
-          if (!tab.agentUsed || !tab.agent || this.isOpen(tab)) tab.view.setBounds(this.bounds)
+          if (this.isOpen(tab) || !this.keepsWidth(tab)) tab.view.setBounds(this.bounds)
           this.fit(tab)
         }
         // The panel moved or resized (full screen, a side panel): the overlays follow, the box is placed again and the boxes read again.
