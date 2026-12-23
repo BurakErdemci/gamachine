@@ -297,8 +297,24 @@ describe('BrowserPanel', () => {
     dialog.dataset.overlay = '1'
     act(() => { document.body.appendChild(dialog) })
     act(() => { observers.forEach(cb => cb()) })
-    await waitFor(() => expect(calls('visible').at(-1)).toEqual({ op: 'visible', conversationId: 3, visible: false }))
+    await waitFor(() => expect(calls('visible').at(-1)).toEqual({ op: 'visible', conversationId: 3, visible: false, open: true }))
     act(() => { dialog.remove() })
+    act(() => { observers.forEach(cb => cb()) })
+    await waitFor(() => expect(calls('visible').at(-1)).toEqual({ op: 'visible', conversationId: 3, visible: true }))
+  })
+
+  it('does not flash the page up when the panel opens under something', async () => {
+    const { rerender } = render(<BrowserPanel visible={false} conversationId={3} {...props()} />)
+    await waitFor(() => expect(listeners.has('browser-live')).toBe(true))
+    push(live())
+    const flight = document.createElement('div')
+    flight.setAttribute('role', 'dialog')
+    flight.dataset.overlay = '1'
+    document.body.appendChild(flight)
+    rerender(<BrowserPanel visible conversationId={3} {...props()} />)
+    await waitFor(() => expect(calls('visible').at(-1)).toEqual({ op: 'visible', conversationId: 3, visible: false, open: true }))
+    expect(calls('visible').some(c => c.visible)).toBe(false)
+    act(() => { flight.remove() })
     act(() => { observers.forEach(cb => cb()) })
     await waitFor(() => expect(calls('visible').at(-1)).toEqual({ op: 'visible', conversationId: 3, visible: true }))
   })

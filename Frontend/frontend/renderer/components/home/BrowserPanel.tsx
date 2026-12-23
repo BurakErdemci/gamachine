@@ -8,6 +8,7 @@ import { addNotesFromEvent, addPageChip, BROWSER_NOTES_CHANNEL, isAnnotateShortc
 import { BrowserTabs, SuggestionList, type BrowserTab } from './BrowserTabs';
 import { NewTabPanel } from './newtab/NewTabPanel';
 import { isRemotePage, watchRemoteStatus } from '../../lib/remote/transport';
+import { ipcOf } from '../../lib/ipc';
 
 /** Main-process event and invoke channel for the agent browser (docs/agent-browser.md). */
 export const BROWSER_CHANNEL = 'browser-live';
@@ -67,7 +68,6 @@ function toTabs(raw: unknown): BrowserTab[] {
   }] : []));
 }
 
-const ipcOf = (): any => (typeof window !== 'undefined' ? (window as any).ipc : null);
 
 const invoke = (payload: Record<string, unknown>) =>
   Promise.resolve(ipcOf()?.invoke?.(BROWSER_CHANNEL, payload)).catch(() => undefined);
@@ -129,6 +129,12 @@ const OVERLAY_SELECTOR = '[role="dialog"], [role="alertdialog"], [role="menu"], 
 // The collapsed floating chat (home.tsx, shell.css) is hidden but keeps its boxes: nothing inside it covers the page.
 const COLLAPSED_CHAT = '[data-bf-chat="closed"] .app-main';
 
+/** Something drawn in the window stands over the page's place. */
+const coveredNow = (el: Element) => {
+  const r = el.getBoundingClientRect();
+  return Array.from(document.querySelectorAll(OVERLAY_SELECTOR))
+    .some(o => !el.contains(o) && !o.closest(COLLAPSED_CHAT) && intersects(r, o.getBoundingClientRect()));
+};
 const intersects = (a: DOMRect, b: DOMRect) =>
   a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0
   && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
@@ -215,9 +221,7 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
       lastBounds.current = key;
       void invoke({ op: 'set-bounds', conversationId: chatId.current, bounds });
     }
-    const hit = Array.from(document.querySelectorAll(OVERLAY_SELECTOR))
-      .some(o => !el.contains(o) && !o.closest(COLLAPSED_CHAT) && intersects(r, o.getBoundingClientRect()));
-    setCovered(hit);
+    setCovered(coveredNow(el));
   }, [remote]);
 
   // Entering or leaving full screen, or opening or collapsing the floating chat, moves the page area: measure at once
@@ -275,10 +279,16 @@ export function BrowserPanel({ visible, conversationId, running, onStop, onNeedC
   }, [measure]);
 
   const blank = state.active && (state.url === '' || state.url === 'about:blank');
-  const show = visible && state.active && !covered && !blank && conversationId != null;
+  const open = visible && state.active && !blank && conversationId != null;
+  const show = open && !covered;
   useEffect(() => {
-    if (!remote && conversationId != null) void invoke({ op: 'visible', conversationId, visible: show });
-  }, [show, conversationId, remote]);
+    if (remote || conversationId == null) return;
+    // `covered` is from the last measure: when the panel opens under something, the page must not flash up first.
+    const free = show && !(hostRef.current && coveredNow(hostRef.current));
+    if (show && !free) setCovered(true);
+    // Under a cover the page keeps its place (`open`): it is not laid out anew for every menu that opens over it.
+    void invoke({ op: 'visible', conversationId, visible: free, ...(open && !free ? { open: true } : {}) });
+  }, [show, open, conversationId, remote]);
   // Leaving a chat (or the panel) hides that chat's view.
   useEffect(() => () => {
     if (!remote && conversationId != null) void invoke({ op: 'visible', conversationId, visible: false });
