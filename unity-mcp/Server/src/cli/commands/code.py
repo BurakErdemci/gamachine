@@ -8,6 +8,7 @@ from typing import Optional, Any
 from cli.utils.config import get_config
 from cli.utils.output import format_output, print_error, print_info, print_success
 from cli.utils.connection import run_command, handle_unity_errors
+from transport.plugin_hub import SNIPPET_CALL_BUDGET
 
 
 @click.group()
@@ -48,7 +49,7 @@ def execute(source: Optional[str], file: Optional[str], no_safety_checks: bool):
         "safety_checks": not no_safety_checks,
     }
 
-    result = run_command("execute_code", params, config)
+    result = run_command("execute_code", params, config, timeout=max(config.timeout, SNIPPET_CALL_BUDGET + 5))
     click.echo(format_output(result, config.format))
     _print_execution_result(result)
 
@@ -81,7 +82,10 @@ def replay(index: int):
         unity-mcp code replay 3
     """
     config = get_config()
-    result = run_command("execute_code", {"action": "replay", "index": index}, config)
+    result = run_command(
+        "execute_code", {"action": "replay", "index": index}, config,
+        timeout=max(config.timeout, SNIPPET_CALL_BUDGET + 5),
+    )
     click.echo(format_output(result, config.format))
     _print_execution_result(result)
 

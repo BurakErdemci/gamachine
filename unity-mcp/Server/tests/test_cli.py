@@ -1537,3 +1537,31 @@ class TestTextureCommands:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("action, argument", [("execute", "return 1;"), ("replay", "0")])
+def test_cli_snippet_http_timeout_budget_and_guidance(runner, action, argument):
+    import httpx
+    from unittest.mock import AsyncMock
+    from transport.plugin_hub import SNIPPET_CALL_BUDGET
+
+    post = AsyncMock(side_effect=httpx.ReadTimeout("slow editor"))
+    with patch.object(httpx.AsyncClient, "post", post):
+        result = runner.invoke(cli, ["code", action, argument])
+
+    assert result.exit_code == 1
+    assert post.await_args.kwargs["timeout"] > SNIPPET_CALL_BUDGET
+    assert "may still be running in Unity" in result.output
+    assert "get_history" in result.output
+    assert "Do not resend" in result.output
+
+
+@pytest.mark.asyncio
+async def test_cli_snippet_timeout_guidance_with_explicit_short_timeout():
+    import httpx
+    from unittest.mock import AsyncMock
+    from cli.utils.connection import UnityConnectionError, send_command
+
+    with patch.object(httpx.AsyncClient, "post", AsyncMock(side_effect=httpx.ReadTimeout("slow editor"))):
+        with pytest.raises(UnityConnectionError, match="may still be running in Unity"):
+            await send_command("execute_code", {"action": "execute"}, timeout=1)
