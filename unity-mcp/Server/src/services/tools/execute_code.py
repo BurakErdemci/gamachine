@@ -21,6 +21,7 @@ from services.tools import get_unity_instance_from_context
 # Not from play_capture: importing a tool here would register it early and change the tool order.
 from services.tools._playtest_common import MAX_SIZE, MIN_SIZE, is_int, shape_image_result, validate_views
 from transport.unity_transport import send_with_unity_instance
+from models.models import MCPResponse
 from transport.plugin_hub import SNIPPET_CALL_BUDGET, snippet_reply_unknown, snippet_timed_out
 from transport.legacy.unity_connection import async_send_command_with_retry
 
@@ -198,10 +199,14 @@ async def execute_code(
             message = f"Project compile clean. {message}"
         return {"success": False, "message": message, "data": None}
 
+    if isinstance(response, MCPResponse):
+        response = response.model_dump()
     if not isinstance(response, dict):
-        return {"success": False, "message": str(response)}
+        return {"success": False, "message": str(response) or "Unity command failed."}
 
-    message = response.get("message", response.get("error", ""))
+    message = response.get("message") or response.get("error") or ""
+    if not response.get("success") and not message:
+        message = "Unity command failed."
     if runs_code and not response.get("success"):
         detail = response.get("error") or message or ""
         data = response.get("data")
