@@ -7,6 +7,7 @@ import { isIP } from 'net'
 import path from 'path'
 import { gamachinePorts, isAllowedNavigation, isAllowedRequest, isLoopbackAddress, isLoopbackHost, isPrivateAddress, pageOriginOf, resolvesToPrivate, tempRoot, type LookupAll, type NavigationContext, type PageOrigin } from './browser-url-policy'
 import { historyUrl, type BrowserHistory } from './browser-history'
+import { BrowserCard, FIELD_CHECK } from './browser-card'
 import { mt, uiLanguage, type UiLang } from './main-i18n'
 
 // persist: keeps one login for every chat's tab and across app restarts.
@@ -115,6 +116,8 @@ const MAX_CAPTURE_SIDE = 1600
 const CAPTURE_JPEG_QUALITY = 80
 const CAPTURE_TIMEOUT_MS = 4_000
 const REMOTE_FRAME_GAP_MS = 1_000
+/** The size of a hidden page before the panel has ever been measured. */
+const UNSEEN_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 }
 // A remote capture whose native promise never settles is given up after this long, so a hung tab cannot
 // freeze the picture for good (well above CAPTURE_TIMEOUT_MS; a different chat is never blocked meanwhile).
 const REMOTE_FRAME_CEILING_MS = 15_000
@@ -279,6 +282,8 @@ export interface BrowserHostDeps {
   history?: Pick<BrowserHistory, 'visit' | 'update' | 'list' | 'clear' | 'flush'> & Partial<Pick<BrowserHistory, 'remove' | 'clearSince'>>
   /** Decides which modifier the tab shortcuts use (Cmd on darwin, Ctrl elsewhere); defaults to process.platform. */
   platform?: string
+  /** Whether the main window is on screen (not hidden, not minimised); the chat's live card is not captured otherwise. */
+  windowVisible?: () => boolean
   /** Called on every halt so the command server can drop what is still queued: one chat, or every chat with null. */
   onHalt?: (conversationId: number | null) => void
   now?: () => number
@@ -703,6 +708,20 @@ export const PAGE_LIB = String.raw`(() => {
     },
     mark() {
       return here();
+    },
+    // For the live card in the chat (browser-card.ts). It scrolls exactly as the click or fill right after it does.
+    spot(a) {
+      const r = resolve(a.snapshotId, a.ref);
+      if (r.error) return r;
+      r.el.scrollIntoView({ block: 'center', inline: 'center' });
+      const b = r.el.getBoundingClientRect();
+      // Under a cookie banner or a dialog the element is acted on but not seen: then only its name goes out.
+      const top = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+      if (!top || !(r.el.contains(top) || top.contains(r.el))) return { x: 0, y: 0, w: 0, h: 0, name: nameOf(r.el) };
+      return { x: b.left / innerWidth, y: b.top / innerHeight, w: b.width / innerWidth, h: b.height / innerHeight, name: nameOf(r.el) };
+    },
+    guarded() {
+      return { guarded: ${FIELD_CHECK} };
     },
   };
 })();`
@@ -1241,6 +1260,27 @@ export class BrowserHost {
   private runtime: { port: number; token: string } | null = null
   /** The ports the backend said are Gamachine's (sent with every command); null until it has, which refuses all loopback. */
   private deniedPorts: Set<number> | null = null
+  /** Pictures of the agent's tab for the card in the chat. */
+  private readonly card = new BrowserCard({
+    page: (id) => {
+      const tab = this.agentTab(id)
+      // A tab the user opened that became the agent's counts from the agent's first step in it.
+      if (!tab || (tab.lastAgentCommandAt === null && tab.busy === 0)) return null
+      return { wc: tab.view.webContents, shown: this.isShown(tab), held: tab.userControl, generation: tab.navGen }
+    },
+    ask: (id, fn, args) => {
+      const tab = this.agentTab(id)
+      return tab ? this.page(tab, fn, args) : Promise.reject(new Error('no_tab'))
+    },
+    send: (channel, payload) => {
+      const win = this.deps.window()
+      if (!win || win.isDestroyed()) return
+      try { win.webContents.send(channel, payload) } catch { /* window closing */ }
+    },
+    windowVisible: () => this.deps.windowVisible?.() ?? true,
+    later: ((work: () => void, ms: number) => this.later(work, ms)) as typeof setTimeout,
+    clear: (timer) => this.clear(timer),
+  })
   private stopped = false
   private historySaved: Promise<boolean> | null = null
   private pollTimer: ReturnType<typeof setTimeout> | null = null
@@ -1331,6 +1371,7 @@ export class BrowserHost {
       if (this.pollTimer) this.clear(this.pollTimer)
       this.pollTimer = null
       this.setRemoteFrames(null)
+      this.card.watch(null)
       this.destroyView()
       void this.report()
     }
@@ -1906,7 +1947,8 @@ export class BrowserHost {
     this.wire(tab)
     if (agent) this.handleAgentDialogs(tab)
     win.contentView.addChildView(view)
-    view.setBounds(this.bounds)
+    // Until the panel has been measured once a hidden page would have no size at all: nothing to lay out, nothing to draw.
+    view.setBounds(this.bounds.width > 0 && this.bounds.height > 0 ? this.bounds : UNSEEN_BOUNDS)
     this.tabs.set(tab.id, tab)
     if (!this.selectedTab(conversationId)) this.selected.set(conversationId, tab.id)
     this.layout()
@@ -3169,6 +3211,7 @@ export class BrowserHost {
     const win = this.deps.window()
     if (!win || win.isDestroyed()) return
     const payload = this.livePayload(conversationId)
+    this.card.poke(conversationId)
     try { win.webContents.send(BROWSER_LIVE_CHANNEL, error ? { ...payload, error } : payload) } catch { /* window closing */ }
   }
 
@@ -3408,6 +3451,14 @@ export class BrowserHost {
         if (typeof visible !== 'boolean' || (id !== undefined && !positiveInt(id)) || (visible && !positiveInt(id))) break
         this.setRemoteFrames(visible && !this.stopped ? conversationId : null)
         return { visible }
+      // The live card in the chat is on screen for a chat's agent tab (or no longer: visible false).
+      case 'card-watch':
+        if (typeof visible !== 'boolean' || (visible && !positiveInt(id))) break
+        this.card.watch(visible && !this.stopped ? conversationId : null, (req as { large?: unknown }).large === true)
+        return { visible }
+      case 'card-still':
+        if (!positiveInt(id)) break
+        return this.card.still(conversationId)
       // The renderer's full-screen state, for Esc pressed in the native views (escape()).
       case 'full':
         if (typeof on !== 'boolean') break
@@ -3573,7 +3624,7 @@ export class BrowserHost {
           }
         })
         // The login may be gone whatever the outcome, so the backend drops the chats' grants like after a full clear.
-        if (accepted.value) await this.report(true)
+        if (accepted.value) { this.card.forget({ site }); await this.report(true) }
         return result
       }
       case 'close': {
@@ -3591,6 +3642,7 @@ export class BrowserHost {
         this.closed.delete(conversationId)
         // Only a deleted chat is closed; evict and clear keep the id so a Stop still reaches the backend.
         this.actedIn.delete(conversationId)
+        this.card.forget({ conversationId })
         return this.livePayload(conversationId)
       }
       case 'clear-browsing-data': {
@@ -3598,6 +3650,7 @@ export class BrowserHost {
           this.clearGen++
           // Every chat's running and queued agent commands end with the clear.
           this.stopLocal(null)
+          this.card.forget('all')
           // Tabs go first so no page writes new cookies between the clear and its close.
           this.destroyView()
           this.forgetClosed(() => true)
@@ -3952,6 +4005,7 @@ export class BrowserHost {
       }
       case 'click':
         if (!needsRef()) return { error: 'bad_args' }
+        void this.card.aim(tab.conversationId, ref)
         return this.page(tab, 'click', ref, true)
       case 'fill':
         if (!needsRef() || typeof args.value !== 'string') return { error: 'bad_args' }
@@ -3969,6 +4023,7 @@ export class BrowserHost {
           if (halted()) return 'halted'
           return wc.isLoadingMainFrame() || tab.navGen !== navGen || wc.getURL() !== url ? 'page_changed' : null
         }
+        void this.card.aim(tab.conversationId, ref)
         const filled = await this.page(tab, 'fill', { ...ref, value: args.value }, true)
         if (!filled.rich) return filled
         // The page only selected the editor's content; the value goes in as real input from here, once nothing has changed since.
@@ -3988,6 +4043,7 @@ export class BrowserHost {
       }
       case 'select':
         if (!needsRef() || typeof args.option !== 'string') return { error: 'bad_args' }
+        void this.card.aim(tab.conversationId, ref)
         return this.page(tab, 'select', { ...ref, option: args.option }, true)
       case 'describe':
         if (args.focused === true) return this.page(tab, 'describe', { focused: true })

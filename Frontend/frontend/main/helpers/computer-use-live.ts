@@ -226,6 +226,8 @@ export class ComputerLive {
   // Apart from panelVisible so the desktop panel closing never stops the phone's frames, nor the other way round;
   // the desktop renderer clears it when the last remote subscription of the live channel ends.
   private remoteVisible = false
+  // The live card in the chat is on screen (op 'card-visible', renderer/components/home/LiveWork.tsx).
+  private cardVisible = false
   private indicator: IndicatorWindow | null = null
   private shortcutOn = false
   private proxy: Proxy | null = null
@@ -385,6 +387,11 @@ export class ComputerLive {
         this.remoteVisible = visible
         this.updateCapture()
         return { remoteVisible: visible }
+      case 'card-visible':
+        if (typeof visible !== 'boolean') break
+        this.cardVisible = visible
+        this.updateCapture()
+        return { cardVisible: visible }
       case 'halt':
         return this.halt()
       case 'halted':
@@ -565,8 +572,8 @@ export class ComputerLive {
 
   private wantsFrames() {
     return this.live && this.deps.host.running && !!this.deps.host.socketPath && !!this.target?.pid
-      // The Computer tab, a paired browser's Screen tab or the floating preview needs live frames.
-      && (this.panelVisible || this.remoteVisible || this.indicatorOpen())
+      // The Computer tab, a paired browser's Screen tab, the card in the chat or the floating preview needs live frames.
+      && (this.panelVisible || this.remoteVisible || this.cardVisible || this.indicatorOpen())
   }
 
   private updateCapture() {

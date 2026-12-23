@@ -4,6 +4,8 @@ import { useLang, type TKey } from '../../../lib/i18n';
 import { confirmDialog } from '../../ui/ConfirmDialog';
 import { LIVE_FEATURES_EVENT } from '../../../lib/liveFeatures';
 import { stripBidi } from '../../../lib/modelText';
+import { isRemotePage } from '../../../lib/remote/transport';
+import { useKeepComputerPicture } from '../../../lib/liveWork';
 import {
   computerUseStatus, hasComputerUseSettingsIpc, isComputerUseError, openScreenSettings, removeComputerGrant,
   requestAccessibility, restartComputerUse, setComputerUseCardsOff, setComputerUseEnabled, type ComputerUseStatus,
@@ -103,6 +105,7 @@ export const ComputerUsePage = ({ saved, showToast }: { saved: () => void; showT
     }
   };
 
+  const [keepPicture, setKeepPicture] = useKeepComputerPicture();
   const enabled = status?.settings.enabled === true;
   const available = status?.available === true;
   const perms = status?.permissions;
@@ -180,6 +183,12 @@ export const ComputerUsePage = ({ saved, showToast }: { saved: () => void; showT
               />
             )}
           />
+          {!isRemotePage() && <SetRow
+            testId="cu-keep-row"
+            name={t('cu.set.keepPicture')}
+            hint={t(keepPicture ? 'cu.set.keepPictureOn' : 'cu.set.keepPictureOff')}
+            control={<SetSwitch checked={keepPicture} onToggle={() => { setKeepPicture(!keepPicture); saved(); }} label={t('cu.set.keepPicture')} disabled={!desktop} testId="cu-keep-switch" />}
+          />}
         </SetCard>
         {msg && (
           <p data-testid="cu-msg" className={`set-msg ${msg.ok ? 'set-msg-ok' : 'set-msg-err'}`} role={msg.ok ? 'status' : 'alert'}>

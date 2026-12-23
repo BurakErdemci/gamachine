@@ -104,6 +104,7 @@ import { useLiveSide, shownSides, viewSide } from '../lib/liveSide';
 import { useLiveFeatures } from '../lib/liveFeatures';
 import { browserRunningIn, useBrowserActiveChats, useComputerRunning } from '../lib/liveRunning';
 import { LivePane } from '../components/home/LivePane';
+import { LiveWorkContext, useLiveWork, WorkPane } from '../components/home/LiveWork';
 import { useBrowserFull } from '../lib/browserFull';
 import { stripBidi } from '../lib/modelText';
 import { usePhoneLayout, usePhoneRoute } from '../lib/mobile';
@@ -471,7 +472,7 @@ export default function Home() {
   // since the v4 column swap; the chat is the main stage and is never hidden. Width modes
   // dar / yarim / odak replace P2's drag handle (lib/workspacePanel.ts).
   const ws = useWorkspacePanel();
-  const { reveal: wsReveal, setOpen: setWsOpen, setTab: setWsTab, leaveHelper: wsLeaveHelper } = ws;
+  const { reveal: wsReveal, setOpen: setWsOpen, setTab: setWsTab, leaveHelper: wsLeaveHelper, setWidth: setWsWidth } = ws;
   // Below 1100 px the sidebar and the panel take turns beside the chat (lib/workspacePanel.ts).
   const narrowWindow = useNarrowWindow();
   useOneSideColumnWhenNarrow(narrowWindow,
@@ -554,29 +555,41 @@ export default function Home() {
     const off = ipc.on('computer-use-live-open', () => { pickLive('bilgisayar'); wsReveal('canli'); });
     return () => { if (typeof off === 'function') off(); };
   }, [ipc, wsReveal, pickLive]);
-  // Open the tab once per run without focusing the window so the agent's target app keeps focus.
+  // A run never opens the panel or changes its tab: the work shows as a card in the chat (LiveWork) and a click opens it here.
+  // Only an open Canlı tab follows, once per run, to the side the agent is working on.
   const wsViewRef = useRef({ open: ws.open, tab: ws.tab, side: liveView as string });
   wsViewRef.current = { open: ws.open, tab: ws.tab, side: liveView };
   const computerTracker = useMemo(() => createLiveRevealTracker(() => {
     if (!mayRevealComputer(wsViewRef.current)) return;
-    if (liveAutoReveal('bilgisayar')) { setLiveRunning('bilgisayar', true); wsReveal('canli'); }
-  }), [liveAutoReveal, setLiveRunning, wsReveal]);
+    if (liveAutoReveal('bilgisayar')) setLiveRunning('bilgisayar', true);
+  }), [liveAutoReveal, setLiveRunning]);
   const computerRunning = useComputerRunning(ipc, computerTracker);
   useEffect(() => { setLiveRunning('bilgisayar', computerRunning); }, [computerRunning, setLiveRunning]);
-  // The agent browser opens its tab the same way: once per run, when main reports it active for the open chat's running turn.
+  // The browser side is chosen the same way: once per run, when main reports it active for the open chat's running turn.
   const openChatRef = useRef({ id: chat.activeConvId, loading: chat.loading });
   openChatRef.current = { id: chat.activeConvId, loading: chat.loading };
   const browserTracker = useMemo(() => createLiveRevealTracker(
-    () => { if (liveAutoReveal('tarayici')) { setLiveRunning('tarayici', true); wsReveal('canli'); } },
+    () => { if (liveAutoReveal('tarayici')) setLiveRunning('tarayici', true); },
     id => id === openChatRef.current.id && openChatRef.current.loading,
-  ), [liveAutoReveal, setLiveRunning, wsReveal]);
+  ), [liveAutoReveal, setLiveRunning]);
   const browserChats = useBrowserActiveChats(ipc, chat.activeConvId, browserTracker);
   const browserRunning = browserRunningIn(browserChats, chat.activeConvId, chat.loading);
-  // The retained tab outlives the turn: its end re-arms the reveal so the next turn opens Canlı again.
+  // The retained tab outlives the turn: its end re-arms the choice so the next turn makes it again.
   useEffect(() => {
     if (!chat.loading && chat.activeConvId !== null) browserTracker({ active: false, conversationId: chat.activeConvId });
   }, [chat.loading, chat.activeConvId, browserTracker]);
   useEffect(() => { setLiveRunning('tarayici', browserRunning); }, [browserRunning, setLiveRunning]);
+  // The agent's browser and computer work as live cards in the chat; a click opens the Canlı tab on it.
+  const revealLive = useCallback((side: 'bilgisayar' | 'tarayici', wide?: boolean) => {
+    pickLive(side);
+    wsReveal('canli');
+    if (wide && !narrowWindow) setWsWidth(w => (w === 'dar' ? 'yarim' : w));
+  }, [pickLive, wsReveal, setWsWidth, narrowWindow]);
+  const liveWork = useLiveWork({
+    chat: chat.activeConvId, user: auth.user?.id, answer: chat.messages.findLast(m => m.role === 'assistant'), helpers: helpers.helpers,
+    side: ws.open && ws.tab === 'canli' && liveAny ? liveView : null, reveal: revealLive,
+    onStop: chat.stopMessage, onStopHelper: helpers.stop, onOpenHelper: useCallback(h => showHelper({ agentId: h.agent_id }), [showHelper]),
+  });
   const [projectProblems, setProjectProblems] = useState<Record<string, any[]>>({});
   // Chat'te '/' autocomplete için Claude Code slash komutları + skill'ler (backend'den)
   const [slashCommands, setSlashCommands] = useState<string[]>([]);
@@ -1576,7 +1589,7 @@ export default function Home() {
         {/* The scroll listener sits on `.thread`, the element that actually scrolls (measured
             before the swap: ChatPanel's own root never overflows, so a handler there would
             never fire). The empty new chat takes the thread's place. */}
-        {threadWrap(<ChatPanel {...chatPanelProps} mcpWorkspaceCheckPending={mcp.gateWorkspaceCheckPending} />)}
+        <LiveWorkContext.Provider value={liveWork}>{threadWrap(<ChatPanel {...chatPanelProps} mcpWorkspaceCheckPending={mcp.gateWorkspaceCheckPending} />)}</LiveWorkContext.Provider>
 
         <div className="composer-wrap" data-guide="composer">
           <SessionReportPanel
@@ -1695,7 +1708,7 @@ export default function Home() {
                 running={live.running}
                 shown={liveShown}
                 computer={<ComputerLivePanel visible={ws.open && ws.tab === 'canli' && liveView === 'bilgisayar'} />}
-                browser={<BrowserPanel visible={ws.open && ws.tab === 'canli' && liveView === 'tarayici'} conversationId={chat.activeConvId} running={chat.loading} onStop={chat.stopMessage} onNeedChat={() => chat.createNewConversation()} full={browserFull.full} onToggleFull={browserFull.toggle} chatOpen={browserFull.chatOpen} onToggleChat={browserFull.toggleChat} />}
+                browser={<><WorkPane api={liveWork} /><BrowserPanel visible={ws.open && ws.tab === 'canli' && liveView === 'tarayici' && !liveWork.watching} conversationId={chat.activeConvId} running={chat.loading} onStop={chat.stopMessage} onNeedChat={() => chat.createNewConversation()} full={browserFull.full} onToggleFull={browserFull.toggle} chatOpen={browserFull.chatOpen} onToggleChat={browserFull.toggleChat} /></>}
               />
             ) } : {}),
             ...(openHelper ? { yardimci: (

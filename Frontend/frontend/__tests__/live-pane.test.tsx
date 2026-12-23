@@ -374,26 +374,26 @@ describe('Canlı reveal wiring in the page', () => {
   }
   const emit = (channel: string, raw: unknown) => act(() => { listeners.get(channel)!(raw) })
 
-  // The page's wiring: the reveal marks the side running first, then opens the tab; the fallback leaves Canlı when no side is shown.
+  // The page's wiring: a run marks its side and never opens the panel or changes its tab; the fallback leaves Canlı when no side is shown.
   function usePage(chat: { activeConvId: number; loading: boolean }) {
     const ws = useWorkspacePanel()
     const live = useLiveSide()
     const features = { computer: false, browser: false }
     const shown = shownSides(features, live.running)
     const { setRunning, autoReveal } = live
-    const { reveal, setTab } = ws
+    const { setTab } = ws
     const openChat = React.useRef(chat)
     openChat.current = chat
     const reveals = React.useRef(0)
     const computerTracker = React.useMemo(() => createLiveRevealTracker(() => {
-      if (autoReveal('bilgisayar')) { setRunning('bilgisayar', true); reveals.current++; reveal('canli') }
-    }), [autoReveal, setRunning, reveal])
+      if (autoReveal('bilgisayar')) { setRunning('bilgisayar', true); reveals.current++ }
+    }), [autoReveal, setRunning])
     const computerRunning = useComputerRunning(ipc, computerTracker)
     React.useEffect(() => { setRunning('bilgisayar', computerRunning) }, [computerRunning, setRunning])
     const browserTracker = React.useMemo(() => createLiveRevealTracker(
-      () => { if (autoReveal('tarayici')) { setRunning('tarayici', true); reveals.current++; reveal('canli') } },
+      () => { if (autoReveal('tarayici')) { setRunning('tarayici', true); reveals.current++ } },
       id => id === openChat.current.activeConvId && openChat.current.loading,
-    ), [autoReveal, setRunning, reveal])
+    ), [autoReveal, setRunning])
     const browserChats = useBrowserActiveChats(ipc, chat.activeConvId, browserTracker)
     const browserRunning = browserRunningIn(browserChats, chat.activeConvId, chat.loading)
     React.useEffect(() => {
@@ -408,23 +408,29 @@ describe('Canlı reveal wiring in the page', () => {
 
   afterEach(() => { listeners.clear() })
 
-  it('keeps the revealed Canlı tab when a computer run arrives with its feature off', async () => {
+  it('leaves the panel alone when a computer run arrives, and keeps an opened Canlı tab', async () => {
     const { result } = renderHook(() => usePage({ activeConvId: 1, loading: true }))
     await act(async () => {})
+    const before = [result.current.ws.open, result.current.ws.tab]
     emit('computer-use-live', { active: true, conversationId: 1 })
+    expect([result.current.ws.open, result.current.ws.tab]).toEqual(before)
+    act(() => { result.current.ws.reveal('canli') })
     expect(result.current.ws.tab).toBe('canli')
     expect(result.current.shown.bilgisayar).toBe(true)
   })
 
-  it('keeps the revealed Canlı tab when a browser run arrives with its feature off', async () => {
+  it('leaves the panel alone when a browser run arrives, and keeps an opened Canlı tab', async () => {
     const { result } = renderHook(() => usePage({ activeConvId: 1, loading: true }))
     await act(async () => {})
+    const before = [result.current.ws.open, result.current.ws.tab]
     emit('browser-live', { active: true, conversationId: 1 })
+    expect([result.current.ws.open, result.current.ws.tab]).toEqual(before)
+    act(() => { result.current.ws.reveal('canli') })
     expect(result.current.ws.tab).toBe('canli')
     expect(result.current.shown.tarayici).toBe(true)
   })
 
-  it('reveals again on the next turn of the same chat while the tab stays', async () => {
+  it('chooses the side again on the next turn of the same chat while the tab stays', async () => {
     const { result, rerender } = renderHook(({ loading }) => usePage({ activeConvId: 1, loading }), { initialProps: { loading: true } })
     await act(async () => {})
     emit('browser-live', { active: true, conversationId: 1 })

@@ -4,6 +4,7 @@ import { DeferredBody } from './DeferredBody';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ToolGroup } from './ToolGroup';
 import { ThinkingBlock } from './ThinkingBlock';
+import { HelperWork, OwnWork, WorkPlace } from './LiveWork';
 import { playCall, type PlayCall } from '../../lib/playtest';
 import { DecisionLine } from './CardSlot';
 import { ResultLine } from './ResultLine';
@@ -138,8 +139,8 @@ export const AnswerBody: React.FC<{
         {msg.thinking && <ThinkingBlock thinking={msg.thinking} durationMs={msg.thinking_duration_ms} going={live && !text && !steps.length} />}
         {msg.tools && <ToolGroup tools={msg.tools} onOpenFile={onOpenFile} live={live} workspacePath={workspacePath} />}
         {flow.map(piece => piece.kind === 'steps' ? (
-          <ToolGroup key={piece.key} tools={piece.steps} onOpenFile={onOpenFile} live={live} last={piece.last} workspacePath={workspacePath}
-            earlier={steps.slice(0, steps.indexOf(piece.steps[0])).map(playCall).filter((c): c is PlayCall => c !== null)} />
+          <WorkPlace key={piece.key} steps={piece.steps}><ToolGroup tools={piece.steps} onOpenFile={onOpenFile} live={live} last={piece.last} workspacePath={workspacePath}
+            earlier={steps.slice(0, steps.indexOf(piece.steps[0])).map(playCall).filter((c): c is PlayCall => c !== null)} /></WorkPlace>
         ) : piece.kind === 'decision' ? (
           <DecisionLine key={piece.key} decision={piece.decision} />
         ) : (
@@ -155,6 +156,8 @@ export const AnswerBody: React.FC<{
             </DeferredBody>
           </div>
         ))}
+        <OwnWork msg={msg} flow={flow} live={live} />
+        <HelperWork msg={msg} />
         {!live && whole && <ResultLine msg={msg} onOpenFile={onOpenFile} />}
       </div>
     </NewsContext.Provider>
