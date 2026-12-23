@@ -475,13 +475,14 @@ class PluginHub(WebSocketEndpoint):
             if snippet:
                 detail = error if disconnected else f"Timed out waiting for Unity to answer '{command_type}'."
                 return snippet_reply_unknown(detail)
-            if quick and not disconnected and any(not reply.done() for reply in earlier):
+            if not disconnected and any(not reply.done() for reply in earlier):
                 message = "This Unity Editor is busy with a snippet. Wait for it to finish."
+                if not quick:
+                    message += f" '{command_type}' is already queued behind it, so check its effect before resending."
                 return MCPResponse(
                     success=False, message=message, error=message, data={"reason": "execute_code_busy"}
                 ).model_dump()
-            # Preserve the existing dialog feedback on commands with no overlapping snippet.
-            dialogs = await asyncio.to_thread(_scoped_dialogs, project_name) if cap == float("inf") else []
+            dialogs = await asyncio.to_thread(_scoped_dialogs, project_name)
             titles = list(dict.fromkeys(dialog["title"] for dialog in dialogs))
             if not disconnected and (quick or titles):
                 error = error.removesuffix(".") + "; please retry"

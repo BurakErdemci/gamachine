@@ -102,6 +102,31 @@ async def test_later_snippet_wait_is_capped_by_total_budget(hub, monkeypatch, st
 
 
 @pytest.mark.asyncio
+async def test_command_stuck_behind_a_snippet_is_not_offered_as_a_retry(hub, monkeypatch, start_command):
+    await start_command(PluginHub.send_command("session", "execute_code", {}))
+    monkeypatch.setattr(plugin_hub, "SNIPPET_CALL_BUDGET", 0.04)
+    response = await asyncio.wait_for(
+        PluginHub.send_command("session", "manage_scene", {"timeout_seconds": 900}), 0.5,
+    )
+    assert response["data"]["reason"] == "execute_code_busy"
+    assert "already queued" in response["error"]
+    assert response["hint"] is None
+
+
+@pytest.mark.asyncio
+async def test_command_after_a_snippet_still_names_the_blocking_dialog(hub, monkeypatch, start_command):
+    monkeypatch.setattr(PluginHub, "COMMAND_TIMEOUT", 0.05)
+    await start_command(PluginHub.send_command("session", "execute_code", {}))
+    first = hub.send_json.await_args.args[0]
+    waiting = await start_command(PluginHub.send_command("session", "manage_scene", {}))
+    monkeypatch.setattr(plugin_hub, "_scoped_dialogs", lambda _: [{"title": "Build", "buttons": ["OK"]}])
+    reply_to(first)
+    response = await asyncio.wait_for(waiting, 1)
+    assert response["hint"] == "user_action"
+    assert "Build" in response["error"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["ping", "get_editor_state"])
 async def test_quick_read_is_sent_and_uses_short_deadline(hub, monkeypatch, start_command, command):
     monkeypatch.setattr(PluginHub, "FAST_FAIL_TIMEOUT", 0.025)
