@@ -390,7 +390,6 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 float radiusSquared = directional ? float.PositiveInfinity : range * range;
                 Vector3 spotDirection = type == LightType.Spot ? light.transform.forward : Vector3.zero;
                 float spotCosine = type == LightType.Spot ? Mathf.Cos(light.spotAngle * Mathf.Deg2Rad * 0.5f) : -1f;
-                var spotExtents = new Vector3(Mathf.Abs(spotDirection.x), Mathf.Abs(spotDirection.y), Mathf.Abs(spotDirection.z));
                 bool off = globallyOff || main == light || (additionalOff && !directional);
                 bool hasLit = false, hasCaster = false, near = false;
                 foreach (var cell in cells.Values)
