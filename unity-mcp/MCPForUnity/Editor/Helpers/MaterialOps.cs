@@ -144,7 +144,8 @@ namespace MCPForUnity.Editor.Helpers
             EditorUtility.SetDirty(material);
             if (!EditorUtility.IsPersistent(material)) return;
             AssetDatabase.SaveAssetIfDirty(material);
-            // URP copies _BaseColor into the legacy _Color while importing the save, which leaves the file behind.
+            // Newer URP copies _BaseColor into the legacy _Color at the first read after a save. Store that copy too.
+            if (material.HasColor("_Color")) material.GetColor("_Color");
             AssetDatabase.SaveAssetIfDirty(material);
         }
 
