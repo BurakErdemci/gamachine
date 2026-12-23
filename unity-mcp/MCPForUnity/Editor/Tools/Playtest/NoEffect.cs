@@ -436,7 +436,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                             continue;
                         hasLit |= surface.Lit;
                         hasCaster |= surface.CastsShadows;
-                        if (hasLit && (!shadows || hasCaster && (near || off))) break;
+                        if (hasLit && (!shadows || !cell.CastsShadows || hasCaster && (near || off))) break;
                     }
                     if (hasLit && (!shadows || hasCaster && (near || off))) break;
                 }

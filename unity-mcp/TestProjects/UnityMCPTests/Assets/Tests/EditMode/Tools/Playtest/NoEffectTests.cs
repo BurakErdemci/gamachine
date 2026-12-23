@@ -697,6 +697,10 @@ ENDCG
             double median = times[times.Length / 2];
             TestContext.Out.WriteLine($"5000 renderers, 200 materials: median={median:F2} ms, max={times[times.Length - 1]:F2} ms, managed heap delta across {times.Length} calls={usedDelta} bytes");
             TestContext.Out.WriteLine($"Light queries visited {surfaceVisits} surfaces.");
+
+            foreach (var item in renderers) item.shadowCastingMode = ShadowCastingMode.Off;
+            NoEffect.Inspect(camera, renderers, out surfaceVisits);
+            Assert.That(surfaceVisits, Is.InRange(100, 1000), "A view without shadow casters should not be searched for one.");
         }
 
         private RenderPipelineAsset UrpAsset()
