@@ -120,6 +120,10 @@ namespace MCPForUnity.Editor.Tools.Prefabs
                 McpLog.Info($"[ManagePrefabs] Generated unique path: {finalPath}");
             }
 
+            var dirtyStageError = RefuseDirtyPrefabStage(finalPath);
+            if (dirtyStageError != null)
+                return dirtyStageError;
+
             // 5. Ensure directory exists
             EnsureAssetDirectoryExists(finalPath);
 
@@ -277,10 +281,7 @@ namespace MCPForUnity.Editor.Tools.Prefabs
             McpLog.Info($"[ManagePrefabs] {action} prefab at '{path}'.");
 
             if (result != null)
-            {
-                AssetDatabase.SaveAssets();
                 AssetDatabase.Refresh();
-            }
 
             return result;
         }
@@ -345,15 +346,14 @@ namespace MCPForUnity.Editor.Tools.Prefabs
                     if (isRuntimeInstance)
                     {
                         persisted.CopyPropertiesFromMaterial(mat);
-                        EditorUtility.SetDirty(persisted);
                     }
                     else if (isNullWithPropertyBlock)
                     {
                         // Extract color from the property block and apply to the new material
                         ApplyPropertyBlockToMaterial(renderer, slot, persisted);
-                        EditorUtility.SetDirty(persisted);
                     }
 
+                    MaterialOps.Save(persisted);
                     sharedMats[slot] = persisted;
                     changed = true;
                     persistedPaths.Add(matPath);
@@ -374,10 +374,7 @@ namespace MCPForUnity.Editor.Tools.Prefabs
             }
 
             if (persistedPaths.Count > 0)
-            {
-                AssetDatabase.SaveAssets();
                 McpLog.Info($"[ManagePrefabs] Persisted {persistedPaths.Count} runtime material(s) before prefab save.");
-            }
 
             return (persistedPaths.Count, persistedPaths);
         }
@@ -610,6 +607,10 @@ namespace MCPForUnity.Editor.Tools.Prefabs
             {
                 return new ErrorResponse($"Invalid prefab path '{prefabPath}'. Path traversal sequences are not allowed.");
             }
+
+            var dirtyStageError = RefuseDirtyPrefabStage(sanitizedPath);
+            if (dirtyStageError != null)
+                return dirtyStageError;
 
             // Load prefab contents in isolated context (no UI)
             GameObject prefabContents = PrefabUtility.LoadPrefabContents(sanitizedPath);
@@ -1390,6 +1391,17 @@ namespace MCPForUnity.Editor.Tools.Prefabs
             }
         }
 
+        private static ErrorResponse RefuseDirtyPrefabStage(string path)
+        {
+            var stage = PrefabStageUtility.GetCurrentPrefabStage();
+            if (stage != null && stage.scene.isDirty
+                && string.Equals(stage.assetPath, path, StringComparison.OrdinalIgnoreCase))
+            {
+                return new ErrorResponse($"Save or discard unsaved changes in Prefab Mode before updating '{stage.assetPath}'.");
+            }
+            return null;
+        }
+
         private static bool TrySavePrefabStage(PrefabStage prefabStage, out string prefabPath, out string errorMessage)
         {
             prefabPath = prefabStage.assetPath;
@@ -1410,7 +1422,6 @@ namespace MCPForUnity.Editor.Tools.Prefabs
             }
 
             prefabStage.ClearDirtiness();
-            AssetDatabase.SaveAssets();
             AssetDatabase.Refresh();
             return true;
         }

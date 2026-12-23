@@ -319,7 +319,8 @@ namespace MCPForUnity.Editor.Tools.GameObjects
 
                 if (currentObject is Material material && finalPart.StartsWith("_"))
                 {
-                    if (!MaterialOps.TrySetShaderProperty(material, finalPart, value, inputSerializer))
+                    Action persist = EditorUtility.IsPersistent(material) ? () => MaterialOps.Save(material) : null;
+                    if (!MaterialOps.TrySetShaderProperty(material, finalPart, value, inputSerializer, out _, persist))
                     {
                         error = $"Failed to set shader property '{finalPart}' on material '{material.name}' in path '{path}'.";
                         return false;

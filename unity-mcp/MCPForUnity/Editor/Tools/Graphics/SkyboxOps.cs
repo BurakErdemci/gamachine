@@ -167,8 +167,7 @@ namespace MCPForUnity.Editor.Tools.Graphics
                     failed.Add(kvp.Key);
             }
 
-            EditorUtility.SetDirty(skyMat);
-            AssetDatabase.SaveAssets();
+            MaterialOps.Save(skyMat);
             MarkSceneDirty();
 
             return new
