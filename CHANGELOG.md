@@ -9,7 +9,7 @@ Bu dosya kullanıcıya görünen değişiklikleri taşır. Tam geçmiş için `g
 
 ## v4.3.0 — unreleased
 
-Agents can now build a good-looking place in Unity by writing the program that makes it, look at it from many sides in the same call, and keep what you changed by hand. The chat shows what the agent is doing right now, long chats stay fast, and the window opens while the rest is still starting.
+Agents can now build a good-looking place in Unity by writing the program that makes it, look at it from many sides in the same call, and keep what you changed by hand. The chat shows the agent and its helpers at work, live. You can open the whole crew full screen, write to any helper, and see at a glance what a chat changed in your project. Long chats stay fast, and the window opens while the rest is still starting.
 
 ### Making scenes in Unity
 - **Compile, run and look in one step.** An agent can hand Unity a piece of code and get back the compile result, the outcome and pictures of the scene. Long builds of up to about four minutes return their result instead of losing the connection.
@@ -30,15 +30,41 @@ Agents can now build a good-looking place in Unity by writing the program that m
 - **Play tests appear as one card** with the result, the time and the pictures.
 - **Cards you decided fold into one line** and keep your choice, also after a restart.
 - **Answers are written at an even pace**, a message you send flies to its place, and pictures open without pushing the text around.
+- **The agent's browser and computer appear live in the chat.** A card shows the page or the window while the agent works in it. Open it and it moves into the side panel, whole and at a readable size.
+- **More CLIs show their steps.** Copilot, Cursor, OpenCode and Kimi Code report what they do step by step, like Claude Code and Codex.
+- **A Codex turn that ends without an answer says why.**
+
+### The crew
+- **Every agent has a small robot** that acts out what it is really doing: reading, writing, playing your game, waiting for you. Helpers stand beside the agent that called them and hand over their result when they are done.
+- **Helpers are branches of their chat.** The chat list shows them under the chat that started them. Press one to read its whole conversation in the middle of the window.
+- **The whole crew, full screen.** Press a robot to see everybody at once: what each was asked, what it is doing, the last picture it saw, the card that waits for you, and Stop for one or for all.
+- **Write to a helper yourself.** A helper's conversation and the crew screen have a message box. The helper reads your words when it finishes its current turn, and the main agent is told what you wrote.
+- **Old helpers clear themselves away.** Finished helpers leave the list after a while. Their steps are deleted after 30 days, their results stay. Settings → General changes the time or turns it off.
+
+### The side panels
+- **Files starts with this chat.** The last picture of your game, then the files this chat and its helpers changed, with the lines added and removed. Other changes in the project are folded by folder.
+- **Go through the changes one press at a time.** A changed file opens where it changed, and the next file is one press away.
+- **Your unsaved words are safe.** When an agent writes the file you are editing, the editor says so and lets you choose instead of replacing your text.
+- **Errors come to you.** A new Unity error shows on the strip below the panel, and a press leads to its line.
+- **The chat list tells how a chat ended**, groups chats by day and can be searched.
+- **A new first tab for the browser:** an address field, the local pages running on your computer, the sites you open most and the documentation of your project's Unity version.
+
+### When an agent uses your computer
+- **A light shows where it works.** It runs around the one window the agent uses in the background, and around the whole screen while the agent has your mouse or keyboard. You can turn it off in Settings → Computer.
+- **A small plate at the top of the screen** says which agent it is, what it is doing and who has the mouse, with a Stop button that is always there.
 
 ### Connecting to Unity
 - **One press connects.** If Unity is closed, the switch opens your project and links up by itself. A card under the switch says where it is, and folds into one line while you keep working.
+- **A project you left connected connects again by itself** when you open it. Gamachine never opens a closed Unity for this.
 - **It says what it does to your project.** The first time, Gamachine names the package it adds and where it lives.
 - **Every hold-up comes with its one button**: a Unity window waiting for an answer, another project open, a missing Unity version, a script error in the project. Giving up is always possible and never closes your Unity.
 
 ### Speed
 - **The window opens while the backend is still starting**, and starting no longer waits for services you do not use.
 - **Long chats stay smooth.** Only messages near the visible part are drawn, and unchanged rows are left alone while an answer comes in.
+
+### Safer by default
+- **Opening a project runs nothing it brings along.** Gamachine reads a project's Git state without starting hooks, filters or other programs the project's own settings name.
 
 ### For the agents
 - **Shorter, corrected instructions.** The text every agent reads from the Unity server is a third of its old length, and statements that no longer matched the tools are fixed.
