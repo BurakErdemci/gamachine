@@ -1,6 +1,7 @@
 """The Unity switch's request scope, measured facts and readiness lifetime."""
 import asyncio
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -19,7 +20,8 @@ def lane(monkeypatch, tmp_path):
     for directory in ("Assets", "ProjectSettings", "Packages"):
         (project / directory).mkdir(parents=True)
     manager = Mock(generation=0, mcp_lock=asyncio.Lock(), enabled=False,
-                   mcp_port=0, active_workspace=None, press_owner=None)
+                   mcp_port=0, active_workspace=None, active_press=None, press_owner=None,
+                   active_press_generation=None, press_origin=None, _autoconnect_workspaces=set())
     manager.is_running.return_value = False
     manager.start_server.return_value = True
     manager.install_package.return_value = True
@@ -101,7 +103,6 @@ async def test_cancel_arriving_first_prevents_the_start(lane):
 @pytest.mark.parametrize("already_present", [True, False])
 async def test_reusing_server_still_prepares_project_and_reports_real_copy(lane, already_present):
     project, manager = lane
-    from pathlib import Path
     package = Path(project).joinpath(*routes._PACKAGE_DIR)
     if already_present:
         package.mkdir()
@@ -261,7 +262,6 @@ def test_windows_focus_checks_the_projects_pid_and_foreground_window(lane, monke
 @pytest.mark.parametrize("own_log", [True, False])
 async def test_own_compiler_errors_reach_status_but_a_different_project_does_not(lane, tmp_path, monkeypatch, own_log):
     project, _ = lane
-    from pathlib import Path
     Path(project).joinpath(*routes._PACKAGE_DIR).mkdir()
     log = tmp_path / "Editor.log"
     log_project = project if own_log else project + "Elsewhere"
@@ -309,3 +309,150 @@ async def test_remote_reply_does_not_own_the_wait_for_healthy_server(lane, monke
     assert not written.is_set()
     healthy.set()
     await asyncio.wait_for(written.wait(), timeout=3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch_projects", [False, True])
+async def test_latest_press_can_cancel_a_server_the_first_press_started(lane, tmp_path, switch_projects):
+    project, manager = lane
+    target = project
+    if switch_projects:
+        other = tmp_path / "Replacement"
+        for folder in ("Assets", "ProjectSettings", "Packages"):
+            (other / folder).mkdir(parents=True)
+        target = str(other)
+    await call(request(project, press_id="first"))
+    manager.is_running.return_value = True
+    current = await call(request(target, press_id="latest"))
+
+    assert current["server_started"] is False
+    assert (await call(request(target, False, press_id="latest", generation=current["generation"])))["status"] == "stopped"
+    manager.start_server.assert_called_once()
+    manager.stop_server.assert_called_once()
+    assert manager.enabled is False
+    assert manager.active_workspace is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_restores_the_project_that_owned_the_already_running_connection(lane):
+    project, manager = lane
+    previous = project + "Previous"
+    manager.is_running.return_value = True
+    manager.enabled = True
+    manager.active_workspace = previous
+
+    current = await call(request(project, press_id="temporary"))
+    assert (await call(request(project, False, press_id="temporary", generation=current["generation"])))["status"] == "cancelled"
+
+    assert manager.active_workspace == previous
+    assert manager.enabled is True
+    manager.stop_server.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_stale_press_id_cannot_stop_a_retry_in_the_same_project(lane):
+    project, manager = lane
+    await call(request(project, press_id="superseded"))
+    manager.is_running.return_value = True
+    await call(request(project, press_id="current"))
+
+    assert (await call(request(project, False, press_id="superseded")))["status"] == "ignored"
+    assert manager.active_press == "current"
+    manager.stop_server.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_copy_refusal_stops_the_server_this_press_started(lane):
+    project, manager = lane
+    manager.install_package.return_value = False
+    tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as refused:
+        await call(request(project, press_id="refused"), tasks)
+    assert refused.value.detail == {"reason_code": "package_install_failed"}
+    manager.stop_server.assert_called_once()
+    assert manager.enabled is False
+    assert manager.active_workspace is None
+    assert not tasks.tasks
+
+
+@pytest.mark.asyncio
+async def test_copy_refusal_restores_the_prior_press_and_its_cancellation_token(lane, tmp_path, monkeypatch):
+    project, manager = lane
+    Path(project).joinpath(*routes._PACKAGE_DIR).mkdir()
+    readiness = AsyncMock()
+    monkeypatch.setattr(routes, "_schedule_readiness", readiness)
+    prior = await call(request(project, press_id="prior"))
+    manager.is_running.return_value = True
+    manager.install_package.return_value = False
+    other = tmp_path / "Refused"
+    for folder in ("Assets", "ProjectSettings", "Packages"):
+        (other / folder).mkdir(parents=True)
+
+    with pytest.raises(HTTPException) as refused:
+        await call(request(str(other), press_id="refused"))
+    assert refused.value.detail == {"reason_code": "package_install_failed"}
+    assert manager.active_workspace == project
+    assert manager.active_press == manager.press_owner == "prior"
+    assert manager.enabled is True
+    manager.stop_server.assert_not_called()
+    assert manager.generation > prior["generation"]
+    readiness.assert_awaited_once_with(manager, project, generation=manager.generation,
+                                       timeout=routes._SERVER_READY_TIMEOUT_S, bring_forward=False)
+    assert (await call(request(project, False, press_id="prior", generation=prior["generation"])))["status"] == "stopped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["generation", "workspace"])
+async def test_status_discards_old_connection_if_ownership_changes_during_project_lookup(lane, monkeypatch, changed):
+    project, manager = lane
+    manager.active_workspace = project
+    manager.get_status = AsyncMock(return_value={
+        "status": "connected", "instances": [{"project_path": project}], "dialog": {"title": "Old dialog"},
+    })
+    reading, finish = threading.Event(), threading.Event()
+    project_facts = routes.project_facts
+
+    def delayed_facts(workspace):
+        reading.set()
+        assert finish.wait(5)
+        return project_facts(workspace)
+
+    monkeypatch.setattr(routes, "project_facts", delayed_facts)
+    monkeypatch.setattr(routes, "_unity_editors", lambda: [])
+    from tools import unity_mcp_tools
+    loaded = Mock(return_value=[])
+    monkeypatch.setattr(unity_mcp_tools, "get_unity_tool_definitions", loaded)
+    monkeypatch.setattr(unity_mcp_tools, "load_unity_tools_async", AsyncMock())
+    reading_status = asyncio.create_task(routes.get_unity_mcp_status(project, "test-session"))
+    try:
+        assert await asyncio.to_thread(reading.wait, 2)
+        if changed == "generation":
+            manager.generation += 1
+        else:
+            manager.active_workspace = project + "Other"
+    finally:
+        finish.set()
+        answer = await reading_status
+
+    assert answer["status"] == "unknown"
+    assert answer["generation"] is None
+    assert not answer.get("workspace_connected")
+    assert not answer.get("instances")
+    assert "dialog" not in answer
+    loaded.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_status_only_shows_the_active_projects_dialog(lane, monkeypatch):
+    project, manager = lane
+    manager.active_workspace = project
+    dialog = {"title": "Save changes?", "buttons": ["Save"]}
+    manager.get_status = AsyncMock(return_value={"status": "running", "dialog": dialog})
+    monkeypatch.setattr(routes, "_unity_editors", lambda: [])
+
+    active = await routes.get_unity_mcp_status(project, "test-session")
+    assert active["dialog"] == dialog
+
+    other = await routes.get_unity_mcp_status(project + "Other", "test-session")
+    assert other["workspace_active"] is False
+    assert "dialog" not in other
