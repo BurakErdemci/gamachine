@@ -126,7 +126,7 @@ public sealed class SceneProgram {
         .Any(owner => Attribute.GetCustomAttributes(owner.GetType(), typeof(RequireComponent)).Cast<RequireComponent>()
             .Any(dependency => new[] { dependency.m_Type0, dependency.m_Type1, dependency.m_Type2 }
                 .Any(type => type != null && type.IsInstanceOfType(part)))
-            || (includeCompanions && owner is not MonoBehaviour && Companions(owner.GetType()).Contains(part.GetType())));
+            || (includeCompanions && Companions(owner.GetType()).Contains(part.GetType())));
 
     public Mesh Mesh(string name, Mesh draft) {
         if (name != Path.GetFileName(name) || EditorUtility.IsPersistent(draft)) throw new ArgumentException(name);

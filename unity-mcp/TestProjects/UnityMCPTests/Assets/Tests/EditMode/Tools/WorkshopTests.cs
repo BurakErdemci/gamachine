@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -85,6 +86,54 @@ namespace MCPForUnityTests.Editor.Tools
             string destination = folder + "/Other";
             Assert.That(Add("Tune", destination), Does.Contain(script).And.Contain("differs"));
             Assert.That(Directory.Exists(destination), Is.False);
+        }
+
+        [Test]
+        public void FindsTemplateBehindAFolderLink()
+        {
+            AssetDatabase.CreateFolder("Assets", Path.GetFileName(folder));
+            string link = folder + "/Linked";
+            string destination = folder + "/Other";
+            string target = Path.GetFullPath(Path.Combine("Temp", Path.GetFileName(folder)));
+            Directory.CreateDirectory(target);
+            string template = Path.Combine(target, "LinkedSettings.cs");
+            File.WriteAllText(template, "public static class Tune { }\n");
+
+            bool windows = Path.DirectorySeparatorChar == '\\';
+            string linkPath = Path.GetFullPath(link);
+            var start = windows
+                ? new ProcessStartInfo("cmd.exe", $"/d /c mklink /J \"{linkPath}\" \"{target}\"")
+                : new ProcessStartInfo("ln", $"-s \"{target}\" \"{linkPath}\"");
+            start.UseShellExecute = false;
+            start.CreateNoWindow = true;
+            try
+            {
+                using var process = Process.Start(start);
+                if (!process.WaitForExit(10000))
+                {
+                    process.Kill();
+                    Assert.Ignore("Timed out creating a folder link.");
+                }
+                if (process.ExitCode != 0)
+                    Assert.Ignore($"Could not create a folder link (exit {process.ExitCode}).");
+
+                Assert.That(File.Exists(link + "/LinkedSettings.cs"), Is.True);
+                Assert.That(Add("Tune", destination), Does.Contain(link + "/LinkedSettings.cs").And.Contain("differs"));
+                Assert.That(Directory.Exists(destination), Is.False);
+            }
+            catch (System.ComponentModel.Win32Exception error)
+            {
+                Assert.Ignore("Could not start the folder link command: " + error.Message);
+            }
+            finally
+            {
+                if (Directory.Exists(link) && (File.GetAttributes(link) & FileAttributes.ReparsePoint) != 0)
+                {
+                    if (windows) Directory.Delete(link);
+                    else File.Delete(link);
+                }
+            }
+            Assert.That(File.Exists(template), Is.True);
         }
 
         [UnityTest, Order(-1)]
@@ -413,17 +462,18 @@ namespace MCPForUnityTests.Editor.Tools
                 }
 
                 Run(program, prefab, (level, panel) => Build(level, panel, 10));
+
+                // Exercise native companions before an override can protect the node from retirement.
+                string unchanged = RunWithoutWrites(prefab, () => Run(program, prefab, (level, panel) => Build(level, panel, 10)));
+                Assert.That(unchanged, Does.Contain("Changed 0").And.Contain("Removed 0"));
+                var assetPanel = AssetDatabase.LoadAssetAtPath<GameObject>(prefab).transform.Find("Panel");
+                Assert.That(assetPanel.GetComponent<ParticleSystemRenderer>(), Is.Not.Null);
+                Assert.That(assetPanel.GetComponent<Rigidbody>(), Is.Not.Null);
+
                 var instance = scene.GetRootGameObjects().Single().transform.Find("Panel");
                 var lightOverride = instance.GetComponent<Light>();
                 lightOverride.intensity = 7;
                 PrefabUtility.RecordPrefabInstancePropertyModifications(lightOverride);
-                Assert.That(instance.GetComponent<ParticleSystemRenderer>(), Is.Not.Null);
-                Assert.That(instance.GetComponent<Rigidbody>(), Is.Not.Null);
-                string unchanged = RunWithoutWrites(prefab, () => Run(program, prefab, (level, panel) => Build(level, panel, 10)));
-                Assert.That(unchanged, Does.Contain("Changed 0").And.Contain("Removed 0"));
-                Assert.That(instance.GetComponent<ParticleSystemRenderer>(), Is.Not.Null);
-                Assert.That(instance.GetComponent<Rigidbody>(), Is.Not.Null);
-
                 Run(program, prefab, (level, panel) => Build(level, panel, 20));
                 Assert.That(lightOverride.intensity, Is.EqualTo(7));
                 Assert.That(lightOverride.range, Is.EqualTo(20));
@@ -431,6 +481,72 @@ namespace MCPForUnityTests.Editor.Tools
             }
             finally
             {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            }
+        }
+
+        [UnityTest, Order(-1)]
+        public IEnumerator SceneProgramKeepsAComponentThatAScriptAddsInReset() =>
+            WithCanvasScene((program, prefab, scene) =>
+            {
+                var script = Type.GetType("AddsColliderInReset, Assembly-CSharp", throwOnError: true);
+                void Build(object level, GameObject panel) =>
+                    program.GetMethod("Need").MakeGenericMethod(script).Invoke(level, new object[] { panel });
+
+                Run(program, prefab, Build);
+                Assert.That(Run(program, prefab, Build), Does.Contain("Changed 0").And.Contain("Removed 0"));
+                Assert.That(AssetDatabase.LoadAssetAtPath<GameObject>(prefab).transform.Find("Panel")
+                    .GetComponent<SphereCollider>(), Is.Not.Null);
+
+                Assert.That(Run(program, prefab, (_, _) => { }), Does.Contain("SphereCollider"));
+            });
+
+        [UnityTest, Order(-1)]
+        public IEnumerator SceneProgramRefusesToOverwriteUnsavedPrefabModeChanges()
+        {
+            Assembly assembly = null;
+            yield return CompileTemplates(result => assembly = result);
+            var program = assembly.GetType("SceneProgram", throwOnError: true);
+            AssetDatabase.CreateFolder("Assets", Path.GetFileName(folder));
+            EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            PrefabStage stage = null;
+            var autoSave = typeof(PrefabStage).GetProperty("autoSave",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            bool? previousAutoSave = null;
+            try
+            {
+                string prefab = folder + "/Unsaved.prefab";
+                Run(program, prefab, (_, _) => { });
+                byte[] before = File.ReadAllBytes(prefab);
+
+                stage = PrefabStageUtility.OpenPrefab(prefab);
+                Assert.That(stage, Is.Not.Null);
+                Assert.That(autoSave, Is.Not.Null);
+                previousAutoSave = (bool)autoSave.GetValue(stage);
+                autoSave.SetValue(stage, false);
+                var panel = stage.prefabContentsRoot.transform.Find("Panel");
+                var editedPosition = new Vector3(4, 5, 6);
+                panel.localPosition = editedPosition;
+                Assert.That(EditorSceneManager.MarkSceneDirty(stage.scene), Is.True);
+                Assert.That(stage.scene.isDirty, Is.True);
+
+                var error = Assert.Throws<TargetInvocationException>(() =>
+                    Run(program, prefab, (level, root) => Put(program, level, "New Child", root)));
+                Assert.That(error.InnerException, Is.TypeOf<InvalidOperationException>());
+                Assert.That(error.InnerException.Message, Does.Contain("unsaved changes in Prefab Mode"));
+                Assert.That(PrefabStageUtility.GetCurrentPrefabStage(), Is.SameAs(stage));
+                Assert.That(panel.localPosition, Is.EqualTo(editedPosition));
+                Assert.That(stage.scene.isDirty, Is.True);
+                Assert.That(File.ReadAllBytes(prefab), Is.EqualTo(before));
+            }
+            finally
+            {
+                if (stage != null)
+                {
+                    stage.ClearDirtiness();
+                    if (previousAutoSave.HasValue) autoSave.SetValue(stage, previousAutoSave.Value);
+                    StageUtility.GoToMainStage();
+                }
                 EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
             }
         }
