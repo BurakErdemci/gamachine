@@ -156,7 +156,8 @@ it('asks again for the helpers when the first read of a chat fails, and never of
   try {
     const row = { id: 1, child_conv: 41, parent_conv: 7, name: 'Builder', status: 'running' }
     const get = vi.fn().mockRejectedValueOnce(new Error('not up yet')).mockResolvedValue({ data: { agents: [row] } })
-    const first = renderHook(() => useHelpers({ API: 'http://x', conversationId: 7, http: { get, post: vi.fn() } }))
+    const http = { get, post: vi.fn() }
+    const first = renderHook(() => useHelpers({ API: 'http://x', conversationId: 7, http }))
     await act(async () => { await vi.advanceTimersByTimeAsync(0) })
     expect(first.result.current.helpers).toHaveLength(0)
     await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
@@ -164,7 +165,8 @@ it('asks again for the helpers when the first read of a chat fails, and never of
     first.unmount()
 
     const none = vi.fn().mockRejectedValue({ response: { status: 404 } })
-    renderHook(() => useHelpers({ API: 'http://x', conversationId: 7, http: { get: none, post: vi.fn() } }))
+    const old = { get: none, post: vi.fn() }
+    renderHook(() => useHelpers({ API: 'http://x', conversationId: 7, http: old }))
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
     expect(none).toHaveBeenCalledTimes(1)
   } finally { vi.useRealTimers() }
