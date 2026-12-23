@@ -124,8 +124,8 @@ _ALLOW: List[Tuple[Tuple[str, ...], str]] = [
     # chat's owner as every chat route does.
     (("GET",), rf"/conversations/{_ID}/queue"),
     (("DELETE",), rf"/conversations/{_ID}/queue/{_ID}"),
-    (("GET",), r"/subagents/(list|overview|fuse)"),
-    (("POST",), r"/subagents/(continue|stop)"),
+    (("GET",), r"/subagents/(list|overview|fuse|retention)"),
+    (("POST",), r"/subagents/(continue|stop|dismiss|restore)"),
     # workspace and files
     (("POST",), r"/save-workspace"),
     (("POST",), r"/remove-workspace"),

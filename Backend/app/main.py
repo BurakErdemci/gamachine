@@ -268,6 +268,8 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"[Startup] Yan sohbet temizliği atlandı: {e}")
     side_sweeper = asyncio.create_task(_side_sweep_loop())
+    from agentic.subagent_cleanup import start_cleanup
+    helper_cleanup = start_cleanup(db)
     from providers.agy_session import idle_stop_loop as _agy_idle_stop_loop
     agy_idle_stopper = asyncio.create_task(_agy_idle_stop_loop())
     from unity_ai_mcp.unity_mcp_manager import unity_mcp_manager
@@ -280,6 +282,10 @@ async def lifespan(app: FastAPI):
         logger.warning(f"[Startup] remote control not started: {e}")
 
     yield
+
+    if helper_cleanup is not None:
+        helper_cleanup.cancel()
+        await asyncio.gather(helper_cleanup, return_exceptions=True)
 
     # Backend-started turns end first, while the sessions they use still exist.
     try:

@@ -14,11 +14,13 @@ SUBAGENTS_API.md next to this file.
 from __future__ import annotations
 
 import logging
+import math
+import time
 from typing import Any, Awaitable, Callable, Optional
 
 from fastapi import APIRouter, Header, HTTPException
 
-from agentic import subagents
+from agentic import subagent_cleanup, subagents
 from auth_utils import _check_token, get_current_user
 
 logger = logging.getLogger(__name__)
@@ -166,35 +168,100 @@ def create_subagent_router(db: Any,
 
     @router.get("/subagents/list")
     async def subagent_list(conversation_id: Optional[int] = None,
-                            x_session_token: str = Header(alias="X-Session-Token", default="")):
-        # The desktop UI polls this too: same app token, no running turn needed.
-        _caller(x_session_token, conversation_id)
-        rows = db.list_subagents(conversation_id)
+                            x_session_token: str = Header(alias="X-Session-Token", default=""),
+                            agent_id: Optional[int] = None):
+        if agent_id is not None:
+            _caller(x_session_token, conversation_id)
+            try:
+                return subagents.result(conversation_id, agent_id)
+            except subagents.SubagentError as exc:
+                raise _refused(exc)
+        user_id, _ = get_current_user(db, x_session_token)
+        cutoff = time.time() - 86400
+        state, rows = db.subagent_poll(conversation_id, user_id, cutoff, subagents.helper_protection_snapshot())
+        if state is None or state[0] != user_id:
+            raise HTTPException(status_code=404, detail=_NOT_FOUND)
+        if state[1] is not None:
+            raise HTTPException(status_code=403, detail="A side chat cannot use sub-agents.")
+        if state[2] is not None:
+            raise HTTPException(status_code=403, detail=_DEPTH)
         for row in rows:
             row["progress"] = subagents.row_progress(row)
-            row["pictures"] = subagents.row_pictures(row)
-        return {"agents": rows, "fuse": subagents.fuse_state(conversation_id),
-                "text": subagents.list_text(conversation_id)}
+            row["pictures"] = [] if row["older"] or row["dismissed"] else subagents.row_pictures(row)
+            row.pop("queued_input", None)
+        return {"agents": rows, "fuse": subagents.fuse_state(conversation_id, held=state[3]),
+                "text": subagents.list_text(conversation_id, rows)}
 
     @router.get("/subagents/overview")
-    async def subagent_overview(x_session_token: str = Header(alias="X-Session-Token", default="")):
-        """The helpers of every chat in one read, for the chat list. One query whatever the number
-        of chats; `progress` carries only what a row of the list says."""
+    async def subagent_overview(x_session_token: str = Header(alias="X-Session-Token", default=""),
+                                conversation_id: Optional[int] = None, older: bool = False,
+                                cursor: Optional[str] = None):
         user_id, _ = get_current_user(db, x_session_token)
-        rows = db.list_subagents_of_user(user_id)
+        page = None
+        if older:
+            _caller(x_session_token, conversation_id)
+            if cursor is not None:
+                try:
+                    at, agent = cursor.split(":", 1)
+                    page = (float(at), int(agent))
+                    if not math.isfinite(page[0]) or page[1] <= 0 or page[1] >= 2 ** 63:
+                        raise ValueError
+                except ValueError:
+                    raise HTTPException(status_code=422, detail="Invalid sub-agent cursor.")
+        rows, counts, next_page = db.subagent_overview(
+            user_id, time.time() - 86400, subagents.helper_protection_snapshot(),
+            conversation_id if older else None, page)
         for row in rows:
             full = subagents.row_progress(row)
             row["progress"] = full and {k: full.get(k) for k in _ROW_PROGRESS}
-        return {"agents": rows}
+            row.pop("queued_input", None)
+            if "protected" in row:
+                row["protected"] = bool(row["protected"])
+        if older:
+            return {"agents": rows, "cursor": f"{next_page[0]}:{next_page[1]}" if next_page else None}
+        return {"agents": rows, "older": counts}
+
+    def _dismiss_target(body: dict, token: str) -> tuple:
+        parent = _as_id(body.get("conversation_id"))
+        _caller(token, parent)
+        agent = _as_id(body.get("agent_id"))
+        if agent is not None:
+            row = db.get_subagent(agent) if type(agent) is int and 0 < agent < 2 ** 63 else None
+            if row is None or row["parent_conv"] != parent:
+                raise HTTPException(status_code=404, detail="Sub-agent not found in this chat.")
+        return parent, agent
 
     @router.post("/subagents/dismiss")
     async def subagent_dismiss(body: dict,
                                x_session_token: str = Header(alias="X-Session-Token", default="")):
-        """Hide finished helpers from the strip for this chat."""
+        parent, agent = _dismiss_target(body, x_session_token)
+        at = time.time()
+        ids = db.dismiss_subagents(parent, agent, at, subagents.helper_protection_snapshot())
+        return {"dismissed": len(ids), **({"dismissed_at": at, "agent_ids": ids} if ids else {})}
+
+    @router.post("/subagents/restore")
+    async def subagent_restore(body: dict,
+                               x_session_token: str = Header(alias="X-Session-Token", default="")):
+        parent, agent = _dismiss_target(body, x_session_token)
+        at = body.get("dismissed_at")
+        if at is not None and (type(at) not in (int, float) or not 0 < at < 1e12):
+            raise HTTPException(status_code=422, detail="Invalid dismissal time.")
+        return {"restored": db.restore_finished_subagents(parent, agent, dismissed_at=at)}
+
+    @router.get("/subagents/retention")
+    async def subagent_retention(x_session_token: str = Header(alias="X-Session-Token", default="")):
         _check_token(x_session_token)
-        parent = _as_id(body.get("conversation_id")) if isinstance(body, dict) else None
-        _caller(x_session_token, parent)
-        return {"dismissed": db.dismiss_finished_subagents(parent)}
+        return {"days": subagent_cleanup.retention_days(db.get_setting(subagent_cleanup.RETENTION_SETTING))}
+
+    @router.post("/subagents/retention")
+    async def set_subagent_retention(body: dict,
+                                     x_session_token: str = Header(alias="X-Session-Token", default="")):
+        _check_token(x_session_token)
+        days = body.get("days")
+        if type(days) is not int or days not in subagent_cleanup.RETENTION_OPTIONS:
+            raise HTTPException(status_code=422, detail="Retention days must be 0, 7, 30 or 90.")
+        db.set_setting(subagent_cleanup.RETENTION_SETTING, str(days))
+        return {"days": days}
 
     @router.get("/subagents/fuse")
     async def subagent_fuse(conversation_id: Optional[int] = None,

@@ -436,13 +436,22 @@ class DatabaseManager:
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
                 last_result TEXT,
-                dismissed INTEGER NOT NULL DEFAULT 0)''')
-            cursor.execute(
-                'CREATE INDEX IF NOT EXISTS idx_subagents_parent ON subagents (parent_conv)')
-            try:
-                cursor.execute("ALTER TABLE subagents ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0")
-            except sqlite3.OperationalError:
-                pass
+                dismissed INTEGER NOT NULL DEFAULT 0,
+                dismissed_at REAL,
+                compacted_at REAL,
+                editor_lane_closed INTEGER NOT NULL DEFAULT 0)''')
+            agent_columns = {r[1] for r in cursor.execute("PRAGMA table_info(subagents)")}
+            for column in ("dismissed INTEGER NOT NULL DEFAULT 0", "dismissed_at REAL",
+                           "compacted_at REAL", "editor_lane_closed INTEGER NOT NULL DEFAULT 0"):
+                if column.split()[0] not in agent_columns:
+                    cursor.execute(f"ALTER TABLE subagents ADD COLUMN {column}")
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_subagents_parent ON subagents (parent_conv)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_subagents_branch '
+                           'ON subagents (parent_conv, dismissed, updated_at DESC, id DESC)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_subagents_retention '
+                           'ON subagents (updated_at, id) WHERE compacted_at IS NULL')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_subagent_parent_owner '
+                           'ON conversations (user_id, id) WHERE agent_of IS NULL AND side_of IS NULL')
             # An editorless worktree outlives a turn and a backend restart.
             # A reused lane name must never replay a previous helper's apply.
             cursor.execute('''CREATE TABLE IF NOT EXISTS lane_operations (
@@ -450,6 +459,8 @@ class DatabaseManager:
                 child_conv INTEGER NOT NULL, claims TEXT NOT NULL, receipt TEXT)''')
             cursor.execute('CREATE UNIQUE INDEX IF NOT EXISTS active_lane '
                            'ON lane_operations(project, lane) WHERE receipt IS NULL')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_lane_operations_agent '
+                           'ON lane_operations(child_conv, receipt IS NULL)')
             lane_columns = {r[1] for r in cursor.execute("PRAGMA table_info(lane_operations)")}
             if "empty_cleanup" not in lane_columns:
                 cursor.execute("ALTER TABLE lane_operations ADD COLUMN empty_cleanup INTEGER DEFAULT 0")
@@ -469,6 +480,10 @@ class DatabaseManager:
             cursor.execute('''CREATE TABLE IF NOT EXISTS subagent_held (
                 message_id INTEGER PRIMARY KEY,
                 parent_conv INTEGER NOT NULL)''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_subagent_held_parent '
+                           'ON subagent_held (parent_conv)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_mailbox_from_status '
+                           'ON mailbox (from_conv, status)')
             conn.commit()
 
     def _migrate_ai_configs_table(self, conn: sqlite3.Connection):
@@ -884,7 +899,9 @@ class DatabaseManager:
             return []
         marks = ','.join('?' * len(ids))
         child_ids = [r[0] for r in conn.execute(
-            f'SELECT id FROM conversations WHERE agent_of IN ({marks}) ORDER BY id ASC', ids)]
+            f'SELECT child_conv FROM subagents WHERE parent_conv IN ({marks}) '
+            f'UNION SELECT id FROM conversations WHERE agent_of IN ({marks}) ORDER BY 1',
+            list(ids) + list(ids))]
         DatabaseManager._delete_rows(conn, child_ids)
         every = list(ids) + child_ids
         marks = ','.join('?' * len(every))
@@ -1051,9 +1068,12 @@ class DatabaseManager:
         import uuid
         op = uuid.uuid4().hex
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
-            conn.execute('INSERT INTO lane_operations (operation_id, project, lane, child_conv, claims, owner_user) '
-                         'VALUES (?, ?, ?, ?, ?, (SELECT user_id FROM conversations WHERE id = ?))',
-                         (op, project, lane, child, json.dumps(claims), child))
+            cur = conn.execute(
+                'INSERT INTO lane_operations (operation_id, project, lane, child_conv, claims, owner_user) '
+                'SELECT ?, ?, ?, c.id, ?, c.user_id FROM conversations c WHERE c.id = ?',
+                (op, project, lane, json.dumps(claims), child))
+            if not cur.rowcount:
+                raise LookupError("Lane helper chat no longer exists")
         return op
 
     def orphan_lane_receipt(self, project: str, lane: str, op: str, user_id: int) -> Optional[dict]:
@@ -1077,14 +1097,35 @@ class DatabaseManager:
                          (json.dumps(receipt), operation_id))
 
     _SUBAGENT_COLS = ('id, parent_conv, child_conv, name, provider_type, model_name, effort, '
-                      'status, created_at, updated_at, last_result, dismissed')
+                      'status, created_at, updated_at, last_result, dismissed, compacted_at')
+    _FINAL_SUBAGENT = "s.status IN ('done', 'idle', 'error', 'stopped', 'interrupted')"
+    _HELD_SUBAGENT = '''EXISTS (
+        SELECT 1 FROM subagent_held h JOIN messages m ON m.id = h.message_id
+        WHERE h.parent_conv = s.parent_conv
+          AND instr(m.content, '[SUB-AGENT RESULT] #' || s.id || ' "') = 1)'''
+    _PENDING_LANE = '''EXISTS (
+        SELECT 1 FROM lane_operations l WHERE l.child_conv = s.child_conv AND l.receipt IS NULL)'''
+    _PENDING_AGENT_MAIL = '''(
+        EXISTS (SELECT 1 FROM mailbox WHERE from_conv = s.child_conv
+                AND status IN ('queued', 'pending_approval'))
+        OR EXISTS (SELECT 1 FROM mailbox WHERE to_conv = s.child_conv
+                   AND status IN ('queued', 'pending_approval')))'''
+    _CLOSED_LANE = """(s.editor_lane_closed = 1 OR EXISTS (
+        SELECT 1 FROM lane_operations l WHERE l.child_conv = s.child_conv AND l.receipt IS NOT NULL))"""
+    _LANE_WORKSPACE = f"CASE WHEN {_CLOSED_LANE} THEN NULL ELSE child.workspace END"
+    _OPEN_SUBAGENT = (f"({_PENDING_LANE} OR {_HELD_SUBAGENT} "
+                      f"OR helper_protected(s.child_conv, {_LANE_WORKSPACE}))")
+    _OLD_SUBAGENT = f"({_FINAL_SUBAGENT} AND s.updated_at < :cutoff AND NOT {_OPEN_SUBAGENT})"
+    _SUBAGENT_INPUTS = """s.status = 'running' AND EXISTS (
+        SELECT 1 FROM turn_inputs t JOIN messages m ON m.id = t.message_id
+        WHERE t.conversation_id = s.child_conv)"""
 
     @staticmethod
     def _subagent_row(r) -> Dict[str, Any]:
         return {"id": r[0], "parent_conv": r[1], "child_conv": r[2], "name": r[3],
                 "provider_type": r[4], "model_name": r[5], "effort": r[6], "status": r[7],
                 "created_at": r[8], "updated_at": r[9], "last_result": r[10],
-                "dismissed": bool(r[11])}
+                "dismissed": bool(r[11]), "compacted_at": r[12]}
 
     def create_subagent(self, parent_conv: int, user_id: int, name: str, provider_type: str,
                         model_name: str, effort: str, status: str,
@@ -1137,18 +1178,108 @@ class DatabaseManager:
                                 'WHERE parent_conv = ? ORDER BY id ASC', (parent_conv,)).fetchall()
         return [self._subagent_row(r) for r in rows]
 
-    def list_subagents_of_user(self, user_id: int) -> List[Dict[str, Any]]:
-        """The helpers shown under every chat of the user, by chat and age: without the ones the
-        user cleared away and without `last_result`, which can be long."""
-        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+    @staticmethod
+    def _attach_lane_check(conn: sqlite3.Connection, lane_open: Callable[[int, Optional[str]], bool]) -> None:
+        conn.create_function("helper_protected", 2, lane_open)
+
+    def subagent_overview(self, user_id: int, cutoff: float, lane_open: Callable,
+                          parent: Optional[int] = None,
+                          cursor: Optional[Tuple[float, int]] = None) -> tuple:
+        cols = ", ".join(f"s.{key}" for key in self._SUBAGENT_COLS.split(", ")
+                         if key not in ("last_result", "dismissed"))
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            self._attach_lane_check(conn, lane_open)
+            args = {"owner": user_id, "cutoff": cutoff, "parent": parent}
+            scope = ("FROM conversations c JOIN subagents s ON s.parent_conv = c.id "
+                     "LEFT JOIN conversations child ON child.id = s.child_conv "
+                     "WHERE c.user_id = :owner AND c.side_of IS NULL AND c.agent_of IS NULL "
+                     "AND s.dismissed = 0")
+            if parent is not None:
+                paging = ""
+                if cursor is not None:
+                    args.update(before_at=cursor[0], before_id=cursor[1])
+                    paging = "AND (s.updated_at, s.id) < (:before_at, :before_id)"
+                rows = conn.execute(
+                    f"SELECT {cols} {scope} AND c.id = :parent AND {self._OLD_SUBAGENT} "
+                    f"{paging} ORDER BY s.updated_at DESC, s.id DESC LIMIT 51", args).fetchall()
+                next_cursor = (rows[49]["updated_at"], rows[49]["id"]) if len(rows) > 50 else None
+                return [dict(r) for r in rows[:50]], {}, next_cursor
+            recent = [dict(r) for r in conn.execute(
+                f"SELECT {cols}, ({self._SUBAGENT_INPUTS}) AS queued_input, "
+                f"({self._OPEN_SUBAGENT}) AS protected {scope} AND NOT {self._OLD_SUBAGENT} "
+                "ORDER BY s.parent_conv, s.id", args)]
+            older = dict(conn.execute(
+                f"SELECT s.parent_conv, COUNT(*) {scope} AND {self._OLD_SUBAGENT} GROUP BY s.parent_conv", args))
+            return recent, older, None
+
+    def subagent_poll(self, parent: int, user_id: int, cutoff: float, lane_open: Callable) -> tuple:
+        """Ownership, fuse count and helper rows in two reads, including empty chats."""
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            state = conn.execute(
+                "SELECT c.user_id, c.side_of, c.agent_of, "
+                "(SELECT COUNT(*) FROM subagent_held h JOIN messages m ON m.id = h.message_id "
+                " WHERE h.parent_conv = c.id) FROM conversations c WHERE c.id = ?",
+                (parent,)).fetchone()
+            if state is None or state[0] != user_id or state[1] is not None or state[2] is not None:
+                return state, []
+            self._attach_lane_check(conn, lane_open)
+            cols = ", ".join(
+                f"CASE WHEN s.dismissed = 0 AND NOT {self._OLD_SUBAGENT} THEN s.last_result END"
+                if key == "last_result" else f"s.{key}"
+                for key in self._SUBAGENT_COLS.split(", "))
             rows = conn.execute(
-                'SELECT s.id, s.parent_conv, s.child_conv, s.name, s.provider_type, s.model_name, '
-                's.effort, s.status, s.created_at, s.updated_at '
-                'FROM subagents s JOIN conversations c ON c.id = s.parent_conv '
-                'WHERE c.user_id = ? AND s.dismissed = 0 ORDER BY s.parent_conv, s.id', (user_id,)).fetchall()
-        keys = ("id", "parent_conv", "child_conv", "name", "provider_type", "model_name",
-                "effort", "status", "created_at", "updated_at")
-        return [dict(zip(keys, r)) for r in rows]
+                f"SELECT {cols}, CASE WHEN s.dismissed = 0 THEN {self._OLD_SUBAGENT} ELSE 0 END, "
+                f"({self._SUBAGENT_INPUTS}), ({self._OPEN_SUBAGENT}) "
+                "FROM subagents s LEFT JOIN conversations child ON child.id = s.child_conv "
+                "WHERE s.parent_conv = :parent ORDER BY s.id",
+                {"parent": parent, "cutoff": cutoff}).fetchall()
+            return state, [dict(self._subagent_row(row), older=bool(row[13]), queued_input=bool(row[14]),
+                                protected=bool(row[15])) for row in rows]
+
+    _SUBAGENT_CLEANUP_WHERE = (
+        f"s.compacted_at IS NULL AND {_FINAL_SUBAGENT} "
+        "AND s.updated_at < :now - 86400 * min(:days, 7) "
+        "AND max(s.updated_at, coalesce(s.dismissed_at, s.updated_at), "
+        "coalesce((SELECT CAST(value AS REAL) FROM app_settings WHERE key = 'subagent_retention_since'), 0)) < "
+        ":now - 86400 * CASE WHEN s.dismissed = 1 THEN 7 ELSE :days END "
+        f"AND NOT {_HELD_SUBAGENT} AND NOT {_PENDING_LANE} AND NOT {_PENDING_AGENT_MAIL} "
+        f"AND NOT helper_protected(s.child_conv, {_LANE_WORKSPACE})"
+    )
+
+    def subagent_cleanup_candidates(self, now: float, days: int, lane_open: Callable) -> list:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            self._attach_lane_check(conn, lane_open)
+            return conn.execute(
+                "SELECT s.id, s.parent_conv, s.child_conv FROM subagents s "
+                "JOIN conversations child ON child.id = s.child_conv AND child.agent_of = s.parent_conv "
+                f"WHERE {self._SUBAGENT_CLEANUP_WHERE} ORDER BY s.updated_at, s.id",
+                {"now": now, "days": days}).fetchall()
+
+    def compact_subagent(self, agent_id: int, now: float, lane_open: Callable,
+                         busy: Callable[[int, int], bool], retention: Callable[[Optional[str]], int]) -> Optional[int]:
+        """Re-read the policy and all protections under the same write transaction."""
+        with closing(sqlite3.connect(self.db_path, timeout=0.05)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            raw = conn.execute("SELECT value FROM app_settings WHERE key = 'subagent_retention_days'").fetchone()
+            days = retention(raw[0] if raw else None)
+            if not days:
+                return None
+            self._attach_lane_check(conn, lane_open)
+            row = conn.execute(
+                "SELECT s.parent_conv, s.child_conv FROM subagents s "
+                "JOIN conversations child ON child.id = s.child_conv AND child.agent_of = s.parent_conv "
+                f"WHERE s.id = :agent_id AND {self._SUBAGENT_CLEANUP_WHERE}",
+                {"agent_id": agent_id, "now": now, "days": days}).fetchone()
+            if row is None or busy(*row):
+                return None
+            child = row[1]
+            self._delete_rows(conn, [child])
+            if busy(*row):
+                conn.rollback()
+                return None
+            conn.execute("UPDATE subagents SET compacted_at = ? WHERE id = ?", (now, agent_id))
+            return child
 
     def get_agent_of(self, conv_id: int) -> Optional[int]:
         """The chat that started this sub-agent chat; None for any other chat."""
@@ -1166,11 +1297,11 @@ class DatabaseManager:
         args: List[Any] = [status, time.time()]
         if status == 'running':
             # A helper that runs again returns to the UI strip even if previously dismissed.
-            sql += ', dismissed = 0'
+            sql += ', dismissed = 0, dismissed_at = NULL, editor_lane_closed = 0'
         if last_result is not None:
             sql += ', last_result = ?'
             args.append(last_result)
-        sql += ' WHERE id = ?'
+        sql += ' WHERE id = ? AND compacted_at IS NULL'
         args.append(agent_id)
         if only_from:
             sql += f' AND status IN ({",".join("?" * len(only_from))})'
@@ -1180,14 +1311,44 @@ class DatabaseManager:
             conn.commit()
             return cur.rowcount > 0
 
-    def dismiss_finished_subagents(self, parent_conv: int) -> int:
-        """Hide non-running helpers of `parent_conv` from the UI strip without deleting rows."""
+    def dismiss_finished_subagents(self, parent_conv: int, agent_id: Optional[int] = None,
+                                   *, at: Optional[float] = None, lane_open: Optional[Callable] = None) -> int:
+        return len(self.dismiss_subagents(parent_conv, agent_id, time.time() if at is None else at, lane_open))
+
+    def dismiss_subagents(self, parent_conv: int, agent_id: Optional[int], at: float,
+                          lane_open: Optional[Callable]) -> List[int]:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            self._attach_lane_check(conn, lane_open or (lambda _child, _workspace: False))
+            cur = conn.execute(
+                "UPDATE subagents AS s SET dismissed = 1, dismissed_at = :at "
+                "WHERE s.parent_conv = :parent AND s.dismissed = 0 "
+                "AND (:agent IS NULL OR s.id = :agent) "
+                f"AND {self._FINAL_SUBAGENT} AND NOT {self._HELD_SUBAGENT} "
+                f"AND NOT {self._PENDING_LANE} AND NOT helper_protected(s.child_conv, "
+                f"(SELECT {self._LANE_WORKSPACE} FROM conversations child "
+                "WHERE child.id = s.child_conv)) RETURNING id",
+                {"at": at, "parent": parent_conv, "agent": agent_id})
+            return [row[0] for row in cur]
+
+    def restore_finished_subagents(self, parent_conv: int, agent_id: Optional[int] = None,
+                                    *, dismissed_at: Optional[float] = None) -> int:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             cur = conn.execute(
-                "UPDATE subagents SET dismissed = 1 WHERE parent_conv = ? AND status != 'running' AND dismissed = 0",
-                (parent_conv,))
-            conn.commit()
+                "UPDATE subagents AS s SET dismissed = 0, dismissed_at = NULL "
+                "WHERE s.parent_conv = :parent AND s.dismissed = 1 "
+                "AND (:agent IS NULL OR s.id = :agent) "
+                "AND (:at IS NULL OR s.dismissed_at = :at) "
+                f"AND {self._FINAL_SUBAGENT}",
+                {"parent": parent_conv, "agent": agent_id, "at": dismissed_at})
             return cur.rowcount
+
+    def finish_editor_lane(self, workspace: str, owner: int) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "UPDATE subagents SET editor_lane_closed = 1 WHERE child_conv IN "
+                "(SELECT id FROM conversations WHERE workspace = ? AND user_id = ? AND agent_of IS NOT NULL)",
+                (workspace, owner),
+            )
 
     def interrupt_running_subagents(self) -> int:
         """Startup: a sub-agent `running` in a previous run is `interrupted`."""
