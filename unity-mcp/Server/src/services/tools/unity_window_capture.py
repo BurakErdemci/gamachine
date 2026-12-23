@@ -23,7 +23,7 @@ from transport.unity_window_capture import CaptureError, capture_window, find_un
     description=(
         "Image of the target project's Unity editor window, captured outside Unity so it works "
         "while the editor is blocked (dialogs, builds). Shows Console, Inspector, Game view "
-        "and layout. Also lists the project's open native dialogs. Writes no file."
+        "and layout. Lists native dialogs. Windows only. Writes no file."
     ),
     annotations=ToolAnnotations(title="Unity Window Capture", readOnlyHint=True, destructiveHint=False),
 )
