@@ -11,72 +11,53 @@
   repository-relative paths.
 -->
 
-## Gamachine v4.2.1
+## Gamachine v4.3.0
 
-> 🍎 **macOS (Apple Silicon):** `Gamachine-4.2.1-arm64.dmg`
-> · 🪟 **Windows:** `Gamachine-Setup-4.2.1.exe`
+> 🍎 **macOS (Apple Silicon):** `Gamachine-4.3.0-arm64.dmg`
+> · 🪟 **Windows:** `Gamachine-Setup-4.3.0.exe`
 
 **Windows:** the installer is not code-signed, so SmartScreen warns on first run.
 Click **More info**, then **Run anyway**.
 **macOS:** the app is signed with a Developer ID and notarized by Apple, so it opens
 without a warning.
 
-**On a Mac with 4.0.0-4.0.3?** Install 4.2.1 by hand from the dmg, once: those versions
+**On a Mac with 4.0.0-4.0.3?** Install 4.3.0 by hand from the dmg, once: those versions
 cannot verify the new Mac update signature. From 4.0.4 on, the app updates itself.
 
 **Coming from v3?** v3.2.0's update notice only opens the release page, so install
-4.2.1 by hand.
+4.3.0 by hand.
 
 ---
 
-Sign in to every CLI from inside Gamachine, install Codex and the other npm-based CLIs without installing Node.js yourself, see the videos, pictures, PDFs and 3D models your agents send right in the chat, let several agents build scenes in the one Unity editor you have open, and get steadier agent browsing, lane merges and message queues.
+Agents can now build a good-looking place in Unity by writing the program that makes it, look at it from many sides in the same call, and keep what you changed by hand. The chat shows what the agent is doing right now, long chats stay fast, and the window opens while the rest is still starting.
 
-### Claude Opus 5.6 and Sonnet 5.6
-- **Pick Opus 5.6 or Sonnet 5.6** with Claude Code or an Anthropic API key. Gamachine uses the new models' prices for API chats.
-- **Turn a connector on or off while Claude is working.** With an Anthropic API key, the new models can refuse a reply whose tools changed halfway; Gamachine now prepares the conversation so the reply can go on.
+### Making scenes in Unity
+- **Compile, run and look in one step.** An agent can hand Unity a piece of code and get back the compile result, the outcome and pictures of the scene. Long builds of up to about four minutes return their result instead of losing the connection.
+- **A scene program that respects your hands.** Gamachine ships a small project template with which an agent builds a prefab from code and updates it in place. What you moved, added or referenced in the scene stays, and the report names it. If the program cannot be sure, it removes nothing.
+- **Unsaved work is safe.** Prefab tools refuse to write a prefab you have open with unsaved changes. A material change saves that material and leaves your other unsaved assets alone.
+- **Notes on making a place worth looking at.** Agents read how to start with one frame, name the weakest thing and fix it, together with the traps where Unity ignores a setting without a word.
 
-### Sign in from the app
-- **Gamachine shows whether each CLI is signed in.** Claude Code, Codex and Antigravity report signed in, signed out or unknown in the model menu and in Settings → Models. Every installed CLI that is not confirmed signed in offers **Sign in**.
-- **Sign in without opening a terminal.** Sign in opens a panel with a built-in terminal that runs the CLI's own sign-in command. Finish in the browser window it opens, or paste a code when asked. The panel checks the result, closes itself after a confirmed sign-in, and offers Retry or Open in external terminal otherwise.
-- **Recover from an expired sign-in in the chat.** When Claude Code or Kimi reports that its sign-in expired, the failed message shows **Sign in again**. The chat unlocks as soon as the CLI is signed in.
-- **Antigravity no longer opens sign-in tabs in the background.** While Antigravity is signed out, Gamachine skips its usage check and chat titles instead of starting it, and Settings shows it as signed out.
-- **An old Antigravity copy no longer hides the current one on Windows.** Gamachine follows the order of your own PATH, so sign-in status and usage come from the same `agy` your terminal runs.
+### Seeing and playing the game
+- **Up to twelve views in one call.** An agent can look through the game camera, from any point it chooses, or from random places a player can really reach. Random places show the dark corners that chosen angles hide.
+- **Pictures in the size the agent asks for**, independent of the Game window, and proven to be a fresh drawing instead of an old frame. UI Toolkit panels are in the picture too.
+- **Settings that do nothing are named.** When shadows, post-processing, a sky, baked light or a material value has no effect in the picture, the reply says which one and why.
+- **Motion is measured while the game plays.** Sliding feet, sudden jumps, shaking, falling and stuck characters are reported, with a picture of the moment where possible.
+- **Invisible walls are found.** Things that stop the player where nothing is drawn are listed.
+- **Shorter replies.** A long test run no longer fills the chat; the complete data is in a file the agent can open.
 
-### Install CLIs without Node.js
-- **Gamachine now ships its own Node.js (v24 LTS).** Installing Codex, and on Windows Copilot and OpenCode, works on a computer without Node.js, WinGet or administrator rights. CLIs installed this way live in Gamachine's own folder and are found by the app and its terminal. A Node.js you installed yourself keeps priority.
-- **Install results are honest.** The install window reports success only when the install succeeded, on Windows and macOS.
+### A chat that shows what is going on
+- **One line says what the agent does now, in plain words**, and finished steps stay where they happened in the answer.
+- **Play tests appear as one card** with the result, the time and the pictures.
+- **Cards you decided fold into one line** and keep your choice, also after a restart.
+- **Answers are written at an even pace**, a message you send flies to its place, and pictures open without pushing the text around.
 
-### Files in the chat
-- **Videos and pictures an agent sends show up in the chat itself.** Play a video on its card, or click a picture to enlarge it.
-- **PDFs and 3D models have previews too.** A PDF shows its first page and opens in a page-by-page reader; a 3D model opens in Gamachine's model viewer.
-- **Pictures you attach open at full size.** Click the thumbnail in the message box, in a sent message or in the queue.
-- **The browser remote loads sent files one at a time.** Files over 8 MB wait for your click.
+### Speed
+- **The window opens while the backend is still starting**, and starting no longer waits for services you do not use.
+- **Long chats stay smooth.** Only messages near the visible part are drawn, and unchanged rows are left alone while an answer comes in.
 
-### Agent browser
-- **Pages and popups behave at any window zoom.** The browser view keeps its bounds when the app is zoomed, popup-started downloads finish without native dialogs, and paused popup downloads are cancelled when their opener closes.
-- **Refused local pages say why.** The agent and the panel see which origins a local page was refused, once per document.
-
-### Several agents, one Unity editor
-- **Agents edit their own scenes in the editor you already have open.** An agent sends its whole edit in one go. Unity opens that scene alone, applies the steps, saves only that scene, gives the agent a picture of the result and puts your scenes back. If a step fails, nothing is saved.
-- **Two agents can work on the same scene.** Each edits its own copy and publishes it back; Unity's own merge tool combines the changes, and a conflict leaves both files untouched.
-- **Agents do not get in each other's way.** A scene belongs to the agent working on it, and while one agent plays the game the others wait. Your unsaved scene changes are never touched: a visit is refused until you save them.
-- **Closing one Unity no longer cuts off the others.** An editor that quits leaves the shared Unity server running.
-
-### Approvals
-- **Safe Auto asks only before critical commands.** Terminal commands are judged by what they do, so reading, searching, building, testing and committing run without a card. Deleting, publishing, installing, stopping programs and hidden code still ask, however the command is written.
-- **Helpers' questions and approval cards appear in the main chat.** Each card names the helper that asks; before, they were not shown on the desktop and timed out.
-
-### Unity lanes
-- **Lane merges accept new assets that Unity gives meta files**, survive interruptions without losing your concurrent saves, and keep customized script importer settings.
-- **Lane merges work on Unity 6000.0 projects.** Unity reordering `packages-lock.json`, or listing Gamachine's own package in it, no longer blocks a merge, and a refused merge names the files behind it.
-- **Your own uncommitted work no longer blocks a lane merge.** Files you had changed or added before the merge stay exactly as they are, stay uncommitted, and are named in the result. A file that changes during the merge still stops it.
-- **Lanes check their C# on Unity 6000.0 without opening an editor.** Without a usable player build, Gamachine checks editor code only and says so in the result.
-- **Gamachine's own provider files stay out of your repository.** They no longer add lines to a lane's `.gitignore` or enter its commits.
-- **A separate lane editor needs a stated reason.** Helpers share your editor by default; opening their own editor now requires saying why.
-
-### Sessions and queues
-- **Idle CLI sessions are released for every provider**, without touching background work, and a released Codex helper resumes its saved thread.
-- **Queued messages are marked sent only when the provider takes them.** Queue identities survive a restart, and an abandoned queued opening comes back with its attachments.
+### For the agents
+- **Shorter, corrected instructions.** The text every agent reads from the Unity server is a third of its old length, and statements that no longer matched the tools are fixed.
+- **A way back after a crash.** Agents know how to reopen a Unity editor that crashed, without starting a second one on the same project.
 
 ### Known, not fixed
 - A lane merge does not see changes inside a separate Git repository nested under `Assets`.
@@ -88,3 +69,5 @@ Sign in to every CLI from inside Gamachine, install Codex and the other npm-base
 - OpenCode always shows as signed in, and Kimi's sign-in status shows as unknown.
 - The side chat has no **Sign in again** button; use the main chat or Settings → Models.
 - The phone remote shows sign-in buttons, but signing in works only on the computer.
+- Agents cannot hear. Sound they make is measured, not judged.
+- With an API key instead of a CLI, all Unity tool descriptions are sent with every request.
