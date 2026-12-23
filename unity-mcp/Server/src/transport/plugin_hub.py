@@ -386,20 +386,19 @@ class PluginHub(WebSocketEndpoint):
         command_id = str(uuid.uuid4())
         future = loop.create_future()
         msg = ExecuteCommandMessage(id=command_id, name=command_type, params=params, timeout=unity_timeout_s)
-        if command_id in cls._pending:
-            raise RuntimeError(f"Duplicate command id generated: {command_id}")
         cls._pending[command_id] = {"future": future, "session_id": session_id, "snippet": snippet}
 
         def forget() -> None:
-            entry = cls._pending.get(command_id)
-            if entry is not None and entry["future"] is future:
-                cls._pending.pop(command_id)
+            cls._pending.pop(command_id, None)
             if future.done() and not future.cancelled():
                 future.exception()
 
         write = asyncio.create_task(websocket.send_json(msg.model_dump()))
         wait_for_write = {write}
-        retained = False
+        retain_reply = False
+
+        def may_have_sent() -> bool:
+            return not write.cancelled() and (not write.done() or write.exception() is None)
         try:
             dialog_seen = False
             while True:
@@ -446,15 +445,7 @@ class PluginHub(WebSocketEndpoint):
                 if titles and dialog_seen:
                     dialog = f"Unity is showing {_dialog_name(titles, dialogs)} that blocks the editor."
                     if snippet:
-                        # The caller can address the dialog while subsequent clocks still see this snippet.
-                        expiration = loop.call_at(deadline, future.cancel)
-
-                        def finish(_: asyncio.Future) -> None:
-                            expiration.cancel()
-                            forget()
-
-                        future.add_done_callback(finish)
-                        retained = True
+                        retain_reply = True
                         return snippet_reply_unknown(f"{dialog} {_DIALOG_ACTION}", hint="user_action")
                     return MCPResponse(
                         success=False,
@@ -467,14 +458,18 @@ class PluginHub(WebSocketEndpoint):
                         hint="user_action",
                     ).model_dump()
                 dialog_seen = bool(titles)
+        except asyncio.CancelledError:
+            retain_reply = snippet and may_have_sent()
+            raise
         except (PluginDisconnectedError, asyncio.TimeoutError) as exc:
             disconnected = isinstance(exc, PluginDisconnectedError)
             error = str(exc) if disconnected else f"Unity did not respond to '{command_type}' within {server_wait_s:.1f}s."
-            if not disconnected:
-                future.cancel()
             if snippet:
+                retain_reply = not disconnected and may_have_sent()
                 detail = error if disconnected else f"Timed out waiting for Unity to answer '{command_type}'."
                 return snippet_reply_unknown(detail)
+            if not disconnected:
+                future.cancel()
             if not disconnected and any(not reply.done() for reply in earlier):
                 message = "This Unity Editor is busy with a snippet. Wait for it to finish."
                 if not quick:
@@ -496,7 +491,16 @@ class PluginHub(WebSocketEndpoint):
                 return MCPResponse(success=False, error=error, hint="user_action" if titles else "retry").model_dump()
             raise
         finally:
-            if not retained:
+            if retain_reply and not future.done() and loop.time() < cap:
+                # The caller's reply clock can end while Unity still owns the command.
+                expiration = loop.call_at(cap, future.cancel)
+
+                def finish(_: asyncio.Future) -> None:
+                    expiration.cancel()
+                    forget()
+
+                future.add_done_callback(finish)
+            else:
                 if snippet and not future.done():
                     future.cancel()
                 forget()

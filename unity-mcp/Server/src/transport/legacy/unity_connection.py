@@ -864,14 +864,16 @@ def send_command_with_retry(
 
     response = conn.send_command(
         command_type, params, max_attempts=send_max_attempts)
-    # Only the connection can tell whether a failure occurred before writing bytes.
-    if runs_snippet(command_type, params):
-        return response
+    snippet = runs_snippet(command_type, params)
+
+    def waiting_for_reload(reply: object) -> bool:
+        # Only the preflight can report reload as a model. Unity's replies are dictionaries.
+        return (not snippet or isinstance(reply, MCPResponse)) and _is_reloading_response(reply)
 
     retries = 0
     wait_started = None
     reason = _extract_response_reason(response)
-    while retry_on_reload and _is_reloading_response(response) and retries < max_retries:
+    while retry_on_reload and waiting_for_reload(response) and retries < max_retries:
         if wait_started is None:
             wait_started = time.monotonic()
             logger.debug(
@@ -909,7 +911,7 @@ def send_command_with_retry(
 
     if wait_started is not None:
         waited = time.monotonic() - wait_started
-        if _is_reloading_response(response):
+        if waiting_for_reload(response):
             logger.debug(
                 "Unity reload wait exceeded budget: command=%s instance=%s waited_s=%.3f",
                 command_type,
