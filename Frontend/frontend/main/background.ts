@@ -36,6 +36,7 @@ import {
 import { applyContentSecurityPolicy } from './helpers/csp'
 import { assertRegistrableChannel } from './helpers/ipc-whitelist'
 import { gitOriginal } from './helpers/git-original'
+import { safeGit } from './helpers/safe-git'
 import { buildLoginSpawn, readWindowsLoginPath, terminalShell, watchLoginRenderer } from './helpers/cli-login'
 import { mt, setUiLanguage } from './helpers/main-i18n'
 import { inspectProject, isUnityProjectDir } from './helpers/unity-project'
@@ -687,12 +688,7 @@ handleSecure('git-status', async (_event, workspacePath?: string) => {
     // Kök doğrulanmasaydı `git -C <herhangi bir dizin>` çalıştırılabilirdi:
     // kullanıcının makinesindeki başka bir reponun dosya listesi ve durumu.
     if (untrustedWorkspace(workspacePath)) return empty
-    const { execFile } = require('child_process') as typeof import('child_process')
-    const run = (args: string[]) => new Promise<string>((resolve, reject) => {
-      execFile('git', ['-C', workspacePath, ...args], {
-        timeout: 8000, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
-      }, (err, stdout) => err ? reject(err) : resolve(stdout))
-    })
+    const run = safeGit(workspacePath, { maxBuffer: 8 * 1024 * 1024 })
 
     const toplevel = (await run(['rev-parse', '--show-toplevel'])).trim()
     if (!toplevel) return empty
@@ -750,22 +746,6 @@ handleSecure('git-status', async (_event, workspacePath?: string) => {
   } catch {
     return empty // git yok / repo değil / timeout → rozetsiz devam
   }
-})
-
-// The file as the last commit has it, for the change view. It may show what `read-file` may, and no more.
-handleSecure('git-original', async (_event, filePath: unknown, workspacePath?: string) => {
-  try {
-    if (typeof filePath !== 'string' || !workspacePath || untrustedWorkspace(workspacePath)) return null
-    const fullPath = path.isAbsolute(filePath) ? filePath : path.join(workspacePath, filePath)
-    if (!okumaKarariVer(fullPath, workspacePath).izinli) return null
-    const { execFile } = require('child_process') as typeof import('child_process')
-    const run = (args: string[]) => new Promise<string>((resolve, reject) => {
-      execFile('git', ['--no-optional-locks', '-C', workspacePath, ...args], {
-        timeout: 8000, maxBuffer: TEXT_MAX_BYTES, windowsHide: true,
-      }, (err, stdout) => err ? reject(err) : resolve(stdout))
-    })
-    return await gitOriginal(workspacePath, fullPath, run, isTrustedRoot)
-  } catch { return null }
 })
 
 handleSecure('read-file', async (_event, filePath: string, workspacePath?: string) => {
@@ -834,6 +814,17 @@ handleSecure('read-file', async (_event, filePath: string, workspacePath?: strin
     } finally {
       if (fd !== null) { try { fs.closeSync(fd) } catch { /* kapatma hatası okumayı geçersizleştirmez */ } }
     }
+  } catch { return null }
+})
+
+// The file as the last commit has it, for the change view. It may show what `read-file` may, and no more.
+handleSecure('git-original', async (_event, filePath: unknown, workspacePath?: string) => {
+  try {
+    if (typeof filePath !== 'string' || !workspacePath || untrustedWorkspace(workspacePath)) return null
+    const fullPath = path.isAbsolute(filePath) ? filePath : path.join(workspacePath, filePath)
+    if (!okumaKarariVer(fullPath, workspacePath).izinli) return null
+    const run = safeGit(workspacePath, { maxBuffer: TEXT_MAX_BYTES })
+    return await gitOriginal(workspacePath, fullPath, run, isTrustedRoot)
   } catch { return null }
 })
 
