@@ -1147,6 +1147,7 @@ const browserToken = randomBytes(32).toString('hex')
 let browserServer: CommandServer | null = null
 const browserHost = new BrowserHost({
   window: () => mainWindowRef,
+  windowVisible: () => !!mainWindowRef && !mainWindowRef.isDestroyed() && mainWindowRef.isVisible() && !mainWindowRef.isMinimized(),
   // Read on use: tests load this module with electron mocks that lack these.
   createView: options => new WebContentsView(options),
   fromPartition: partition => session.fromPartition(partition),
