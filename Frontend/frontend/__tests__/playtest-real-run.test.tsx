@@ -67,6 +67,21 @@ describe('a program that plays', () => {
     expect(cut).toMatchObject({ runs: [], errors: null, finished: 1 })
   })
 
+  it('says that there were no errors only when every play call in it said so', () => {
+    const calls = (list: string) => `run_script finished in 9.0 s · 2 tool call(s) (2 ok)\nTool calls in order:\n${list}\nResult:\n{"errors": 41}`
+    const clean = { calls: 2, frames: 60, errors: 0, shots: [] }
+    const errors = (list: string, progress?: any, ...more: ToolCallEntry[]) => facts(script('', calls(list), { progress }), ...more).errors
+    expect(errors('1-2 play_step ok (2)', clean)).toBe(0)
+    expect(errors('1-2 play_step ok (2)', { ...clean, errors: null })).toBeNull()
+    expect(errors('1 play_step ok; 2 play_run ok', clean)).toBeNull()
+    expect(errors('1 play_step ok; 2 run_playtest ok', clean)).toBeNull()
+    expect(errors('1 play_step ok; 2 play_step error (no scene)', clean)).toBeNull()
+    // Another call's clean count does not speak for the program.
+    expect(errors('1-2 play_step ok (2)', undefined, step('mcp__unityMCP__play_step', {}, '{"success":true,"data":{"frames_stepped":5,"errors":0}}'))).toBeNull()
+    render(<ToolGroup tools={[script('', calls('1 play_step ok; 2 play_run ok'), { progress: clean })]} />)
+    expect(screen.getByTestId('playtest-card').textContent).not.toContain(cevir('play.clean'))
+  })
+
   it('an error before the first frame is not lost', () => {
     const direct = step('mcp__unityMCP__play_step', {}, '{"success":true,"data":{"frames_stepped":0,"errors":0}}')
     expect(facts(script('', BLIND, { progress: { calls: 1, frames: 0, errors: 1, shots: [] } }), direct).errors).toBe(1)

@@ -22,7 +22,7 @@ const helper: Helper = {
   effort: 'medium', status: 'running', last_result: null, progress: null,
 }
 
-const panel = (messages: any[]) => render(<ChatPanel {...({
+const panel = (messages: any[], helpers = [helper]) => render(<ChatPanel {...({
   messages, activeConvId: 7, user: { id: 1, name: 'b', sessionToken: 't' }, loading: false, lang: 'en',
   thinkingLevel: 'auto', workspacePath: '/ws', handleExportToUnity: vi.fn(),
   pendingGenFiles: null, setPendingGenFiles: vi.fn(), pendingFix: null, setPendingFix: vi.fn(),
@@ -33,7 +33,7 @@ const panel = (messages: any[]) => render(<ChatPanel {...({
   onApproveCommand: vi.fn(), pendingQuestion: null, setPendingQuestion: vi.fn(),
   onAnswerQuestion: vi.fn(), deleteFile: vi.fn(), setIsTerminalOpen: vi.fn(), apiBase: 'http://x',
   mcpGate: null, mcpWorkspaceMismatch: false, mcpOpenWorkspacePath: null, onMcpResolved: vi.fn(),
-  activity: null, helpers: [helper],
+  activity: null, helpers,
 } as any)} />)
 
 describe('helper strip placement', () => {
@@ -41,6 +41,14 @@ describe('helper strip placement', () => {
     expect(isChatEmpty(7, 0, false, false)).toBe(true)
     const { container } = panel([])
     expect(container.innerHTML).toBe('')
+  })
+
+  it('the chat shows what a working helper saw last', async () => {
+    vi.stubGlobal('ipc', { invoke: async () => ({ data: new Uint8Array([1]) }) })
+    URL.createObjectURL = vi.fn(() => 'blob:seen'); URL.revokeObjectURL = vi.fn()
+    panel([{ id: 1, role: 'user', content: 'Oyna', smells: [], timestamp: '' }], [{ ...helper, pictures: [{ path: '/ws/Library/GamachineCaptures/a.png' }] }])
+    expect(await screen.findByTestId('helper-watch-hammer-v2')).toBeTruthy()
+    vi.unstubAllGlobals()
   })
 
   it('the strip shows for one helper and stays while its list is opened', () => {

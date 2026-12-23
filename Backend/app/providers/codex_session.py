@@ -41,6 +41,7 @@ import unity_file_guard
 from computer_use import registration
 from browser_use import registration as browser_registration
 from connectors import registration as connectors_registration
+from game_pictures import captures_in_text, is_play_tool
 from providers.text_blocks import block_break
 from providers.cli_base import QueueReceipt, accept_queued_turn
 from secret_redaction import redact_secrets
@@ -1773,11 +1774,15 @@ class CodexSession:
             # Araç sonucu — çıktı (komut stdout'u / değişiklik dökümü) chip'in ÇIKTI paneline
             exit_code = item.get("exitCode")
             success = (exit_code in (0, None)) and item.get("status") not in ("declined", "failed")
+            output = self._item_output(item)
             await out_q.put({"type": "tool_result", "tool": itype or "codex",
                              "tool_id": item.get("id"),
                              "success": success,
                              "summary": self._item_summary(item),
-                             "output": self._item_output(item)})
+                             "output": output,
+                             # The newest pictures stand at the end, which is what `_item_output` cuts away.
+                             **({"captures": captures_in_text(item.get("result"))}
+                                if len(output) > 3000 and is_play_tool(item.get("tool")) else {})})
 
         elif method == "hook/completed":
             run = params.get("run")

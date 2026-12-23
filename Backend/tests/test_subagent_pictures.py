@@ -1,4 +1,5 @@
 """The pictures a helper is remembered by (agentic/subagents.py note_event / row_pictures, game_pictures.py)."""
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -8,14 +9,15 @@ import pytest
 import game_pictures
 from agentic import subagents
 from tests.test_subagent_progress import _child, ev
-from tests.test_subagents import env, network_guard  # noqa: F401
+from providers.codex_session import CodexSession
+from tests.test_subagents import _ep, env, network_guard  # noqa: F401
 
 SHOTS = "C:\\Game\\Library\\GamachineCaptures\\lanes\\boss\\"
 
 
-def _step(conv, tool, output="", ok=True, tid="t", **args):
-    subagents.note_event(conv, ev("tool_call", tool=tool, tool_id=tid, arguments=args))
-    subagents.note_event(conv, ev("tool_result", tool=tool, tool_id=tid, success=ok, output=output))
+def _step(conv, tool_name, output="", ok=True, tid="t", **args):
+    subagents.note_event(conv, ev("tool_call", tool=tool_name, tool_id=tid, arguments=args))
+    subagents.note_event(conv, ev("tool_result", tool=tool_name, tool_id=tid, success=ok, output=output))
 
 
 def _reply(*names, **more):
@@ -132,3 +134,56 @@ def test_a_new_turn_on_its_way_does_not_show_the_last_ones_pictures(helper):
     subagents.note_turn_end(conv)
     assert subagents.row_pictures({**helper, "status": "running"}) == []
     assert len(subagents.row_pictures({**helper, "status": "done"})) == 1
+
+
+def test_a_long_reply_is_known_by_its_newest_pictures(helper):
+    conv = helper["child_conv"]
+    names = [f"f{i:03}" for i in range(100)]
+    whole = _reply(*names)
+    subagents.note_event(conv, ev("tool_result", tool="mcp__unityMCP__play_step", success=True, output=whole[:3000],
+                                  captures=[*game_pictures.captures_in_text(whole), "C:\\secret.png", 7][-6:]))
+    assert [name for name, _ in seen(helper)] == ["f096.png", "f097.png", "f098.png", "f099.png"]
+    assert game_pictures.captures_in_text("x" * 300_000 + _reply("late")) == [f"{SHOTS}late.png"]
+
+
+async def test_the_codex_event_carries_them_past_its_cut():
+    session = CodexSession(conversation_id=1, cwd=".")
+    session._out_q = asyncio.Queue()
+    names = [f"f{i:03}" for i in range(100)]
+    item = {"id": "1", "type": "mcpToolCall", "server": "unityMCP", "tool": "play_step", "status": "completed",
+            "result": {"content": [{"type": "text", "text": _reply(*names)}]}}
+    await session._handle_notification({"method": "item/completed", "params": {"item": item}})
+    event = session._out_q.get_nowait()
+    assert len(event["output"]) < 3100
+    assert event["captures"][-1] == f"{SHOTS}f099.png"
+    await session._handle_notification({"method": "item/completed", "params": {"item": {**item, "tool": "read_file"}}})
+    assert "captures" not in session._out_q.get_nowait()
+
+
+async def test_the_list_the_window_polls_has_them(env, helper):  # noqa: F811
+    _step(helper["child_conv"], "mcp__unityMCP__play_step", _reply("a"))
+    listed = await _ep(env.srouter, "/subagents/list")(conversation_id=helper["parent_conv"], x_session_token="")
+    assert listed["agents"][0]["pictures"] == [{"path": f"{SHOTS}a.png", "kind": "game"}]
+
+
+async def test_the_claude_event_carries_them_past_its_cut_and_a_program_is_known_by_its_step(tmp_path):
+    from claude_agent_sdk import AssistantMessage, ToolResultBlock, ToolUseBlock, UserMessage
+    from providers.claude_sdk_session import ClaudeSDKSession
+    from unity_ai_mcp.script_server import CLAUDE_TOOL_NAME
+    session = ClaudeSDKSession(conversation_id=7, cwd=str(tmp_path))
+    session._out_q = asyncio.Queue()
+
+    async def step(tid, name, args, output):
+        await session._on_message(AssistantMessage(model="m", content=[ToolUseBlock(id=tid, name=name, input=args)]))
+        scripts = dict(session._open_scripts)
+        await session._on_message(UserMessage(content=[ToolResultBlock(tool_use_id=tid, content=output)]))
+        events = [session._out_q.get_nowait() for _ in range(session._out_q.qsize())]
+        return scripts, next(e for e in events if e["type"] == "tool_result")
+
+    whole = _reply(*[f"f{i:03}" for i in range(100)])
+    _, event = await step("a", "mcp__unityMCP__play_step", {}, whole)
+    assert event["captures"][-1] == f"{SHOTS}f099.png"
+    _, event = await step("b", "Bash", {}, whole)
+    assert "captures" not in event
+    scripts, _ = await step("c", CLAUDE_TOOL_NAME, {"code": "x"}, "done")
+    assert scripts == {"c": "x"} and session._open_scripts == {}

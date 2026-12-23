@@ -54,7 +54,7 @@ import httpx
 from agentic import turn_runner
 import unity_lanes
 from agentic import scene_ownership
-from game_pictures import captures_in_text, is_capture, is_picture
+from game_pictures import captures_in_text, is_capture, is_picture, is_play_tool
 from providers.workspace_config import is_provider_local_path
 from agy_step_gate import (MCP_CALL_TOOL, _AMBIGUOUS, _MCP_ARGS_KEYS, _MCP_SERVER_KEYS, _MCP_TOOL_KEYS,
                            _one_arg)
@@ -179,8 +179,6 @@ _NESTED_KEYS = ("arguments", "input", "params", "changes")
 # The generic MCP wrappers (agy's call_mcp_tool) name the server and the tool in their
 # arguments; the wrapper names and the key spellings are agy_step_gate's own.
 _MCP_WRAPPERS = frozenset({MCP_CALL_TOOL, "mcp_tool"})
-# Steps whose reply can hold captures of the game; a wrapper call (Codex, agy) hides the tool's own name.
-_PLAY_STEP = re.compile(r"(?:play_\w+|run_playtest|execute_code|run_script|mcpToolCall|call_mcp_tool|mcp_tool)$")
 _LOOK_STEP = re.compile(r"(?:^|[_.])(?:Read|read_file|view_file|view_image)$")
 _GATE_EVENTS = ("command_approval_needed", "question_needed")
 # Clock of the progress record; tests replace it.
@@ -1774,6 +1772,13 @@ def note_event(conv: int, event: Any) -> None:
     if not isinstance(data, dict):
         data = {}
     now = _now()
+    shots: list = []
+    if etype == "tool_result" and data.get("success") is not False and (
+            is_play_tool(data.get("tool") or data.get("name")) or not (data.get("tool") or data.get("name"))):
+        # Read before the lock: a long reply takes a moment. A provider that shortened it found them itself.
+        found = data.get("captures")
+        shots = ([p for p in found[-LAST_PICTURES:] if is_capture(p)] if isinstance(found, list)
+                 else captures_in_text(data.get("output") or data.get("summary"), LAST_PICTURES))
     with _LOCK:
         rec = _PROGRESS.get(conv)
         if rec is None or rec["ended"] is not None:
@@ -1841,8 +1846,8 @@ def note_event(conv: int, event: Any) -> None:
             if data.get("success") is not False:
                 if step.get("look"):
                     _see(rec, [step["look"]], "look")
-                elif _PLAY_STEP.search(step["tool"]) or _PLAY_STEP.search(str(step["raw"] or "")):
-                    _see(rec, captures_in_text(data.get("output") or data.get("summary"), LAST_PICTURES), "game")
+                elif is_play_tool(step["tool"]) or is_play_tool(step["raw"]):
+                    _see(rec, shots, "game")
             rec["phase"] = RUNNING_TOOL if open_steps else THINKING
 
 

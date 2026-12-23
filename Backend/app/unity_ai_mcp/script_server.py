@@ -129,12 +129,17 @@ class PlayProgress:
 
     Counts and pictures are cumulative, so a lost event costs nothing. A program that does not play sends
     nothing. The chat finds its step by the tool id; the SDK does not hand that to an in-process tool, so
-    it is the one run_script call open in this session, and with two open nothing is sent.
+    it is the one open run_script step of this chat that carries this very program (`_open_scripts`). A
+    sub-agent's program has no step there and two equal ones cannot be told apart: nothing is sent then.
     """
 
-    def __init__(self, session):
+    def __init__(self, session, code: Any = None):
         self._session = session
-        self.calls = self.frames = self.errors = 0
+        self._code = code
+        self._tool_id: Optional[str] = None
+        self.calls = self.frames = 0
+        # None once a step did not say how many errors it had.
+        self.errors: Optional[int] = 0
         self.shots: dict = {}
         self._plays = False
         self._sent = 0.0
@@ -149,31 +154,42 @@ class PlayProgress:
                 self.shots.setdefault(shot["path"], shot)
         data = value.get("data") if isinstance(value, dict) else None
         if tool == "play_step" and isinstance(data, dict):
-            for field, key in (("frames", "frames_stepped"), ("errors", "errors")):
-                if type(data.get(key)) is int and data[key] > 0:
-                    setattr(self, field, getattr(self, field) + data[key])
+            if type(data.get("frames_stepped")) is int:
+                self.frames += max(0, data["frames_stepped"])
+        if tool == "play_step" and self.errors is not None:
+            said = data.get("errors") if isinstance(data, dict) else None
+            self.errors = self.errors + max(0, said) if type(said) is int else None
         self._owed = True
         if len(self.shots) > before or time.monotonic() - self._sent >= PROGRESS_EVERY_S:
             self.flush()
 
     def flush(self) -> None:
-        open_calls = [tid for tid, name in (getattr(self._session, "_tool_names", None) or {}).items()
-                      if name == CLAUDE_TOOL_NAME]
-        if not (self._plays and self._owed and len(open_calls) == 1):
+        if not (self._plays and self._owed):
+            return
+        steps = getattr(self._session, "_open_scripts", None) or {}
+        if self._tool_id is None:
+            mine = [tid for tid, code in steps.items() if code == self._code]
+            if len(mine) != 1:
+                return
+            self._tool_id = mine[0]
+        elif self._tool_id not in steps:
             return
         self._owed, self._sent = False, time.monotonic()
-        self._session._publish({"type": "script_progress", "tool_id": open_calls[0], "calls": self.calls,
+        self._session._publish({"type": "script_progress", "tool_id": self._tool_id, "calls": self.calls,
                                 "frames": self.frames, "errors": self.errors,
                                 "shots": list(self.shots.values())[-_MAX_SHOTS:]})
 
 
 async def run_for_session(session, args: Any) -> tuple:
     args = args if isinstance(args, dict) else {}
-    progress = PlayProgress(session)
+    progress = PlayProgress(session, args.get("code"))
     reply = await script_tool.run_script(args.get("code"), groups_for(session),
                                          getattr(session, "cwd", "") or "", timeout=args.get("timeout"),
                                          on_call=progress.note)
-    progress.flush()
+    try:
+        progress.flush()
+    except Exception:  # noqa: BLE001 - what the chat shows never costs the program its reply
+        logger.debug("[run_script] progress not sent", exc_info=True)
     return reply
 
 

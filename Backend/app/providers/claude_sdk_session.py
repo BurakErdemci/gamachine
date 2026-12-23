@@ -382,6 +382,7 @@ from agentic.subagents import CLAUDE_TOOL_NAMES as _AGENT_TOOLS  # noqa: E402
 from harness_notes import CLAUDE_SERVER_NAME, CLAUDE_TOOL_NAMES  # noqa: E402
 # The in-process run_script server's tool (see `_can_use_tool`).
 from unity_ai_mcp.script_server import CLAUDE_TOOL_NAME as _SCRIPT_TOOL  # noqa: E402
+from game_pictures import captures_in_text, is_play_tool  # noqa: E402
 from unity_ai_mcp.chat_tools import PREFIX as _PACKED_TOOL_PREFIX, claude_servers, family_tool  # noqa: E402
 
 _HARNESS_TOOLS = CLAUDE_TOOL_NAMES | {
@@ -1134,6 +1135,8 @@ class ClaudeSDKSession:
         # tool_use_id → araç adı: ToolResultBlock geldiğinde çıktıyı doğru chip'e
         # bağlamak için (frontend tool_id ile eşleştirir). pop-on-use → küçük kalır.
         self._tool_names: Dict[str, str] = {}
+        # Open run_script steps of the main agent: tool_use_id -> the program (script_server.PlayProgress).
+        self._open_scripts: Dict[str, Any] = {}
         # API stall teşhisi: CLI'dan son mesajın geldiği an + son bilinen limit durumu.
         # Heartbeat bunlarla "neden bekliyoruz"u kullanıcıya SÖYLER (kör bekleme yerine).
         self._last_cli_msg_at: float = time.time()
@@ -2508,6 +2511,8 @@ class ClaudeSDKSession:
                     tool_id = getattr(b, "id", None)
                     if tool_id:
                         self._tool_names[tool_id] = family_tool(b.name)
+                        if self._tool_names[tool_id] == _SCRIPT_TOOL:
+                            self._open_scripts[tool_id] = inp.get("code")
                     if b.name in ("Task", "Agent"):
                         desc = inp.get("description") or inp.get("prompt", "")[:80] or "subagent"
                         await self._emit({"type": "tool_call", "tool": "Subagent",
@@ -2547,9 +2552,11 @@ class ClaudeSDKSession:
                 if not isinstance(b, ToolResultBlock):
                     continue
                 name = self._tool_names.pop(getattr(b, "tool_use_id", ""), None)
+                self._open_scripts.pop(getattr(b, "tool_use_id", ""), None)
                 if not name or name in _NOISE_TOOLS or name in _PLAN_TOOLS:
                     continue
-                txt = (_tool_result_text(b) or "").strip()
+                whole = (_tool_result_text(b) or "").strip()
+                txt = whole
                 if len(txt) > 3000:
                     txt = txt[:3000] + "\n… [çıktı kırpıldı]"
                 ok = not bool(getattr(b, "is_error", False))
@@ -2561,6 +2568,8 @@ class ClaudeSDKSession:
                     "success": ok,
                     "summary": first_line,
                     "output": txt,
+                    # The newest pictures stand at the end, which is what the cut takes away.
+                    **({"captures": captures_in_text(whole)} if len(whole) > 3000 and is_play_tool(name) else {}),
                 })
             return
 

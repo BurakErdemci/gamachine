@@ -62,7 +62,7 @@ export interface ToolCallEntry {
   /** Length of the answer's text when the step began (live turns only): its place in the answer. */
   at?: number;
   /** What a run_script that is still running has done in the game so far (backend `script_progress`). */
-  progress?: { calls: number; frames: number; errors: number; shots: { path: string; frame?: number }[] };
+  progress?: { calls: number; frames: number; /** Of its play_step calls; null: one of them did not say. */ errors: number | null; shots: { path: string; frame?: number }[] };
 }
 
 /**

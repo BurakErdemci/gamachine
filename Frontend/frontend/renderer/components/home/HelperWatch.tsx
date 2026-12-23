@@ -6,7 +6,7 @@ import { holdRoom } from '../../lib/motion';
 import { isScriptTool } from '../../lib/scriptReply';
 import type { Helper } from '../../hooks/home/useHelpers';
 import { HelperLogo, familyOf, shownStatus } from './HelperStrip';
-import { PlaytestGallery, useShots } from './PlayPictures';
+import { PlaytestGallery, useLightbox, useShots, type OpenPicture } from './PlayPictures';
 import { useSteady } from './NowLine';
 
 type T = (key: TKey, values?: Record<string, string | number>) => string;
@@ -27,7 +27,7 @@ export function watchLine(h: Helper, t: T, asking?: ReadonlySet<number>): string
 /** The newest picture that can be shown: one that was refused or is gone gives way to the one before it. */
 const TRIED = 3;
 
-const Tile: React.FC<{ helper: Helper; asking?: ReadonlySet<number>; workspacePath?: string | null; onOpen?: (h: Helper) => void }> = ({ helper, asking, workspacePath, onOpen }) => {
+const Tile: React.FC<{ helper: Helper; asking?: ReadonlySet<number>; workspacePath?: string | null; onOpen?: (h: Helper) => void; onShow: (picture: OpenPicture) => void }> = ({ helper, asking, workspacePath, onOpen, onShow }) => {
   const all = (helper.pictures ?? []).map(p => p.path);
   // The picture on the page stays until a newer one is in hand, even when the list has forgotten it.
   const held = useRef<string>();
@@ -36,17 +36,17 @@ const Tile: React.FC<{ helper: Helper; asking?: ReadonlySet<number>; workspacePa
   const path = [...newest].reverse().find(p => urls.get(p)) ?? (held.current && urls.get(held.current) ? held.current : undefined);
   useEffect(() => { if (path) held.current = path; }, [path]);
   if (!path) return null;
-  return <TileCard helper={helper} asking={asking} workspacePath={workspacePath} onOpen={onOpen} path={path} url={urls.get(path)!} paths={(all.includes(path) ? all : [...all, path]).filter(p => urls.get(p) !== null)} />;
+  return <TileCard helper={helper} asking={asking} workspacePath={workspacePath} onOpen={onOpen} onShow={onShow} path={path} url={urls.get(path)!} paths={(all.includes(path) ? all : [...all, path]).filter(p => urls.get(p) !== null)} />;
 };
 
-const TileCard: React.FC<{ helper: Helper; asking?: ReadonlySet<number>; workspacePath?: string | null; onOpen?: (h: Helper) => void; path: string; url: string; paths: string[] }> = ({ helper, asking, workspacePath, onOpen, path, url, paths }) => {
+const TileCard: React.FC<{ helper: Helper; asking?: ReadonlySet<number>; workspacePath?: string | null; onOpen?: (h: Helper) => void; onShow: (picture: OpenPicture) => void; path: string; url: string; paths: string[] }> = ({ helper, asking, workspacePath, onOpen, onShow, path, url, paths }) => {
   const { t } = useLang();
   const slot = useArrival<HTMLLIElement>();
   const name = stripBidi(helper.name);
   return (
     <li ref={slot} className="watch-tile" data-m={familyOf(helper)} data-testid={`helper-watch-${helper.agent_id}`}>
       <div className="watch-shot">
-        <PlaytestGallery paths={paths} at={paths.indexOf(path)} firstUrl={url} workspacePath={workspacePath} />
+        <PlaytestGallery onShow={onShow} paths={paths} at={paths.indexOf(path)} firstUrl={url} workspacePath={workspacePath} />
       </div>
       <button type="button" className="watch-who" title={t('helper.openConv')} onClick={() => onOpen?.(helper)}>
         <HelperLogo helper={helper} size={14} />
@@ -67,11 +67,12 @@ export const WATCH_MOST = 3;
  */
 export const HelperWatch: React.FC<{ helpers?: Helper[]; asking?: ReadonlySet<number>; workspacePath?: string | null; onOpen?: (h: Helper) => void }> = ({ helpers, asking, workspacePath, onOpen }) => {
   const watched = (helpers ?? []).filter(h => h.status === 'running' && !h.dismissed && h.pictures?.length);
-  if (!watched.length) return null;
-  return <Watch watched={watched} asking={asking} workspacePath={workspacePath} onOpen={onOpen} />;
+  // Here and not in the tile: a picture somebody is looking at stays when its helper is done.
+  const [show, dialog] = useLightbox(workspacePath);
+  return <>{watched.length > 0 && <Watch watched={watched} asking={asking} workspacePath={workspacePath} onOpen={onOpen} onShow={show} />}{dialog}</>;
 };
 
-const Watch: React.FC<{ watched: Helper[]; asking?: ReadonlySet<number>; workspacePath?: string | null; onOpen?: (h: Helper) => void }> = ({ watched, asking, workspacePath, onOpen }) => {
+const Watch: React.FC<{ watched: Helper[]; asking?: ReadonlySet<number>; workspacePath?: string | null; onOpen?: (h: Helper) => void; onShow: (picture: OpenPicture) => void }> = ({ watched, asking, workspacePath, onOpen, onShow }) => {
   const { t } = useLang();
   const row = useRef<HTMLElement>(null);
   const news = useNews();
@@ -85,7 +86,7 @@ const Watch: React.FC<{ watched: Helper[]; asking?: ReadonlySet<number>; workspa
     <NewsContext.Provider value={news}>
     <section ref={row} className="watch" aria-label={t('helper.watch.label')} data-testid="helper-watch">
       <ul className="watch-row">
-        {watched.slice(0, WATCH_MOST).map(h => <Tile key={h.agent_id} helper={h} asking={asking} workspacePath={workspacePath} onOpen={onOpen} />)}
+        {watched.slice(0, WATCH_MOST).map(h => <Tile key={h.agent_id} helper={h} asking={asking} workspacePath={workspacePath} onOpen={onOpen} onShow={onShow} />)}
       </ul>
     </section>
     </NewsContext.Provider>

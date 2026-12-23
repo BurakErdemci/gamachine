@@ -1228,8 +1228,8 @@ _SHOT = "C:\\Game\\Library\\GamachineCaptures\\step_f217_1.png"
 
 
 def _progress(session):
-    session._tool_names["toolu_1"] = script_server.CLAUDE_TOOL_NAME
-    return script_server.PlayProgress(session)
+    session._open_scripts["toolu_1"] = "mine"
+    return script_server.PlayProgress(session, "mine")
 
 
 def _sent(session):
@@ -1253,20 +1253,29 @@ def test_progress_adds_up_steps_and_new_pictures(claude):
     first, last = _sent(claude.session)
     assert first == {"type": "script_progress", "tool_id": "toolu_1", "calls": 2, "frames": 400, "errors": 1,
                      "shots": [{"path": _SHOT, "frame": 217}]}
-    assert (last["calls"], last["frames"]) == (4, 460)
+    # The third step said nothing about errors, so the program is not called clean.
+    assert (last["calls"], last["frames"], last["errors"]) == (4, 460, None)
 
 
 def test_progress_stays_silent_when_the_step_cannot_be_told(claude):
     progress = _progress(claude.session)
-    claude.session._tool_names["toolu_2"] = script_server.CLAUDE_TOOL_NAME
+    claude.session._open_scripts["toolu_2"] = "mine"
     progress.note("play_step", {"data": {"frames_stepped": 5}})
     progress.flush()
+    assert _sent(claude.session) == []
+    # A sub-agent's program has no step in this chat: it must not speak in the parent's name.
+    del claude.session._open_scripts["toolu_2"]
+    other = script_server.PlayProgress(claude.session, "another program")
+    other.note("play_step", {"data": {"frames_stepped": 500, "errors": 9}})
+    other.flush()
     assert _sent(claude.session) == []
 
 
 def test_a_running_program_reports_its_steps_and_a_broken_watcher_does_not_stop_it(claude, runtime, procs, monkeypatch):
     monkeypatch.setattr(approval_mode, "current_mode", lambda: "auto")
-    claude.session._tool_names["toolu_1"] = script_server.CLAUDE_TOOL_NAME
+    code = """
+        await tools.find_gameobjects({search_term: "a"}); await tools.find_gameobjects({search_term: "b"}); return 1;"""
+    claude.session._open_scripts["toolu_1"] = code
     heard = []
     real = script_server.PlayProgress.note
 
@@ -1277,9 +1286,20 @@ def test_a_running_program_reports_its_steps_and_a_broken_watcher_does_not_stop_
 
     monkeypatch.setattr(script_server.PlayProgress, "note", note)
     monkeypatch.setattr(script_server, "_PLAY_TOOLS", frozenset({"find_gameobjects"}))
-    text, is_error = _claude_run(claude, """
-        await tools.find_gameobjects({search_term: "a"}); await tools.find_gameobjects({search_term: "b"}); return 1;""")
+    text, is_error = _claude_run(claude, code)
     assert not is_error, text
     assert heard == ["find_gameobjects"] * 2
     events = [e for e in _sent(claude.session) if e["type"] == "script_progress"]
     assert events[-1]["calls"] == 2
+
+
+def test_a_last_event_that_cannot_be_sent_does_not_cost_the_reply(claude, monkeypatch):
+    async def played(code, groups, workspace, timeout=None, on_call=None):
+        on_call("play_step", {"data": {"frames_stepped": 1, "errors": 0}})
+        monkeypatch.setattr(claude.session, "_publish", lambda ev: 1 / 0)
+        on_call("play_step", {"data": {"frames_stepped": 1, "errors": 0}})
+        return "run_script finished", False
+
+    monkeypatch.setattr(script_tool, "run_script", played)
+    claude.session._open_scripts["toolu_1"] = "x"
+    assert run(script_server.run_for_session(claude.session, {"code": "x"})) == ("run_script finished", False)

@@ -5,7 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { HelperWatch, WATCH_MOST } from '../renderer/components/home/HelperWatch'
 import { HelperResultCard, namedPictures } from '../renderer/components/home/HelperResultCard'
 import { HelperPane } from '../renderer/components/home/HelperPane'
-import { helperStarts, parseHelperList, type Helper } from '../renderer/hooks/home/useHelpers'
+import { helperNudge, helperStarts, parseHelperList, type Helper } from '../renderer/hooks/home/useHelpers'
 import { cevir } from '../renderer/lib/i18n'
 
 const WS = 'C:\\Game'
@@ -86,7 +86,62 @@ it('a helper set going in the middle of a turn is read at once, whoever started 
   expect(helperStarts([])).toBe(0)
 })
 
+it('an opened picture stays, whatever the list does and when the helper is done', async () => {
+  images()
+  const at = (names: string[], status: Helper['status'] = 'running') => <HelperWatch helpers={[helper(1, { status, pictures: names.map(n => ({ path: shot(n) })) })]} workspacePath={WS} />
+  const { rerender } = render(at(['a', 'b', 'c']))
+  fireEvent.click((await screen.findByRole('img')).parentElement!)
+  const dialog = () => screen.getByRole('dialog')
+  const src = dialog().querySelector('img')!.getAttribute('src')!
+  rerender(at(['d', 'e', 'f', 'g']))
+  await new Promise(r => setTimeout(r, 20))
+  rerender(at(['g'], 'done'))
+  expect(dialog().querySelector('img')!.getAttribute('src')).toBe(src)
+  expect(within(dialog()).getByText('3 / 3')).toBeTruthy()
+  expect(URL.revokeObjectURL).not.toHaveBeenCalledWith(src)
+  fireEvent.keyDown(document, { key: 'Escape' })
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(URL.revokeObjectURL).toHaveBeenCalledWith(src)
+})
+
+it('the page reads the helper list again when a helper is set going', () => {
+  const chat = (calls: any[]) => ({ activeConvId: 7, loading: true, messages: [{ tool_calls: calls }] })
+  const start = { tool: 'mcp__gamachineAgents__agent_start', success: true }
+  expect(helperNudge(chat([]))).toBe('7:true:1')
+  expect(helperNudge(chat([start]))).toBe('7:true:2')
+})
+
 describe('the result card', () => {
+  it('a later turn that was stopped leaves the card its own pictures', async () => {
+    images()
+    const at = (h: Partial<Helper>) => <HelperResultCard content={result('Bitti.')} helper={helper(1, h)} latest workspacePath={WS} />
+    const { rerender, container, unmount } = render(at({ status: 'done', last_result: 'Bitti.' }))
+    await waitFor(() => expect(container.querySelectorAll('.looks-row img')).toHaveLength(1))
+    rerender(at({ status: 'stopped', pictures: [{ path: shot('two') }] }))
+    await new Promise(r => setTimeout(r, 10))
+    expect(container.querySelector('.looks-row button')!.getAttribute('aria-label')).toContain('a1.png')
+    unmount()
+    const again = render(at({ status: 'done', last_result: 'Başka iş.', pictures: [{ path: shot('two') }] }))
+    await new Promise(r => setTimeout(r, 10))
+    expect(again.container.querySelector('.looks-row')).toBeNull()
+  })
+
+  it('a web address is not a file, and a named file that cannot be opened gives way to what it saw', async () => {
+    expect(namedPictures('Bak: https://example.com/ref.png ve file:///C:/Game/a.png')).toEqual(['C:/Game/a.png'])
+    images(['C:/Game/gone.png'])
+    const { container } = render(<HelperResultCard content={result('Kare: C:/Game/gone.png')} helper={helper(1, { status: 'done' })} latest workspacePath={WS} />)
+    await waitFor(() => expect(container.querySelector('.looks-row button')?.getAttribute('aria-label')).toContain('a1.png'))
+  })
+
+  it('pictures appear once the project folder is known', async () => {
+    images()
+    const at = (ws: string | null) => <HelperResultCard content={result('Bitti.')} helper={helper(1, { status: 'done' })} latest workspacePath={ws} />
+    const { rerender, container } = render(at(null))
+    await new Promise(r => setTimeout(r, 10))
+    rerender(at(WS))
+    await waitFor(() => expect(container.querySelectorAll('.looks-row img')).toHaveLength(1))
+  })
+
   it('shows the pictures the report names, or the last ones the helper saw', async () => {
     images()
     const named = result(`Kapı düzeldi. Kareler: \`${shot('kapi')}\`, C:/Game/dev/son hal.png.`)

@@ -9,7 +9,7 @@
 import type { ToolCallEntry } from '../components/home/types';
 import { asObject, captureShots, picturePath, readMotion, type MotionFault, type MotionReport } from './playtest-motion';
 import { readJson } from './playtest-json';
-import { scriptPlay, type Shot } from './playtest-script';
+import { scriptPlay, type ScriptPlay, type Shot } from './playtest-script';
 
 export { readJson } from './playtest-json';
 
@@ -184,6 +184,19 @@ function openScript(call: PlayCall): PlayCall[] {
   return [call, { tool: 'play_run', args: { action: 'start' }, handed, entry: { tool: 'play_run', success: true } }];
 }
 
+/** Errors a finished program reported: null for every play call in it that is not known to have been without. */
+function scriptErrors({ reply, tools, handed }: ScriptPlay, progress: ToolCallEntry['progress']): (number | null)[] {
+  const calls = reply?.calls ?? [];
+  const ran = calls.filter(c => /^(?:play_run|run_playtest)$/.test(c.tool)).length;
+  const out: (number | null)[] = [];
+  if (calls.some(c => PLAY.test(c.tool) && c.status !== 'ok')) out.push(null);
+  // The backend counts what play_step says on the way; the reply itself does not hold it.
+  if (tools.includes('play_step')) out.push(progress?.errors ?? null);
+  // One play_run whose reply was handed on is read like a direct one. Of any other nobody said.
+  if (ran && !(handed && ran === 1)) out.push(null);
+  return out;
+}
+
 /** `earlier`: the test's calls before a word was said in between; they started the runs these calls report. */
 export function playFacts(given: PlayCall[], before: PlayCall[] = []): PlayFacts {
   const calls = given.flatMap(openScript);
@@ -233,7 +246,8 @@ export function playFacts(given: PlayCall[], before: PlayCall[] = []): PlayFacts
       const last = play.shots[play.shots.length - 1];
       if (last) { facts.shot = last.path; facts.moreShots = []; }
       const { progress } = call.entry;
-      if (progress && (progress.frames || progress.errors)) stepErrors.push(progress.errors);
+      if (play.running) { if (progress?.errors) stepErrors.push(progress.errors); }
+      else stepErrors.push(...scriptErrors(play, progress));
       if (progress?.frames) {
         facts.frames = facts.frames === null ? null : facts.frames + progress.frames;
       } else if (how.stepped && !facts.frames) facts.frames = null;

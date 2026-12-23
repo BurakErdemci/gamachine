@@ -16,42 +16,112 @@ async function readPicture(path: string, workspacePath: string | null | undefine
   return url;
 }
 
-/** The picture the test left on disk. Read through the same guarded channel as the preview panel; nothing is shown until it is decoded. */
-export function useShot(path: string | undefined, workspacePath?: string | null) {
-  const [shot, setShot] = useState<{ path: string; url: string | null } | null>(null);
+/** Addresses an open dialog shows: given back when it closes, whoever let go of them meanwhile. */
+const held = new Map<string, boolean>();
+const letGo = (url: string) => { if (held.has(url)) held.set(url, true); else URL.revokeObjectURL(url); };
+
+/** How far from the view of its thread a picture may be before its bytes are given back. */
+const KEPT_PX = 4000;
+
+/** False while `ref` is far outside its thread's view: a long chat holds only the pictures around what is read. */
+export function useNear(ref: React.RefObject<HTMLElement>): boolean {
+  const [near, setNear] = useState(true);
   useEffect(() => {
-    if (!path) return;
-    let gone = false;
-    let url: string | null = null;
-    void (async () => {
-      const got = await readPicture(path, workspacePath, { first: true, wanted: () => !gone });
-      if (gone) { if (got) URL.revokeObjectURL(got); return; }
-      url = got;
-      setShot({ path, url });
-    })();
-    return () => { gone = true; if (url) URL.revokeObjectURL(url); };
-  }, [path, workspacePath]);
-  // The last frame stays until the next one is ready, so the picture never blinks.
-  return { url: shot?.url ?? null, waiting: !!path && shot?.path !== path };
+    const thread = ref.current?.closest('.thread');
+    if (!thread || typeof IntersectionObserver === 'undefined') return;
+    const seen = new IntersectionObserver(entries => setNear(entries[entries.length - 1].isIntersecting), { root: thread, rootMargin: `${KEPT_PX}px 0px` });
+    seen.observe(ref.current!);
+    return () => seen.disconnect();
+  }, [ref]);
+  return near;
 }
 
-/** One picture on the page, all of them behind it. `at`: which one is on the page. */
-export function PlaytestGallery({ paths, firstUrl, workspacePath, at = 0 }: { paths: string[]; firstUrl: string; workspacePath?: string | null; at?: number }) {
-  const { t } = useLang();
-  const opener = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
-  const close = useCallback(() => {
-    setOpen(false);
-    opener.current?.focus();
+/**
+ * The pictures of `paths`, read through the same guarded channel as the preview panel and decoded before
+ * they are given out. A path is missing until it is read; null: it cannot be shown; '': it could be, but is
+ * too far away to be kept (`near`), so its place stays and only its bytes are gone.
+ */
+export function useShots(paths: string[], workspacePath?: string | null, { first = false, near = true } = {}): ReadonlyMap<string, string | null> {
+  const [shots, setShots] = useState<ReadonlyMap<string, string | null>>(() => new Map());
+  // Each read has its own mark: one that was given up and asked for again must not come in twice.
+  const asked = useRef(new Map<string, symbol>());
+  const urls = useRef(new Map<string, string>());
+  const folder = useRef(workspacePath);
+  useEffect(() => () => { asked.current.clear(); urls.current.forEach(letGo); urls.current.clear(); }, []);
+  const key = paths.join('\n');
+  useEffect(() => {
+    const drop = (path: string) => { asked.current.delete(path); const url = urls.current.get(path); if (url) letGo(url); urls.current.delete(path); };
+    if (folder.current !== workspacePath) {
+      folder.current = workspacePath;
+      [...asked.current.keys()].forEach(drop);
+    }
+    // A long test makes hundreds of pictures: one that left the page is not kept in memory.
+    const left = [...asked.current.keys()].filter(path => !paths.includes(path));
+    left.forEach(drop);
+    if (left.length) setShots(was => new Map([...was].filter(([path]) => !left.includes(path))));
+    if (!near) {
+      const far = [...urls.current.keys()];
+      far.forEach(drop);
+      if (far.length) setShots(was => new Map([...was].map(([path, url]) => [path, far.includes(path) ? '' : url])));
+      return;
+    }
+    for (const path of paths) {
+      if (asked.current.has(path)) continue;
+      const mark = Symbol(path);
+      asked.current.set(path, mark);
+      void readPicture(path, workspacePath, { first, wanted: () => asked.current.get(path) === mark }).then(url => {
+        if (asked.current.get(path) !== mark) { if (url) URL.revokeObjectURL(url); return; }
+        if (url) urls.current.set(path, url);
+        setShots(was => new Map(was).set(path, url));
+      });
+    }
+  }, [key, workspacePath, near]); // eslint-disable-line react-hooks/exhaustive-deps
+  return shots;
+}
+
+/** One picture. The last one stays until the next is ready, so it never blinks. */
+export function useShot(path: string | undefined, workspacePath?: string | null, near = true) {
+  const last = useRef<string>();
+  const shots = useShots([...new Set([last.current, path])].filter((p): p is string => !!p), workspacePath, { first: true, near });
+  const waiting = !!path && !shots.has(path);
+  const url = (waiting ? last.current && shots.get(last.current) : path && shots.get(path)) ?? null;
+  useEffect(() => { if (path && !waiting) last.current = path; }, [path, waiting]);
+  return { url: url === undefined ? null : url as string | null, waiting };
+}
+
+export interface OpenPicture { paths: string[]; at: number; url: string }
+/** The large view, as it was when it was opened: the list it came from may move on or go away under it. */
+export function useLightbox(workspacePath?: string | null) {
+  const [open, setOpen] = useState<OpenPicture | null>(null);
+  const opener = useRef<Element | null>(null);
+  const show = useCallback((picture: OpenPicture) => {
+    if (!picture.url) return;
+    opener.current = document.activeElement;
+    held.set(picture.url, false);
+    setOpen(picture);
   }, []);
+  const url = open?.url;
+  useEffect(() => () => {
+    if (url === undefined) return;
+    if (held.get(url)) URL.revokeObjectURL(url);
+    held.delete(url);
+  }, [url]);
+  const close = useCallback(() => { setOpen(null); (opener.current as HTMLElement | null)?.focus?.(); }, []);
+  return [show, open && <PlaytestLightbox paths={open.paths} first={open.at} firstUrl={open.url} workspacePath={workspacePath} onClose={close} />] as const;
+}
+
+/** One picture on the page, all of them behind it. `at`: which one is on the page. `onShow`: whoever draws the large view, when this place may go while it is open. */
+export function PlaytestGallery({ paths, firstUrl, workspacePath, at = 0, onShow }: { paths: string[]; firstUrl: string; workspacePath?: string | null; at?: number; onShow?: (picture: OpenPicture) => void }) {
+  const { t } = useLang();
+  const [show, dialog] = useLightbox(workspacePath);
   const label = t('play.pictureOf', { k: at + 1, n: paths.length });
   return (
     <>
-      <button ref={opener} className="chat-zoom-image" type="button"
-        aria-label={t('chat.image.enlarge', { name: label })} onClick={() => setOpen(true)}>
-        <img src={firstUrl} alt={label} />
+      <button className="chat-zoom-image" type="button" aria-label={t('chat.image.enlarge', { name: label })}
+        onClick={event => { event.currentTarget.focus(); (onShow ?? show)({ paths, at, url: firstUrl }); }}>
+        {firstUrl && <img src={firstUrl} alt={label} />}
       </button>
-      {open && <PlaytestLightbox paths={paths} first={at} firstUrl={firstUrl} workspacePath={workspacePath} onClose={close} />}
+      {dialog}
     </>
   );
 }
@@ -101,37 +171,6 @@ function LightboxPicture({ path, workspacePath, label }: { path: string; workspa
 }
 
 
-/** Several pictures at once. A path is missing until it is read; null: it could not be shown. */
-export function useShots(paths: string[], workspacePath?: string | null): ReadonlyMap<string, string | null> {
-  const [shots, setShots] = useState<ReadonlyMap<string, string | null>>(() => new Map());
-  const asked = useRef(new Set<string>());
-  const gone = useRef(false);
-  const urls = useRef(new Map<string, string>());
-  useEffect(() => {
-    gone.current = false;
-    return () => { gone.current = true; asked.current.clear(); urls.current.forEach(url => URL.revokeObjectURL(url)); urls.current.clear(); };
-  }, []);
-  const key = paths.join('\n');
-  useEffect(() => {
-    // A long test makes hundreds of pictures: one that left the page is not kept in memory.
-    const left = [...asked.current].filter(path => !paths.includes(path));
-    if (left.length) {
-      left.forEach(path => { asked.current.delete(path); const url = urls.current.get(path); if (url) URL.revokeObjectURL(url); urls.current.delete(path); });
-      setShots(was => new Map([...was].filter(([path]) => !left.includes(path))));
-    }
-    for (const path of paths) {
-      if (asked.current.has(path)) continue;
-      asked.current.add(path);
-      void readPicture(path, workspacePath, { wanted: () => !gone.current && asked.current.has(path) }).then(url => {
-        if (gone.current || !asked.current.has(path)) { if (url) URL.revokeObjectURL(url); return; }
-        if (url) urls.current.set(path, url);
-        setShots(was => new Map(was).set(path, url));
-      });
-    }
-  }, [key, workspacePath]); // eslint-disable-line react-hooks/exhaustive-deps
-  return shots;
-}
-
 /** The most pictures drawn small under the one on the stage. */
 export const STRIP_MOST = 8;
 /** Which of `paths` stand in the strip: while the game goes on the newest ones, afterwards evenly from the first to the last. */
@@ -179,17 +218,16 @@ export const Looks: React.FC<{ paths: string[]; line: React.ReactNode; workspace
 };
 
 /** Pictures side by side, opening in one step when they are in hand; nothing at all when none can be shown. */
-export const PictureRow: React.FC<{ paths: string[]; workspacePath?: string | null; onReady?: (ready: boolean) => void }> = ({ paths, workspacePath, onReady }) => {
+export const PictureRow: React.FC<{ paths: string[]; workspacePath?: string | null; /** `drawn`: how many of them can be shown. */ onReady?: (ready: boolean, drawn: number) => void }> = ({ paths, workspacePath, onReady }) => {
   const { t } = useLang();
   const news = React.useContext(NewsContext);
   const shown = paths.slice(0, LOOKS_MOST);
-  const urls = useShots(shown, workspacePath);
+  const host = useRef<HTMLSpanElement>(null);
+  const urls = useShots(shown, workspacePath, { near: useNear(host) });
   const ready = shown.every(path => urls.has(path));
-  const drawn = shown.filter(path => urls.get(path));
-  React.useLayoutEffect(() => { onReady?.(ready); }, [ready, onReady]);
-  const [open, setOpen] = useState<string | null>(null);
-  const opener = useRef<HTMLElement | null>(null);
-  const close = useCallback(() => { setOpen(null); opener.current?.focus(); }, []);
+  const drawn = shown.filter(path => urls.get(path) != null);
+  React.useLayoutEffect(() => { onReady?.(ready, drawn.length); }, [ready, drawn.length, onReady]);
+  const [show, dialog] = useLightbox(workspacePath);
   const place = useRef<HTMLDivElement>(null);
   const tall = useRef(0);
   React.useLayoutEffect(() => {
@@ -203,6 +241,7 @@ export const PictureRow: React.FC<{ paths: string[]; workspacePath?: string | nu
   const canOpen = paths.filter(path => urls.get(path) !== null);
   return (
     <>
+      <span ref={host} aria-hidden="true" />
       {drawn.length > 0 && (
         <div ref={place} className="looks-row">
           {drawn.map((path, i) => {
@@ -211,15 +250,15 @@ export const PictureRow: React.FC<{ paths: string[]; workspacePath?: string | nu
             return (
               <button key={path} type="button" className="chat-zoom-image" style={size ? { '--ar': (size.w / size.h).toFixed(4) } as React.CSSProperties : undefined}
                 aria-label={t('chat.image.enlarge', { name: path.split(/[\\/]/).pop() || '' })}
-                onClick={event => { opener.current = event.currentTarget; setOpen(path); }}>
-                <img src={urls.get(path)!} alt="" />
+                onClick={event => { event.currentTarget.focus(); show({ paths: canOpen, at: canOpen.indexOf(path), url: urls.get(path)! }); }}>
+                {urls.get(path) && <img src={urls.get(path)!} alt="" />}
                 {more > 0 && <span className="looks-more num">+{more}</span>}
               </button>
             );
           })}
         </div>
       )}
-      {open && urls.get(open) && <PlaytestLightbox paths={canOpen} first={canOpen.indexOf(open)} firstUrl={urls.get(open)!} workspacePath={workspacePath} onClose={close} />}
+      {dialog}
     </>
   );
 };

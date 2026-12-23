@@ -6,7 +6,7 @@ import { playFacts, playShows, type Outcome, type PlayCall, type PlayFacts } fro
 import { NewsContext, useArrival } from '../../lib/arrival';
 import { knownSize } from '../../lib/imageSize';
 import { scriptPlay } from '../../lib/playtest-script';
-import { FilmStrip, PlaytestGallery, stripOf, useShot, useShots } from './PlayPictures';
+import { FilmStrip, PlaytestGallery, stripOf, useNear, useShot, useShots } from './PlayPictures';
 import { ScriptBlock, scriptVerdict } from './ScriptBlock';
 import { ToolBlock } from './ToolBlock';
 import { ZoomableImage } from './ZoomableImage';
@@ -191,7 +191,9 @@ function useCarry(slot: React.RefObject<HTMLElement>, full: boolean) {
 export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; live?: boolean; workspacePath?: string | null; onOpenFile?: (path: string) => void }> = ({ calls, earlier, live, workspacePath, onOpenFile }) => {
   const { t } = useLang();
   const facts = useMemo(() => playFacts(calls, earlier), [calls, earlier]);
-  const { url: restUrl, waiting } = useShot(facts.shot, workspacePath);
+  const slot = useArrival<HTMLDivElement>();
+  const near = useNear(slot);
+  const { url: restUrl, waiting } = useShot(facts.shot, workspacePath, near);
   const news = useContext(NewsContext);
   const busy = !!live && facts.busy;
   const newest = calls[calls.length - 1];
@@ -220,21 +222,20 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
   // Three pictures or more are a film: a strip under the stage.
   const reel = useMemo(() => facts.reel.map(shot => shot.path), [facts]);
   const strip = reel.length > 2 ? stripOf(reel, busy) : [];
-  const urls = useShots(strip, workspacePath);
+  const urls = useShots(strip, workspacePath, { near });
   const [on, pick] = useFilm(strip, urls, full && !waiting, facts.runs.length > 0 || !!facts.frames || !!facts.scripted?.stepped || !!facts.scripted?.ran);
   // The resting picture may be gone from the disk while others are there.
-  const stage = on ?? (restUrl ? facts.shot : waiting ? undefined : [...strip].reverse().find(path => urls.get(path)));
-  const url = (stage && stage !== facts.shot && urls.get(stage)) || restUrl;
+  const stage = on ?? (restUrl !== null ? facts.shot : waiting ? undefined : [...strip].reverse().find(path => urls.get(path) != null));
+  const url = (stage && stage !== facts.shot && urls.get(stage)) || (restUrl ?? (stage && urls.get(stage)) ?? null);
   const at = facts.reel.find(shot => shot.path === stage)?.frame;
   // Where the game is played by hand the stage is wide from its first picture: it does not change size as others come.
   const wide = useRef(false);
   if (strip.length || facts.scripted || facts.frames) wide.current = true;
   const size = url && facts.shot ? knownSize(facts.shot) : null;
   if (size) shape.current ??= Math.max(LOWEST, size.w / size.h);
-  const slot = useArrival<HTMLDivElement>();
   const inner = useRef<HTMLDivElement>(null);
   useCarry(slot, full);
-  const drawn = full && !!url;
+  const drawn = full && url !== null;
   useLayoutEffect(() => {
     if (drawn && news.current && !calm()) slot.current?.querySelector('.play-shot')?.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 260, easing: 'ease-out' });
   }, [drawn]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -309,13 +310,13 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
             )}
             {full && strip.length > 0 && at !== undefined && <p className="play-at num">{t('play.frameAt', { n: at })}</p>}
           </div>
-          {drawn && url && (
+          {drawn && (
             <div className="play-shot" style={{ aspectRatio: shape.current ?? undefined }}>
               {stage && strip.length > 0 && (on || !waiting)
                 ? <PlaytestGallery paths={reel} at={Math.max(0, reel.indexOf(stage))} firstUrl={url} workspacePath={workspacePath} />
                 : facts.shot && facts.moreShots.length > 0 && !waiting
-                ? <PlaytestGallery key={facts.shot} paths={[facts.shot, ...facts.moreShots]} firstUrl={url} workspacePath={workspacePath} />
-                : <ZoomableImage src={url} name={t('play.shot')} alt={t('play.shot')} />}
+                ? <PlaytestGallery paths={[facts.shot, ...facts.moreShots]} firstUrl={url} workspacePath={workspacePath} />
+                : url && <ZoomableImage src={url} name={t('play.shot')} alt={t('play.shot')} />}
             </div>
           )}
         </div>

@@ -1,7 +1,7 @@
 /** The main process serves two picture reads at once and refuses the rest: none may be lost, and none kept for ever. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import React from 'react'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { ToolGroup } from '../renderer/components/home/ToolGroup'
 import { HelperWatch } from '../renderer/components/home/HelperWatch'
 import { readPictureFile } from '../renderer/lib/pictureReads'
@@ -96,6 +96,38 @@ describe('what is given back', () => {
     await waitFor(() => expect(document.querySelectorAll('.film img')).toHaveLength(8))
     await waitFor(() => expect(made.size).toBe(9)) // eight in the strip, one on the stage
     unmount()
+    expect(made.size).toBe(0)
+  })
+
+  it('the bytes of pictures far from the view, with their places kept', async () => {
+    const watched: { el: Element; tell: (near: boolean) => void }[] = []
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private tell: (e: any[]) => void) {}
+      observe(el: Element) { watched.push({ el, tell: near => act(() => this.tell([{ isIntersecting: near }])) }) }
+      disconnect() {}
+    })
+    const { container } = render(<div className="thread">
+      <ToolGroup tools={[film(6)]} workspacePath={WS} />
+      <ToolGroup tools={[{ tool: 'Read', args: { file_path: `${WS}\\a.png` }, success: true }]} workspacePath={WS} />
+    </div>)
+    await waitFor(() => expect(made.size).toBe(8))
+    const places = () => container.querySelectorAll('.film button, .play-shot button, .looks-row button').length
+    expect(places()).toBe(8)
+    watched.forEach(w => w.tell(false))
+    expect([made.size, places(), container.querySelectorAll('img').length]).toEqual([0, 8, 0])
+    watched.forEach(w => w.tell(true))
+    await waitFor(() => expect(container.querySelectorAll('img')).toHaveLength(8))
+    expect(made.size).toBe(8)
+  })
+
+  it('a read that was given up and asked for again', async () => {
+    const run = (names: number[]) => <HelperWatch helpers={[{ agent_id: '1', chat_id: 2, name: 'a', status: 'running', pictures: names.map(n => ({ path: shot(n) })) }]} workspacePath={WS} />
+    const { rerender, unmount } = render(run([1]))
+    rerender(run([2]))
+    rerender(run([1]))
+    await screen.findByRole('img')
+    unmount()
+    await new Promise(r => setTimeout(r, 20))
     expect(made.size).toBe(0)
   })
 

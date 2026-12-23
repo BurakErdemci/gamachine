@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
@@ -46,7 +46,7 @@ export function parseHelperResult(content: string): HelperResult | null {
   };
 }
 
-const NAMED_PICTURE = /(?:[A-Za-z]:[\\/]|(?<![^\s"'`(])\/(?!\/))[^\n:"'`<>|*?()[\]]+?\.(?:png|jpe?g)(?!\w|\.\w)/gi;
+const NAMED_PICTURE = /(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/]|(?<![^\s"'`(])\/(?!\/))[^\n:"'`<>|*?()[\]]+?\.(?:png|jpe?g)(?!\w|\.\w)/gi;
 const PICTURES_MOST = 3;
 
 /** Whole paths of pictures a report names: what the helper itself chose to show. */
@@ -77,11 +77,16 @@ export const HelperResultCard = ({ content, helper, latest, startedTurn, workspa
   const [more, setMore] = useState(false);
   const parsed = parseHelperResult(content);
   const named = useMemo(() => namedPictures(parsed?.body ?? ''), [content]); // eslint-disable-line react-hooks/exhaustive-deps
+  // None of the pictures it names can be opened in this folder: what it saw stands in.
+  const [lost, setLost] = useState<string | null>();
+  const looked = useCallback((ready: boolean, drawn: number) => { if (ready && !drawn && workspacePath) setLost(workspacePath); }, [workspacePath]);
   // Kept from when they were known: the list forgets them once the helper starts another turn.
   const saw = useRef<string[]>([]);
-  if (latest && helper && helper.status !== 'running' && helper.pictures?.length) saw.current = helper.pictures.slice(-PICTURES_MOST).map(p => p.path);
+  // A later turn that was stopped has no card of its own: its pictures are not this one's.
+  const mine = latest && parsed && helper?.status === parsed.status && (!helper.last_result || parsed.body.startsWith(helper.last_result.trim().slice(0, 200)));
+  if (mine && helper.pictures?.length) saw.current = helper.pictures.slice(-PICTURES_MOST).map(p => p.path);
   if (!parsed) return null;
-  const pictures = named.length ? named : saw.current;
+  const pictures = named.length && lost !== workspacePath ? named : saw.current;
   const body = stripBidi(parsed.body);
   const { text: preview, folded: long } = foldMarkdown(body, { lines: PREVIEW_LINES, chars: PREVIEW_CHARS });
   const ident = { model_name: helper?.model_name ?? parsed.model, provider_type: helper?.provider_type ?? null };
@@ -96,7 +101,7 @@ export const HelperResultCard = ({ content, helper, latest, startedTurn, workspa
         {elapsed != null && <span className="md num">{clock(elapsed)}</span>}
       </div>
       <div className="msg-note-body msg-body"><MarkdownRenderer content={long && !more ? preview : body} workspacePath={workspacePath} onOpenFile={onOpenFile} /></div>
-      {pictures.length > 0 && <PictureRow paths={pictures} workspacePath={workspacePath} />}
+      {pictures.length > 0 && <PictureRow paths={pictures} workspacePath={workspacePath} onReady={looked} />}
       {(long || onOpen) && (
         <div className="agent-acts">
           {long && <button type="button" className="ev-link" onClick={() => setMore(v => !v)}>{more ? t('helper.showLess') : t('helper.showMore')}</button>}

@@ -32,7 +32,11 @@ export function gameShots(value: unknown, most = MOST): Shot[] {
       const o = asObject(v);
       if (o.error != null && picturePath(o.path)) return;
       const n = typeof o.frame === 'number' ? o.frame : undefined;
-      Object.values(o).forEach(item => look(item, depth + 1, typeof item === 'string' ? n : undefined));
+      for (const [key, item] of Object.entries(o)) {
+        if (left <= 0) return;
+        // Thousands of sampled values and no pictures, before the captures.
+        if (key !== 'timeline') look(item, depth + 1, typeof item === 'string' ? n : undefined);
+      }
     }
   };
   look(value, 0);

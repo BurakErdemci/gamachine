@@ -1535,7 +1535,7 @@ export const useChat = (
                   else if (data.type === 'script_progress') {
                     // Cumulative, so one that was missed changes nothing.
                     const running = updated.tool_calls?.find(t => t.id === data.tool_id);
-                    if (running && Array.isArray(data.shots)) running.progress = { calls: Number(data.calls) || 0, frames: Number(data.frames) || 0, errors: Number(data.errors) || 0, shots: data.shots };
+                    if (running && Array.isArray(data.shots)) running.progress = { calls: Number(data.calls) || 0, frames: Number(data.frames) || 0, errors: typeof data.errors === 'number' ? data.errors : null, shots: data.shots };
                   }
                   else if (data.type === 'tool_result') {
                     updated.tool_calls ||= [];

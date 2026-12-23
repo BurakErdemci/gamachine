@@ -118,6 +118,10 @@ export const helperStarts = (messages: { tool_calls?: { tool: string; args?: any
   (messages[messages.length - 1]?.tool_calls ?? [])
     .filter(c => c.success === true && (STARTS.test(c.tool) || STARTS.test(String(c.args?.tool ?? c.args?.ToolName ?? '')))).length;
 
+/** What the helper list is read again on: another chat, a turn that begins or ends, a new message, a helper set going. */
+export const helperNudge = (chat: { activeConvId: number | null; loading: boolean; messages: Parameters<typeof helperStarts>[0] }): HelperNudge =>
+  `${chat.activeConvId}:${chat.loading}:${chat.messages.length + helperStarts(chat.messages)}`;
+
 // The parent chat signals its conversation, loading state, and message count.
 type HelperNudge = `${number | null | undefined}:${boolean}:${number}`;
 
