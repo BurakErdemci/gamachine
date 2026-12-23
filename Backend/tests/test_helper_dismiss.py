@@ -45,7 +45,7 @@ async def test_dismiss_hides_only_non_running_and_list_keeps_all(env):
     res = await _ep(srouter, "/subagents/dismiss")(
         body={"conversation_id": parent}, x_session_token=""
     )
-    assert res == {"dismissed": 5}
+    assert res["dismissed"] == 5
 
     # Repeating dismiss when nothing new finished returns 0.
     res_again = await _ep(srouter, "/subagents/dismiss")(
@@ -129,3 +129,28 @@ def test_migrates_existing_subagents_table_without_dismissed(tmp_path, monkeypat
     assert rows[0]["dismissed"] is False
     assert db.dismiss_finished_subagents(1) == 1
     assert db.list_subagents(1)[0]["dismissed"] is True
+
+
+async def test_single_dismiss_and_undo_leave_other_batches_alone(env):
+    db, router = env
+    parent = db.create_conversation(1, "Parent")
+    foreign = db.create_conversation(1, "Other")
+    a, b, c = [db.create_subagent(parent, 1, name, "subscription", "m", "high", "done")
+               for name in ("A", "B", "C")]
+    other = db.create_subagent(foreign, 1, "Other", "subscription", "m", "high", "done")
+    dismiss = _ep(router, "/subagents/dismiss")
+    restore = _ep(router, "/subagents/restore")
+    db.dismiss_finished_subagents(parent, a["id"])
+
+    one = await dismiss({"conversation_id": parent, "agent_id": str(b["id"])}, x_session_token="")
+    assert one["agent_ids"] == [b["id"]]
+    assert db.get_subagent(b["id"])["dismissed"]
+    assert not db.get_subagent(c["id"])["dismissed"]
+    assert await restore({"conversation_id": parent, "dismissed_at": one["dismissed_at"]},
+                         x_session_token="") == {"restored": 1}
+    assert db.get_subagent(a["id"])["dismissed"]
+    assert not db.get_subagent(b["id"])["dismissed"]
+    for route in (dismiss, restore):
+        with pytest.raises(HTTPException) as refused:
+            await route({"conversation_id": parent, "agent_id": other["id"]}, x_session_token="")
+        assert refused.value.status_code == 404

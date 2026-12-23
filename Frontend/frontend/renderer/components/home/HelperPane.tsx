@@ -11,7 +11,7 @@ import { NameSeat } from '../robot/Robot';
 import { castOf } from '../../lib/robotPhase';
 import { briefOf } from '../../lib/crewLog';
 import { AddedNote } from './AddedNote';
-import type { Helper } from '../../hooks/home/useHelpers';
+import { parseHelperList, type Helper } from '../../hooks/home/useHelpers';
 import { HelperLogo, StatusLamp, doingLine, familyOf, shownStatus } from './HelperStrip';
 
 export const HELPER_PANE_POLL_MS = 2000;
@@ -48,6 +48,9 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
   const { t } = useLang();
   const [messages, setMessages] = useState<Message[] | null>(null);
   const [failed, setFailed] = useState(false);
+  const [cleaned, setCleaned] = useState<Helper | null>(null);
+  const compacted = helper.compacted_at != null || cleaned?.agent_id === helper.agent_id;
+  const lastResult = cleaned?.agent_id === helper.agent_id ? cleaned.last_result : helper.last_result;
   const chatRef = useRef(helper.chat_id);
   chatRef.current = helper.chat_id;
   const threadRef = useRef<HTMLDivElement>(null);
@@ -55,25 +58,42 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
   const load = useCallback(async () => {
     const id = chatRef.current;
     if (!API || id == null) return;
+    const readCleaned = async () => {
+      if (parentId == null) return false;
+      try {
+        const response = await http.get(`${API}/subagents/list?conversation_id=${parentId}&agent_id=${encodeURIComponent(helper.agent_id)}`);
+        const [agent] = parseHelperList([response?.data?.agent]).helpers;
+        if (chatRef.current === id && agent?.compacted_at != null) {
+          setCleaned(agent);
+          setFailed(false);
+          return true;
+        }
+      } catch { /* A failed detail read is displayed as the usual load failure. */ }
+      return false;
+    };
+    if (helper.compacted_at != null) {
+      if (!await readCleaned() && chatRef.current === id) setFailed(true);
+      return;
+    }
     try {
       const res = await http.get(`${API}/conversations/${id}/messages`);
       if (chatRef.current !== id) return;
       setMessages(Array.isArray(res?.data) ? res.data : []);
       setFailed(false);
     } catch {
-      if (chatRef.current === id) setFailed(true);
+      if (!await readCleaned() && chatRef.current === id) setFailed(true);
     }
-  }, [API, http]);
+  }, [API, http, parentId, helper.agent_id, helper.compacted_at]);
 
   useEffect(() => { setMessages(null); setFailed(false); void load(); }, [helper.chat_id, load]);
-  const running = helper.status === 'running';
+  const running = !compacted && helper.status === 'running';
   useEffect(() => {
     if (!running) return;
     const id = setInterval(() => { void load(); }, HELPER_PANE_POLL_MS);
     return () => clearInterval(id);
   }, [running, load]);
   // One more read when it stops, so the final answer shows.
-  useEffect(() => { if (!running) void load(); }, [running, load]);
+  useEffect(() => { if (!running && !compacted) void load(); }, [running, compacted, load]);
   const count = messages?.length ?? 0;
   // Follow the newest message (the pane's own scroller; the chat's scroll hook is the chat's), unless
   // somebody reads further up. Pictures arrive late, so it is the height that is followed.
@@ -90,10 +110,10 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
     return () => grown.disconnect();
   }, [count]);
 
-  const status = shownStatus(helper, asking);
+  const status = compacted ? cleaned?.status ?? helper.status : shownStatus(helper, asking);
   const line = running ? doingLine(helper, t, fetchedAt ? Math.max(0, (Date.now() - fetchedAt) / 1000) : 0, asking) : null;
   // The stored conversation holds the words only; what the helper saw comes with its progress. Newest first.
-  const saw = [...(helper.pictures ?? [])].reverse().map(p => p.path);
+  const saw = compacted ? [] : [...(helper.pictures ?? [])].reverse().map(p => p.path);
   const fam = familyOf(helper);
   const who = [helper.name, helper.model_name].filter(Boolean).join(' · ');
 
@@ -104,6 +124,7 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
         <span className="grow">
           {withName(t('helper.readOnly', { name: '\u0000', n: parentId ?? '' }), stripBidi(helper.name))}
         </span>
+        {compacted && helper.model_name && <span>{stripBidi(helper.model_name)}</span>}
         <StatusLamp status={status} t={t} />
         {status === 'asks' && asking?.has(helper.chat_id) && onShowApproval && (
           <button type="button" className="ev-link" onClick={onShowApproval}>{t('helper.showApproval')}</button>
@@ -117,10 +138,15 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
       <div className="helper-thread custom-scrollbar" ref={threadRef}
         onScroll={e => { const el = e.currentTarget; pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40; }}>
         <div className="thread-col">
-          {messages === null && !failed && <p className="helper-note" role="status">{t('helper.loading')}</p>}
-          {failed && messages === null && <p className="helper-note">{t('helper.loadError')}</p>}
-          {messages && messages.length === 0 && <p className="helper-note">{t('helper.empty')}</p>}
-          {messages?.map((msg, i) => msg.role === 'user' ? (
+          {compacted && <>
+            <p className="helper-note" data-testid="helper-cleaned">{t('tree.cleanedSteps')}</p>
+            {lastResult && <article className="msg msg-ai"><div className="msg-body"><MarkdownRenderer content={lastResult} /></div></article>}
+            {failed && <p className="helper-note">{t('helper.loadError')}</p>}
+          </>}
+          {!compacted && messages === null && !failed && <p className="helper-note" role="status">{t('helper.loading')}</p>}
+          {!compacted && failed && messages === null && <p className="helper-note">{t('helper.loadError')}</p>}
+          {!compacted && messages && messages.length === 0 && <p className="helper-note">{t('helper.empty')}</p>}
+          {!compacted && messages?.map((msg, i) => msg.role === 'user' ? (
             <article key={msg.id ?? i} className="msg msg-user" data-role="user">
               <div className="msg-who">{t('helper.mainAgent')}{clockOf(msg.timestamp) && <time>{clockOf(msg.timestamp)}</time>}</div>
               <div className="msg-body"><div className="msg-user-text"><MarkdownRenderer content={briefOf(msg.content).brief} /><AddedNote text={briefOf(msg.content).added} /></div></div>

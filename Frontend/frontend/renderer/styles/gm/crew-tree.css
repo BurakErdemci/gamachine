@@ -10,6 +10,19 @@
 
 /* the first line: opens and folds, and stays where it is while it does */
 .br-line { position: relative; display: flex; align-items: center; gap: 8px; width: 100%; height: 26px; padding: 0 12px 0 var(--br-text); color: var(--shell-text-dim); font-size: var(--fs-meta); text-align: left; border-radius: var(--radius-sm); }
+.br-fold { display: flex; align-items: center; gap: 2px; }
+.br-fold .br-line { flex: 1; min-width: 0; }
+.br-older, .br-clear { flex: none; border-radius: var(--radius-sm); color: var(--shell-text-dim); }
+.br-older { padding: 3px 5px; font-size: var(--fs-meta); white-space: nowrap; }
+.br-clear { display: inline-grid; place-items: center; width: 24px; height: 24px; opacity: 0; }
+.br-clear svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-linecap: round; }
+.br-fold:hover .br-clear, .br-fold:focus-within .br-clear,
+.br-rows > li:hover .br-clear, .br-rows > li:focus-within .br-clear { opacity: 1; }
+.br-older:hover, .br-clear:hover { color: var(--shell-text); background: var(--shell-bg-2); }
+.br-older:focus-visible, .br-clear:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.br-clear-helper { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); }
+.br-rows > li:has(.br-clear-helper) .br-row { padding-right: 30px; }
+@media (hover: none) { .br-clear { opacity: 1; } }
 .br-line:hover { background: var(--shell-bg-2); color: var(--shell-text); }
 .br-line-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .br-line-text.is-named { display: flex; white-space: pre; }
