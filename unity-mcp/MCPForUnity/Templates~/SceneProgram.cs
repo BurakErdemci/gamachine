@@ -158,6 +158,42 @@ public sealed class SceneProgram {
         targets.Add(target);
     }
 
+    // The RectTransform inspector uses this tracker mask to disable individual controls.
+    static readonly System.Reflection.PropertyInfo drivenProperties = typeof(RectTransform).GetProperty(
+        "drivenProperties", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public |
+        System.Reflection.BindingFlags.NonPublic);
+
+    static bool IsDrivenRectTransformOverride(RectTransform rect, string path) {
+        if (!rect.drivenByObject || drivenProperties?.GetValue(rect) is not DrivenTransformProperties driven) return false;
+        var required = path switch {
+            "m_AnchoredPosition" => DrivenTransformProperties.AnchoredPosition,
+            "m_LocalPosition" => DrivenTransformProperties.AnchoredPosition3D,
+            "m_AnchoredPosition.x" or "m_LocalPosition.x" => DrivenTransformProperties.AnchoredPositionX,
+            "m_AnchoredPosition.y" or "m_LocalPosition.y" => DrivenTransformProperties.AnchoredPositionY,
+            "m_LocalPosition.z" => DrivenTransformProperties.AnchoredPositionZ,
+            "m_LocalRotation" or "m_LocalRotation.x" or "m_LocalRotation.y" or "m_LocalRotation.z" or "m_LocalRotation.w"
+                => DrivenTransformProperties.Rotation,
+            "m_LocalScale" => DrivenTransformProperties.Scale,
+            "m_LocalScale.x" => DrivenTransformProperties.ScaleX,
+            "m_LocalScale.y" => DrivenTransformProperties.ScaleY,
+            "m_LocalScale.z" => DrivenTransformProperties.ScaleZ,
+            "m_AnchorMin" => DrivenTransformProperties.AnchorMin,
+            "m_AnchorMin.x" => DrivenTransformProperties.AnchorMinX,
+            "m_AnchorMin.y" => DrivenTransformProperties.AnchorMinY,
+            "m_AnchorMax" => DrivenTransformProperties.AnchorMax,
+            "m_AnchorMax.x" => DrivenTransformProperties.AnchorMaxX,
+            "m_AnchorMax.y" => DrivenTransformProperties.AnchorMaxY,
+            "m_SizeDelta" => DrivenTransformProperties.SizeDelta,
+            "m_SizeDelta.x" => DrivenTransformProperties.SizeDeltaX,
+            "m_SizeDelta.y" => DrivenTransformProperties.SizeDeltaY,
+            "m_Pivot" => DrivenTransformProperties.Pivot,
+            "m_Pivot.x" => DrivenTransformProperties.PivotX,
+            "m_Pivot.y" => DrivenTransformProperties.PivotY,
+            _ => DrivenTransformProperties.None,
+        };
+        return required != DrivenTransformProperties.None && (driven & required) == required;
+    }
+
     void Inspect(bool retiring) {
         if (!File.Exists(path)) return;
         if (retiring || instances.Count == 0) {
@@ -171,9 +207,17 @@ public sealed class SceneProgram {
         }
         foreach (var instance in instances) {
             if (GetOutermostPrefabInstanceRoot(instance) != instance || !HasPrefabInstanceAnyOverrides(instance, false)) continue;
+            ILookup<RectTransform, RectTransform> rects = null;
             foreach (var edit in GetPropertyModifications(instance)) {
                 if (IsDefaultOverride(edit)) continue;
                 if (!edit.target) { uncertain = "missing override target"; continue; }
+                if (edit.target is RectTransform source) {
+                    // Modification targets are prefab assets. Only the live instance has the current driver.
+                    rects ??= instance.GetComponentsInChildren<RectTransform>(true)
+                        .ToLookup(rect => GetCorrespondingObjectFromSourceAtPath(rect, path));
+                    var matches = rects[source];
+                    if (matches.Count() == 1 && IsDrivenRectTransformOverride(matches.First(), edit.propertyPath)) continue;
+                }
                 var field = edit.propertyPath.Split('.')[0].Replace("m_", "");
                 Protect(edit.target, edit.target is Transform ? field.Replace("Local", "").ToLowerInvariant()
                     : edit.target.GetType().Name + "." + char.ToLowerInvariant(field[0]) + field.Substring(1));

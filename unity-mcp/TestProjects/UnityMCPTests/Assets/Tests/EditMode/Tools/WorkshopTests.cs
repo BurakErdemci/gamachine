@@ -11,6 +11,7 @@ using UnityEditor.Compilation;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.SceneManagement;
 using UnityEngine.TestTools;
 using Assembly = System.Reflection.Assembly;
 
@@ -230,6 +231,97 @@ namespace MCPForUnityTests.Editor.Tools
                 string.Join("\n", messages.Select(message => message.message)));
 
             compiled(Assembly.Load(File.ReadAllBytes(output)));
+        }
+
+        [UnityTest, Order(-1)]
+        public IEnumerator SceneProgramIgnoresDrivenRootCanvasOverrides() =>
+            WithCanvasScene((program, prefab, scene) =>
+            {
+                void Build(object level, GameObject panel) => NeedOverlayCanvas(program, level, panel);
+
+                Run(program, prefab, Build);
+                var instance = scene.GetRootGameObjects().Single();
+                var canvas = instance.transform.Find("Panel").GetComponent<Canvas>();
+                Canvas.ForceUpdateCanvases();
+                Assert.That(canvas.isRootCanvas, Is.True);
+                var rect = (RectTransform)canvas.transform;
+                Assert.That(rect.drivenByObject, Is.EqualTo(canvas));
+                RecordDrivenRectOverride(instance, rect, "m_LocalScale.x", "2");
+
+                string report = Run(program, prefab, Build);
+                Assert.That(report, Does.Not.Contain("\nPanel: "), report);
+            });
+
+        [UnityTest, Order(-1)]
+        public IEnumerator SceneProgramKeepsAnUndrivenUiEditUnderARootCanvas() =>
+            WithCanvasScene((program, prefab, scene) =>
+            {
+                Run(program, prefab, (level, panel) =>
+                {
+                    NeedOverlayCanvas(program, level, panel);
+                    PutUiRect(program, level, "Free UI", panel);
+                });
+                var panel = scene.GetRootGameObjects().Single().transform.Find("Panel");
+                var child = (RectTransform)panel.Find("Free UI");
+                Assert.That(child.drivenByObject, Is.Null);
+                var position = new Vector2(19, -31);
+                child.anchoredPosition = position;
+                PrefabUtility.RecordPrefabInstancePropertyModifications(child);
+                var canvas = panel.GetComponent<Canvas>();
+                canvas.sortingOrder = 7;
+                PrefabUtility.RecordPrefabInstancePropertyModifications(canvas);
+
+                string report = Run(program, prefab, (level, node) => NeedOverlayCanvas(program, level, node));
+                Assert.That(report, Does.Contain("\nFree UI: ").And.Contain("Canvas.sortingOrder"), report);
+                Assert.That(panel.Find("Free UI"), Is.EqualTo(child));
+                Assert.That(child.anchoredPosition, Is.EqualTo(position));
+                Assert.That(canvas.sortingOrder, Is.EqualTo(7));
+            });
+
+        private IEnumerator WithCanvasScene(Action<Type, string, Scene> check)
+        {
+            Assembly assembly = null;
+            yield return CompileTemplates(result => assembly = result);
+            var program = assembly.GetType("SceneProgram", throwOnError: true);
+            AssetDatabase.CreateFolder("Assets", Path.GetFileName(folder));
+            var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            try
+            {
+                check(program, folder + "/Canvas.prefab", scene);
+            }
+            finally
+            {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            }
+        }
+
+        private static void NeedOverlayCanvas(Type program, object level, GameObject node)
+        {
+            Need<Canvas>(program, level, node).renderMode = RenderMode.ScreenSpaceOverlay;
+            NeedUi(program, level, node, "CanvasScaler");
+        }
+
+        private static Type UiType(string name) => Type.GetType("UnityEngine.UI." + name + ", UnityEngine.UI", throwOnError: true);
+
+        private static void NeedUi(Type program, object level, GameObject node, string name) =>
+            program.GetMethod("Need").MakeGenericMethod(UiType(name)).Invoke(level, new object[] { node });
+
+        private static void PutUiRect(Type program, object level, string name, GameObject parent)
+        {
+            var node = Put(program, level, name, parent);
+            if (node.transform is not RectTransform) node.AddComponent<RectTransform>();
+        }
+
+        private static void RecordDrivenRectOverride(GameObject instance, RectTransform rect, string path, string value)
+        {
+            // Model persisted overrides even when edit-mode rendering does not create them.
+            var source = PrefabUtility.GetCorrespondingObjectFromSource(rect);
+            bool Matches(PropertyModification edit) => edit.target == source && edit.propertyPath == path;
+            var edits = PrefabUtility.GetPropertyModifications(instance) ?? Array.Empty<PropertyModification>();
+            PrefabUtility.SetPropertyModifications(instance, edits.Where(edit => !Matches(edit)).Append(
+                new PropertyModification { target = source, propertyPath = path, value = value }).ToArray());
+            Assert.That(PrefabUtility.GetPropertyModifications(instance)
+                .Any(edit => Matches(edit) && !PrefabUtility.IsDefaultOverride(edit)), Is.True, path);
         }
 
         [UnityTest, Order(-1)]
