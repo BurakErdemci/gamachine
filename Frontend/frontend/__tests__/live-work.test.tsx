@@ -108,7 +108,7 @@ describe('live work in the chat', () => {
     expect(props.onStop).toHaveBeenCalledTimes(1)
     fireEvent.click(document.querySelector('.work-stage')!)
     expect(calls).toContainEqual(['browser-live', { op: 'select', conversationId: 4, tabId: 1 }])
-    expect(props.reveal).toHaveBeenCalledWith('tarayici', false)
+    expect(props.reveal).toHaveBeenCalledWith('tarayici', true)
   })
 
   it('names the helper, stops only that helper, and shows its page to watch', async () => {

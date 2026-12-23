@@ -16,7 +16,7 @@ export const CARD_REST_MS = 2_000
 const TIMEOUT_MS = 4_000
 /** A capture that never settles is given up after this long; until then no second one starts. */
 const CEILING_MS = 15_000
-const CARD_SIDE = 640
+const CARD_SIDE = 800
 const PANE_SIDE = 1440
 const MAX_TALL = 1600
 const QUALITY = 74

@@ -67,7 +67,7 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
   answer?: Message;
   helpers: Helper[];
   side: LiveSide | null;
-  /** `wide`: a whole desktop page needs more than the narrow panel to be larger than it was in the card. */
+  /** `wide`: a page needs more than the narrow panel to be larger than it was in the card. */
   reveal: (side: LiveSide, wide?: boolean) => void;
   onStop: () => Promise<void>;
   onStopHelper: (agentId: string) => Promise<void>;
@@ -184,7 +184,7 @@ export function useLiveWork({ chat, user, answer, helpers, side, reveal, onStop,
         setWatching(null);
         if (inFront?.agent != null && inFront.agent !== inFront.front) void ask(BROWSER, { op: 'select', conversationId: w.source, tabId: inFront.agent });
       }
-      reveal(SIDE[w.surface], w.surface === 'browser' && !!w.helper);
+      reveal(SIDE[w.surface], w.surface === 'browser');
     },
     leave: () => setWatching(null),
     stop: async w => {
