@@ -1,0 +1,110 @@
+/** What a helper saw: beside the chat's end while it works, on its result card after, in its own pane. */
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import React from 'react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { HelperWatch, WATCH_MOST } from '../renderer/components/home/HelperWatch'
+import { HelperResultCard, namedPictures } from '../renderer/components/home/HelperResultCard'
+import { HelperPane } from '../renderer/components/home/HelperPane'
+import { helperStarts, parseHelperList, type Helper } from '../renderer/hooks/home/useHelpers'
+import { cevir } from '../renderer/lib/i18n'
+
+const WS = 'C:\\Game'
+const shot = (name: string) => `${WS}\\Library\\GamachineCaptures\\lanes\\boss\\${name}.png`
+const helper = (n: number, over: Partial<Helper> = {}): Helper => ({
+  agent_id: String(n), chat_id: 40 + n, name: `player-${n}`, model_name: 'claude-sonnet-5-6', provider_type: 'subscription', status: 'running',
+  progress: { phase: 'running_tool', step: { tool: 'mcp__unityMCP__play_step', target: '', seconds: 4 } }, pictures: [{ path: shot(`a${n}`), kind: 'game' }], ...over,
+})
+const result = (body: string, id = 1) => `[SUB-AGENT RESULT] #${id} "player-${id}" (claude-sonnet-5-6): done\nNot the user.\n\n${body}`
+
+function images(missing: string[] = []) {
+  const invoke = vi.fn(async (_channel: string, path: string, _ws?: string) => missing.includes(path) ? null : { data: new Uint8Array([1]) })
+  vi.stubGlobal('ipc', { invoke })
+  vi.spyOn(URL, 'createObjectURL').mockImplementation(blob => `blob:${(blob as Blob).size}-${Math.random()}`)
+  vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  return invoke
+}
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
+
+describe('while helpers work', () => {
+  it('shows the newest picture of each, who it is and what it does; a click opens its conversation', async () => {
+    const invoke = images()
+    const onOpen = vi.fn()
+    const h = helper(1, { pictures: [{ path: shot('old') }, { path: shot('new') }] })
+    render(<HelperWatch helpers={[h, helper(2, { pictures: [] }), helper(3, { status: 'done' })]} workspacePath={WS} onOpen={onOpen} />)
+    const tile = await screen.findByTestId('helper-watch-1')
+    expect(within(tile).getByText(cevir('helper.watch.play'))).toBeTruthy()
+    expect(screen.queryByTestId('helper-watch-2')).toBeNull()
+    expect(screen.queryByTestId('helper-watch-3')).toBeNull()
+    expect(invoke.mock.calls.every(c => c[0] === 'read-image-file' && c[2] === WS)).toBe(true)
+    fireEvent.click(within(tile).getByText('player-1'))
+    expect(onOpen).toHaveBeenCalledWith(h)
+  })
+
+  it('a refused picture gives way to the one before it, and with none there is nothing', async () => {
+    images([shot('new')])
+    const { unmount } = render(<HelperWatch helpers={[helper(1, { pictures: [{ path: shot('old') }, { path: shot('new') }] })]} workspacePath={WS} />)
+    expect(await screen.findByTestId('helper-watch-1')).toBeTruthy()
+    unmount()
+    images([shot('new')])
+    render(<HelperWatch helpers={[helper(1, { pictures: [{ path: shot('new') }] })]} workspacePath={WS} />)
+    await new Promise(r => setTimeout(r, 10))
+    expect(screen.queryByRole('img')).toBeNull()
+  })
+
+  it('at most three at once', async () => {
+    images()
+    render(<HelperWatch helpers={[1, 2, 3, 4, 5].map(n => helper(n))} workspacePath={WS} />)
+    await waitFor(() => expect(screen.getAllByRole('img')).toHaveLength(WATCH_MOST))
+  })
+
+  it('drops what is not a picture path from the list', () => {
+    const { helpers } = parseHelperList({ agents: [{ id: 1, name: 'a', child_conv: 2, pictures: [{ path: 'x.exe' }, null, { path: shot('a') }] }, { id: 2, name: 'b', child_conv: 3, pictures: 'no' }] })
+    expect(helpers.map(h => h.pictures)).toEqual([[{ path: shot('a') }], []])
+  })
+})
+
+it('a helper set going in the middle of a turn is read at once, whoever started it', () => {
+  const calls = [
+    { tool: 'mcp__gamachineAgents__agent_start', success: true }, { tool: 'mcpToolCall', args: { tool: 'agent_send' }, success: true },
+    { tool: 'mcp__gamachineAgents__agent_start' }, { tool: 'mcp__gamachineAgents__agent_models', success: true },
+  ]
+  expect(helperStarts([{ tool_calls: calls }])).toBe(2)
+  expect(helperStarts([])).toBe(0)
+})
+
+describe('the result card', () => {
+  it('shows the pictures the report names, or the last ones the helper saw', async () => {
+    images()
+    const named = result(`Kapı düzeldi. Kareler: \`${shot('kapi')}\`, C:/Game/dev/son hal.png.`)
+    expect(namedPictures(named)).toEqual([shot('kapi'), 'C:/Game/dev/son hal.png'])
+    const { rerender, container } = render(<HelperResultCard key="1" content={named} helper={helper(1, { status: 'done' })} latest workspacePath={WS} />)
+    await waitFor(() => expect(container.querySelectorAll('.looks-row img')).toHaveLength(2))
+    const plain = (h: Helper, latest: boolean) => <HelperResultCard key="2" content={result('Bitti.')} helper={h} latest={latest} workspacePath={WS} />
+    rerender(plain(helper(1, { status: 'done' }), true))
+    await waitFor(() => expect(container.querySelectorAll('.looks-row img')).toHaveLength(1))
+    // The helper goes on to other work: this card keeps its own picture.
+    rerender(plain(helper(1, { pictures: [{ path: shot('later') }] }), true))
+    expect(container.querySelector('.looks-row button')!.getAttribute('aria-label')).toContain('a1.png')
+  })
+
+  it('an older result, a running helper and a missing file give no picture', async () => {
+    const invoke = images([shot('a1')])
+    const { container } = render(<>
+      <HelperResultCard content={result('Bir.')} helper={helper(1, { status: 'done' })} workspacePath={WS} />
+      <HelperResultCard content={result('İki.')} helper={helper(1)} latest workspacePath={WS} />
+    </>)
+    expect(invoke).not.toHaveBeenCalled()
+    render(<HelperResultCard content={result('Üç.')} helper={helper(1, { status: 'done' })} latest workspacePath={WS} />)
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(1))
+    expect(container.ownerDocument.querySelector('.looks-row')).toBeNull()
+  })
+})
+
+it('the helper\'s own pane shows what it saw, newest first', async () => {
+  images()
+  const http = { get: vi.fn(async () => ({ data: [{ id: 1, role: 'assistant', content: 'Oynuyorum.', timestamp: '' }] })) }
+  render(<HelperPane API="http://x" http={http} helper={helper(1, { pictures: [{ path: shot('old') }, { path: shot('new') }] })} parentId={1} onStop={() => {}} workspacePath={WS} />)
+  const looks = await screen.findByTestId('looks')
+  await waitFor(() => expect(looks.querySelectorAll('img')).toHaveLength(2))
+  expect(looks.querySelector('button')!.getAttribute('aria-label')).toContain('new.png')
+})

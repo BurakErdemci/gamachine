@@ -4,6 +4,7 @@ import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ToolGroup } from './ToolGroup';
+import { Looks } from './PlayPictures';
 import { clockOf } from './ChatPanel';
 import type { Message } from './types';
 import type { Helper } from '../../hooks/home/useHelpers';
@@ -27,7 +28,7 @@ const withName = (sentence: string, name: string) => {
  * reach it, its state and Stop. No composer: the helper is steered through the main agent.
  * Re-read every 2 s while the helper works, so the two conversations can be watched side by side.
  */
-export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unknown as Http, asking, fetchedAt, onShowApproval }: {
+export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unknown as Http, asking, fetchedAt, onShowApproval, workspacePath }: {
   API?: string;
   helper: Helper;
   parentId: number | null;
@@ -36,6 +37,7 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
   asking?: ReadonlySet<number>;
   fetchedAt?: number;
   onShowApproval?: () => void;
+  workspacePath?: string | null;
 }) => {
   const { t } = useLang();
   const [messages, setMessages] = useState<Message[] | null>(null);
@@ -72,6 +74,8 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
 
   const status = shownStatus(helper, asking);
   const line = running ? doingLine(helper, t, fetchedAt ? Math.max(0, (Date.now() - fetchedAt) / 1000) : 0, asking) : null;
+  // The stored conversation holds the words only; what the helper saw comes with its progress. Newest first.
+  const saw = [...(helper.pictures ?? [])].reverse().map(p => p.path);
   const fam = familyOf(helper);
   const who = [helper.name, helper.model_name].filter(Boolean).join(' · ');
 
@@ -110,12 +114,13 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
                 {clockOf(msg.timestamp) && <time>{clockOf(msg.timestamp)}</time>}
               </div>
               <div className="msg-stack">
-                <ToolGroup tools={msg.tool_calls} live={running && i === messages.length - 1} />
-                <ToolGroup tools={msg.tools} live={running && i === messages.length - 1} />
+                <ToolGroup tools={msg.tool_calls} workspacePath={workspacePath} live={running && i === messages.length - 1} />
+                <ToolGroup tools={msg.tools} workspacePath={workspacePath} live={running && i === messages.length - 1} />
                 {msg.content && <div className="msg-body"><MarkdownRenderer content={msg.content} /></div>}
               </div>
             </article>
           ) : null)}
+          {saw.length > 0 && <Looks key={helper.agent_id} paths={saw} line={t('helper.saw')} workspacePath={workspacePath} />}
           {line && (
             <div className="working is-on" aria-live="polite">
               <span className="dots" aria-hidden="true"><i /><i /><i /></span>

@@ -8,6 +8,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import axios from 'axios';
+import { picturePath } from '../../lib/playtest-motion';
 
 export type HelperStatus = 'running' | 'done' | 'idle' | 'error' | 'stopped' | 'interrupted';
 export type HelperPhase = 'thinking' | 'writing' | 'running_tool' | 'waiting_approval' | 'queued' | 'lane_starting' | 'lane_failed';
@@ -42,6 +43,8 @@ export interface Helper {
   last_result?: string | null;
   progress?: HelperProgress | null;
   dismissed?: boolean;
+  /** Newest last: pictures of the game it captured (`game`) or opened (`look`) in its current or last turn. */
+  pictures?: { path: string; kind?: string }[];
 }
 
 /**
@@ -91,6 +94,7 @@ export function parseHelperList(data: any): { helpers: Helper[]; fuse: FuseState
       chat_id: Number(r.chat_id ?? r.child_conv),
       status: STATUSES.includes(r.status) ? r.status : 'idle',
       dismissed: Boolean(r.dismissed),
+      pictures: (Array.isArray(r.pictures) ? r.pictures : []).filter((p: any) => picturePath(p?.path)).slice(-6),
     }));
   const f = data && !Array.isArray(data) ? data.fuse : null;
   const held = f && typeof f === 'object' ? Number(f.held) : 0;
@@ -104,6 +108,15 @@ export function parseHelperList(data: any): { helpers: Helper[]; fuse: FuseState
 /** The id the backend's helper routes take: its numeric row id when the string is one. */
 export const helperIdParam = (agentId: string): number | string =>
   /^\d+$/.test(agentId) ? Number(agentId) : agentId;
+
+const STARTS = /(?:^|[_./:])agent_(?:start|send)$/;
+/**
+ * Finished calls of the newest answer that set a helper going. The parent may work on for minutes after
+ * that, and nothing else would tell the page before its turn ends that there is a helper to follow.
+ */
+export const helperStarts = (messages: { tool_calls?: { tool: string; args?: any; success?: boolean }[] }[]): number =>
+  (messages[messages.length - 1]?.tool_calls ?? [])
+    .filter(c => c.success === true && (STARTS.test(c.tool) || STARTS.test(String(c.args?.tool ?? c.args?.ToolName ?? '')))).length;
 
 // The parent chat signals its conversation, loading state, and message count.
 type HelperNudge = `${number | null | undefined}:${boolean}:${number}`;

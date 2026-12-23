@@ -88,7 +88,7 @@ const StepText: React.FC<{ text: string }> = ({ text }) => {
  * and moves at the reading pace. What is still under it comes out from below the line: `--under` is how
  * far its cover has to reach (chat-motion.css), so nothing is ever seen below it.
  */
-function useSteady(ref: React.RefObject<HTMLElement>) {
+export function useSteady(ref: React.RefObject<HTMLElement>) {
   useEffect(() => {
     const el = ref.current;
     const thread = el?.closest<HTMLElement>('.thread');

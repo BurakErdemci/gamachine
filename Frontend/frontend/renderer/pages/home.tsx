@@ -57,7 +57,7 @@ import { CLI_GROUPS, activeProviderKey } from '../components/home/providerGroups
 import { useSideChat, sideQuote } from '../hooks/home/useSideChat';
 import { useAIConfig, connectUnityMcp } from '../hooks/home/useAIConfig';
 import { useMCPApproval } from '../hooks/home/useMCPApproval';
-import { useHelpers } from '../hooks/home/useHelpers';
+import { useHelpers, helperStarts } from '../hooks/home/useHelpers';
 import { useTurnQueue } from '../hooks/home/useTurnQueue';
 import { HelperStrip } from '../components/home/HelperStrip';
 import { HelperPane, HelperTabLabel } from '../components/home/HelperPane';
@@ -224,7 +224,7 @@ export default function Home() {
   // Re-read helpers at turn boundaries and when messages land, and signal when the parent can resume one.
   const helpers = useHelpers({
     API, conversationId: chat.activeConvId, token: auth.user?.sessionToken,
-    nudge: `${chat.activeConvId}:${chat.loading}:${chat.messages.length}`,
+    nudge: `${chat.activeConvId}:${chat.loading}:${chat.messages.length + helperStarts(chat.messages)}`,
   });
   const helperAsking = useMemo(() => new Set(helperAskingIds), [helperAskingIds]);
   // Shown once the fuse holds results back; Continue is the backend's to release them.
@@ -1699,7 +1699,7 @@ export default function Home() {
               />
             ) } : {}),
             ...(openHelper ? { yardimci: (
-              <HelperPane API={API} helper={openHelper} parentId={chat.activeConvId} asking={helperAsking}
+              <HelperPane API={API} helper={openHelper} workspacePath={fs.savedWorkspacePath} parentId={chat.activeConvId} asking={helperAsking}
                 fetchedAt={helpers.fetchedAt} onStop={id => { void helpers.stop(id); }}
                 onShowApproval={() => {
                   void mcp.poll(openHelper.chat_id);

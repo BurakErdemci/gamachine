@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import type { Message } from './types';
 import type { Helper } from '../../hooks/home/useHelpers';
+import { PictureRow } from './PlayPictures';
 import { HelperLogo, StatusLamp, clock, familyOf, type HelperShown } from './HelperStrip';
 
 /** Backend `subagents.RESULT_MARKER` / `FUSE_MARKER`: how a stored system message says what it is. */
@@ -43,6 +44,13 @@ export function parseHelperResult(content: string): HelperResult | null {
   };
 }
 
+const NAMED_PICTURE = /(?:[A-Za-z]:[\\/]|(?<![^\s"'`(])\/(?!\/))[^\n:"'`<>|*?()[\]]+?\.(?:png|jpe?g)(?!\w|\.\w)/gi;
+const PICTURES_MOST = 3;
+
+/** Whole paths of pictures a report names: what the helper itself chose to show. */
+export const namedPictures = (body: string): string[] =>
+  [...new Set(body.match(NAMED_PICTURE) ?? [])].slice(0, PICTURES_MOST);
+
 const PREVIEW_LINES = 4;
 const PREVIEW_CHARS = 420;
 
@@ -51,10 +59,13 @@ const PREVIEW_CHARS = 420;
  * note, edged in the helper's model colour rather than amber, its first lines with "Show more",
  * and the "Started on its own" line under it when the parent went on because of it.
  */
-export const HelperResultCard = ({ content, helper, startedTurn, onOpen }: {
+export const HelperResultCard = ({ content, helper, latest, startedTurn, workspacePath, onOpen }: {
   content: string;
   /** The live row from /subagents/list, when the strip has it: provider and time come from there. */
   helper?: Helper | null;
+  /** The helper's newest result: what it saw last belongs to this one and not to an older. */
+  latest?: boolean;
+  workspacePath?: string | null;
   /** The parent's next turn began because of this result. */
   startedTurn?: boolean;
   onOpen?: (agentId: string) => void;
@@ -62,7 +73,12 @@ export const HelperResultCard = ({ content, helper, startedTurn, onOpen }: {
   const { t } = useLang();
   const [more, setMore] = useState(false);
   const parsed = parseHelperResult(content);
+  const named = useMemo(() => namedPictures(parsed?.body ?? ''), [content]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Kept from when they were known: the list forgets them once the helper starts another turn.
+  const saw = useRef<string[]>([]);
+  if (latest && helper && helper.status !== 'running' && helper.pictures?.length) saw.current = helper.pictures.slice(-PICTURES_MOST).map(p => p.path);
   if (!parsed) return null;
+  const pictures = named.length ? named : saw.current;
   const lines = parsed.body.split('\n');
   const long = lines.length > PREVIEW_LINES || parsed.body.length > PREVIEW_CHARS;
   const preview = long && !more
@@ -80,6 +96,7 @@ export const HelperResultCard = ({ content, helper, startedTurn, onOpen }: {
         {elapsed != null && <span className="md num">{clock(elapsed)}</span>}
       </div>
       <p className="msg-note-body">{stripBidi(preview)}</p>
+      {pictures.length > 0 && <PictureRow paths={pictures} workspacePath={workspacePath} />}
       {(long || onOpen) && (
         <div className="agent-acts">
           {long && <button type="button" className="ev-link" onClick={() => setMore(v => !v)}>{more ? t('helper.showLess') : t('helper.showMore')}</button>}

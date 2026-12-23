@@ -272,7 +272,7 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
     seconds ? t('play.gameTime', { sure: spokenTime(seconds, t) }) : null,
     facts.frames && !played ? t('play.frames', { n: facts.frames }) : null,
     !busy && !seconds && facts.scripted?.seconds ? t('play.took', { sure: spokenTime(facts.scripted.seconds, t) }) : null,
-    reel.length > 2 ? t('play.pictureCount', { n: reel.length }) : null,
+    reel.length > 2 && title !== t('play.lookedMany', { n: reel.length }) ? t('play.pictureCount', { n: reel.length }) : null,
     !busy && !played && facts.finished ? t('play.long') : null,
     facts.errors === 0 && !missingRuns && !missingScenarios ? t('play.clean') : facts.errors ? t('play.errors', { n: facts.errors }) : null,
     !busy && missingRuns && !headlineReportsMissingRuns(facts) && !runsUnseen(facts) ? t('play.cut', { k: played, n: facts.asked }) : null,

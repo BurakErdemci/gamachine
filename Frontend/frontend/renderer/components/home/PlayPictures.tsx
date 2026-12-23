@@ -105,19 +105,25 @@ export function useShots(paths: string[], workspacePath?: string | null): Readon
   const [shots, setShots] = useState<ReadonlyMap<string, string | null>>(() => new Map());
   const asked = useRef(new Set<string>());
   const gone = useRef(false);
-  const urls = useRef<string[]>([]);
+  const urls = useRef(new Map<string, string>());
   useEffect(() => {
     gone.current = false;
-    return () => { gone.current = true; asked.current.clear(); urls.current.splice(0).forEach(url => URL.revokeObjectURL(url)); };
+    return () => { gone.current = true; asked.current.clear(); urls.current.forEach(url => URL.revokeObjectURL(url)); urls.current.clear(); };
   }, []);
   const key = paths.join('\n');
   useEffect(() => {
+    // A long test makes hundreds of pictures: one that left the page is not kept in memory.
+    const left = [...asked.current].filter(path => !paths.includes(path));
+    if (left.length) {
+      left.forEach(path => { asked.current.delete(path); const url = urls.current.get(path); if (url) URL.revokeObjectURL(url); urls.current.delete(path); });
+      setShots(was => new Map([...was].filter(([path]) => !left.includes(path))));
+    }
     for (const path of paths) {
       if (asked.current.has(path)) continue;
       asked.current.add(path);
       void readPicture(path, workspacePath).then(url => {
-        if (gone.current) { if (url) URL.revokeObjectURL(url); return; }
-        if (url) urls.current.push(url);
+        if (gone.current || !asked.current.has(path)) { if (url) URL.revokeObjectURL(url); return; }
+        if (url) urls.current.set(path, url);
         setShots(was => new Map(was).set(path, url));
       });
     }
@@ -161,13 +167,25 @@ const EyeIc = () => <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"><
  * in hand. One that is gone or refused leaves the line alone.
  */
 export const Looks: React.FC<{ paths: string[]; line: React.ReactNode; workspacePath?: string | null }> = ({ paths, line, workspacePath }) => {
-  const { t } = useLang();
   const row = useArrival<HTMLDivElement>();
+  const [ready, setReady] = useState(false);
+  return (
+    <div ref={row} className="looks" data-settling={ready ? undefined : ''} data-testid="looks">
+      <p className="looks-line"><EyeIc /><span>{line}</span></p>
+      <PictureRow paths={paths} workspacePath={workspacePath} onReady={setReady} />
+    </div>
+  );
+};
+
+/** Pictures side by side, opening in one step when they are in hand; nothing at all when none can be shown. */
+export const PictureRow: React.FC<{ paths: string[]; workspacePath?: string | null; onReady?: (ready: boolean) => void }> = ({ paths, workspacePath, onReady }) => {
+  const { t } = useLang();
   const news = React.useContext(NewsContext);
   const shown = paths.slice(0, LOOKS_MOST);
   const urls = useShots(shown, workspacePath);
   const ready = shown.every(path => urls.has(path));
   const drawn = shown.filter(path => urls.get(path));
+  React.useLayoutEffect(() => { onReady?.(ready); }, [ready, onReady]);
   const [open, setOpen] = useState<string | null>(null);
   const opener = useRef<HTMLElement | null>(null);
   const close = useCallback(() => { setOpen(null); opener.current?.focus(); }, []);
@@ -183,8 +201,7 @@ export const Looks: React.FC<{ paths: string[]; line: React.ReactNode; workspace
   }, [drawn.length]); // eslint-disable-line react-hooks/exhaustive-deps
   const canOpen = paths.filter(path => urls.get(path) !== null);
   return (
-    <div ref={row} className="looks" data-settling={ready ? undefined : ''} data-testid="looks">
-      <p className="looks-line"><EyeIc /><span>{line}</span></p>
+    <>
       {drawn.length > 0 && (
         <div ref={place} className="looks-row">
           {drawn.map((path, i) => {
@@ -202,6 +219,6 @@ export const Looks: React.FC<{ paths: string[]; line: React.ReactNode; workspace
         </div>
       )}
       {open && urls.get(open) && <PlaytestLightbox paths={canOpen} first={canOpen.indexOf(open)} firstUrl={urls.get(open)!} workspacePath={workspacePath} onClose={close} />}
-    </div>
+    </>
   );
 };

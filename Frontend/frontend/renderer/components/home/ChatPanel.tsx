@@ -19,6 +19,7 @@ import { MarkdownRenderer } from './MarkdownRenderer';
 import { AnswerBody } from './AnswerBody';
 import { CardSlot, markCardDecision, showChat } from './CardSlot';
 import { NowLine, nowText } from './NowLine';
+import { HelperWatch } from './HelperWatch';
 import { useSendMotion } from '../../lib/sendMotion';
 import { foldClick } from '../../lib/foldMotion';
 import { addDecision, decisionsOf, deliveryVerdict, onDecisions, verdictKey, type Verdict } from '../../lib/decisions';
@@ -535,6 +536,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               <HelperResultCard
                 content={msg.content}
                 helper={helpers?.find(h => h.agent_id === parseHelperResult(msg.content)?.agentId) ?? null}
+                latest={!messages.slice(msgIdx + 1).some(m => isHelperResult(m) && parseHelperResult(m.content)?.agentId === parseHelperResult(msg.content)?.agentId)}
+                workspacePath={workspacePath}
                 startedTurn={messages[msgIdx + 1]?.role === 'assistant'}
                 onOpen={onOpenHelper ? agentId => onOpenHelper({ agentId }) : undefined}
               />
@@ -896,6 +899,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           target={mcpTarget}
           onDecided={(gateId, verdict, what, more) => mcpTarget?.id != null && decided(mcpTarget.id, gateId, verdict, what, more)}
         />
+
+        <HelperWatch helpers={helpers} workspacePath={workspacePath} onOpen={h => onOpenHelper?.({ agentId: h.agent_id })} />
 
         {/* One line for the whole turn, always at the end: a counter that moves proves the turn is alive ("is it stuck?"). */}
         {working && messages.length > 0 && (

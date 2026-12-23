@@ -182,6 +182,23 @@ code.decided-what { font-size: 13px; color: var(--ink); }
 .looks-row img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .looks-more { position: absolute; right: 8px; bottom: 8px; padding: 2px 8px; background: var(--paper-bg); color: var(--ink); font-size: 13px; line-height: 20px; }
 
+/* ---------- what the helpers at work saw last ---------- */
+/* it stands at the end like the line below it and covers what comes out from under it */
+.watch { position: relative; z-index: 1; background: var(--paper-bg); }
+.watch:not(:has(.watch-tile)) { display: none; }
+.watch-row { display: flex; gap: 12px; margin: 0; padding: 4px 0 0; list-style: none; }
+.watch-tile { flex: 0 1 232px; min-width: 0; }
+.watch-shot .chat-zoom-image { display: block; width: 100%; height: 100%; padding: 0; border: 0; background: var(--paper-sunk); cursor: zoom-in; clip-path: var(--clip-md); }
+/* one shape whatever the picture is: the next one never changes the height of the chat */
+.watch-shot { aspect-ratio: 16 / 9; }
+.watch-shot img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.watch-who { display: flex; align-items: center; gap: 6px; width: 100%; padding: 6px 0 0; border: 0; background: none; font-size: 13px; line-height: 20px; color: var(--ink-dim); text-align: left; cursor: pointer; }
+.watch-who .nm { flex: none; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--ink); }
+.watch-who:hover .nm { text-decoration: underline; text-underline-offset: 3px; }
+.watch-does { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.msg-note .looks-row { padding: 4px 0 6px; }
+.msg-note .looks-row .chat-zoom-image { width: min(100%, 232px, calc(160px * var(--ar, 1.7778))); }
+
 /* ---------- a finished piece of work ---------- */
 .done-slot { min-width: 0; }
 .done { display: flex; align-items: baseline; gap: 12px; padding: 4px 0 2px 3px; font-size: 14px; line-height: 22px; color: var(--ink-dim); }
