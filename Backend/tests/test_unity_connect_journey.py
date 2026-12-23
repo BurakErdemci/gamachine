@@ -22,7 +22,9 @@ def project(tmp_path):
 
 @pytest.fixture
 def manager(monkeypatch):
-    fake = Mock(mcp_port=0, last_error=None, last_install_error=None, generation=0, enabled=False)
+    fake = Mock(mcp_port=0, last_error=None, last_install_error=None, generation=0, enabled=False,
+                active_workspace=None, active_press=None, press_owner=None,
+                active_press_generation=None, press_origin=None)
     fake.mcp_lock = asyncio.Lock()
     fake.is_running.return_value = False
     fake.is_unity_running.return_value = False
@@ -120,3 +122,29 @@ def test_project_errors_count_only_until_our_package_is_compiled(project):
 def test_focus_reports_false_without_an_open_editor(project, monkeypatch):
     monkeypatch.setattr(module.sys, "platform", "win32")
     assert module.focus_editor(str(project)) is False
+
+
+def test_legacy_start_does_not_expose_a_second_prepare_entry_point():
+    from inspect import signature
+
+    assert "wait_for_editor" not in signature(mr.start_mcp_for).parameters
+
+
+@pytest.mark.parametrize("command", ['', 'Unity.exe'])
+def test_editor_with_no_readable_project_leaves_an_unknown_scan(project, monkeypatch, command):
+    _editors(monkeypatch, command)
+    monkeypatch.setattr(presence, "editor_pid", lambda workspace: None)
+    assert mr.editor_state(str(project)) == {"editor": "unknown", "other_projects": []}
+
+
+def test_windows_editor_without_cim_details_is_not_reported_closed(project, monkeypatch):
+    from types import SimpleNamespace
+
+    rows = Mock(side_effect=[SimpleNamespace(stdout='"Unity.exe","420"'), SimpleNamespace(stdout="")])
+    monkeypatch.setattr(mr.sys, "platform", "win32")
+    monkeypatch.setattr(mr, "_query", rows)
+    monkeypatch.setattr(mr, "_unity_editors", lambda **options: mr._read_unity_editors())
+    monkeypatch.setattr(presence, "editor_pid", lambda workspace: None)
+
+    assert mr.editor_state(str(project)) == {"editor": "unknown", "other_projects": []}
+    assert [call.args[0][0] for call in rows.call_args_list] == ["tasklist", "powershell"]

@@ -307,28 +307,38 @@ def verified_descendants(root_pid: int, root_created: int) -> Optional[dict[int,
         for pid, parent in parents.items():
             by_parent.setdefault(parent, []).append(pid)
 
-        verified = {root_pid: root_created}
-        frontier = [root_pid]
+        stamps: dict[int, Optional[int]] = {root_pid: root_created}
+        frontier = [(root_pid, root_created)]
         while frontier:
-            parent = frontier.pop()
+            parent, parent_created = frontier.pop()
             for pid in by_parent.get(parent, []):
-                if pid in verified or pid == os.getpid() or pid <= 1:
+                if pid in stamps or pid == os.getpid() or pid <= 1:
                     continue
                 created = process_creation_time(pid)
-                if created is None:
-                    return None
-                if created >= verified[parent]:
-                    verified[pid] = created
-                    frontier.append(pid)
+                if created is None or created >= parent_created:
+                    stamps[pid] = created
+                    if created is not None:
+                        frontier.append((pid, created))
 
-        # A PID can be reused between the parent snapshot and the time read.
-        # Confirm every retained edge in a second snapshot and each stamp after it.
-        if len(verified) > 1:
-            confirmed = process_table()
-            if any(confirmed.get(pid) != parents[pid] for pid in verified if pid != root_pid):
-                return None
-        if any(process_creation_time(pid) != stamp for pid, stamp in verified.items()):
+        # Recheck each retained edge and stamp. A vanished child cannot authorize
+        # kills further down its branch. A living child with unknown identity is ambiguous.
+        confirmed = process_table() if len(stamps) > 1 else parents
+        if not confirmed or process_creation_time(root_pid) != root_created:
             return None
+        verified = {root_pid: root_created}
+        for pid, stamp in stamps.items():
+            if pid == root_pid or pid not in confirmed or parents[pid] not in verified:
+                continue
+            if confirmed[pid] != parents[pid] or stamp is None:
+                return None
+            current = process_creation_time(pid)
+            if current is None:
+                latest = process_table()
+                if latest and pid not in latest:
+                    continue
+            if current != stamp:
+                return None
+            verified[pid] = stamp
         del verified[root_pid]
         return verified
     except (OSError, subprocess.SubprocessError):
@@ -364,8 +374,6 @@ def collect_owned_listeners(
 def _terminate(pid: int, expected_created: int) -> bool:
     """Signal a single process after checking the identity of the kill target."""
     if pid <= 1 or pid == os.getpid():
-        return False
-    if process_creation_time(pid) != expected_created:
         return False
     note_kill("mcp_port_guard._terminate", [pid])
     if sys.platform == "win32":

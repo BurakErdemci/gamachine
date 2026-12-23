@@ -334,3 +334,90 @@ def test_netstat_parsing_ignores_similar_port(monkeypatch):
         ),
     )
     assert guard.list_listening_pids(PORT) == [222]
+
+
+@pytest.mark.parametrize("own_listener", [True, False])
+def test_start_preflight_checks_a_listener_when_the_http_identity_times_out(
+    fake_world, monkeypatch, tmp_path, own_listener,
+):
+    from unity_ai_mcp import unity_mcp_manager as module
+
+    manager = module.UnityMCPManager()
+    monkeypatch.setattr(manager, "mcp_port", 18087)
+    command = OUR_UVX_CMD.replace("local-source", str(tmp_path / "local-source")).replace(":8080", ":18087")
+    _register(fake_world, 5150, command if own_listener else FOREIGN_CMD)
+    fake_world.listeners = [5150]
+
+    def occupant():
+        if 5150 not in fake_world.killed:
+            return module.Occupant(module.ServerIdentity.FOREIGN, "listener timed out")
+        return module.Occupant(module.ServerIdentity.NONE, "listener stopped")
+
+    class LaunchReached(Exception):
+        pass
+
+    def launch():
+        raise LaunchReached
+
+    monkeypatch.setattr(manager, "port_occupant", occupant)
+    monkeypatch.setattr(manager, "_ensure_writable_resources", launch)
+    monkeypatch.setattr(module, "unity_mcp_disabled", lambda: False)
+    monkeypatch.setattr(module, "unity_diag", lambda *args, **kwargs: None)
+    if own_listener:
+        with pytest.raises(LaunchReached):
+            manager.start_server()
+        assert fake_world.killed == [5150]
+    else:
+        assert manager.start_server() is False
+        assert fake_world.killed == []
+        assert "5150" in manager.last_error
+
+
+def test_posix_signal_checks_the_creation_stamp_once_at_the_kill_boundary(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(guard.sys, "platform", "darwin")
+    stamp = Mock(side_effect=[210, 211])
+    signal_process = Mock()
+    monkeypatch.setattr(guard, "process_creation_time", stamp)
+    monkeypatch.setattr(guard, "note_kill", Mock())
+    monkeypatch.setattr(guard.os, "kill", signal_process)
+
+    assert guard._terminate(5150, 210) is True
+    stamp.assert_called_once_with(5150)
+    signal_process.assert_called_once_with(5150, guard.signal.SIGTERM)
+
+    stamp.reset_mock(side_effect=True)
+    stamp.side_effect = [211]
+    signal_process.reset_mock()
+    assert guard._terminate(5150, 210) is False
+    stamp.assert_called_once_with(5150)
+    signal_process.assert_not_called()
+
+
+def test_windows_handle_with_reused_pid_is_closed_without_killing(monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    def get_times(handle, creation, *_):
+        creation._obj.dwLowDateTime = 211
+        return True
+
+    kernel = SimpleNamespace(
+        OpenProcess=Mock(return_value=987),
+        GetProcessTimes=Mock(side_effect=get_times),
+        TerminateProcess=Mock(return_value=True),
+        CloseHandle=Mock(),
+    )
+    monkeypatch.setattr(guard.sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "WinDLL", Mock(return_value=kernel), raising=False)
+    monkeypatch.setattr(guard, "process_creation_time", lambda pid: 210)
+    monkeypatch.setattr(guard, "note_kill", Mock())
+
+    assert guard._terminate(5150, 210) is False
+    kernel.TerminateProcess.assert_not_called()
+    kernel.CloseHandle.assert_called_once_with(987)
+
+    assert guard._terminate(5150, 211) is True
+    kernel.TerminateProcess.assert_called_once_with(987, 1)

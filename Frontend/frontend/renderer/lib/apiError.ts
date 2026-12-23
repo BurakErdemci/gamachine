@@ -16,7 +16,12 @@
  * Boş/boşluk metin de yedeğe düşüyor: gözle boş bir hata kartı, hata
  * göstermemekle aynı şey.
  */
+export function apiHataDetayMetni(err: unknown): string | undefined {
+  const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+  return typeof detail === 'string' ? detail : undefined;
+}
+
 export function apiHataMesaji(err: unknown, yedek: string): string {
-  const detail = (err as any)?.response?.data?.detail;
-  return typeof detail === 'string' && detail.trim() ? detail : yedek;
+  const detail = apiHataDetayMetni(err);
+  return detail?.trim() ? detail : yedek;
 }

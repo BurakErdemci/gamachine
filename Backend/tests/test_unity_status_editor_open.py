@@ -40,7 +40,9 @@ def test_no_workspace_keeps_the_old_shape(client, monkeypatch):
         raise AssertionError("must not probe the process table without a workspace")
 
     monkeypatch.setattr(upp, "editor_pid", boom)
-    assert client.get("/mcp/unity/status").json() == {"status": "off"}
+    answer = client.get("/mcp/unity/status").json()
+    assert answer.pop("generation") == 0
+    assert answer == {"status": "off"}
 
 
 def test_remote_token_with_unsaved_workspace_is_refused_like_the_toggle(client, monkeypatch):

@@ -13,6 +13,7 @@ import pytest
 import process_tree
 from tests.unity_boundary import unity_os  # noqa: F401
 from unity_ai_mcp import unity_mcp_manager as um
+from unity_ai_mcp.mcp_port_guard import terminate_port_listeners
 
 MCP_PID = 4_000_001
 
@@ -401,3 +402,34 @@ def test_stop_checks_creation_order_at_every_edge(mgr, monkeypatch, case):
     else:
         assert killed == []
     assert server.calls == ([] if case.startswith("reused-root") else ["terminate", "wait"])
+
+
+@pytest.mark.parametrize("helper_exited", [True, False])
+def test_unreadable_helper_does_not_protect_the_verified_listener(mgr, monkeypatch, helper_exited):
+    from unity_ai_mcp import mcp_port_guard as guard
+
+    manager, _ = mgr
+    server = manager.process
+    manager._started_process = (server, 100)
+    listener, helper = 5000, 5001
+    parents = {MCP_PID: 100, listener: MCP_PID, helper: MCP_PID}
+    stamps = {MCP_PID: 100, listener: 101}
+
+    def stamp(pid):
+        if pid == helper and helper_exited:
+            parents.pop(helper, None)
+        return stamps.get(pid)
+
+    killed = []
+    monkeypatch.setattr(guard, "process_creation_time", stamp)
+    monkeypatch.setattr(guard, "process_table", lambda: parents.copy())
+    monkeypatch.setattr(guard, "terminate_port_listeners", terminate_port_listeners)
+    monkeypatch.setattr(guard, "list_listening_pids", lambda port: [listener, helper] if not killed else [helper])
+    monkeypatch.setattr(guard, "query_process", lambda pid: guard.ProcessInfo(pid, MCP_PID, "ours") if pid == listener else None)
+    monkeypatch.setattr(guard, "_server_command", lambda info, port: info.command == "ours")
+    monkeypatch.setattr(guard, "_terminate", lambda pid, created: killed.append((pid, created)) or True)
+    monkeypatch.setattr(process_tree, "note_kill", lambda *args: None)
+    manager.stop_server()
+
+    assert server.calls == ["terminate", "wait"]
+    assert killed == [(listener, 101)]
