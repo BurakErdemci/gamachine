@@ -12,7 +12,7 @@ An empty Unity console does not mean a clean compile: it reads 0 errors before a
 - no_errors_found means csc found no errors in the reported checks. errors gives file, line and code for the first failing assembly. Fix the diagnostic or verify it in Unity if the cached inputs look stale. Rerun after edits.
 - unity_needed means the check could not finish reliably. Read the reason. Missing Bee data or tools, changed packages, assembly definitions, compiler options or Unity version, unsupported layouts, refused paths or links, a busy slot and timeouts can all cause this.
 - Before tests or merge, load these changes in Unity, call refresh_unity and wait for compile_status = clean. Only Unity handles imports, domain reload, Burst and IL post-processing.
-- refresh_unity: refreshes the asset database and returns data.compile; call it after writing .cs files with other tools.
+- refresh_unity: call after other .cs writes. data.compile may be absent when no scripts compile.
 - Warnings: compile_status and refresh_unity return warning_count and at most 5 warnings by default; pass include_warnings=true to return all.
 - read_console (action get) adds compile_state when the verdict is not clean; read it for messages, not as a pass.
 - run_tests and get_test_job are refused while the verdict is not clean (errors and stale answer "compile", the others answer "busy").

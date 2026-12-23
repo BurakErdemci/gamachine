@@ -24,11 +24,11 @@ GUIDE = guide.compose("en", project_open=True, unity_state="connected", addendum
 
 EXECUTE_CODE_LINES = {
     "en": (
-        "- Prefer manage_* tools and batch_execute: in this approval mode every execute_code call (arbitrary C# in the Editor) opens an approval card; it adds implicit usings: write `UnityEngine.Object` in full.",
+        "- Prefer manage_* tools and batch_execute: in this mode execute_code asks for approval to execute, replay or clear_history; it adds implicit usings: write `UnityEngine.Object` in full.",
         "- execute_code runs C# in the Editor, and your editor programs (refresh=true compiles). It adds implicit usings: write `UnityEngine.Object` in full.",
     ),
     "tr": (
-        "- Önce manage_* araçlarını ve batch_execute'u dene: bu modda her execute_code çağrısı (Editor'de keyfi C#) onay kartı açar. Örtük using eklenir: `UnityEngine.Object` diye tam yaz.",
+        "- Önce manage_* araçlarını ve batch_execute'u dene: bu modda execute_code, execute, replay ve clear_history işlemleri için onay ister. Örtük using eklenir: `UnityEngine.Object` diye tam yaz.",
         "- execute_code Editor'de C# ve kendi programını çalıştırır (refresh=true derler). Örtük using ekler: `UnityEngine.Object`'i tam yaz.",
     ),
 }

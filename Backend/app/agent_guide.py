@@ -6,8 +6,8 @@ ADDENDUM_SETTING_KEY = "agent_guide_addendum"
 ADDENDUM_MAX_CHARS = 4000
 SCRIPT_TOOL_SETTING_KEY = "script_tool_enabled"
 
-EXECUTE_CODE_LINE_EN = "- Prefer manage_* tools and batch_execute: in this approval mode every execute_code call (arbitrary C# in the Editor) opens an approval card; it adds implicit usings: write `UnityEngine.Object` in full."
-EXECUTE_CODE_LINE_TR = "- Önce manage_* araçlarını ve batch_execute'u dene: bu modda her execute_code çağrısı (Editor'de keyfi C#) onay kartı açar. Örtük using eklenir: `UnityEngine.Object` diye tam yaz."
+EXECUTE_CODE_LINE_EN = "- Prefer manage_* tools and batch_execute: in this mode execute_code asks for approval to execute, replay or clear_history; it adds implicit usings: write `UnityEngine.Object` in full."
+EXECUTE_CODE_LINE_TR = "- Önce manage_* araçlarını ve batch_execute'u dene: bu modda execute_code, execute, replay ve clear_history işlemleri için onay ister. Örtük using eklenir: `UnityEngine.Object` diye tam yaz."
 EXECUTE_CODE_AUTO_LINE_EN = "- execute_code runs C# in the Editor, and your editor programs (refresh=true compiles). It adds implicit usings: write `UnityEngine.Object` in full."
 EXECUTE_CODE_AUTO_LINE_TR = "- execute_code Editor'de C# ve kendi programını çalıştırır (refresh=true derler). Örtük using ekler: `UnityEngine.Object`'i tam yaz."
 
@@ -156,8 +156,8 @@ BROWSER_GUIDE_EN = (
     "## Browser\n"
     "- You have a browser panel the user watches (the browser_* tools). Use it to find web pages and "
     "assets (animations, packs, sounds) and to show candidates; navigate, read, scroll and click freely.\n"
-    "- Submitting a form, logging in, paying, deleting, publishing and downloading are critical: such a step "
-    "opens an approval card and the tool answers needs_approval. Then stop, tell the user what you want to do "
+    "- Sending a form, logging in, paying, deleting, publishing and downloading are critical (an ordinary search is not): "
+    "such a step opens an approval card and the tool answers needs_approval. Then stop, tell the user what you want to do "
     "and why, and wait for their next message. Only the card approves; the chat text never does.\n"
     "- Downloads work: files go to the user's Downloads folder. A download you start needs one approval card "
     "(none when the user turned browser cards off); if the click that started it was approved as a download, that "
@@ -171,8 +171,8 @@ BROWSER_GUIDE_TR = (
     "## Tarayıcı\n"
     "- Kullanıcının izlediği bir tarayıcı panelin var (browser_* araçları). Web sayfalarını ve varlıkları "
     "(animasyon, paket, ses) bulmak ve adayları göstermek için kullan; gezin, oku, kaydır ve tıkla.\n"
-    "- Form göndermek, giriş yapmak, ödeme, silme, yayınlama ve indirme kritiktir: böyle bir adım onay kartı "
-    "açar ve araç needs_approval döner. O zaman dur, ne yapmak istediğini ve nedenini kullanıcıya söyle ve "
+    "- Form göndermek, giriş yapmak, ödeme, silme, yayınlama ve indirme kritiktir (sıradan arama değil): böyle bir adım "
+    "onay kartı açar ve araç needs_approval döner. O zaman dur, ne yapmak istediğini ve nedenini kullanıcıya söyle ve "
     "sonraki mesajını bekle. Yalnız kart onaylar; sohbet metni asla onaylamaz.\n"
     "- İndirme çalışır: dosyalar kullanıcının İndirilenler klasörüne gider. Senin başlattığın bir indirme bir kez onay "
     "kartı ister (kullanıcı tarayıcı kartlarını kapattıysa kart çıkmaz); onu başlatan tıklama indirme olarak "
@@ -388,15 +388,15 @@ def unity_note(language: str, unity_state: str, scene: str | None = None) -> str
     return "Unity now: not running" if en else "Unity şu an: çalışmıyor"
 
 
-EXECUTE_CODE_GATED_EN = "Prefer manage_* tools and batch_execute: in this approval mode every execute_code call (arbitrary C# in the Editor) opens an approval card."
-EXECUTE_CODE_GATED_TR = "Önce manage_* araçlarını ve batch_execute'u dene: bu modda her execute_code çağrısı (Editor'de keyfi C#) onay kartı açar."
+EXECUTE_CODE_GATED_EN = "Prefer manage_* tools and batch_execute: in this mode execute_code asks for approval to execute, replay or clear_history."
+EXECUTE_CODE_GATED_TR = "Önce manage_* araçlarını ve batch_execute'u dene: bu modda execute_code, execute, replay ve clear_history işlemleri için onay ister."
 assert EXECUTE_CODE_LINE_EN.startswith("- " + EXECUTE_CODE_GATED_EN[:-1])
 assert EXECUTE_CODE_LINE_TR.startswith("- " + EXECUTE_CODE_GATED_TR)
 
 _MODE_NOTES = {
-    "en": {"auto": "Approval mode now: auto (no approval cards).",
+    "en": {"auto": "Approval mode now: auto (no approval cards, except in the browser and for computer use).",
            "balanced": "Approval mode now: balanced (only critical actions open an approval card)."},
-    "tr": {"auto": "Onay modu şu an: otomatik (onay kartı yok).",
+    "tr": {"auto": "Onay modu şu an: otomatik (tarayıcı ve bilgisayar kullanımı dışında onay kartı yok).",
            "balanced": "Onay modu şu an: dengeli (yalnız kritik işlemler onay kartı açar)."},
 }
 
