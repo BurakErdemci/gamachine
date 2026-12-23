@@ -1838,7 +1838,7 @@ export default function Home() {
                 hint={<CsharpProjectHint inProject={csInProject} />}
                 empty={(
                   <DeskEmpty text={t('desk.codeEmpty')} label={t('desk.codeHere')} action={t('desk.toFiles')} onAction={() => setWsTab('dosyalar')}>
-                    {desk.files.length > 0 && <DeskNews key={chat.activeConvId ?? 0}><DeskFiles desk={desk} root={fs.workspacePath} onOpen={review.look} unseen={review.unseen} /></DeskNews>}
+                    {desk.files.length > 0 && ws.tab === 'kod' && <DeskNews key={chat.activeConvId ?? 0}><DeskFiles desk={desk} root={fs.workspacePath} onOpen={review.look} unseen={review.unseen} /></DeskNews>}
                   </DeskEmpty>
                 )}
                 review={review}

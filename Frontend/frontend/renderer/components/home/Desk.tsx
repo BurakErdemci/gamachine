@@ -121,7 +121,8 @@ const ROWS = 12;
 const Size: React.FC<{ size?: WorkFile['size'] }> = ({ size }) => (!size || (!size.add && !size.del) ? null
   : <span className="diff">{size.add > 0 && <span className="add">+{size.add}</span>}{size.del > 0 && <span className="del">−{size.del}</span>}</span>);
 
-const DeskFile: React.FC<{ file: WorkFile; now: boolean; root: string | null; fresh: boolean; seen: boolean; open: boolean; onOpen: (path: string) => void }> = ({ file, now, root, fresh, seen, open, onOpen }) => {
+// Memoised: the page is drawn many times a second while an answer streams, and none of these rows changes with it.
+const DeskFile: React.FC<{ file: WorkFile; now: boolean; root: string | null; fresh: boolean; seen: boolean; open: boolean; onOpen: (path: string) => void }> = React.memo(function DeskFile({ file, now, root, fresh, seen, open, onOpen }) {
   const { t } = useLang();
   const row = useArrival<HTMLLIElement>();
   const { name, dir } = parts(file.path, root);
@@ -139,7 +140,7 @@ const DeskFile: React.FC<{ file: WorkFile; now: boolean; root: string | null; fr
       </button>
     </li>
   );
-};
+});
 
 /** Newest first, so what is being written now is under the eye; a file written again keeps its place. */
 export const DeskFiles: React.FC<{
@@ -229,7 +230,7 @@ const Group: React.FC<{ dir: string; files: ChangedFile[]; current: string | nul
   );
 };
 
-export const GitChanges: React.FC<{ files: ChangedFile[]; onOpen: (path: string) => void; openPath?: string | null }> = ({ files, onOpen, openPath }) => {
+export const GitChanges: React.FC<{ files: ChangedFile[]; onOpen: (path: string) => void; openPath?: string | null }> = React.memo(function GitChanges({ files, onOpen, openPath }) {
   const current = openPath ? fileKey(openPath) : null;
   return (
     <ul className="files dk-git">
@@ -237,7 +238,7 @@ export const GitChanges: React.FC<{ files: ChangedFile[]; onOpen: (path: string)
         : changeGroups(files).map(g => <Group key={g.dir} dir={g.dir} files={g.files} current={current} onOpen={onOpen} />)}
     </ul>
   );
-};
+});
 
 /** An empty Kod or Önizleme tab: one sentence, and the nearest thing to open. */
 export const DeskEmpty: React.FC<{ text: string; label?: string; action: string; onAction: () => void; children?: React.ReactNode }> = ({ text, label, action, onAction, children }) => (

@@ -27,6 +27,8 @@
 .side-label:has(> .side-glass)::after { display: none; }
 .side-find > .ic { width: 15px; height: 15px; margin-right: 2px; }
 .side-find input { flex: 1; min-width: 0; height: 24px; margin-block: -4px; padding: 0; background: none; border: 0; outline: none; color: var(--shell-text); font-family: var(--font-body); font-size: 14px; font-weight: 400; letter-spacing: 0; text-transform: none; }
+:root[data-theme] .side-find input:focus-visible { outline: none; }
+.side-find:focus-within::before { background: var(--shell-text-dim); }
 .side-find input::placeholder { color: var(--shell-text-dim); opacity: .8; }
 .side-find::before { content: ""; position: absolute; left: 0; right: 0; bottom: -6px; height: 1px; background: var(--shell-line); }
 .side-find { position: relative; }
