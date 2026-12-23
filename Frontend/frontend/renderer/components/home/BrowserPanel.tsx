@@ -100,7 +100,7 @@ function toState(raw: any): BrowserState {
  * session reads the status again, so a tab opened while the link was down is shown.
  */
 export function useBrowserLive(conversationId: number | null): BrowserState {
-  const [state, setState] = useState<BrowserState>(EMPTY);
+  const [state, setState] = useState<BrowserState>(() => (ipcOf() && conversationId != null ? { ...EMPTY, unread: true } : EMPTY));
   useEffect(() => {
     const ipc = ipcOf();
     setState(ipc && conversationId != null ? { ...EMPTY, unread: true } : EMPTY);

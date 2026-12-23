@@ -10,7 +10,7 @@ const confirm = confirmDialog as unknown as ReturnType<typeof vi.fn>
 
 const entry = (host: string, visits = 1) => ({ url: `https://${host}/`, title: host, favicon: '', lastVisit: 1_000, visits })
 const props = () => ({ running: false, onStop: vi.fn(async () => {}), onNeedChat: vi.fn(async () => 9) }) as any
-const pickable = () => [...document.querySelectorAll<HTMLButtonElement>('button.nt-site')].map(b => b.title)
+const pickable = () => [...document.querySelectorAll<HTMLButtonElement>('button.bs-site')].map(b => `https://${b.title}/`)
 
 let invoke: ReturnType<typeof vi.fn>
 function stub(fn: (req: any) => unknown) {

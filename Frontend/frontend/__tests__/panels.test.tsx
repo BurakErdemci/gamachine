@@ -28,7 +28,7 @@ const tr = translations.tr
 const P = 'C:\\Games\\Demo'
 const noop = () => {}
 Element.prototype.scrollIntoView ??= () => {}
-beforeEach(() => { localStorage.clear(); chatWork.keep([]); ipc.invoke.mockReset().mockResolvedValue(null); http.get.mockReset().mockResolvedValue({ data: {} }) })
+beforeEach(() => { localStorage.clear(); chatWork.keep([]); ipc.invoke.mockReset().mockResolvedValue({}); http.get.mockReset().mockResolvedValue({ data: {} }) })
 afterEach(cleanup)
 
 const conv = (id: number, title: string, updated_at = '') => ({ id, title, created_at: updated_at, updated_at })
@@ -219,8 +219,11 @@ describe('the browser before a page', () => {
       work({ private: true, url: 'https://bank.com/', title: 'bank' }),
       work({ source: 7, helper: { parent_conv: 1 }, url: 'https://itch.io/x', title: 'itch' }),
     ]
-    const pages = agentPages(all as any, 1)
+    const known = ['https://docs.unity3d.com/Manual/A.html?key=1', 'https://site.com/login', 'https://itch.io/x', 'https://other.com/', 'https://bank.com/'].map(url => ({ url, title: '', favicon: '', visits: 1, lastVisit: 1 }))
+    const pages = agentPages(all as any, 1, known)
     expect(pages.map(p => [p.title, p.where])).toEqual([['itch', 'itch.io/x'], ['A', 'docs.unity3d.com/Manual/A.html']])
+    // Deleted from the browser's history, or never written there because of what its address carries.
+    expect(agentPages(all as any, 1, known.slice(0, 2)).map(p => p.title)).toEqual(['A'])
     expect(whereOf('http://localhost:5173/play?x=1')).toBe('localhost:5173/play')
     expect(localPages([], [{ url: 'http://localhost:5173/a', title: 'a' }, { url: 'http://localhost:5173/b', title: 'b' }, { url: 'https://a.com', title: 'c' }] as any)).toHaveLength(1)
   })

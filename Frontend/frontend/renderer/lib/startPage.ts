@@ -26,8 +26,11 @@ const mayShow = (url: string): boolean => {
 };
 
 export const PAGES_MOST = 4;
-/** The pages the agent of this chat and its helpers opened last, newest first, each once. */
-export function agentPages(all: Iterable<Work>, chat: number | null, history: readonly HistoryItem[] = []): StartLink[] {
+/**
+ * The pages the agent of this chat and its helpers opened last, newest first, each once. Only those the browser's own
+ * history holds: it leaves out addresses with a key in them, and what the user deletes there is gone from here too.
+ */
+export function agentPages(all: Iterable<Work>, chat: number | null, history: readonly HistoryItem[]): StartLink[] {
   if (chat === null) return [];
   const known = new Map(history.map(h => [h.url.replace(/#.*$/, ''), h]));
   const out = new Map<string, StartLink>();
@@ -37,8 +40,9 @@ export function agentPages(all: Iterable<Work>, chat: number | null, history: re
     for (const url of [now, ...[...w.pages].reverse()]) {
       if (!url || out.has(url) || !mayShow(url)) continue;
       const kept = known.get(url);
+      if (!kept) continue;
       out.set(url, {
-        url, title: (url === now && w.title) || kept?.title || hostOf(url), where: whereOf(url), favicon: kept?.favicon ?? '',
+        url, title: (url === now && w.title) || kept.title || hostOf(url), where: whereOf(url), favicon: kept.favicon,
         ...(url === now && w.frame && !w.held ? { picture: w.frame.src } : {}),
       });
       if (out.size === PAGES_MOST) return [...out.values()];

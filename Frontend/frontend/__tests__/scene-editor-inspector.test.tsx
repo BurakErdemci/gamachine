@@ -113,5 +113,5 @@ it('reuses the changed-files block with the same acknowledge action and wires it
   }
   visit(source)
   expect(panes).toMatch(/\.\.\.\(editorOn\s*\?\s*\{\s*sahne:\s*<InspectorPane/)
-  expect(panes).toMatch(/dosyalar:\s*\(\s*<>\s*<ChangedFiles/)
+  expect(panes).toMatch(/dosyalar:\s*\(\s*<>[\s\S]*?<ChangedFiles/)
 })

@@ -806,6 +806,24 @@ export default function Home() {
     setSeen(null);
   }, [fs.workspacePath]);
 
+  // What the chat on screen did: the right panel starts from it (components/home/Desk.tsx).
+  const desk = useDesk({ chat: chat.activeConvId, messages: chat.messages, loading: chat.loading, helpers: helpers.helpers, project: fs.workspacePath });
+  // A step that is over may have left an error in Unity: a new number for each one that ended, and for the turn itself.
+  const drawerPulse = `${chat.activeConvId} ${chat.loading} ${(chat.loading && chat.messages[chat.messages.length - 1]?.tool_calls?.filter(s => s.success !== undefined && /unity|script|play/i.test(s.tool)).length) || 0}`;
+  const unityVersion = useUnityVersion(fs.workspacePath);
+  const openForReview = useCallback((path: string, quiet?: boolean) => { if (!quiet) wsReveal(tabForPath(path)); void fs.openFile(path); }, [wsReveal, fs.openFile]);
+  const lastAnswer = chat.loading ? chat.messages[chat.messages.length - 1] : null;
+  const review = useReview({
+    chat: chat.activeConvId, desk, path: fs.openedFilePath, code: fs.code, dirty: fs.isDirty, project: fs.workspacePath, git: !!fs.gitStatus?.isRepo,
+    on: reviewOn, setOn: setReviewOn, open: openForReview, steps: (lastAnswer?.role === 'assistant' && lastAnswer.tool_calls) || NO_STEPS,
+  });
+  // A file named in the chat was most often just changed there: then the change is what is asked for.
+  const deskFiles = useRef(desk.files);
+  deskFiles.current = desk.files;
+  const { look: lookAtFile } = review;
+  const openFromChat = useCallback((path: string) => (deskFiles.current.some(f => fileKey(f.path) === fileKey(path)) ? lookAtFile(path) : openInPanel(path)), [lookAtFile, openInPanel]);
+  useEffect(() => { if (conversationsReady && chat.conversations.length) chatWork.keep(chat.conversations.map(c => c.id)); }, [conversationsReady, chat.conversations]);
+
   // Sahne's "Changed files" uses the file tree's git status. Lowercase keys
   // match the workspace and seen record. Original paths supply the row and its open action.
   const changedFiles = useMemo(() => {
@@ -835,24 +853,6 @@ export default function Home() {
     // All of them: the list folds by folder (lib/changeGroups.ts) and draws only what is open.
     return { shown: out, total: out.length, seenHidden };
   }, [fs.gitStatus, fs.workspacePath, fs.fileTree, fs.dirContents, seen]);
-
-  // What the chat on screen did: the right panel starts from it (components/home/Desk.tsx).
-  const desk = useDesk({ chat: chat.activeConvId, messages: chat.messages, loading: chat.loading, helpers: helpers.helpers, project: fs.workspacePath });
-  // A step that is over may have left an error in Unity: a new number for each one that ended, and for the turn itself.
-  const drawerPulse = `${chat.activeConvId} ${chat.loading} ${(chat.loading && chat.messages[chat.messages.length - 1]?.tool_calls?.filter(s => s.success !== undefined && /unity|script|play/i.test(s.tool)).length) || 0}`;
-  const unityVersion = useUnityVersion(fs.workspacePath);
-  const openForReview = useCallback((path: string, quiet?: boolean) => { if (!quiet) wsReveal(tabForPath(path)); void fs.openFile(path); }, [wsReveal, fs.openFile]);
-  const lastAnswer = chat.loading ? chat.messages[chat.messages.length - 1] : null;
-  const review = useReview({
-    chat: chat.activeConvId, desk, path: fs.openedFilePath, code: fs.code, dirty: fs.isDirty, project: fs.workspacePath, git: !!fs.gitStatus?.isRepo,
-    on: reviewOn, setOn: setReviewOn, open: openForReview, steps: (lastAnswer?.role === 'assistant' && lastAnswer.tool_calls) || NO_STEPS,
-  });
-  // A file named in the chat was most often just changed there: then the change is what is asked for.
-  const deskFiles = useRef(desk.files);
-  deskFiles.current = desk.files;
-  const { look: lookAtFile } = review;
-  const openFromChat = useCallback((path: string) => (deskFiles.current.some(f => fileKey(f.path) === fileKey(path)) ? lookAtFile(path) : openInPanel(path)), [lookAtFile, openInPanel]);
-  useEffect(() => { if (conversationsReady && chat.conversations.length) chatWork.keep(chat.conversations.map(c => c.id)); }, [conversationsReady, chat.conversations]);
 
   // --- Desktop notifications (background chats) ---
   const screenCardOpen = !!fs.pendingDelete || !!fs.pendingGenFiles;
