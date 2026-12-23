@@ -18,7 +18,7 @@
 :root[data-theme] .new-chat { flex: none; height: 36px; margin-top: 8px; background: var(--shell-bg-active); clip-path: var(--clip-sm); font-weight: 500; }
 :root[data-theme] .new-chat:hover { background: var(--shell-line); }
 
-.side-scroll { padding-bottom: 20px; mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent); }
+.side-scroll { padding-bottom: 20px; margin-top: 4px; mask-image: linear-gradient(to bottom, transparent, #000 14px calc(100% - 22px), transparent); }
 
 /* the heading over the chats, and the same place as a search field */
 .side-glass { order: 3; margin-left: auto; margin-right: -5px; display: grid; place-items: center; width: 24px; height: 24px; margin-block: -4px; color: var(--shell-text-dim); border-radius: var(--radius-sm); }
