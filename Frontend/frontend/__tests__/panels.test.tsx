@@ -279,14 +279,14 @@ it('strips bidi controls from the names and titles in the git changes list', () 
 })
 
 it('asks a previously opened local server in a way the browser can answer: no-cors allows only `redirect: follow`', async () => {
-  const fetch = vi.fn(async () => ({}))
+  const fetch = vi.fn(async (_url: string, _init?: RequestInit) => ({}))
   vi.stubGlobal('fetch', fetch)
   try {
     const links = [{ url: 'http://localhost:5173/path', title: 'local', where: '', favicon: '' }]
     renderHook(() => useAnswering(links, true))
     await act(async () => {})
     expect(fetch).toHaveBeenCalledWith('http://localhost:5173', expect.objectContaining({ mode: 'no-cors', credentials: 'omit' }))
-    expect(vi.mocked(fetch).mock.calls[0][1]).not.toHaveProperty('redirect')
+    expect(fetch.mock.calls[0][1]).not.toHaveProperty('redirect')
   } finally {
     vi.unstubAllGlobals()
   }
