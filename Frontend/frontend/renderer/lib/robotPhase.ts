@@ -73,10 +73,11 @@ function realTool(tool: string, args: unknown, target: string): { tool: string; 
 const PLAY = /^(?:play_(?:session|step|run|capture|bench)|run_playtest|game_hooks)$/;
 const BROWSE = /^(?:browser_\w+|WebSearch|WebFetch|web_?search|web_?fetch|search_web|read_url_content)$/i;
 const COMPUTER = /^(?:computer_\w+|desktop_\w+)$/;
-const WRITE = /^(?:Write|Edit|MultiEdit|NotebookEdit|write_file|save_file|edit_file|create_file|delete_file|apply_patch|fileChange|str_replace\w*|write_to_file|replace_file_content|create_script|script_apply_edits|apply_text_edits|WriteFile|StrReplaceFile)$/i;
+const WRITE = /^(?:Write|WriteFile|write_file|write_to_file|save_file|create_file|create_script|delete_file|fileChange)$/i;
+const EDIT = /^(?:Edit|MultiEdit|NotebookEdit|edit_file|apply_patch|str_replace\w*|StrReplaceFile|(?:multi_)?replace_file_content|script_apply_edits|apply_text_edits)$/i;
 const READ = /^(?:Read|NotebookRead|read_\w+|ReadFile|view|view_\w+|show_image|Glob|Grep|GrepSearch|grep_search|search_\w+|find_\w+|list_\w+|harness_\w+|unity_window_capture|get_\w+|ReadMediaFile)$/i;
 const RUN = /^(?:Bash|BashOutput|Shell|powershell|commandExecution|run_command|run_terminal_command|run_shell_command|execute_command)$/i;
-const LEAD = /^(?:agent_(?:start|send|stop|list|models)|Task|Agent|Subagent|TodoWrite|todo_write|update_plan|team_board)$/;
+const LEAD = /^(?:agent_(?:start|send|stop|list|models)|Task|Agent|Subagent|TodoWrite|todo_write|update_plan)$/;
 const AWAIT = /^agent_(?:result|wait)$/;
 
 const LOOKS_ONLY = /^(?:cat|type|less|head|tail|ls|dir|tree|pwd|wc|file|stat|rg|grep|findstr|find|fd|Get-Content|Get-ChildItem|Get-Item|Select-String|Test-Path|Resolve-Path|cd|git (?:status|log|diff|show|ls-files|branch))(?=\s|$)/i;
@@ -118,15 +119,17 @@ export function stepDoing(tool: string, args?: unknown, target = ''): Doing {
   if (COMPUTER.test(name) || real.tool.startsWith('mcp__gamachineComputer__')) return { phase: 'browse', key: 'now.computer' };
   if (AWAIT.test(name)) return { phase: 'wait', key: 'now.crew' };
   const unity = /^mcp__unity-?mcp__|^unity-?mcp\./i.test(real.tool);
+  if (name === 'team_board') return { phase: 'read', key: 'now.board' };
   if (LEAD.test(name)) return { phase: 'lead', key: /^agent_(?:start|send)$|^Task$|^Agent$|^Subagent$/.test(name) ? 'now.handOut' : 'now.plan' };
   if (WRITE.test(name)) return named('now.writeOne', 'now.write', 'write');
   if (RUN.test(name)) return onlyLooks(commandIn(args) || real.target) ? { phase: 'read', key: 'now.search' } : { phase: 'run', key: 'now.run' };
-  if (unity && !WRITE.test(name)) return { phase: READ.test(name) ? 'read' : 'run', key: 'now.unity' };
+  if (EDIT.test(name)) return named('now.editOne', 'now.edit', 'write');
+  if (unity) return { phase: READ.test(name) ? 'read' : 'run', key: 'now.unity' };
   if (READ.test(name)) {
     if (file && picturePath(pathIn(args) || real.target)) return { phase: 'read', key: 'now.look', values: { ad: file } };
     return /^(?:Glob|Grep|search_|find_|list_|harness_search)/i.test(name) ? { phase: 'read', key: 'now.search' } : named('now.readOne', 'now.read', 'read');
   }
-  if (name === 'run_script') return { phase: 'run', key: 'now.script' };
+  if (name === 'run_script') return { phase: 'run', key: 'now.unity' };
   // A tool nobody here has heard of: that it runs is all we know.
   return { phase: 'run', key: 'now.tool' };
 }

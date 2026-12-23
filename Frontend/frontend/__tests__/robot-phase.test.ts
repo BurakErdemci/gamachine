@@ -34,6 +34,7 @@ describe('what a step is', () => {
     ['Read', { file_path: 'C:\\g\\Assets\\Room.cs' }, '', 'read', 'now.readOne'],
     ['Read', { file_path: 'C:\\g\\Library\\GamachineCaptures\\a.png' }, '', 'read', 'now.look'],
     ['Write', { file_path: 'C:\\g\\a.md' }, '', 'write', 'now.writeOne'],
+    ['Edit', { file_path: 'Assets/a.cs' }, '', 'write', 'now.editOne'],
     ['fileChange', {}, '', 'write', 'now.write'],
     ['unityai.read_file', undefined, 'Assets/Scripts/HitStop.cs', 'read', 'now.readOne'],
     ['mcpToolCall', undefined, 'unityai · save_file', 'write', 'now.write'],
@@ -48,7 +49,7 @@ describe('what a step is', () => {
     ['mcp__gamachine__agent_start', {}, '', 'lead', 'now.handOut'],
     ['mcp__gamachine__agent_result', {}, '', 'wait', 'now.crew'],
     ['TodoWrite', {}, '', 'lead', 'now.plan'],
-    ['mcp__gamachineScript__run_script', { code: 'x' }, '', 'run', 'now.script'],
+    ['mcp__gamachineScript__run_script', { code: 'x' }, '', 'run', 'now.unity'],
     ['mcp__someone__does_things', {}, '', 'run', 'now.tool'],
   ])('%s', (tool, args, target, phase, key) => { expect(stepDoing(tool, args, target)).toMatchObject({ phase, key }) })
 

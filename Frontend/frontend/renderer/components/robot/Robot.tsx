@@ -40,3 +40,14 @@ export const Robot = React.memo(forwardRef<Rig | null, {
 /** A robot at rest beside something that is over: a picture, nothing in it ever runs. */
 export const StillRobot: React.FC<{ cast: Cast; mood?: Mood; no?: number; className?: string; name?: string }> = ({ cast, mood, no, className = '', name }) =>
   <span className={`rb-still${className && ` ${className}`}`} data-cast={cast} data-robot={name} aria-hidden="true" style={{ backgroundImage: stillRobot(cast, mood, no) }} />;
+
+/**
+ * The place at an author's name: the dot that says which model wrote, with the robot over it, hanging into the
+ * margin so that no word moves. `away`: its body is somewhere else, and only the dot is left. `home`: the newest
+ * answer, where a robot that has finished comes back to.
+ */
+export const NameSeat: React.FC<{ cast: Cast; mood?: Mood; away?: boolean; home?: boolean }> = ({ cast, mood, away, home }) => (
+  <span className={`model-dot who-dot${away ? '' : ' is-taken'}`} aria-hidden="true">
+    <span className="who-seat" data-lead-home={home ? '' : undefined}>{!away && <StillRobot cast={cast} mood={mood} />}</span>
+  </span>
+);

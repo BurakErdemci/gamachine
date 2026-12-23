@@ -66,8 +66,9 @@ export class Rig {
     if (this.held !== pose.held) {
       const thing = this.at.get('held');
       const down = { transform: css({ y: 70, s: 0.8 }, this.full), opacity: 0 };
-      const up = () => { hold(); if (pose.held) this.run('held', [down, { transform: 'none', opacity: 1 }], 240, 'cubic-bezier(.2,1.2,.4,1)'); };
-      if (this.held && thing) { this.run('held', [{ transform: 'none', opacity: 1 }, down], 110, 'ease-in', 'forwards'); this.swap = window.setTimeout(up, 110); } else up();
+      const up = () => { away?.cancel(); hold(); if (pose.held) this.run('held', [down, { transform: 'none', opacity: 1 }], 240, 'cubic-bezier(.2,1.2,.4,1)'); };
+      const away = this.held && thing ? this.run('held', [{ transform: 'none', opacity: 1 }, down], 110, 'ease-in', 'forwards') : undefined;
+      if (away) { this.swap = window.setTimeout(up, 110); } else up();
     }
     const enter = ENTERS[phase];
     if (enter) this.play(enter);
@@ -92,19 +93,21 @@ export class Rig {
     return gesture.ms;
   }
 
-  private run(part: Part, steps: Keyframe[], ms: number, easing = 'ease-out', fill: FillMode = 'none') {
+  private run(part: Part, steps: Keyframe[], ms: number, easing = 'ease-out', fill: FillMode = 'none'): Animation | undefined {
     const el = this.at.get(part);
     if (!el || typeof el.animate !== 'function') return;
     // Every keyframe eases on its own: a hand slows down where it turns round.
     const move = el.animate(steps.map(k => ({ easing, ...k })), { duration: ms, fill });
     this.running = this.running.filter(a => a.playState === 'running');
     this.running.push(move);
+    return move;
   }
   private stop() { this.running.forEach(a => a.cancel()); this.running = []; this.busy = 0; }
 
   /**
    * Goes from one place to another in an arc: sideways and up have their own pace. `from`: it comes from there
-   * and lands where it belongs. `to`: it goes there and is gone afterwards.
+   * and lands where it belongs. `to`: it goes there and is gone afterwards, down first and then across, so it
+   * does not pass over the words of the others.
    */
   fly({ from, to, bow = 0, ms }: { from?: DOMRect; to?: DOMRect; bow?: number; ms?: number }): Promise<void> {
     const across = this.el.querySelector<HTMLElement>('.rb-x');
@@ -123,8 +126,8 @@ export class Rig {
     lifted?.classList.add('is-lifted');
     const way = (a: Keyframe[]) => (from ? a : [...a].reverse());
     const fill: FillMode = from ? 'backwards' : 'forwards';
-    const side = across.animate(way([{ transform: `translateX(${x}px)` }, ...(bow ? [{ transform: `translateX(${x / 2 + bow}px)` }] : []), { transform: 'none' }]), { duration, easing: 'cubic-bezier(.5,0,.3,1)', fill });
-    const rise = body.animate(way([{ transform: `translateY(${y}px) scale(${size})` }, { transform: 'none' }]), { duration, easing: from ? 'cubic-bezier(.15,.7,.25,1)' : 'cubic-bezier(.6,0,.4,1)', fill });
+    const side = across.animate(way([{ transform: `translateX(${x}px)` }, ...(bow ? [{ transform: `translateX(${x / 2 + bow}px)` }] : []), { transform: 'none' }]), { duration, easing: from ? 'cubic-bezier(.5,0,.3,1)' : 'cubic-bezier(.65,0,.35,1)', fill });
+    const rise = body.animate(way([{ transform: `translateY(${y}px) scale(${size})` }, { transform: 'none' }]), { duration, easing: from ? 'cubic-bezier(.15,.7,.25,1)' : 'cubic-bezier(.3,.1,.2,1)', fill });
     return Promise.allSettled([side.finished, rise.finished]).then(() => {
       this.flying = false;
       this.el.classList.remove('is-flying');
