@@ -1343,6 +1343,7 @@ class DatabaseManager:
 
     def dismiss_subagents(self, parent_conv: int, agent_id: Optional[int], at: float,
                           lane_open: Optional[Callable]) -> List[int]:
+        # Unmerged lane work does not keep a row: this only hides it, and the sweep never deletes such a helper.
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             self._attach_lane_check(conn, lane_open or (lambda _child, _workspace: False))
             cur = conn.execute(
@@ -1350,7 +1351,7 @@ class DatabaseManager:
                 "WHERE s.parent_conv = :parent AND s.dismissed = 0 "
                 "AND (:agent IS NULL OR s.id = :agent) "
                 f"AND {self._FINAL_SUBAGENT} AND NOT {self._HELD_SUBAGENT} "
-                f"AND NOT {self._PENDING_LANE} AND NOT helper_protected(s.child_conv, "
+                "AND NOT helper_protected(s.child_conv, "
                 f"(SELECT {self._LANE_WORKSPACE} FROM conversations child "
                 "WHERE child.id = s.child_conv)) RETURNING id",
                 {"at": at, "parent": parent_conv, "agent": agent_id})

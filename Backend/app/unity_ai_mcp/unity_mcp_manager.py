@@ -926,13 +926,12 @@ class UnityMCPManager:
                 # uvx options must precede the command; "--from" opens the tail.
                 at = cmd.index("--from")
                 cmd[at:at] = ["--constraints", constraints]
-            launch_options = {"creationflags": subprocess.CREATE_NO_WINDOW} if quiet and sys.platform == "win32" else {}
             self.process = subprocess.Popen(
                 cmd,
                 stdout=log_file,
                 stderr=log_file,
                 env=mcp_env,
-                **launch_options,
+                creationflags=subprocess.CREATE_NO_WINDOW if quiet and sys.platform == "win32" else 0,
             )
             self._quiet_server = quiet
             self._started_process = (self.process, process_creation_time(self.process.pid))

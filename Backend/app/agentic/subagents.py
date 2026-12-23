@@ -510,11 +510,16 @@ def has_open_lane(child: int, workspace: Optional[str]) -> bool:
         return True
 
 
-def helper_protection_snapshot() -> Callable[[int, Optional[str]], bool]:
+def waiting_card_snapshot() -> Callable[[int, Optional[str]], bool]:
     from agentic import cards
 
     waiting = {card["conversation_id"] for card in cards.list_pending()}
-    return lambda child, workspace: child in waiting or has_open_lane(child, workspace)
+    return lambda child, _workspace: child in waiting
+
+
+def helper_protection_snapshot() -> Callable[[int, Optional[str]], bool]:
+    waits = waiting_card_snapshot()
+    return lambda child, workspace: waits(child, workspace) or has_open_lane(child, workspace)
 
 
 def cleanup_child_blocked(child: int) -> bool:

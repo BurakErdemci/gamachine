@@ -250,7 +250,7 @@ def create_subagent_router(db: Any,
                                x_session_token: str = Header(alias="X-Session-Token", default="")):
         parent, agent = _dismiss_target(body, x_session_token)
         at = time.time()
-        ids = db.dismiss_subagents(parent, agent, at, subagents.helper_protection_snapshot())
+        ids = db.dismiss_subagents(parent, agent, at, subagents.waiting_card_snapshot())
         return {"dismissed": len(ids), **({"dismissed_at": at, "agent_ids": ids} if ids else {})}
 
     @router.post("/subagents/restore")
