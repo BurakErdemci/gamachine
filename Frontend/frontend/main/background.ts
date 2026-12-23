@@ -35,6 +35,7 @@ import {
 } from './helpers/ipc-trust'
 import { applyContentSecurityPolicy } from './helpers/csp'
 import { assertRegistrableChannel } from './helpers/ipc-whitelist'
+import { gitOriginal } from './helpers/git-original'
 import { buildLoginSpawn, readWindowsLoginPath, terminalShell, watchLoginRenderer } from './helpers/cli-login'
 import { mt, setUiLanguage } from './helpers/main-i18n'
 import { inspectProject, isUnityProjectDir } from './helpers/unity-project'
@@ -749,6 +750,22 @@ handleSecure('git-status', async (_event, workspacePath?: string) => {
   } catch {
     return empty // git yok / repo değil / timeout → rozetsiz devam
   }
+})
+
+// The file as the last commit has it, for the change view. It may show what `read-file` may, and no more.
+handleSecure('git-original', async (_event, filePath: unknown, workspacePath?: string) => {
+  try {
+    if (typeof filePath !== 'string' || !workspacePath || untrustedWorkspace(workspacePath)) return null
+    const fullPath = path.isAbsolute(filePath) ? filePath : path.join(workspacePath, filePath)
+    if (!okumaKarariVer(fullPath, workspacePath).izinli) return null
+    const { execFile } = require('child_process') as typeof import('child_process')
+    const run = (args: string[]) => new Promise<string>((resolve, reject) => {
+      execFile('git', ['--no-optional-locks', '-C', workspacePath, ...args], {
+        timeout: 8000, maxBuffer: TEXT_MAX_BYTES, windowsHide: true,
+      }, (err, stdout) => err ? reject(err) : resolve(stdout))
+    })
+    return await gitOriginal(workspacePath, fullPath, run, isTrustedRoot)
+  } catch { return null }
 })
 
 handleSecure('read-file', async (_event, filePath: string, workspacePath?: string) => {

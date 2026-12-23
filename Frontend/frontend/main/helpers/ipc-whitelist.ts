@@ -8,6 +8,7 @@ export const ALLOWED_INVOKE_CHANNELS = new Set([
   'read-model-file',
   'read-image-file',
   'git-status',
+  'git-original',
   'write-file',
   'file-exists',
   'create-file',
