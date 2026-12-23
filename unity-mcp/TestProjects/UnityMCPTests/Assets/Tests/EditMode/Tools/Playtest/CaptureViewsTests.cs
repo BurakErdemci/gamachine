@@ -18,6 +18,49 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
 {
     public sealed class CaptureViewsTests
     {
+        [Test]
+        public void SheetDiagnosesBothPicturedCamerasAndGroupsAtTheTop()
+        {
+            var skybox = RenderSettings.skybox;
+            var first = new GameObject("Diagnosis sheet first").AddComponent<Camera>();
+            var second = new GameObject("Diagnosis sheet second").AddComponent<Camera>();
+            var excluded = new GameObject("Diagnosis sheet excluded").AddComponent<Camera>();
+            var texture = new RenderTexture(96, 64, 24);
+            try
+            {
+                RenderSettings.skybox = null;
+                foreach (var camera in new[] { first, second, excluded })
+                {
+                    camera.targetTexture = texture;
+                    camera.clearFlags = CameraClearFlags.Skybox;
+                }
+                excluded.tag = "MainCamera";
+                var reply = JObject.FromObject(CaptureViews.Capture(new JArray(
+                    new JObject { ["camera"] = first.name },
+                    new JObject { ["camera"] = second.name },
+                    new JObject { ["camera"] = first.name }),
+                    PlaytestStepper.CaptureDir, 192, false));
+                Assert.That(reply.Value<bool>("success"), Is.True, reply.ToString());
+                var notes = (JArray)reply["data"]?["no_effect"];
+                Assert.That(notes, Has.Count.EqualTo(1), reply.ToString());
+                Assert.That(notes[0].Value<string>(), Does.Contain(first.name).And.Contain(second.name)
+                    .And.Contain("2 affected").And.Not.Contain(excluded.name));
+                foreach (var row in (JArray)reply["data"]["views"])
+                {
+                    Assert.That(row["error"], Is.Null, row.ToString());
+                    Assert.That(row["no_effect"], Is.Null);
+                }
+            }
+            finally
+            {
+                RenderSettings.skybox = skybox;
+                UnityEngine.Object.DestroyImmediate(first.gameObject);
+                UnityEngine.Object.DestroyImmediate(second.gameObject);
+                UnityEngine.Object.DestroyImmediate(excluded.gameObject);
+                UnityEngine.Object.DestroyImmediate(texture);
+            }
+        }
+
         private Camera camera;
         private Scene scene;
         private RenderTexture target;

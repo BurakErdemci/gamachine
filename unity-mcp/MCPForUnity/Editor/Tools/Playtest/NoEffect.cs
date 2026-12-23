@@ -1,30 +1,22 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using MCPForUnity.Editor.Helpers;
 using MCPForUnity.Runtime.Helpers;
 using Newtonsoft.Json.Linq;
-using UnityEditor;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Pool;
 using Object = UnityEngine.Object;
+using Notes = MCPForUnity.Editor.Tools.Playtest.CaptureDiagnosis.NoEffectNotes;
+using static MCPForUnity.Editor.Tools.Playtest.CaptureDiagnosis;
 using PipelineKind = MCPForUnity.Editor.Helpers.RenderPipelineUtility.PipelineKind;
 
 namespace MCPForUnity.Editor.Tools.Playtest
 {
     internal sealed class NoEffect
     {
-        private const int MaxNotes = 8;
-        private const string CameraDataType = "UniversalAdditionalCameraData";
         private static readonly ShaderTagId PipelineTag = new ShaderTagId("RenderPipeline");
-        private static readonly string[] Maps = { "_BumpMap", "_MetallicGlossMap", "_OcclusionMap", "_ParallaxMap" };
-        private static readonly Type VolumeType = Type.GetType("UnityEngine.Rendering.Volume, Unity.RenderPipelines.Core.Runtime");
-        private static readonly Type PostProcessType = Type.GetType(
-            "UnityEngine.Rendering.IPostProcessComponent, Unity.RenderPipelines.Core.Runtime");
-        private static readonly MethodInfo IsPostProcessActive = PostProcessType?.GetMethod("IsActive");
-
         private readonly Camera camera;
         private readonly RenderPipelineAsset pipelineAsset;
         private readonly PipelineKind pipeline;
@@ -33,12 +25,17 @@ namespace MCPForUnity.Editor.Tools.Playtest
         private readonly int cameraMask;
         private readonly Vector3 cameraPosition;
         private readonly Vector3 cameraForward;
-        private readonly JArray notes = new JArray();
+        private readonly Notes notes;
+        private readonly bool playing = Application.isPlaying;
+        private readonly HashSet<Renderer> hiddenLods = new HashSet<Renderer>();
+        private readonly Dictionary<Transform, bool> scriptedParents = new Dictionary<Transform, bool>();
         private readonly List<Material> materials = new List<Material>();
-        private readonly List<MonoBehaviour> behaviours = new List<MonoBehaviour>();
+        private readonly List<(string Cause, string Detail)> materialIssues = new List<(string, string)>();
         private readonly Dictionary<Shader, ShaderKind> shaders;
         private readonly Dictionary<Material, MaterialFacts> checkedMaterials;
         private readonly List<Surface> surfaces;
+        private readonly Dictionary<Vector3Int, SurfaceCell> cells = new Dictionary<Vector3Int, SurfaceCell>();
+        private int surfaceVisits;
         private readonly bool useRenderingLayers;
         private Light[] lights;
         private ReflectionProbe[] probes;
@@ -49,7 +46,6 @@ namespace MCPForUnity.Editor.Tools.Playtest
 
         private struct MaterialFacts
         {
-            internal Shader Shader;
             internal ShaderKind Kind;
             internal bool Diagnosed;
             internal bool Reflects;
@@ -64,12 +60,24 @@ namespace MCPForUnity.Editor.Tools.Playtest
             internal bool CastsShadows;
             internal bool Reflects;
             internal Vector3 ProbePosition;
+            internal float NearDepth;
+            internal int Next;
         }
 
-        private NoEffect(Camera camera, List<Surface> surfaces, Dictionary<Shader, ShaderKind> shaders,
+        private struct SurfaceCell
+        {
+            internal Bounds Bounds;
+            internal int Layers, First;
+            internal uint RenderingLayers;
+            internal bool Lit, CastsShadows;
+            internal float NearestCaster;
+        }
+
+        private NoEffect(Camera camera, Notes notes, List<Surface> surfaces, Dictionary<Shader, ShaderKind> shaders,
             Dictionary<Material, MaterialFacts> checkedMaterials)
         {
             this.camera = camera;
+            this.notes = notes;
             this.surfaces = surfaces;
             this.shaders = shaders;
             this.checkedMaterials = checkedMaterials;
@@ -88,50 +96,31 @@ namespace MCPForUnity.Editor.Tools.Playtest
             useRenderingLayers = pipeline == PipelineKind.Universal && Member(pipelineAsset, "supportsLightLayers") is true;
         }
 
-        internal static JArray Inspect(Camera camera, Renderer[] renderers)
+        internal static JArray Inspect(Camera camera, Renderer[] renderers, out int surfaceVisits)
+        {
+            var report = new Notes();
+            surfaceVisits = Inspect(camera, renderers, report);
+            return report.ToArray();
+        }
+
+        internal static JArray Inspect(Camera camera, Renderer[] renderers) => Inspect(camera, renderers, out _);
+
+        internal static int Inspect(Camera camera, Renderer[] renderers, Notes report)
         {
             using (ListPool<Surface>.Get(out var surfaces))
             using (DictionaryPool<Shader, ShaderKind>.Get(out var shaders))
             using (DictionaryPool<Material, MaterialFacts>.Get(out var checkedMaterials))
             {
-                var check = new NoEffect(camera, surfaces, shaders, checkedMaterials);
-                if (check.pipeline == PipelineKind.Universal)
-                    check.CheckUniversal();
-                else if (check.pipeline == PipelineKind.HighDefinition)
-                    check.CheckHighDefinitionVolumes();
-
-                if (check.pipeline == PipelineKind.BuiltIn || check.pipeline == PipelineKind.Universal)
-                    check.CheckSkybox();
-
-                if (!check.Full) check.FindSurfaceChecks();
-
-                foreach (var renderer in renderers)
-                {
-                    if (check.Full) break;
-                    check.CheckRenderer(renderer);
-                }
-
-                if (!check.Full && surfaces.Count != 0)
-                {
-                    if (check.checkLightSurfaces) check.CheckLights();
-                    if (!check.Full && check.checkProbeSurfaces) check.CheckReflectionProbes();
-                }
-
-                return check.notes;
+                var check = new NoEffect(camera, report, surfaces, shaders, checkedMaterials);
+                if (check.pipeline != PipelineKind.BuiltIn && check.pipeline != PipelineKind.Universal) return 0;
+                CheckCameraSettings(camera, check.pipelineAsset, check.pipeline == PipelineKind.Universal, report);
+                check.FindSurfaceChecks();
+                check.FindHiddenLods();
+                foreach (var renderer in renderers) check.CheckRenderer(renderer);
+                if (check.checkLightSurfaces && surfaces.Count != 0) check.CheckLights();
+                if (check.checkProbeSurfaces && surfaces.Count != 0) check.CheckReflectionProbes();
+                return check.surfaceVisits;
             }
-        }
-
-        private bool Full => notes.Count >= MaxNotes;
-
-        private void Add(string sentence)
-        {
-            if (!Full) notes.Add(sentence);
-        }
-
-        private static string Name(Object item)
-        {
-            string name = item.name.Replace('\r', ' ').Replace('\n', ' ');
-            return $"'{(name.Length <= 70 ? name : name.Substring(0, 67) + "...")}'";
         }
 
         private bool Sees(Vector3 point) => Finite(point) && IntersectsFrustum(new Bounds(point, Vector3.zero));
@@ -160,15 +149,13 @@ namespace MCPForUnity.Editor.Tools.Playtest
             foreach (var light in lights)
             {
                 if (!light.isActiveAndEnabled) continue;
-                if (light.intensity == 0f || (light.type != LightType.Directional && light.range == 0f)
-                    || light.shadows != LightShadows.None || IsBakedArea(light))
+                if (light.shadows != LightShadows.None || IsBakedArea(light))
                 {
                     checkLightSurfaces = true;
                     break;
                 }
             }
 
-            if (pipeline != PipelineKind.BuiltIn && pipeline != PipelineKind.Universal) return;
             probes = UnityFindObjectsCompat.FindAll<ReflectionProbe>();
             foreach (var probe in probes)
             {
@@ -182,42 +169,40 @@ namespace MCPForUnity.Editor.Tools.Playtest
 
         private void CheckRenderer(Renderer renderer)
         {
-            if (!renderer.enabled || renderer.forceRenderingOff) return;
+            if (!renderer.enabled || renderer.forceRenderingOff || hiddenLods.Contains(renderer)) return;
             var gameObject = renderer.gameObject;
             if (!gameObject.activeInHierarchy) return;
             var shadowMode = renderer.shadowCastingMode;
             int layer = 1 << gameObject.layer;
             if ((cameraMask & layer) == 0) return;
 
+            Mesh mesh = null;
+            bool needsMesh = renderer is MeshRenderer || renderer is SkinnedMeshRenderer;
+            if (renderer is SkinnedMeshRenderer skinned) mesh = skinned.sharedMesh;
+            else if (renderer is MeshRenderer && renderer.TryGetComponent<MeshFilter>(out var filter)) mesh = filter.sharedMesh;
+
+            if (needsMesh && mesh == null)
+            {
+                if (shadowMode != ShadowCastingMode.ShadowsOnly && !playing && !MayFillMesh(renderer.transform)
+                    && Sees(renderer.transform.position))
+                    notes.Add("mesh", renderer, "Renderer", "has no mesh to draw, so assign a mesh.");
+                return;
+            }
+
             var bounds = renderer.bounds;
             if (!Finite(bounds.min) || !Finite(bounds.max))
             {
                 if (shadowMode != ShadowCastingMode.ShadowsOnly && Sees(renderer.transform.position))
-                    Add($"Renderer {Name(renderer)} has NaN or infinite bounds and can be culled, so fix its mesh bounds or transform.");
+                    notes.Add("bounds", renderer, "Renderer", "has NaN or infinite bounds, so fix its mesh bounds or transform.");
                 return;
             }
-
-            Mesh mesh = null;
-            MeshFilter filter = null;
-            bool needsMesh = renderer is MeshRenderer || renderer is SkinnedMeshRenderer;
-            if (renderer is SkinnedMeshRenderer skinned) mesh = skinned.sharedMesh;
-            else if (renderer is MeshRenderer && renderer.TryGetComponent(out filter)) mesh = filter.sharedMesh;
-
-            if (needsMesh && mesh == null)
-            {
-                if (shadowMode != ShadowCastingMode.ShadowsOnly && Sees(renderer.transform.position)
-                    && (Application.isPlaying || !ScriptReferencesMesh(renderer, filter)))
-                    Add($"Renderer {Name(renderer)} has no mesh to draw, so assign a mesh.");
-                return;
-            }
-
             if (!IntersectsFrustum(bounds)) return;
             int subMeshes = mesh != null ? mesh.subMeshCount : 0;
             if (mesh != null && subMeshes == 0) return;
             if (shadowMode == ShadowCastingMode.ShadowsOnly)
             {
                 if (checkLightSurfaces)
-                    surfaces.Add(new Surface { Bounds = bounds, Layer = layer,
+                    AddSurface(new Surface { Bounds = bounds, Layer = layer,
                         RenderingLayers = useRenderingLayers ? renderer.renderingLayerMask : 0, CastsShadows = true });
                 return;
             }
@@ -229,20 +214,20 @@ namespace MCPForUnity.Editor.Tools.Playtest
             bool lit = false;
             bool reflects = false;
             bool? propertyBlock = null;
-            for (int slot = 0; slot < slots && !Full; slot++)
+            for (int slot = 0; slot < slots; slot++)
             {
                 var material = slot < materials.Count ? materials[slot] : null;
                 if (material == null)
                 {
                     if (needsMesh)
-                        Add($"Renderer {Name(renderer)} has no material in slot {slot}, so assign a material for that slot.");
+                        notes.Add("slot", renderer, "Renderer", "has an empty material slot, so assign its missing material.");
                     continue;
                 }
 
                 if (!checkedMaterials.TryGetValue(material, out var facts))
                 {
                     var shader = material.shader;
-                    facts = new MaterialFacts { Shader = shader, Kind = Classify(shader) };
+                    facts = new MaterialFacts { Kind = Classify(shader) };
                     checkedMaterials.Add(material, facts);
                 }
 
@@ -253,9 +238,9 @@ namespace MCPForUnity.Editor.Tools.Playtest
                         facts.Diagnosed = true;
                         checkedMaterials[material] = facts;
                         if (facts.Kind == ShaderKind.Error)
-                            Add($"Material {Name(material)} on {Name(renderer)} uses an error shader, so assign a working shader.");
+                            notes.Add("errorShader", material, "Material", "uses an error shader, so assign a working shader.");
                         else
-                            Add($"Material {Name(material)} on {Name(renderer)} uses {Name(facts.Shader)}, which targets a different render pipeline, so choose a shader for the active {(pipelineAsset == null ? "Built-in pipeline" : Name(pipelineAsset) + " pipeline")}.");
+                            notes.Add("pipeline", material, "Material", "uses a shader for another render pipeline, so select a compatible shader.");
                     }
                     continue;
                 }
@@ -263,7 +248,6 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 usableMaterial = true;
                 if (facts.Kind != ShaderKind.Lit) continue;
                 lit = true;
-                if (pipeline == PipelineKind.HighDefinition) continue;
                 // Only query blocks for materials whose overrides could affect a finding.
                 if (!facts.Diagnosed || facts.Reflects)
                 {
@@ -272,7 +256,12 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 }
                 if (!facts.Diagnosed)
                 {
-                    CheckLitMaterial(material, renderer);
+                    if (!playing)
+                    {
+                        MaterialOps.FindInactiveLitProperties(material, materialIssues);
+                        foreach (var issue in materialIssues)
+                            notes.Add(issue.Cause, material, "Material", issue.Detail);
+                    }
                     facts.Reflects = checkProbeSurfaces && Reflects(material);
                     facts.Diagnosed = true;
                     checkedMaterials[material] = facts;
@@ -284,7 +273,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             {
                 reflects &= renderer.reflectionProbeUsage != ReflectionProbeUsage.Off;
                 var anchor = reflects ? renderer.probeAnchor : null;
-                surfaces.Add(new Surface
+                AddSurface(new Surface
                 {
                     Bounds = bounds, Layer = layer, Lit = lit,
                     RenderingLayers = useRenderingLayers ? renderer.renderingLayerMask : 0,
@@ -294,25 +283,39 @@ namespace MCPForUnity.Editor.Tools.Playtest
             }
         }
 
-        private bool ScriptReferencesMesh(Renderer renderer, MeshFilter filter)
+        private bool MayFillMesh(Transform item)
         {
-            // In Edit Mode, an owner script can supply this mesh when the game starts.
-            renderer.GetComponentsInParent(false, behaviours);
-            foreach (var behaviour in behaviours)
+            var parent = item.parent;
+            if (parent != null)
             {
-                if (behaviour == null || !behaviour.isActiveAndEnabled) continue;
-                using (var serialized = new SerializedObject(behaviour))
-                {
-                    var property = serialized.GetIterator();
-                    while (property.NextVisible(true))
-                    {
-                        if (property.propertyType != SerializedPropertyType.ObjectReference) continue;
-                        var reference = property.objectReferenceValue;
-                        if (reference == renderer || filter != null && reference == filter) return true;
-                    }
-                }
+                if (!scriptedParents.TryGetValue(parent, out bool scripted))
+                    scriptedParents.Add(parent, scripted = MayFillMesh(parent));
+                if (scripted) return true;
             }
-            return false;
+            return item.GetComponent<MonoBehaviour>() != null;
+        }
+
+        private void FindHiddenLods()
+        {
+            foreach (var group in UnityFindObjectsCompat.FindAll<LODGroup>())
+            {
+                if (!group.enabled) continue;
+                var transform = group.transform;
+                var scale = transform.lossyScale;
+                float diameter = group.size * Mathf.Max(Mathf.Abs(scale.x), Mathf.Abs(scale.y), Mathf.Abs(scale.z));
+                float height = camera.orthographic ? diameter / (2f * camera.orthographicSize)
+                    : diameter / (2f * Vector3.Distance(cameraPosition, transform.TransformPoint(group.localReferencePoint))
+                        * Mathf.Tan(camera.fieldOfView * Mathf.Deg2Rad * 0.5f));
+                height *= QualitySettings.lodBias;
+                var lods = group.GetLODs();
+                int visible = Math.Min(QualitySettings.maximumLODLevel, lods.Length);
+                while (visible < lods.Length && height < lods[visible].screenRelativeTransitionHeight) visible++;
+                for (int i = 0; i < lods.Length; i++)
+                    if (i != visible || group.fadeMode != LODFadeMode.None)
+                        foreach (var renderer in lods[i].renderers) hiddenLods.Add(renderer);
+                if (visible < lods.Length && group.fadeMode == LODFadeMode.None)
+                    foreach (var renderer in lods[visible].renderers) hiddenLods.Remove(renderer);
+            }
         }
 
         private ShaderKind Classify(Shader shader)
@@ -325,8 +328,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 kind = ShaderKind.Error;
             else if (WrongPipeline(shader, standard))
                 kind = ShaderKind.WrongPipeline;
-            else if ((pipeline == PipelineKind.BuiltIn && standard) || (pipeline == PipelineKind.Universal && urpLit)
-                || (pipeline == PipelineKind.HighDefinition && shader.name == "HDRP/Lit"))
+            else if ((pipeline == PipelineKind.BuiltIn && standard) || (pipeline == PipelineKind.Universal && urpLit))
                 kind = ShaderKind.Lit;
             else
                 kind = ShaderKind.Other;
@@ -336,10 +338,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
 
         private bool WrongPipeline(Shader shader, bool standard)
         {
-            if (pipeline == PipelineKind.Custom) return false;
             if (standard) return pipeline != PipelineKind.BuiltIn;
-            string expected = pipeline == PipelineKind.Universal ? "UniversalPipeline"
-                : pipeline == PipelineKind.HighDefinition ? "HDRenderPipeline" : "";
+            string expected = pipeline == PipelineKind.Universal ? "UniversalPipeline" : "";
             if (shader.subshaderCount == 0) return false;
             for (int i = 0; i < shader.subshaderCount; i++)
             {
@@ -350,50 +350,6 @@ namespace MCPForUnity.Editor.Tools.Playtest
             return true;
         }
 
-        private void CheckLitMaterial(Material material, Renderer renderer)
-        {
-            string Prefix() => $"Material {Name(material)} on {Name(renderer)}";
-            var shader = material.shader;
-            if (material.HasColor("_EmissionColor") && KeywordOff(material, "_EMISSION"))
-            {
-                var emission = material.GetColor("_EmissionColor");
-                if (emission.maxColorComponent > 0f)
-                    Add($"{Prefix()} has an emission colour but _EMISSION is off, so enable _EMISSION.");
-            }
-
-            bool urp = pipeline == PipelineKind.Universal;
-            foreach (string map in Maps)
-            {
-                if (Full) return;
-                if (urp && map == "_MetallicGlossMap" && material.GetFloat("_WorkflowMode") < 0.5f) continue;
-                string strength = map == "_BumpMap" ? "_BumpScale"
-                    : map == "_OcclusionMap" ? "_OcclusionStrength"
-                    : map == "_ParallaxMap" ? "_Parallax" : null;
-                if (strength != null && material.HasFloat(strength) && material.GetFloat(strength) == 0f) continue;
-                string keyword = MaterialOps.TextureKeyword(shader, map);
-                if (keyword != null && material.HasTexture(map) && material.GetTexture(map) != null && KeywordOff(material, keyword))
-                    Add($"{Prefix()} has {map} assigned but {keyword} is off, so enable {keyword}.");
-            }
-
-            string color = urp ? "_BaseColor" : "_Color";
-            string surface = urp ? "_Surface" : "_Mode";
-            if (material.HasColor(color) && material.HasFloat(surface) && material.GetFloat(surface) == 0f
-                && !material.IsKeywordEnabled("_ALPHATEST_ON")
-                && !material.IsKeywordEnabled("_SURFACE_TYPE_TRANSPARENT")
-                && !material.IsKeywordEnabled("_ALPHABLEND_ON")
-                && !material.IsKeywordEnabled("_ALPHAPREMULTIPLY_ON")
-                && !(material.HasFloat("_AlphaClip") && material.GetFloat("_AlphaClip") > 0f)
-                && material.GetColor(color).a < 1f)
-                Add($"{Prefix()} has {color} alpha below 1 on an opaque surface, so use Transparent to show opacity.");
-        }
-
-        private static bool KeywordOff(Material material, string name)
-        {
-            var keyword = material.shader.keywordSpace.FindKeyword(name);
-            return keyword.isValid && !material.IsKeywordEnabled(keyword)
-                && (!keyword.isOverridable || !Shader.IsKeywordEnabled(name));
-        }
-
         private bool Reflects(Material material)
         {
             string property = pipeline == PipelineKind.Universal ? "_EnvironmentReflections" : "_GlossyReflections";
@@ -402,220 +358,99 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     ? "_ENVIRONMENTREFLECTIONS_OFF" : "_GLOSSYREFLECTIONS_OFF");
         }
 
-        private void CheckSkybox()
+        private void AddSurface(Surface surface)
         {
-            if (camera.clearFlags != CameraClearFlags.Skybox || RenderSettings.skybox != null) return;
-            var local = camera.GetComponent<Skybox>();
-            if (local != null && local.enabled && local.material != null) return;
-            Add($"Camera {Name(camera)} clears to Skybox but has no skybox material, so assign one in Lighting or on the camera.");
-        }
-
-        private void CheckUniversal()
-        {
-            var data = camera.GetComponent(CameraDataType);
-            if (Member(data, "renderType")?.ToString() == "Overlay") return;
-            var renderer = SelectedRenderer(data);
-            bool stack = Member(data, "cameraStack") is IList cameras && cameras.Count != 0;
-            bool postOff = !stack && (data == null || Member(data, "renderPostProcessing") is false);
-            bool postDataMissing = !stack && renderer != null
-                && TryMember(renderer, "postProcessData", out var postData) && (Object)postData == null;
-            var trigger = Member(data, "volumeTrigger") as Transform;
-            if (data == null || Member(data, "volumeLayerMask") is LayerMask)
+            if (!useRenderingLayers) surface.RenderingLayers = uint.MaxValue;
+            Vector3 center = surface.Bounds.center;
+            surface.NearDepth = cameraForward.x * (center.x - cameraPosition.x)
+                + cameraForward.y * (center.y - cameraPosition.y)
+                + cameraForward.z * (center.z - cameraPosition.z)
+                - Vector3.Dot(surface.Bounds.extents, new Vector3(Mathf.Abs(cameraForward.x),
+                    Mathf.Abs(cameraForward.y), Mathf.Abs(cameraForward.z)));
+            if (checkLightSurfaces)
             {
-                int mask = Member(data, "volumeLayerMask") is LayerMask layers ? layers.value : 1;
-                CheckVolumes(mask, trigger != null ? trigger.position : cameraPosition, postOff,
-                    postDataMissing ? renderer : null);
+                var key = Vector3Int.FloorToInt(center / 16f);
+                if (!cells.TryGetValue(key, out var cell))
+                    cell = new SurfaceCell { Bounds = surface.Bounds, First = -1, NearestCaster = float.PositiveInfinity };
+                else
+                    cell.Bounds.Encapsulate(surface.Bounds);
+                surface.Next = cell.First;
+                cell.First = surfaces.Count;
+                cell.Layers |= surface.Layer;
+                cell.RenderingLayers |= surface.RenderingLayers;
+                cell.Lit |= surface.Lit;
+                cell.CastsShadows |= surface.CastsShadows;
+                if (surface.CastsShadows) cell.NearestCaster = Mathf.Min(cell.NearestCaster, surface.NearDepth);
+                cells[key] = cell;
             }
-
-            if (renderer != null && Member(renderer, "rendererFeatures") is IEnumerable features)
-            {
-                foreach (var feature in features)
-                {
-                    if (Full) break;
-                    if (feature is Object asset && asset != null && Member(feature, "isActive") is false)
-                        Add($"Renderer feature {Name(asset)} on {Name(renderer)} is switched off, so enable it on that renderer asset for it to run.");
-                }
-            }
-        }
-
-        private Object SelectedRenderer(Component cameraData)
-        {
-            if (!(Member(pipelineAsset, "m_RendererDataList") is IList renderers)
-                || !(Member(pipelineAsset, "m_DefaultRendererIndex") is int index)) return null;
-            if (Member(cameraData, "m_RendererIndex") is int requested && requested >= 0
-                && requested < renderers.Count && renderers[requested] is Object chosen && chosen != null) return chosen;
-            return index >= 0 && index < renderers.Count ? renderers[index] as Object : null;
-        }
-
-        private void CheckHighDefinitionVolumes()
-        {
-            var data = camera.GetComponent("HDAdditionalCameraData");
-            if (!(Member(data, "volumeLayerMask") is LayerMask layers)) return;
-            var trigger = Member(data, "volumeAnchorOverride") as Transform;
-            CheckVolumes(layers, trigger != null ? trigger.position : cameraPosition, false, null);
-        }
-
-        private void CheckVolumes(int mask, Vector3 trigger, bool postOff, Object missingPostData)
-        {
-            if (VolumeType == null) return;
-            var colliders = new List<Collider>();
-            bool reportedPost = false;
-            foreach (var item in UnityFindObjectsCompat.FindAll(VolumeType))
-            {
-                if (Full) break;
-                if (!(item is Behaviour volume) || !volume.isActiveAndEnabled
-                    || !(Member(volume, "isGlobal") is bool global) || !(Member(volume, "weight") is float weight))
-                    continue;
-
-                bool onLayer = (mask & (1 << volume.gameObject.layer)) != 0;
-                bool hasCollider = true;
-                if (!global)
-                {
-                    if (Member(volume, "colliders") is IList runtimeColliders)
-                    {
-                        colliders.Clear();
-                        foreach (var collider in runtimeColliders)
-                            if (collider is Collider typed) colliders.Add(typed);
-                    }
-                    else
-                        volume.GetComponents(colliders);
-
-                    hasCollider = LocalVolumeReaches(colliders, trigger, out bool reaches);
-                    Vector3 position = volume.transform.position;
-                    if (hasCollider ? !reaches : !(Sees(position) || (position - trigger).sqrMagnitude < 1e-6f)) continue;
-                }
-
-                bool hasInstance = VolumeType.GetMethod("HasInstantiatedProfile")?.Invoke(volume, null) is true;
-                var profile = Member(volume, hasInstance ? "profile" : "sharedProfile") as Object;
-                bool active = false;
-                bool overridden = false;
-                bool postActive = false;
-                if (profile != null && Member(profile, "components") is IEnumerable components)
-                {
-                    foreach (var component in components)
-                    {
-                        if (!(component is Object asset) || asset == null || !(Member(component, "active") is true)) continue;
-                        active = true;
-                        if (!HasOverride(component)) continue;
-                        overridden = true;
-                        if (PostProcessType != null && PostProcessType.IsInstanceOfType(component)
-                            && IsPostProcessActive?.Invoke(component, null) is true) postActive = true;
-                    }
-                }
-
-                if (!onLayer)
-                {
-                    if (hasCollider && weight > 0f && overridden)
-                        Add($"Volume {Name(volume)} is on a layer camera {Name(camera)} does not read, so add that layer to its Volume Mask.");
-                }
-                else if (!hasCollider)
-                {
-                    if (weight > 0f && overridden)
-                        Add($"Local volume {Name(volume)} has no enabled collider to define its area, so add one around the volume trigger.");
-                }
-                else if (profile == null)
-                    Add($"Volume {Name(volume)} is enabled without a profile, so assign a Volume Profile to supply overrides.");
-                else if (weight == 0f)
-                    Add($"Volume {Name(volume)} has weight 0, so its profile is ignored, so raise its weight.");
-                else if (!active)
-                    Add($"Volume {Name(volume)} has no active override in {Name(profile)}, so activate the intended override.");
-                else if (!overridden)
-                    Add($"Volume {Name(volume)} has no checked override parameter in {Name(profile)}, so check the parameter you want to apply.");
-                else if (!reportedPost && weight > 0f && postActive)
-                {
-                    if (postOff)
-                        Add($"Volume {Name(volume)} has active post effects but camera {Name(camera)} has Post Processing off, so turn it on.");
-                    if (missingPostData != null)
-                        Add($"Volume {Name(volume)} has active post effects but renderer {Name(missingPostData)} has no Post-process Data, so assign it on the renderer asset.");
-                    reportedPost = postOff || missingPostData != null;
-                }
-            }
-        }
-
-        private static bool LocalVolumeReaches(List<Collider> colliders, Vector3 trigger, out bool reaches)
-        {
-            reaches = false;
-            bool enabled = false;
-            foreach (var collider in colliders)
-            {
-                if (collider == null || !collider.enabled) continue;
-                enabled = true;
-                if (!(collider is BoxCollider || collider is SphereCollider || collider is CapsuleCollider
-                    || collider is MeshCollider mesh && mesh.convex)) continue;
-                if (collider.bounds.Contains(trigger) && (collider.ClosestPoint(trigger) - trigger).sqrMagnitude <= 1e-10f)
-                {
-                    reaches = true;
-                    break;
-                }
-            }
-            return enabled;
-        }
-
-        private static bool HasOverride(object component)
-        {
-            if (component.GetType().GetMethod("AnyPropertiesIsOverridden", Type.EmptyTypes)?.Invoke(component, null) is bool result)
-                return result;
-            if (Member(component, "parameters") is IEnumerable parameters)
-            {
-                foreach (var parameter in parameters)
-                    if (Member(parameter, "overrideState") is true) return true;
-            }
-            return false;
+            surfaces.Add(surface);
         }
 
         private void CheckLights()
         {
             bool urp = pipeline == PipelineKind.Universal;
-            bool builtIn = pipeline == PipelineKind.BuiltIn;
-            bool mainShadowsOff = urp && Member(pipelineAsset, "supportsMainLightShadows") is false;
-            bool additionalShadowsOff = urp && Member(pipelineAsset, "supportsAdditionalLightShadows") is false;
-            float? distance = builtIn ? QualitySettings.shadowDistance : Member(pipelineAsset, "shadowDistance") as float?;
-            var main = urp && mainShadowsOff ? MainDirectional(lights) : null;
-            bool globallyOff = builtIn && QualitySettings.shadows == ShadowQuality.Disable;
-
+            bool globallyOff = !urp && QualitySettings.shadows == ShadowQuality.Disable;
+            bool mainOff = urp && Member(pipelineAsset, "supportsMainLightShadows") is false;
+            bool additionalOff = urp && Member(pipelineAsset, "supportsAdditionalLightShadows") is false;
+            float? distance = urp ? Member(pipelineAsset, "shadowDistance") as float? : QualitySettings.shadowDistance;
+            var main = mainOff ? MainDirectional(lights) : null;
             foreach (var light in lights)
             {
-                if (Full) break;
-                if (!light.isActiveAndEnabled) continue;
-                bool directional = light.type == LightType.Directional;
-                bool bakedArea = IsBakedArea(light);
-                if (!directional && !bakedArea && light.type != LightType.Point && light.type != LightType.Spot) continue;
-                var transform = light.transform;
-                Vector3 origin = transform.position;
-                bool zeroRange = !directional && light.range == 0f;
-                if (zeroRange && !Sees(origin)) continue;
-                bool reaches = false;
-                bool hasCaster = false;
-                bool casterNear = false;
-                uint lightLayers = useRenderingLayers ? RenderingLayers(light) : uint.MaxValue;
-                foreach (var surface in surfaces)
+                if (!light.isActiveAndEnabled || light.intensity <= 0f) continue;
+                var type = light.type;
+                bool directional = type == LightType.Directional;
+                bool bakedArea = IsBakedArea(light) && !light.bakingOutput.isBaked;
+                bool shadows = light.lightmapBakeType != LightmapBakeType.Baked && light.shadows != LightShadows.None
+                    && (directional || type == LightType.Point || type == LightType.Spot);
+                if (!shadows && !bakedArea) continue;
+                float range = light.range;
+                if (!directional && range <= 0f) continue;
+
+                int layers = light.cullingMask;
+                uint renderingLayers = useRenderingLayers ? RenderingLayers(light) : uint.MaxValue;
+                var origin = directional ? Vector3.zero : light.transform.position;
+                float radiusSquared = directional ? float.PositiveInfinity : range * range;
+                Vector3 spotDirection = type == LightType.Spot ? light.transform.forward : Vector3.zero;
+                float spotCosine = type == LightType.Spot ? Mathf.Cos(light.spotAngle * Mathf.Deg2Rad * 0.5f) : -1f;
+                bool off = globallyOff || main == light || (additionalOff && !directional);
+                bool hasLit = false, hasCaster = false, near = false;
+                foreach (var cell in cells.Values)
                 {
-                    if ((light.cullingMask & surface.Layer) == 0
-                        || (useRenderingLayers && (lightLayers & surface.RenderingLayers) == 0)) continue;
-                    if (!directional && !zeroRange && !LightReaches(light, origin, transform.forward, surface.Bounds)) continue;
-                    reaches |= surface.Lit;
-                    if (light.shadows == LightShadows.None || !surface.CastsShadows) continue;
-                    hasCaster = true;
-                    if (!distance.HasValue || NearShadowDistance(surface.Bounds, distance.Value)) casterNear = true;
+                    if ((layers & cell.Layers) == 0 || (renderingLayers & cell.RenderingLayers) == 0
+                        || cell.Bounds.SqrDistance(origin) >= radiusSquared) continue;
+                    if ((hasLit || !cell.Lit) && (!shadows || !cell.CastsShadows
+                        || (hasCaster && (off || near || cell.NearestCaster > distance.GetValueOrDefault(float.PositiveInfinity)))))
+                        continue;
+                    for (int i = cell.First; i >= 0; i = surfaces[i].Next)
+                    {
+                        var surface = surfaces[i];
+                        surfaceVisits++;
+                        if ((layers & surface.Layer) == 0
+                            || (useRenderingLayers && (renderingLayers & surface.RenderingLayers) == 0)
+                            || surface.Bounds.SqrDistance(origin) >= radiusSquared) continue;
+
+                        // A caster can intersect a spot cone without its centre being inside it.
+                        // Count such a caster as potentially near before testing the centre for reach.
+                        near |= surface.CastsShadows && surface.NearDepth <= distance.GetValueOrDefault(float.PositiveInfinity);
+                        if (spotCosine > 0f && Vector3.Dot(spotDirection, (surface.Bounds.center - origin).normalized) < spotCosine)
+                            continue;
+                        hasLit |= surface.Lit;
+                        hasCaster |= surface.CastsShadows;
+                        if (hasLit && (!shadows || hasCaster && (near || off))) break;
+                    }
+                    if (hasLit && (!shadows || hasCaster && (near || off))) break;
                 }
 
-                if (!reaches) continue;
-                if (light.intensity == 0f)
-                    Add($"Light {Name(light)} has intensity 0 and emits no light, so raise its intensity.");
-                else if (zeroRange)
-                    Add($"Light {Name(light)} has range 0 and reaches no surface, so raise its range.");
-                // Point, spot and directional lights can be previewed in the Editor without a bake.
-                else if (bakedArea && !light.bakingOutput.isBaked)
-                    Add($"Baked area light {Name(light)} has no baked data, so bake lighting or use a realtime point light.");
-                else if (light.lightmapBakeType != LightmapBakeType.Baked && light.shadows != LightShadows.None && hasCaster)
-                {
-                    if (globallyOff)
-                        Add($"Light {Name(light)} requests shadows but Quality has shadows disabled, so enable them in Quality Settings.");
-                    else if ((mainShadowsOff && main == light) || (additionalShadowsOff && !directional))
-                        Add($"Light {Name(light)} requests shadows but {Name(pipelineAsset)} disables its shadow type, so enable {(directional ? "Main" : "Additional")} Light Shadows.");
-                    else if (!casterNear && distance.HasValue && (builtIn || urp))
-                        Add($"Light {Name(light)} has its in-view shadow casters beyond Shadow Distance, so raise Shadow Distance or move closer.");
-                }
+                if (!hasLit) continue;
+                if (bakedArea)
+                    notes.Add("bakedArea", light, "Baked area light", "has no baked data, so bake lighting or use a realtime point light.");
+                else if (hasCaster && globallyOff)
+                    notes.Add("qualityShadow", light, "Light", "requests shadows but Quality has shadows disabled, so enable them in Quality Settings.");
+                else if (hasCaster && off)
+                    notes.Add(directional ? "mainShadow" : "additionalShadow", light, "Light",
+                        $"requests shadows but {Name(pipelineAsset)} disables its shadow type, so enable {(directional ? "Main" : "Additional")} Light Shadows.");
+                else if (hasCaster && !near && distance.HasValue && !playing)
+                    notes.Add("shadowDistance", light, "Light", "has its in-view shadow casters beyond Shadow Distance, so raise Shadow Distance or move closer.");
             }
         }
 
@@ -655,22 +490,6 @@ namespace MCPForUnity.Editor.Tools.Playtest
             return tied ? null : brightest;
         }
 
-        private static bool LightReaches(Light light, Vector3 origin, Vector3 forward, Bounds bounds)
-        {
-            if (bounds.SqrDistance(origin) >= light.range * light.range) return false;
-            if (light.type != LightType.Spot) return true;
-            var offset = bounds.center - origin;
-            return offset.sqrMagnitude < light.range * light.range
-                && Vector3.Dot(forward, offset.normalized) >= Mathf.Cos(light.spotAngle * Mathf.Deg2Rad * 0.5f);
-        }
-
-        private bool NearShadowDistance(Bounds bounds, float distance)
-        {
-            float nearDepth = Vector3.Dot(bounds.center - cameraPosition, cameraForward)
-                - Vector3.Dot(bounds.extents, new Vector3(Mathf.Abs(cameraForward.x), Mathf.Abs(cameraForward.y), Mathf.Abs(cameraForward.z)));
-            return nearDepth <= distance;
-        }
-
         private static bool MissingProbeBake(ReflectionProbe probe) =>
             probe.isActiveAndEnabled && probe.mode == ReflectionProbeMode.Baked && probe.bakedTexture == null;
 
@@ -678,21 +497,20 @@ namespace MCPForUnity.Editor.Tools.Playtest
         {
             foreach (var probe in probes)
             {
-                if (Full) break;
                 if (!MissingProbeBake(probe)) continue;
                 var bounds = probe.bounds;
                 foreach (var surface in surfaces)
                 {
                     if (!surface.Reflects || !bounds.Contains(surface.ProbePosition)) continue;
-                    Add($"Reflection probe {Name(probe)} is Baked without a cubemap for reflective objects in view, so bake the probe.");
+                    notes.Add("probeBake", probe, "Reflection probe", "is Baked without a cubemap for reflective objects in view, so bake the probe.");
                     break;
                 }
             }
         }
 
-        private static object Member(object target, string name) => TryMember(target, name, out var value) ? value : null;
+        internal static object Member(object target, string name) => TryMember(target, name, out var value) ? value : null;
 
-        private static bool TryMember(object target, string name, out object value)
+        internal static bool TryMember(object target, string name, out object value)
         {
             value = null;
             if (target == null || target is Object item && item == null) return false;

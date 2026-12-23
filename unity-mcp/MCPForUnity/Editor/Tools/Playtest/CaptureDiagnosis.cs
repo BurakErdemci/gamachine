@@ -1,4 +1,6 @@
 using System;
+using System.Collections;
+using System.Reflection;
 using System.Collections.Generic;
 using MCPForUnity.Runtime.Helpers;
 using MCPForUnity.Runtime.Playtest;
@@ -6,6 +8,9 @@ using Newtonsoft.Json.Linq;
 using UnityEditor;
 using UnityEditor.Rendering;
 using UnityEngine;
+using UnityEngine.Rendering;
+using Object = UnityEngine.Object;
+using static MCPForUnity.Editor.Tools.Playtest.NoEffect;
 
 namespace MCPForUnity.Editor.Tools.Playtest
 {
@@ -144,14 +149,175 @@ namespace MCPForUnity.Editor.Tools.Playtest
             if (includeNoEffect && renderers != null) AddNoEffect(camera, fields, renderers);
         }
 
-        internal static void AddNoEffect(Camera camera, JObject fields, Renderer[] renderers = null)
+        internal static void AddNoEffect(Camera camera, JObject fields, Renderer[] renderers = null,
+            NoEffectNotes sharedReport = null)
         {
             try
             {
-                var notes = NoEffect.Inspect(camera, renderers ?? UnityFindObjectsCompat.FindAll<Renderer>());
-                if (notes.Count != 0) fields["no_effect"] = notes;
+                var report = sharedReport ?? new NoEffectNotes();
+                NoEffect.Inspect(camera, renderers ?? UnityFindObjectsCompat.FindAll<Renderer>(), report);
+                if (sharedReport == null)
+                {
+                    var notes = report.ToArray();
+                    if (notes.Count != 0) fields["no_effect"] = notes;
+                }
             }
             catch (Exception ex) { AddError(fields, ex); }
+        }
+
+        internal sealed class NoEffectNotes
+        {
+            private sealed class Finding
+            {
+                internal string Kind, Detail;
+                internal readonly HashSet<Object> Subjects = new HashSet<Object>();
+                internal readonly List<string> Names = new List<string>(3);
+            }
+
+            private readonly Dictionary<string, Finding> byCause = new Dictionary<string, Finding>();
+            private readonly List<Finding> ordered = new List<Finding>(6);
+
+            internal void Add(string cause, Object subject, string kind, string detail)
+            {
+                if (!byCause.TryGetValue(cause, out var finding))
+                {
+                    if (ordered.Count == 6) return;
+                    finding = new Finding { Kind = kind, Detail = detail };
+                    byCause.Add(cause, finding);
+                    ordered.Add(finding);
+                }
+
+                if (finding.Subjects.Add(subject) && finding.Names.Count < 3)
+                {
+                    string name = Name(subject);
+                    if (!finding.Names.Contains(name)) finding.Names.Add(name);
+                }
+            }
+
+            internal JArray ToArray()
+            {
+                var result = new JArray();
+                foreach (var finding in ordered)
+                {
+                    string names = string.Join(", ", finding.Names);
+                    if (finding.Subjects.Count > 1)
+                        names += $" ({finding.Subjects.Count} affected)";
+                    result.Add($"{finding.Kind} {names} {finding.Detail}");
+                }
+                return result;
+            }
+        }
+
+        internal static string Name(Object item)
+        {
+            string name = item.name.Replace('\r', ' ').Replace('\n', ' ');
+            return $"'{(name.Length <= 70 ? name : name.Substring(0, 67) + "...")}'";
+        }
+
+        private static readonly Type VolumeType = Type.GetType("UnityEngine.Rendering.Volume, Unity.RenderPipelines.Core.Runtime");
+        private static readonly Type PostProcessType = Type.GetType(
+            "UnityEngine.Rendering.IPostProcessComponent, Unity.RenderPipelines.Core.Runtime");
+        private static readonly MethodInfo IsPostProcessActive = PostProcessType?.GetMethod("IsActive");
+
+        internal static void CheckCameraSettings(Camera camera, RenderPipelineAsset pipeline, bool urp, NoEffectNotes notes)
+        {
+            bool playing = Application.isPlaying;
+            if (!playing && camera.clearFlags == CameraClearFlags.Skybox && RenderSettings.skybox == null)
+            {
+                var skybox = camera.GetComponent<Skybox>();
+                if (skybox == null || !skybox.enabled || skybox.material == null)
+                    notes.Add("skybox", camera, "Camera", "clears to Skybox without a skybox material, so assign one in Lighting or on the camera.");
+            }
+            if (!urp || VolumeType == null) return;
+
+            var data = camera.GetComponent("UniversalAdditionalCameraData");
+            if (Member(data, "renderType")?.ToString() == "Overlay") return;
+            if (Member(data, "m_Cameras") is IList overlays && overlays.Count > 0) return;
+            if (data != null && !(Member(data, "volumeLayerMask") is LayerMask)) return;
+            int mask = Member(data, "volumeLayerMask") is LayerMask layers ? layers.value : 1;
+            bool postOff = data == null || Member(data, "renderPostProcessing") is false;
+            var renderer = RendererForCamera(pipeline, data);
+            bool missingData = TryMember(renderer, "postProcessData", out var postData) && (Object)postData == null;
+            var trigger = Member(data, "volumeTrigger") as Transform;
+            var origin = trigger != null ? trigger.position : camera.transform.position;
+
+            foreach (var item in UnityFindObjectsCompat.FindAll(VolumeType))
+            {
+                if (!(item is Behaviour volume) || !volume.isActiveAndEnabled
+                    || (mask & (1 << volume.gameObject.layer)) == 0
+                    || !(Member(volume, "weight") is float weight) || !(weight > 0f)
+                    || !(Member(volume, "isGlobal") is bool global)) continue;
+
+                bool hasCollider = global, reaches = global;
+                if (!global)
+                {
+                    var colliders = Member(volume, "colliders") as IEnumerable ?? volume.GetComponents<Collider>();
+                    foreach (var candidate in colliders)
+                    {
+                        if (!(candidate is Collider collider) || collider == null || !collider.enabled) continue;
+                        hasCollider = true;
+                        bool supported = collider is BoxCollider || collider is SphereCollider || collider is CapsuleCollider
+                            || collider is MeshCollider mesh && mesh.convex;
+                        if (supported && collider.bounds.Contains(origin)
+                            && (collider.ClosestPoint(origin) - origin).sqrMagnitude < 1e-10f) reaches = true;
+                    }
+                    if (hasCollider ? !reaches : (volume.transform.position - origin).sqrMagnitude > 1e-6f) continue;
+                }
+
+                bool instantiated = VolumeType.GetMethod("HasInstantiatedProfile")?.Invoke(volume, null) is true;
+                var profile = Member(volume, instantiated ? "profile" : "sharedProfile") as Object;
+                bool active = false, overridden = false, postActive = false;
+                if (profile != null && Member(profile, "components") is IEnumerable components)
+                    foreach (var component in components)
+                    {
+                        if (!(Member(component, "active") is true)) continue;
+                        active = true;
+                        if (!HasOverride(component)) continue;
+                        overridden = true;
+                        postActive |= PostProcessType != null && PostProcessType.IsInstanceOfType(component)
+                            && IsPostProcessActive?.Invoke(component, null) is true;
+                    }
+
+                if (hasCollider && postActive)
+                {
+                    if (postOff && !playing)
+                        notes.Add("cameraPost", camera, "Camera", "has Post Processing off while a volume applies, so turn it on.");
+                    if (missingData)
+                        notes.Add("rendererPost", renderer, "Renderer asset", "has no Post-process Data while a volume applies, so assign the data.");
+                }
+
+                if (playing || postOff || missingData) continue;
+                if (!hasCollider)
+                {
+                    if (postActive)
+                        notes.Add("volumeCollider", volume, "Local volume", "has no enabled collider, so add one around its volume trigger.");
+                }
+                else if (profile == null)
+                    notes.Add("volumeProfile", volume, "Volume", "is enabled without a profile, so assign a Volume Profile.");
+                else if (!active)
+                    notes.Add("volumeActive", volume, "Volume", "has no active override, so activate the intended override.");
+                else if (!overridden)
+                    notes.Add("volumeOverride", volume, "Volume", "has no checked override parameter, so check the parameter to apply.");
+            }
+        }
+
+        private static Object RendererForCamera(RenderPipelineAsset asset, Component data)
+        {
+            if (!(Member(asset, "m_RendererDataList") is IList renderers)
+                || !(Member(asset, "m_DefaultRendererIndex") is int index)) return null;
+            if (Member(data, "m_RendererIndex") is int requested && requested >= 0
+                && requested < renderers.Count && renderers[requested] is Object chosen && chosen != null) return chosen;
+            return index >= 0 && index < renderers.Count ? renderers[index] as Object : null;
+        }
+
+        private static bool HasOverride(object component)
+        {
+            if (component.GetType().GetMethod("AnyPropertiesIsOverridden", Type.EmptyTypes)?.Invoke(component, null) is bool result)
+                return result;
+            if (Member(component, "parameters") is IEnumerable parameters)
+                foreach (var parameter in parameters)
+                    if (Member(parameter, "overrideState") is true) return true;
+            return false;
         }
 
         private static string ShaderError(Shader shader)

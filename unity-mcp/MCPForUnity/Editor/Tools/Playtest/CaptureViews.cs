@@ -43,7 +43,9 @@ namespace MCPForUnity.Editor.Tools.Playtest
             bool composerOwnsTiles = false;
             var response = new JObject { ["views"] = rows };
             var gameCamera = PlaytestCapture.FindCamera(null, out _);
-            bool diagnosed = false;
+            var diagnosis = new CaptureDiagnosis.NoEffectNotes();
+            var diagnosedCameras = new HashSet<Camera>();
+            var renderers = UnityFindObjectsCompat.FindAll<Renderer>();
             if (!Application.isPlaying) Physics3D.SyncTransforms();
             try
             {
@@ -51,7 +53,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 {
                     if (!view.Random)
                     {
-                        AddView(view, gameCamera, directory, null, rows, tiles, labels, response, ref diagnosed);
+                        AddView(view, gameCamera, directory, null, rows, tiles, labels, response, diagnosis, diagnosedCameras, renderers);
                         continue;
                     }
 
@@ -72,11 +74,13 @@ namespace MCPForUnity.Editor.Tools.Playtest
                         {
                             error ??= spots?.Error ?? "Too few separated reachable places were found. Ask for fewer random views or provide level.spots.";
                         }
-                        AddView(view, gameCamera, directory, error, rows, tiles, labels, response, ref diagnosed);
+                        AddView(view, gameCamera, directory, error, rows, tiles, labels, response, diagnosis, diagnosedCameras, renderers);
                     }
                 }
 
                 MoveSharedDiagnosis(rows, response);
+                var notes = diagnosis.ToArray();
+                if (notes.Count != 0 && response["diagnosis_error"] == null) response["no_effect"] = notes;
                 int columns = tiles.Count <= 4 ? 2 : Mathf.CeilToInt(Mathf.Sqrt(tiles.Count));
                 composerOwnsTiles = true;
                 var sheet = ScreenshotUtility.ComposeContactSheet(tiles, labels, columns: columns, maxSize: maxSize, jpeg: jpeg);
@@ -97,7 +101,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
         }
 
         private static void AddView(View view, Camera gameCamera, string directory, string issue,
-            JArray rows, List<Texture2D> tiles, List<string> labels, JObject response, ref bool diagnosed)
+            JArray rows, List<Texture2D> tiles, List<string> labels, JObject response,
+            CaptureDiagnosis.NoEffectNotes diagnosis, HashSet<Camera> diagnosedCameras, Renderer[] renderers)
         {
             var row = new JObject { ["number"] = rows.Count + 1 };
             if (view.Random) row["random"] = true;
@@ -152,17 +157,14 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 var capture = CaptureDiagnosis.Capture(camera, directory, $"view_{rows.Count + 1}",
                     0, false, row, named, includeNoEffect: false);
                 row["path"] = capture.Path;
-                if (!diagnosed)
-                {
-                    CaptureDiagnosis.AddNoEffect(gameCamera != null ? gameCamera : camera, response);
-                    diagnosed = true;
-                }
                 var center = FindCenter(camera);
                 if (center != null) row["center"] = center;
 
                 tile = new Texture2D(2, 2, TextureFormat.RGBA32, false);
                 if (!tile.LoadImage(File.ReadAllBytes(capture.Path)))
                     throw new IOException($"Could not load the picture at '{capture.Path}'.");
+                if (!named || diagnosedCameras.Add(camera))
+                    CaptureDiagnosis.AddNoEffect(camera, response, renderers, diagnosis);
             }
             catch (Exception e)
             {
