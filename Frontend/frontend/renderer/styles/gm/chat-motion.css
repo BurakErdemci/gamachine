@@ -198,6 +198,11 @@ code.decided-what { font-size: 13px; color: var(--ink); }
 .watch-who .nm { flex: none; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--ink); }
 .watch-who:hover .nm { text-decoration: underline; text-underline-offset: 3px; }
 .watch-does { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* a helper's report: its own headings stay below the card's name, its line breaks stay line breaks */
+.msg-note-body.msg-body { white-space: normal; }
+.msg-note-body.msg-body p { white-space: pre-line; }
+.msg-note-body.msg-body :is(h1, h2, h3, h4, h5, h6) { margin: 10px 0 4px; font-family: inherit; font-size: inherit; line-height: inherit; font-weight: 600; }
+.msg-note-body.msg-body > :first-child { margin-top: 0; }
 .msg-note .looks-row { padding: 4px 0 6px; }
 .msg-note .looks-row .chat-zoom-image { width: min(calc((100% - 16px) / 3), 232px, calc(160px * var(--ar, 1.7778))); }
 

@@ -538,6 +538,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                 helper={helpers?.find(h => h.agent_id === parseHelperResult(msg.content)?.agentId) ?? null}
                 latest={!messages.slice(msgIdx + 1).some(m => isHelperResult(m) && parseHelperResult(m.content)?.agentId === parseHelperResult(msg.content)?.agentId)}
                 workspacePath={workspacePath}
+                onOpenFile={openFile}
                 startedTurn={messages[msgIdx + 1]?.role === 'assistant'}
                 onOpen={onOpenHelper ? agentId => onOpenHelper({ agentId }) : undefined}
               />

@@ -4,6 +4,8 @@ import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import type { Message } from './types';
 import type { Helper } from '../../hooks/home/useHelpers';
+import { foldMarkdown } from '../../lib/foldMarkdown';
+import { MarkdownRenderer } from './MarkdownRenderer';
 import { PictureRow } from './PlayPictures';
 import { HelperLogo, StatusLamp, clock, familyOf, type HelperShown } from './HelperStrip';
 
@@ -59,7 +61,7 @@ const PREVIEW_CHARS = 420;
  * note, edged in the helper's model colour rather than amber, its first lines with "Show more",
  * and the "Started on its own" line under it when the parent went on because of it.
  */
-export const HelperResultCard = ({ content, helper, latest, startedTurn, workspacePath, onOpen }: {
+export const HelperResultCard = ({ content, helper, latest, startedTurn, workspacePath, onOpen, onOpenFile }: {
   content: string;
   /** The live row from /subagents/list, when the strip has it: provider and time come from there. */
   helper?: Helper | null;
@@ -69,6 +71,7 @@ export const HelperResultCard = ({ content, helper, latest, startedTurn, workspa
   /** The parent's next turn began because of this result. */
   startedTurn?: boolean;
   onOpen?: (agentId: string) => void;
+  onOpenFile?: (path: string) => void;
 }) => {
   const { t } = useLang();
   const [more, setMore] = useState(false);
@@ -79,11 +82,8 @@ export const HelperResultCard = ({ content, helper, latest, startedTurn, workspa
   if (latest && helper && helper.status !== 'running' && helper.pictures?.length) saw.current = helper.pictures.slice(-PICTURES_MOST).map(p => p.path);
   if (!parsed) return null;
   const pictures = named.length ? named : saw.current;
-  const lines = parsed.body.split('\n');
-  const long = lines.length > PREVIEW_LINES || parsed.body.length > PREVIEW_CHARS;
-  const preview = long && !more
-    ? lines.slice(0, PREVIEW_LINES).join('\n').slice(0, PREVIEW_CHARS).trimEnd() + '…'
-    : parsed.body;
+  const body = stripBidi(parsed.body);
+  const { text: preview, folded: long } = foldMarkdown(body, { lines: PREVIEW_LINES, chars: PREVIEW_CHARS });
   const ident = { model_name: helper?.model_name ?? parsed.model, provider_type: helper?.provider_type ?? null };
   const elapsed = helper?.progress?.elapsed_s;
   return <>
@@ -95,7 +95,7 @@ export const HelperResultCard = ({ content, helper, latest, startedTurn, workspa
         <StatusLamp status={parsed.status} t={t} />
         {elapsed != null && <span className="md num">{clock(elapsed)}</span>}
       </div>
-      <p className="msg-note-body">{stripBidi(preview)}</p>
+      <div className="msg-note-body msg-body"><MarkdownRenderer content={long && !more ? preview : body} workspacePath={workspacePath} onOpenFile={onOpenFile} /></div>
       {pictures.length > 0 && <PictureRow paths={pictures} workspacePath={workspacePath} />}
       {(long || onOpen) && (
         <div className="agent-acts">
