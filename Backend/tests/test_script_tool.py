@@ -1220,3 +1220,66 @@ def test_saved_runs_without_a_workspace_refuse_a_linked_folder(tmp_path, monkeyp
     reply = script_tool.format_reply(big, "")
     assert "not a plain folder" in reply
     assert not list(target.iterdir())
+
+
+# ── what the chat hears while a program plays ────────────────────────────────
+
+_SHOT = "C:\\Game\\Library\\GamachineCaptures\\step_f217_1.png"
+
+
+def _progress(session):
+    session._tool_names["toolu_1"] = script_server.CLAUDE_TOOL_NAME
+    return script_server.PlayProgress(session)
+
+
+def _sent(session):
+    out = []
+    while not session._out_q.empty():
+        out.append(session._out_q.get_nowait())
+    return out
+
+
+def test_progress_adds_up_steps_and_new_pictures(claude):
+    progress = _progress(claude.session)
+    progress.note("game_hooks", {"success": True, "data": {"path": _SHOT}})
+    assert _sent(claude.session) == []  # nothing was played yet, and a hook's path is no capture
+    progress.note("play_step", {"success": True, "data": {"frames_stepped": 400, "errors": 1, "captures": [
+        {"frame": 217, "path": _SHOT}, {"frame": 218, "path": "C:\\Game\\Assets\\logo.png"},
+        {"frame": 219, "path": _SHOT.replace("217_1", "219"), "error": "Camera not found"}]}})
+    progress.note("play_step", {"success": True, "data": {"frames_stepped": 60, "errors": 0}})
+    progress.note("play_step", None)
+    progress.flush()
+    progress.flush()
+    first, last = _sent(claude.session)
+    assert first == {"type": "script_progress", "tool_id": "toolu_1", "calls": 2, "frames": 400, "errors": 1,
+                     "shots": [{"path": _SHOT, "frame": 217}]}
+    assert (last["calls"], last["frames"]) == (4, 460)
+
+
+def test_progress_stays_silent_when_the_step_cannot_be_told(claude):
+    progress = _progress(claude.session)
+    claude.session._tool_names["toolu_2"] = script_server.CLAUDE_TOOL_NAME
+    progress.note("play_step", {"data": {"frames_stepped": 5}})
+    progress.flush()
+    assert _sent(claude.session) == []
+
+
+def test_a_running_program_reports_its_steps_and_a_broken_watcher_does_not_stop_it(claude, runtime, procs, monkeypatch):
+    monkeypatch.setattr(approval_mode, "current_mode", lambda: "auto")
+    claude.session._tool_names["toolu_1"] = script_server.CLAUDE_TOOL_NAME
+    heard = []
+    real = script_server.PlayProgress.note
+
+    def note(self, tool, value):
+        heard.append(tool)
+        real(self, tool, value)
+        raise RuntimeError("watcher")
+
+    monkeypatch.setattr(script_server.PlayProgress, "note", note)
+    monkeypatch.setattr(script_server, "_PLAY_TOOLS", frozenset({"find_gameobjects"}))
+    text, is_error = _claude_run(claude, """
+        await tools.find_gameobjects({search_term: "a"}); await tools.find_gameobjects({search_term: "b"}); return 1;""")
+    assert not is_error, text
+    assert heard == ["find_gameobjects"] * 2
+    events = [e for e in _sent(claude.session) if e["type"] == "script_progress"]
+    assert events[-1]["calls"] == 2

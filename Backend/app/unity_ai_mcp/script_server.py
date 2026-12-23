@@ -10,9 +10,11 @@ well. Tools in the session's `disallowed_tools`, the C# script writers among the
 listed nor callable.
 """
 import logging
+import time
 from typing import Any, Optional
 
 import script_tool
+from game_pictures import captures_in
 from script_tool import Outcome, UnityMCPGroup
 
 logger = logging.getLogger(__name__)
@@ -116,10 +118,63 @@ def description() -> str:
     )
 
 
+# The chat hears of a program that plays at most this often, except when a new picture is there.
+PROGRESS_EVERY_S = 1.0
+_PLAY_TOOLS = frozenset({"play_step", "play_run", "play_capture", "run_playtest"})
+_MAX_SHOTS = 40
+
+
+class PlayProgress:
+    """What a program that is still running has done in the game, sent to the chat as `script_progress`.
+
+    Counts and pictures are cumulative, so a lost event costs nothing. A program that does not play sends
+    nothing. The chat finds its step by the tool id; the SDK does not hand that to an in-process tool, so
+    it is the one run_script call open in this session, and with two open nothing is sent.
+    """
+
+    def __init__(self, session):
+        self._session = session
+        self.calls = self.frames = self.errors = 0
+        self.shots: dict = {}
+        self._plays = False
+        self._sent = 0.0
+        self._owed = False
+
+    def note(self, tool: str, value: Any) -> None:
+        self.calls += 1
+        self._plays = self._plays or tool in _PLAY_TOOLS
+        before = len(self.shots)
+        if tool in _PLAY_TOOLS or tool == "execute_code":
+            for shot in captures_in(value):
+                self.shots.setdefault(shot["path"], shot)
+        data = value.get("data") if isinstance(value, dict) else None
+        if tool == "play_step" and isinstance(data, dict):
+            for field, key in (("frames", "frames_stepped"), ("errors", "errors")):
+                if type(data.get(key)) is int and data[key] > 0:
+                    setattr(self, field, getattr(self, field) + data[key])
+        self._owed = True
+        if len(self.shots) > before or time.monotonic() - self._sent >= PROGRESS_EVERY_S:
+            self.flush()
+
+    def flush(self) -> None:
+        open_calls = [tid for tid, name in (getattr(self._session, "_tool_names", None) or {}).items()
+                      if name == CLAUDE_TOOL_NAME]
+        if not (self._plays and self._owed and len(open_calls) == 1):
+            return
+        self._owed, self._sent = False, time.monotonic()
+        self._session._publish({"type": "script_progress", "tool_id": open_calls[0], "calls": self.calls,
+                                "frames": self.frames, "errors": self.errors,
+                                "shots": list(self.shots.values())[-_MAX_SHOTS:]})
+
+
 async def run_for_session(session, args: Any) -> tuple:
     args = args if isinstance(args, dict) else {}
-    return await script_tool.run_script(args.get("code"), groups_for(session),
-                                        getattr(session, "cwd", "") or "", timeout=args.get("timeout"))
+    progress = PlayProgress(session)
+    reply = await script_tool.run_script(args.get("code"), groups_for(session),
+                                         getattr(session, "cwd", "") or "", timeout=args.get("timeout"),
+                                         on_call=progress.note)
+    progress.flush()
+    return reply
 
 
 def session_entry(session) -> Optional[dict]:

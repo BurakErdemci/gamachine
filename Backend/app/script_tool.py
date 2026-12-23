@@ -620,7 +620,8 @@ def max_timeout_from_env() -> int:
 
 async def execute(code: str, groups: Sequence[ToolGroup], *, timeout_s: Optional[float] = None,
                   limits: Optional[dict] = None, runtime: Optional[list] = None,
-                  max_timeout_s: float = MAX_TIMEOUT_S) -> ScriptResult:
+                  max_timeout_s: float = MAX_TIMEOUT_S, on_call: Optional[Callable] = None) -> ScriptResult:
+    """`on_call(tool, value)` hears each inner call that answered, as it answers; it only watches."""
     started = time.monotonic()
     cap = max(1.0, min(float(MAX_TIMEOUT_S), float(max_timeout_s)))
     if timeout_s is not None and (isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float))):
@@ -662,7 +663,7 @@ async def execute(code: str, groups: Sequence[ToolGroup], *, timeout_s: Optional
         except OSError as exc:
             result.kind, result.message = "unavailable", f"run_script could not start its sandbox: {exc}"
             return result
-        await _drive(proc, code, table, run_limits, result, tasks, wall_end + KILL_GRACE_S)
+        await _drive(proc, code, table, run_limits, result, tasks, wall_end + KILL_GRACE_S, on_call)
         if proc.poll() is None:
             _kill(proc)  # no call can start any more while the last ones are waited for
         _drop_unstarted(tasks)
@@ -690,7 +691,8 @@ async def execute(code: str, groups: Sequence[ToolGroup], *, timeout_s: Optional
     return result
 
 
-async def _drive(proc, code, table, run_limits, result, tasks: dict, deadline: float) -> None:
+async def _drive(proc, code, table, run_limits, result, tasks: dict, deadline: float,
+                 on_call: Optional[Callable] = None) -> None:
     """Talks to the runner until it reports done or error (or the deadline passes)."""
     calls = result.calls
     loop = asyncio.get_running_loop()
@@ -755,6 +757,11 @@ async def _drive(proc, code, table, run_limits, result, tasks: dict, deadline: f
                 outcome = Outcome.error(f"{type(exc).__name__}: {exc}")
         if outcome.kind == "ok":
             record.status = "ok"
+            if on_call is not None:
+                try:
+                    on_call(record.tool, outcome.value)
+                except Exception:  # noqa: BLE001 - a watcher never touches the run
+                    logger.debug("[run_script] on_call failed", exc_info=True)
             await asyncio.to_thread(write_line, {"type": "result", "id": msg_id, "ok": True, "value": outcome.value})
         elif outcome.kind == "error":
             record.status, record.reason = "error", outcome.message
@@ -1085,14 +1092,15 @@ def timeout_refusal(timeout: Any, max_timeout_s: float) -> Optional[str]:
 
 
 async def run_script(code: str, groups: Sequence[ToolGroup], workspace: str,
-                     timeout: Optional[float] = None, max_timeout_s: float = MAX_TIMEOUT_S) -> tuple[str, bool]:
+                     timeout: Optional[float] = None, max_timeout_s: float = MAX_TIMEOUT_S,
+                     on_call: Optional[Callable] = None) -> tuple[str, bool]:
     """(reply text, is_error) for one run_script call."""
     if not isinstance(code, str) or not code.strip():
         return "run_script needs `code`: the JavaScript body to run.", True
     refusal = timeout_refusal(timeout, max_timeout_s)
     if refusal is not None:
         return refusal, True
-    result = await execute(code, groups, timeout_s=timeout, max_timeout_s=max_timeout_s)
+    result = await execute(code, groups, timeout_s=timeout, max_timeout_s=max_timeout_s, on_call=on_call)
     return format_reply(result, workspace), result.status != "ok"
 
 
