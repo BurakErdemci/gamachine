@@ -91,16 +91,18 @@ describe('project card launch button', () => {
 
 describe('Unity switch launch button', () => {
   const toggle = (extra: Partial<React.ComponentProps<typeof UnityMcpToggle>> = {}) => (
-    <UnityMcpToggle status="off" toggling={false} reason={null} error={null} onToggle={vi.fn()} {...extra} />
+    <UnityMcpToggle status="running" toggling={false} reason={null} error={null} onToggle={vi.fn()} {...extra} />
   )
   const launchBtn = () => screen.queryByRole('button', { name: cevir('unity.launch') })
 
-  it('shows when the editor is closed and the switch is off', () => {
+  it('shows when the editor is closed and the connection is on', () => {
     render(toggle({ editorOpen: false, onLaunchUnity: vi.fn() }))
     expect(launchBtn()).toBeTruthy()
   })
 
   it.each([
+    ['the connection is off', { status: 'off' as const, editorOpen: false }],
+    ['the switch is being pressed', { toggling: true, editorOpen: false }],
     ['the editor is open', { editorOpen: true }],
     ['the editor state is unknown', { editorOpen: null }],
     ['it is connected', { editorOpen: false, status: 'connected' as const }],

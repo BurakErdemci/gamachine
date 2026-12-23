@@ -27,18 +27,22 @@ def manager(monkeypatch):
     fake.is_running.return_value = False
     fake.is_unity_running.return_value = False
     fake.start_server.return_value = True
-    fake.install_package.return_value = True
+    def install(workspace, *, write_autoconnect):
+        from pathlib import Path
+        Path(workspace).joinpath(*mr._PACKAGE_DIR).mkdir(exist_ok=True)
+        return True
+    fake.install_package.side_effect = install
     monkeypatch.setattr(mr, "unity_mcp_manager", fake)
     monkeypatch.setattr(mr, "unity_mcp_disabled", lambda: False)
     monkeypatch.setattr(mr, "_check_token", lambda token: None)
-    monkeypatch.setattr(mr, "refresh_process_table", lambda: None)
+    monkeypatch.setattr(mr, "refresh_process_table", lambda **kwargs: None)
     monkeypatch.setattr(mr, "_start_scan", lambda: None)
     monkeypatch.setattr(mr, "_process_table", None)
     return fake
 
 
 def _editors(monkeypatch, *commands):
-    monkeypatch.setattr(mr, "_unity_editors", lambda: [(command, 7) for command in commands])
+    monkeypatch.setattr(mr, "_unity_editors", lambda **kwargs: [(command, 7) for command in commands])
 
 
 def _press(project, **extra):
@@ -65,6 +69,7 @@ def test_an_editor_already_on_its_way_is_reported_so_no_second_one_starts(projec
 
 
 def test_an_open_editor_still_comes_forward_on_the_press(project, manager, monkeypatch):
+    _editors(monkeypatch)
     monkeypatch.setattr(presence, "editor_pid", lambda path: 4242)
     answer, tasks = _press(project, wait_for_editor=True)
     assert answer["editor"] == "open"

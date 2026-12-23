@@ -406,12 +406,12 @@ export default function Home() {
   } : null;
   const onUnityAction = async (action: JourneyAction) => {
     const problem = ai.unityAttempt?.problem;
-    if (action === 'focus') void ai.focusUnity();
+    if (action === 'focus' && !isRemotePage()) void ai.focusUnity();
     else if (action === 'launch') ai.openUnityForAttempt();
     else if (action === 'install' && problem?.kind === 'launch' && problem.installVersion) installFromTopBar(fs.workspacePath)(problem.installVersion);
     else if (action === 'project') {
       if (!fs.isDirty || await confirmDialog(t('sidebar.switchProjectDirty'), t('sidebar.switchProjectConfirm'), t('confirm.cancel'))) fs.closeWorkspace();
-    } else if (action === 'beside' || action === 'retry') void ai.toggleUnityMcp({ beside: action === 'beside' });
+    } else if (action === 'beside' || action === 'retry') void ai.toggleUnityMcp({ beside: action === 'beside', retry: action === 'retry' });
   };
   // Announce state to non-React consumers before they render translated text.
   // Storage alone cannot represent the initial English hydration state.
@@ -1489,6 +1489,9 @@ export default function Home() {
             reasonLines={ai.unityMcpReasonLines}
             error={ai.unityMcpError}
             onToggle={ai.toggleUnityMcp}
+            onRetry={() => void ai.toggleUnityMcp({ retry: true })}
+            workspaceConnected={ai.unityWorkspaceConnected}
+            canFocus={!isRemotePage()}
             projectName={unityProjectName}
             targetProject={projectName}
             projectMismatch={projectMismatch}

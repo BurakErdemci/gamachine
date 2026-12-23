@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 
 import { useLang, type LangContextValue } from '../../lib/i18n';
 import type { UnityMCPDialog, UnityMCPStatus } from '../../hooks/home/useAIConfig';
@@ -97,6 +97,9 @@ interface UnityMcpToggleProps {
   /** A failed toggle attempt; the caller clears it after 6 s. */
   error: string | null;
   onToggle: () => void;
+  onRetry?: () => void;
+  workspaceConnected?: boolean;
+  canFocus?: boolean;
   /** Shown after "Connected"; the backend reports no scene yet, so this is the project name. */
   projectName?: string | null;
   /** The Gamachine workspace name, used in the slow-connect hint. */
@@ -153,6 +156,9 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
   reasonLines = [],
   error,
   onToggle,
+  onRetry = onToggle,
+  workspaceConnected = false,
+  canFocus = true,
   projectName = null,
   targetProject = null,
   projectMismatch = false,
@@ -203,7 +209,7 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
     return () => clearInterval(id);
   }, [loadingSince]);
   const journey = attempt ? unityJourney(attempt, {
-    status, editorOpen, loadingSince: editorLoadingSince, dialog, reasonCode, reasonLines,
+    status, workspaceConnected, canFocus, editorOpen, loadingSince: editorLoadingSince, dialog, reasonCode, reasonLines,
     project: targetProject ?? '', now: Date.now(),
   }) : null;
   useEffect(() => {
@@ -220,10 +226,22 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
   const [pressedAt, setPressedAt] = useState(0);
   useEffect(() => { setPressedAt(Date.now()); setWide(null); setFoldedNeed(null); }, [attempt?.id]);
   const showChip = !!journey && !cardOpen && journey.tone !== 'done' && (!quiet || Date.now() - pressedAt >= QUIET_CHIP_MS);
-  const chipRef = useRef<HTMLButtonElement>(null);
+  const switchRef = useRef<HTMLButtonElement>(null);
+  const lastFocused = useRef<HTMLElement | null>(null);
+  const moveIntoCard = useRef(false);
+  const bayRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (moveIntoCard.current && cardOpen) {
+      moveIntoCard.current = false;
+      bayRef.current?.querySelector<HTMLElement>('.uj')?.focus();
+    } else if (lastFocused.current && !lastFocused.current.isConnected && document.activeElement === document.body) {
+      switchRef.current?.focus();
+    }
+  });
   const fold = (open: boolean) => { setWide(open); setFoldedNeed(!open && journey?.tone === 'need' ? journey.title : null); };
   const live = !!attempt && (attempt.sent || toggling);
-  const showLaunch = !attempt && status !== 'blocked' && !!onLaunchUnity && editorOpen === false && shown !== 'connected' && !launched && loadingSince === null;
+  const showLaunch = (status === 'starting' || status === 'running') && !attempt && !toggling
+    && !!onLaunchUnity && editorOpen === false && shown !== 'connected' && !launched && loadingSince === null;
   // The press answers at once: the knob goes over while the request is still on its way.
   const state = STATE[live && (status === 'off' || status === 'blocked') ? 'starting' : shown];
   // The supervisor gave up restarting our own server: the port is free, so "Blocked" (port taken) is the wrong word.
@@ -243,7 +261,6 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
   const ids = useId();
   const stateId = `${ids}-state`;
   const whyId = `${ids}-why`;
-  const bayRef = useRef<HTMLDivElement>(null);
   const linked = useUnityLinkPulse(shown);
   const compileFailed = shown === 'running' && reasonCode === 'bridge_compile_failed';
   const sebep = status === 'blocked' ? reason : compileFailed ? reasonLines.join('\n') : null;
@@ -277,7 +294,6 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
       if (e.key !== 'Escape' || e.defaultPrevented || !bayRef.current?.contains(document.activeElement)) return;
       e.preventDefault();
       fold(false);
-      requestAnimationFrame(() => chipRef.current?.focus());
     };
     document.addEventListener('mousedown', onDown);
     document.addEventListener('keydown', onKey);
@@ -293,8 +309,9 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
     .filter(Boolean).join(' ');
 
   return (
-    <div ref={bayRef} className={cls} data-unity={state.visual} data-status={shown} data-steps={journey && journey.tone !== 'done' ? journey.step : undefined} data-testid="unity-bay" data-guide="unity-switch">
+    <div ref={bayRef} onFocusCapture={e => { lastFocused.current = e.target as HTMLElement; }} className={cls} data-unity={state.visual} data-status={shown} data-steps={journey && journey.tone !== 'done' ? journey.step : undefined} data-testid="unity-bay" data-guide="unity-switch">
       <button
+        ref={switchRef}
         className="unity-switch"
         data-guide="unity-light"
         type="button"
@@ -303,8 +320,8 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
         // (useAIConfig treats off and blocked alike), so it reads as off to assistive tech.
         aria-checked={live || (status !== 'off' && status !== 'blocked')}
         aria-describedby={showReason ? `${stateId} ${whyId}` : stateId}
-        title={live && status !== 'connected' ? t('uj.cancelHint') : t(title)}
-        onClick={live && status !== 'connected' && onCancel ? onCancel : () => onToggle()}
+        title={live && !workspaceConnected ? t('uj.cancelHint') : t(title)}
+        onClick={live && !workspaceConnected && onCancel ? onCancel : () => onToggle()}
         // `blocked` stays PRESSABLE: after the user closes the conflicting server, this button
         // is their only way to retry.
         disabled={!attempt && (toggling || status === 'starting')}
@@ -348,8 +365,8 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
         </button>
       )}
       {showChip && journey && (
-        <button ref={chipRef} type="button" className="uj-chip" data-tone={journey.tone} data-testid="unity-journey-chip"
-          aria-expanded={false} title={t('uj.showAll')} onClick={() => fold(true)}>
+        <button type="button" className="uj-chip" data-tone={journey.tone} data-testid="unity-journey-chip"
+          aria-expanded={false} title={t('uj.showAll')} onClick={() => { moveIntoCard.current = true; fold(true); }}>
           <span className="uj-chip-t">{t(journey.tone === 'need' ? 'uj.chipNeed'
             : journey.step === 0 ? 'uj.chipGo' : journey.step === 1 ? 'uj.chipOpening' : 'uj.chipLink')}</span>
           {journey.tone === 'go' && journey.since !== null && <JourneyClock since={journey.since} />}
@@ -357,10 +374,10 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
         </button>
       )}
       {cardOpen && journey && attempt && (
-        <UnityJourneyCard id={`${ids}-journey`} journey={journey} packageAdded={attempt.firstTime && attempt.sent}
+        <UnityJourneyCard id={`${ids}-journey`} journey={journey} packageAdded={attempt.packageAdded === true}
           onAction={action => onAction?.(action)}
-          onCancel={() => { onCancel?.(); bayRef.current?.querySelector<HTMLElement>('.unity-switch')?.focus(); }}
-          onFold={() => { fold(false); requestAnimationFrame(() => chipRef.current?.focus()); }} />
+          onCancel={() => { onCancel?.(); switchRef.current?.focus(); }}
+          onFold={() => fold(false)} />
       )}
       {/* The card already carries a refused press; the reason of a block may be the same sentence. */}
       {(showReason || (error && !attempt)) && (
@@ -375,7 +392,7 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
               {/* No nowrap: the reason carries a process name and PID, so it is long. */}
               {status === 'blocked' ? (gaveUp ? t('uj.gaveUpBody') : sebep || t(title)) : <span className="unity-compile-lines">{sebep}</span>}
               {status === 'blocked' && (
-                <button type="button" className="btn btn-primary uj-act" data-testid="unity-retry" disabled={toggling} onClick={() => onToggle()}>
+                <button type="button" className="btn btn-primary uj-act" data-testid="unity-retry" disabled={toggling} onClick={onRetry}>
                   {t('uj.actRetry')}
                 </button>
               )}

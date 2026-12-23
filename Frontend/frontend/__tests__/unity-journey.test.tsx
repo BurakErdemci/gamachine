@@ -42,9 +42,9 @@ describe('what the card says', () => {
     ['the project has script errors', {}, { ...open, reasonCode: 'project_compile_failed', reasonLines: ['A.cs(1,1): error CS1: x'] }, 2, 'need', 'uj.scripts', 'focus'],
     ['our package does not compile', {}, { ...open, reasonCode: 'bridge_compile_failed' }, 2, 'need', 'uj.bridge', null],
     ['not a Unity project', { sent: false, problem: { kind: 'notProject' } }, {}, 0, 'need', 'uj.notProject', 'project'],
-    ['refused', { sent: false, problem: { kind: 'refused', message: 'why' } }, {}, 0, 'need', 'uj.refused', 'retry'],
+    ['refused', { sent: false, problem: { kind: 'refused', reasonCode: 'package_install_failed' } }, {}, 0, 'need', 'uj.refused', 'retry'],
     ['stopped halfway', { sent: false, problem: { kind: 'stopped' } }, { status: 'off' }, 0, 'need', 'uj.stopped', 'retry'],
-    ['connected', {}, { status: 'connected' }, 3, 'done', 'uj.done', null],
+    ['connected', {}, { status: 'connected', workspaceConnected: true }, 3, 'done', 'uj.done', null],
   ] as const)('%s', (_name, a, f, step, tone, title, action) => {
     expect(unityJourney(attempt(a as Partial<UnityAttempt>), facts(f as Partial<JourneyFacts>))).toMatchObject({ step, tone, title, action })
   })
@@ -57,7 +57,7 @@ describe('what the card says', () => {
 
 describe('the card at the switch', () => {
   const ui = (a: UnityAttempt | null, over: Partial<React.ComponentProps<typeof UnityMcpToggle>> = {}) => (
-    <UnityMcpToggle status="running" toggling={false} reason={null} error={null} onToggle={vi.fn()} targetProject="Arena" attempt={a} {...over} />
+    <UnityMcpToggle status="running" toggling={false} reason={null} error={null} onToggle={vi.fn()} editorOpen={false} targetProject="Arena" attempt={a} {...over} />
   )
   const fresh = (over: Partial<UnityAttempt> = {}) => attempt({ launchedAt: Date.now(), seenAt: Date.now(), ...over })
   const card = () => screen.queryByTestId('unity-journey')
@@ -125,7 +125,7 @@ describe('what one press does', () => {
     await press(result)
     expect(post.mock.calls[0][1]).toMatchObject({ enabled: true, wait_for_editor: true, workspace_path: 'D:/Arena' })
     expect(launch).toHaveBeenCalledTimes(1)
-    expect(result.current.unityAttempt).toMatchObject({ sent: true, firstTime: true, firstOpen: true, problem: null })
+    expect(result.current.unityAttempt).toMatchObject({ sent: true, packageAdded: true, firstOpen: true, problem: null })
     expect(showToast).not.toHaveBeenCalled()
   })
 
@@ -152,11 +152,12 @@ describe('what one press does', () => {
   })
 
   it('asks before opening a second Unity next to another project', async () => {
-    get.mockResolvedValue(status({ other_projects: ['Orman'] }))
+    post.mockResolvedValue({ data: { status: 'started', editor: 'closed', other_projects: ['Orman'] } })
     const launch = vi.fn(async () => ({ opened: true as const }))
     const { result } = await mount(launch)
     await press(result)
-    expect(post).not.toHaveBeenCalled()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(launch).not.toHaveBeenCalled()
     expect(result.current.unityAttempt?.problem).toEqual({ kind: 'otherProject', other: 'Orman' })
     await press(result, { beside: true })
     expect(launch).toHaveBeenCalledTimes(1)
@@ -195,7 +196,7 @@ describe('what one press does', () => {
   it('leaves shortly after the connection stands', async () => {
     const { result } = await mount(async () => ({ opened: true }))
     await press(result)
-    get.mockResolvedValue(status({ status: 'connected', editor_open: true }))
+    get.mockResolvedValue(status({ status: 'connected', editor_open: true, workspace_connected: true }))
     await act(async () => { await result.current.refreshUnityMcpStatus() })
     expect(result.current.unityAttempt).not.toBeNull()
     await waitFor(() => expect(result.current.unityAttempt).toBeNull(), { timeout: UNITY_DONE_MS + 1500 })

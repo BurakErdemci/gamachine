@@ -5,7 +5,7 @@ import { apiHataMesaji } from '../../lib/apiError';
 import { aktifDil, cevir, kayitliDil } from '../../lib/i18n';
 import { backendWorkspacePath } from '../../lib/backendWorkspacePath';
 import { shortModelId } from '../../lib/modelText';
-import type { UnityAttempt } from '../../lib/unityJourney';
+import { unityRefusalText, type UnityAttempt } from '../../lib/unityJourney';
 
 /**
  * Backend'in `GET /mcp/unity/status` sözleşmesi (`unity_mcp_manager.get_status`).
@@ -122,7 +122,12 @@ export type AvailableModelsState = AvailableModels & {
 /** Starts this project's editor; null where the page cannot (a remote browser). */
 export type UnityLauncher = () => Promise<{ opened: true } | { opened: false; message: string; installVersion?: string }>;
 
-const folderName = (path: string) => path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
+interface UnityPress {
+  id: string;
+  workspace: string;
+  backendPath: string | null;
+  generation?: number;
+}
 
 /** How long the card says "connected" before it leaves. */
 export const UNITY_DONE_MS = 2600;
@@ -159,6 +164,9 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
   // Unity MCP toggle
   const [unityMcpStatus, setUnityMcpStatus] = useState<UnityMCPStatus>('off');
   const [unityMcpProjects, setUnityMcpProjects] = useState<string[]>([]);
+  const [connectedWorkspace, setConnectedWorkspace] = useState<string | null>(null);
+  const workspaceConnected = !!workspacePath && connectedWorkspace === workspacePath;
+  const workspaceStatusRef = useRef<{ workspace?: string; active: boolean; generation?: number } | null>(null);
   const [unityMcpSlow, setUnityMcpSlow] = useState(false);
   const connectingSinceRef = useRef<number | null>(null);
   const [unityMcpToggling, setUnityMcpToggling] = useState(false);
@@ -176,7 +184,6 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
   // When this project's editor started, while it runs but has not opened the project yet (the status poll's
   // editor_loading); NaN = started, time unknown; null = not opening.
   const [unityEditorLoadingSince, setUnityEditorLoadingSince] = useState<number | null>(null);
-  // The toggle reads the answer of the poll it has just awaited, before React renders it.
   const editorLoadingRef = useRef<number | null>(null);
   const setEditorLoading = useCallback((since: number | null) => {
     editorLoadingRef.current = since;
@@ -187,8 +194,9 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
   workspacePathRef.current = workspacePath;
   // The previous project's answer must not stay on screen for the new one until the next poll.
   useEffect(() => { setUnityEditorOpen(null); setEditorLoading(null); }, [workspacePath, setEditorLoading]);
-  // What the last poll said about the project folder and about other editors; the press reads it.
-  const unityFactsRef = useRef<{ project: boolean | null; package: boolean | null; opened: boolean | null; others: string[] }>({ project: null, package: null, opened: null, others: [] });
+  const unityFactsRef = useRef<{ project: boolean | null; package: boolean | null; opened: boolean | null }>({ project: null, package: null, opened: null });
+  const pressRef = useRef<UnityPress | null>(null);
+  const pendingToggle = useRef<object | null>(null);
   // The press being carried out (lib/unityJourney.ts turns it into the card); null when there is none.
   const [unityAttempt, setUnityAttemptState] = useState<UnityAttempt | null>(null);
   const attemptRef = useRef<UnityAttempt | null>(null);
@@ -196,17 +204,30 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
   const patchAttempt = useCallback((id: number, change: Partial<UnityAttempt>) => {
     if (attemptRef.current?.id === id) setUnityAttempt({ ...attemptRef.current, ...change });
   }, [setUnityAttempt]);
-  useEffect(() => { setUnityAttempt(null); unityFactsRef.current = { project: null, package: null, opened: null, others: [] }; },
-    [workspacePath, setUnityAttempt]);
+  const stopPress = useCallback(async (press: UnityPress) => {
+    if (!API || !press.backendPath) return;
+    await axios.post(`${API}/mcp/unity/toggle`, {
+      enabled: false, workspace_path: press.backendPath, press_id: press.id, generation: press.generation,
+    }).catch(() => {});
+  }, [API]);
   useEffect(() => {
-    if (unityMcpStatus === 'connected' && unityAttempt) {
-      const id = setTimeout(() => setUnityAttempt(null), UNITY_DONE_MS);
-      return () => clearTimeout(id);
+    setUnityAttempt(null);
+    unityFactsRef.current = { project: null, package: null, opened: null };
+    if (pressRef.current && pressRef.current.workspace !== workspacePath) {
+      void stopPress(pressRef.current);
+      pressRef.current = null;
+      pendingToggle.current = null;
+      setUnityMcpToggling(false);
     }
-    // A blocked connection has its own reason at the switch, with its own button.
-    if (unityMcpStatus === 'blocked' && (unityAttempt?.sent || unityAttempt?.problem)) setUnityAttempt(null);
-    return undefined;
-  }, [unityMcpStatus, unityAttempt, setUnityAttempt]);
+  }, [workspacePath, setUnityAttempt, stopPress]);
+  useEffect(() => {
+    if (!workspaceConnected || !unityAttempt?.sent) return;
+    const id = setTimeout(() => {
+      pressRef.current = null;
+      setUnityAttempt(null);
+    }, UNITY_DONE_MS);
+    return () => clearTimeout(id);
+  }, [workspaceConnected, unityAttempt?.id, unityAttempt?.sent, setUnityAttempt]);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   // Yoklama kuşağı sayacı + montaj bayrağı; ikisi de `fetchUnityMcpStatus`'ta
   // kullanılıyor, gerekçe orada.
@@ -253,17 +274,24 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
       const hostWorkspace = workspacePathRef.current;
       const statusWorkspace = hostWorkspace ? await backendWorkspacePath(hostWorkspace) : null;
       const res = await axios.get(`${API}/mcp/unity/status`, statusWorkspace ? { params: { workspace: statusWorkspace } } : undefined);
-      if (!guncelMi()) return;
+      if (!guncelMi() || workspacePathRef.current !== hostWorkspace) return;
       // An answer sent for a project the user has since left says nothing about the current one.
       if (workspacePathRef.current === hostWorkspace) {
-        setUnityEditorOpen(statusWorkspace && typeof res.data?.editor_open === 'boolean' ? res.data.editor_open : null);
+        const known = unityMcpStatusOku(res.data?.status) !== 'unknown';
+        setUnityEditorOpen(known && statusWorkspace && res.data?.editor_state_known !== false
+          && typeof res.data?.editor_open === 'boolean' ? res.data.editor_open : null);
+        setConnectedWorkspace(hostWorkspace && statusWorkspace && res.data?.status === 'connected' && res.data?.workspace_connected === true
+          ? hostWorkspace : null);
+        workspaceStatusRef.current = typeof res.data?.workspace_active === 'boolean'
+          ? { workspace: hostWorkspace, active: res.data.workspace_active,
+            generation: typeof res.data?.generation === 'number' ? res.data.generation : undefined }
+          : null;
         const loadingS = res.data?.editor_loading_s;
-        setEditorLoading(statusWorkspace && res.data?.editor_loading === true
+        setEditorLoading(known && statusWorkspace && res.data?.editor_loading === true
           ? (typeof loadingS === 'number' && Number.isFinite(loadingS) ? Date.now() - loadingS * 1000 : NaN) : null);
         const flag = (value: unknown) => (statusWorkspace && typeof value === 'boolean' ? value : null);
         unityFactsRef.current = {
           project: flag(res.data?.unity_project), package: flag(res.data?.package_present), opened: flag(res.data?.opened_before),
-          others: Array.isArray(res.data?.other_projects) ? res.data.other_projects.filter((n: unknown): n is string => typeof n === 'string') : [],
         };
         const attempt = attemptRef.current;
         if (attempt?.sent && (res.data?.editor_open === true || res.data?.editor_loading === true)) {
@@ -281,7 +309,13 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
       if (status === 'off' && Date.now() < startingUntilRef.current) return;
 
       const running = attemptRef.current;
-      if (status === 'off' && running?.sent) patchAttempt(running.id, { sent: false, problem: { kind: 'stopped' } });
+      if (status === 'off' && running?.sent) {
+        patchAttempt(running.id, { sent: false, problem: { kind: 'stopped' } });
+      } else if ((status === 'starting' || status === 'running' || status === 'connected') && running &&
+          (running.problem?.kind === 'stopped' || running.problem?.kind === 'refused')) {
+        pressRef.current = null;
+        setUnityAttempt(null);
+      }
       setUnityMcpStatus(status);
       updateConnectionWait(status);
       const instances: unknown = res.data?.instances;
@@ -323,6 +357,8 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
       // `off` yapılmıyor: o bir "aç" daveti ve geçici bir ağ hatasında
       // kullanıcıyı sunucusu kapanmış sanmaya iter. Eski yorumun bu kısmı
       // haklıydı; eksik olan "bilinmiyor" seçeneğiydi.
+      setConnectedWorkspace(null);
+      workspaceStatusRef.current = null;
       setUnityMcpStatus('unknown');
       setUnityMcpProjects([]);
       updateConnectionWait('unknown');
@@ -335,12 +371,14 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
       stopPolling();
       pollRef.current = setInterval(fetchUnityMcpStatus, 5000);
     }
-  }, [API, stopPolling, updateConnectionWait, setEditorLoading, patchAttempt]);
+  }, [API, stopPolling, updateConnectionWait, setEditorLoading, patchAttempt, setUnityAttempt]);
 
   /** Opens the project in Unity for the press that is running; the outcome lands on its card. */
   const launchForAttempt = useCallback(async (id: number) => {
     const launch = unityLauncherRef?.current;
-    if (!launch || attemptRef.current?.id !== id) return;
+    const attempt = attemptRef.current;
+    if (!launch || attempt?.id !== id || attempt.launchedAt !== null ||
+        pressRef.current?.workspace !== workspacePathRef.current) return;
     patchAttempt(id, { launchedAt: Date.now(), seenAt: Date.now(), problem: null });
     let answer: Awaited<ReturnType<UnityLauncher>>;
     try { answer = await launch(); } catch (e) { answer = { opened: false, message: e instanceof Error ? e.message : '' }; }
@@ -350,112 +388,113 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
     if (settingsOpenRef.current && answer.message) showToast(answer.message, 'error');
   }, [patchAttempt, showToast, unityLauncherRef]);
 
-  /** `beside`: open this project although another one is open in Unity (the card's button). */
   const toggleUnityMcp = useCallback(async (arg?: unknown): Promise<boolean> => {
-    if (!API || unityMcpToggling || unityMcpStatus === 'starting') return false;
-    const beside = (arg as { beside?: boolean } | undefined)?.beside === true;
-    const turnOn = unityMcpStatus === 'off' || unityMcpStatus === 'blocked';
+    if (!API || pendingToggle.current) return false;
+    const options = arg as { beside?: boolean; retry?: boolean } | undefined;
+    const existingAttempt = attemptRef.current;
+    if (options?.beside && existingAttempt?.problem?.kind === 'otherProject') {
+      await launchForAttempt(existingAttempt.id);
+      return true;
+    }
+    const measured = workspaceStatusRef.current;
+    const unassigned = !!workspacePath && !!measured && (measured.workspace !== workspacePath || !measured.active);
+    if (unityMcpStatus === 'starting' && !unassigned) return false;
+    const turningOn = options?.retry === true || unityConnectable(unityMcpStatus) || unassigned;
     const facts = unityFactsRef.current;
     const canLaunch = !!unityLauncherRef?.current;
-    const attempt: UnityAttempt | null = turnOn && workspacePath ? {
-      id: ++attemptIdRef.current, firstTime: facts.package === false, firstOpen: facts.opened === false, sent: false, wasOpen: unityEditorOpen === true,
-      launchedAt: null, seenAt: Date.now(), openSince: null, focusedAt: null, canLaunch, problem: null,
+    const attempt: UnityAttempt | null = turningOn && workspacePath ? {
+      id: ++attemptIdRef.current, firstTime: facts.package === false, firstOpen: facts.opened === false,
+      sent: false, wasOpen: unityEditorOpen === true, launchedAt: null, seenAt: Date.now(),
+      openSince: null, focusedAt: null, canLaunch, problem: null,
     } : null;
-    if (attempt && facts.project === false) attempt.problem = { kind: 'notProject' };
-    else if (attempt && canLaunch && !beside && unityEditorOpen === false && editorLoadingRef.current === null && facts.others.length) {
-      attempt.problem = { kind: 'otherProject', other: facts.others[0] };
-    }
+    pressRef.current = null;
     setUnityAttempt(attempt);
-    if (attempt?.problem) {
-      if (settingsOpenRef.current) {
-        showToast(attempt.problem.kind === 'notProject' ? cevir('uj.notProjectBody')
-          : cevir('uj.other', { other: facts.others[0] }), 'warning');
-      }
+    if (attempt && facts.project === false) {
+      patchAttempt(attempt.id, { problem: { kind: 'notProject' } });
+      if (settingsOpenRef.current) showToast(cevir('uj.notProjectBody'), 'warning');
       return false;
     }
+
+    const request = {};
+    pendingToggle.current = request;
     setUnityMcpToggling(true);
-    // `blocked` de bir AÇMA denemesidir: kullanıcı çakışan sunucuyu kapattıysa
-    // tek yolu bu düğme. Eskiden koşul `=== 'off'` olduğu için blocked'da
-    // KAPATMA isteği gidiyordu; backend yabancı süreci öldürmediği için
-    // sessizce 200 {"status":"stopped"} dönüyordu — yani kullanıcı butona
-    // basıyor, hiçbir şey olmuyor ve bir hata bile görünmüyordu.
-    const turningOn = unityMcpStatus === 'off' || unityMcpStatus === 'blocked';
-    // Toggle da yoklama kuşağının İÇİNDE olmalı (2. doğrulama turu bulgusu).
-    // İlk düzeltme yalnız `fetchUnityMcpStatus`'ı korumuştu; bu yol `await`
-    // sonrası hem `setState` yapıyor hem `setInterval` kuruyordu, yani unmount
-    // sırasında POST uçuştaysa temizlikten sonra yoklama yeniden doğuyordu.
-    // Ayrıca kuşağı burada İLERLETMEK şart: toggle'dan ÖNCE başlamış bir
-    // durum sorgusu, toggle'ın yazdığı `starting`/`off`'u ezebiliyordu.
     const nesil = ++fetchNesilRef.current;
-    const guncelMi = () => nesil === fetchNesilRef.current && mountedRef.current;
+    let press: UnityPress | null = null;
+    const current = () => mountedRef.current && workspacePathRef.current === workspacePath
+      && (attempt ? attemptRef.current?.id === attempt.id : nesil === fetchNesilRef.current);
     try {
-      // Backend'in ADRESLEYEBILECEGI yol gonderilir. Docker modunda bu
-      // konteynerdeki mount; ana makinenin yolu orada yok ve kurulum
-      // paketi o yoldaki projeye kopyaliyor (denetim, 31 Agu 2026:
-      // iki `/save-workspace` cagrisi cevrildi ama bu ucuncusu atlanmisti).
       const mcpWorkspace = workspacePath ? await backendWorkspacePath(workspacePath) : null;
-      // Iki ayri `null` var ve karistirilmamalari lazim: acik klasor YOK (once
-      // bir proje sec) ile acik klasor VAR ama backend onu adlandiramiyor
-      // (Docker'da mount disinda). Ikincisinde sunucu yine kalkiyor ama paket
-      // ve autoconnect yazimlari atlaniyor — yani Unity kurulumu sessizce
-      // yarim kaliyor. Bu depoda en pahaliya mal olan bicim tam olarak bu, o
-      // yuzden kullaniciya soyleniyor.
+      if (!current()) return false;
       if (turningOn && workspacePath && mcpWorkspace === null) {
         showToast(cevir('workspace.outsideDockerMount'), 'warning');
       }
-      const answer = await axios.post(`${API}/mcp/unity/toggle`, { enabled: turningOn, workspace_path: mcpWorkspace,
-        language: kayitliDil() ?? aktifDil(), ...(turningOn && mcpWorkspace ? { wait_for_editor: true } : {}) });
-      // A first package copy outlasts the poll interval (measured 23 Dec 2026: 11 s against 8 s), and a poll in
-      // between takes the generation over; a press is therefore told by its own id, never by the generation.
-      if (attempt ? !mountedRef.current : !guncelMi()) return false;
-      if (attempt && attemptRef.current?.id !== attempt.id) {
-        // Cancelled while the request was on its way: undo it, and open nothing.
-        await axios.post(`${API}/mcp/unity/toggle`, { enabled: false, workspace_path: mcpWorkspace }).catch(() => {});
-        startingUntilRef.current = 0;
-        void fetchUnityMcpStatus();
+      if (attempt && workspacePath && mcpWorkspace) {
+        const random = crypto.getRandomValues(new Uint32Array(4));
+        press = { id: Array.from(random, n => n.toString(16).padStart(8, '0')).join(''),
+          workspace: workspacePath, backendPath: mcpWorkspace };
+        pressRef.current = press;
+      }
+      const { data } = await axios.post(`${API}/mcp/unity/toggle`, {
+        enabled: turningOn, workspace_path: mcpWorkspace, language: kayitliDil() ?? aktifDil(),
+        ...(press && { wait_for_editor: true, press_id: press.id }),
+        ...(!turningOn && measured?.generation !== undefined && { generation: measured.generation }),
+      });
+      if (press && typeof data?.generation === 'number') press.generation = data.generation;
+      if (!current()) {
+        if (press && press.generation !== undefined && data?.server_started === true) void stopPress(press);
         return false;
       }
-      if (attempt) {
-        fetchNesilRef.current++; // an answer measured before the server started must not land after this
-        const editor: unknown = answer?.data?.editor;
-        patchAttempt(attempt.id, { sent: true, seenAt: Date.now(), wasOpen: editor === undefined ? attempt.wasOpen : editor === 'open',
-          openSince: editor === 'open' ? Date.now() : null,
-          firstTime: typeof answer?.data?.package_added === 'boolean' ? answer.data.package_added : attempt.firstTime });
-        if (editor === 'closed') void launchForAttempt(attempt.id);
+      if (data?.status === 'ignored' || data?.status === 'cancelled') {
+        if (attempt) setUnityAttempt(null);
+        await fetchUnityMcpStatus();
+        return false;
       }
-      setUnityMcpReasonCode(null);
-      setUnityMcpReasonLines([]);
       if (turningOn) {
-        setUnityMcpStatus('starting');
+        fetchNesilRef.current++;
+        const editor = data?.editor;
+        if (attempt) {
+          const other = Array.isArray(data?.other_projects)
+            ? data.other_projects.find((name: unknown) => typeof name === 'string' && name) : undefined;
+          const needsConsent = canLaunch && editor === 'closed' && !!other;
+          const now = Date.now();
+          setUnityEditorOpen(editor === 'open' ? true : editor === 'closed' || editor === 'opening' ? false : null);
+          setEditorLoading(editor === 'opening' ? NaN : null);
+          patchAttempt(attempt.id, { sent: true, seenAt: now, wasOpen: editor === 'open',
+            openSince: editor === 'open' ? now : null, packageAdded: data?.package_added === true,
+            problem: needsConsent ? { kind: 'otherProject', other } : null });
+          if (editor === 'closed' && !needsConsent) void launchForAttempt(attempt.id);
+        }
+        setUnityMcpReasonCode(null);
+        setUnityMcpReasonLines([]);
+        setUnityMcpStatus(data?.status === 'already_running' ? 'running' : 'starting');
         setUnityMcpProjects([]);
+        setConnectedWorkspace(null);
         connectingSinceRef.current = Date.now();
         setUnityMcpSlow(false);
-        startingUntilRef.current = Date.now() + 30000; // 30s boyunca 'off' yanıtını yoksay
+        startingUntilRef.current = Date.now() + 30000;
         stopPolling();
         pollRef.current = setInterval(fetchUnityMcpStatus, 3000);
-        // The card's next step should not wait for the first tick.
         if (attempt) setTimeout(() => { if (attemptRef.current?.id === attempt.id) void fetchUnityMcpStatus(); }, 800);
       } else {
         stopPolling();
         startingUntilRef.current = 0;
         setUnityMcpStatus('off');
         setUnityMcpProjects([]);
+        setConnectedWorkspace(null);
         updateConnectionWait('off');
         pollRef.current = setInterval(fetchUnityMcpStatus, 8000);
       }
       return true;
     } catch (err: any) {
-      if (attempt ? !mountedRef.current || attemptRef.current?.id !== attempt.id : !guncelMi()) return false;
-      // While this project's editor is still opening, the backend's "not open in Unity" is the wrong
-      // answer: it is on its way (a first open took ~8 min, 12 Nov 2026). Re-read first, then say so.
-      let measured = false;
-      if (err?.response?.status === 409 && workspacePath) {
+      if (!current()) return false;
+      const detail = err?.response?.data?.detail;
+      const reasonCode = detail?.reason_code;
+      const legacyRefusal = !unityLauncherRef && err?.response?.status === 409 && typeof detail === 'string';
+      if (legacyRefusal && workspacePath) {
         await fetchUnityMcpStatus();
-        measured = true;
-        // Not guncelMi(): that poll took the generation over, as the closing re-read below always has.
-        if (!mountedRef.current) return false;
+        if (!current()) return false;
         if (editorLoadingRef.current !== null) {
-          const name = folderName(workspacePath);
+          const name = workspacePath.split(/[\\/]/).filter(Boolean).at(-1) ?? workspacePath;
           const msg = cevir('unity.loadingRefused', { name });
           showToast(msg, 'info');
           setUnityAttempt(null);
@@ -465,60 +504,51 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
           return false;
         }
       }
-      // `detail` artık HER durum kodunda okunuyor. 500'ün gövdesi portu tutan
-      // sürecin ADINI taşıyor (`unity_mcp_manager._blocked_reason`) ve eskiden
-      // sabit bir "toggle başarısız" metniyle eziliyordu: sebep üretiliyor ama
-      // kullanıcıya hiç ulaşmıyordu.
-      // Tip kontrolü kozmetik değil, çökme kapısı — gerekçesi ve korunan
-      // çökme `apiHataMesaji`'nin gövdesinde. Buradan çıkarılmasının sebebi
-      // bulgu I-3: aynı koruma `ModelSelector`'da YOKTU, çünkü kopyalanmıştı.
-      const msg = apiHataMesaji(
-        err,
-        err?.response?.status === 409
-          ? cevir('unity.editorClosed')
-          : cevir('unity.toggleFailed'),
-      );
-      // The card keeps the reason until the user acts; the toast is for where the card is not seen.
-      if (attempt) patchAttempt(attempt.id, { problem: { kind: 'refused', message: msg } });
+      const msg = attempt && !legacyRefusal ? cevir(unityRefusalText(reasonCode)) : apiHataMesaji(err, cevir('unity.toggleFailed'));
+      if (attempt) patchAttempt(attempt.id, { problem: reasonCode === 'not_project'
+        ? { kind: 'notProject' } : { kind: 'refused', reasonCode } });
       if (!attempt || settingsOpenRef.current || !unityLauncherRef) showToast(msg, 'error');
       setUnityMcpError(msg);
-      // 6 saniye sonra uyarıyı temizle
       if (errorClearRef.current) clearTimeout(errorClearRef.current);
       errorClearRef.current = setTimeout(() => setUnityMcpError(null), 6000);
-      // Durumu TAHMİN etmiyoruz, ÖLÇÜYORUZ. Eskiden koşulsuz 'off' yazılıyordu;
-      // port başkasındayken bu yanlış bilgi: kullanıcı gri "kapalı" görüyor,
-      // aynı düğmeye basıyor ve sebebi hiç öğrenmiyor.
-      if (!measured) await fetchUnityMcpStatus();
+      if (!legacyRefusal) await fetchUnityMcpStatus();
       return false;
     } finally {
-      setUnityMcpToggling(false);
+      if (pendingToggle.current === request) {
+        pendingToggle.current = null;
+        setUnityMcpToggling(false);
+      }
     }
-  }, [API, unityMcpStatus, unityMcpToggling, unityEditorOpen, fetchUnityMcpStatus, stopPolling, updateConnectionWait, showToast, workspacePath,
-    launchForAttempt, patchAttempt, setUnityAttempt, unityLauncherRef]);
+  }, [API, unityMcpStatus, unityEditorOpen, fetchUnityMcpStatus, stopPolling, updateConnectionWait, showToast, workspacePath,
+    launchForAttempt, patchAttempt, setUnityAttempt, unityLauncherRef, stopPress, setEditorLoading]);
 
-  /** Gives the press up: the connection goes off, an editor that is opening is left alone. */
   const cancelUnityAttempt = useCallback(async () => {
+    if (!attemptRef.current) return;
+    const press = pressRef.current;
+    pressRef.current = null;
+    pendingToggle.current = null;
+    setUnityMcpToggling(false);
+    setUnityAttempt(null);
+    startingUntilRef.current = 0;
+    if (press) await stopPress(press);
+    if (mountedRef.current && (!press || workspacePathRef.current === press.workspace)) await fetchUnityMcpStatus();
+  }, [fetchUnityMcpStatus, setUnityAttempt, stopPress]);
+
+  const openUnityForAttempt = useCallback(() => {
     const attempt = attemptRef.current;
     if (!attempt) return;
-    setUnityAttempt(null);
-    // Not sent yet: either nothing was started, or toggleUnityMcp undoes it when its request returns.
-    if (!attempt.sent || !API) return;
-    const nesil = ++fetchNesilRef.current;
-    startingUntilRef.current = 0;
-    setUnityMcpStatus('off');
-    updateConnectionWait('off');
-    const workspace = workspacePath ? await backendWorkspacePath(workspacePath) : null;
-    await axios.post(`${API}/mcp/unity/toggle`, { enabled: false, workspace_path: workspace }).catch(() => {});
-    if (nesil === fetchNesilRef.current && mountedRef.current) await fetchUnityMcpStatus();
-  }, [API, fetchUnityMcpStatus, setUnityAttempt, updateConnectionWait, workspacePath]);
-
-  /** The card's "open Unity" and "bring Unity forward" buttons. */
-  const openUnityForAttempt = useCallback(() => { if (attemptRef.current) void launchForAttempt(attemptRef.current.id); }, [launchForAttempt]);
+    if (attempt.problem?.kind === 'launch') void launchForAttempt(attempt.id);
+    else void toggleUnityMcp({ retry: true });
+  }, [launchForAttempt, toggleUnityMcp]);
   const focusUnity = useCallback(async () => {
     if (!API || !workspacePath) return;
-    if (attemptRef.current) patchAttempt(attemptRef.current.id, { focusedAt: Date.now() });
+    const id = attemptRef.current?.id;
     const workspace = await backendWorkspacePath(workspacePath);
-    if (workspace) await axios.post(`${API}/mcp/unity/focus`, { workspace_path: workspace }).catch(() => {});
+    if (!workspace || workspacePathRef.current !== workspacePath) return;
+    const answer = await axios.post(`${API}/mcp/unity/focus`, { workspace_path: workspace }).catch(() => null);
+    if (id !== undefined && workspacePathRef.current === workspacePath && answer?.data?.focused === true) {
+      patchAttempt(id, { focusedAt: Date.now() });
+    }
   }, [API, patchAttempt, workspacePath]);
 
   // A newly opened project is asked about at once; the interval alone left its editor unknown for up to 8 s.
@@ -818,6 +848,7 @@ export const useAIConfig = (API: string, user: UserData | null, showToast: (msg:
     displayModelName,
     unityMcpStatus,
     unityMcpProjects,
+    unityWorkspaceConnected: workspaceConnected,
     unityMcpSlow,
     unityMcpToggling,
     unityMcpError,

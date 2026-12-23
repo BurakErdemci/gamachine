@@ -192,10 +192,10 @@ describe('switch while the editor is opening', () => {
     expect(screen.queryByTestId('unity-launch')).toBeNull()
   })
 
-  it('keeps the launch button and the old hint when nothing is opening', () => {
+  it('keeps the off hint when nothing is opening and the connection is off', () => {
     render(inEn(<UnityMcpToggle {...toggleBase} status="off" editorOpen={false} targetProject="Deneme" onLaunchUnity={vi.fn()} />))
     expect(screen.queryByTestId('unity-loading')).toBeNull()
-    expect(screen.getByTestId('unity-launch')).toBeTruthy()
+    expect(screen.queryByTestId('unity-launch')).toBeNull()
     expect(screen.getByText(en['unity.hintOff'])).toBeTruthy()
   })
 

@@ -69,7 +69,7 @@ export const UnityJourneyCard: React.FC<UnityJourneyCardProps> = ({ id, journey,
   const { t } = useLang();
   const { step, tone, title, body, values, lines, since, action } = journey;
   return (
-    <section className="uj" id={id} data-tone={tone} data-testid="unity-journey" aria-label={t('uj.region')}>
+    <section className="uj" id={id} tabIndex={-1} data-tone={tone} data-testid="unity-journey" aria-label={t('uj.region')}>
       <JourneyRail step={step} tone={tone} />
       <div className="uj-say">
         {/* The sentence is announced, the running clock beside it is not. */}
