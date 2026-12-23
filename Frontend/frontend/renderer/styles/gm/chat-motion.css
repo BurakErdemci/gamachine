@@ -184,10 +184,12 @@ code.decided-what { font-size: 13px; color: var(--ink); }
 
 /* ---------- what the helpers at work saw last ---------- */
 /* it stands at the end like the line below it and covers what comes out from under it */
-.watch { position: relative; z-index: 1; background: var(--paper-bg); }
+/* never the browser's scroll anchor: text growing above it would throw the thread up by a whole line */
+.watch { position: relative; z-index: 1; background: var(--paper-bg); overflow-anchor: none; }
 .watch:not(:has(.watch-tile)) { display: none; }
-.watch-row { display: flex; gap: 12px; margin: 0; padding: 4px 0 0; list-style: none; }
-.watch-tile { flex: 0 1 232px; min-width: 0; }
+.watch-row { display: flex; flex-wrap: wrap; gap: 12px; margin: 0; padding: 4px 0 0; list-style: none; }
+/* a second helper never resizes the first */
+.watch-tile { flex: none; width: min(232px, calc(50% - 6px)); min-width: 0; }
 .watch-shot .chat-zoom-image { display: block; width: 100%; height: 100%; padding: 0; border: 0; background: var(--paper-sunk); cursor: zoom-in; clip-path: var(--clip-md); }
 /* one shape whatever the picture is: the next one never changes the height of the chat */
 .watch-shot { aspect-ratio: 16 / 9; }
@@ -197,7 +199,7 @@ code.decided-what { font-size: 13px; color: var(--ink); }
 .watch-who:hover .nm { text-decoration: underline; text-underline-offset: 3px; }
 .watch-does { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .msg-note .looks-row { padding: 4px 0 6px; }
-.msg-note .looks-row .chat-zoom-image { width: min(100%, 232px, calc(160px * var(--ar, 1.7778))); }
+.msg-note .looks-row .chat-zoom-image { width: min(calc((100% - 16px) / 3), 232px, calc(160px * var(--ar, 1.7778))); }
 
 /* ---------- a finished piece of work ---------- */
 .done-slot { min-width: 0; }

@@ -274,7 +274,7 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
     !busy && !seconds && facts.scripted?.seconds ? t('play.took', { sure: spokenTime(facts.scripted.seconds, t) }) : null,
     reel.length > 2 && title !== t('play.lookedMany', { n: reel.length }) ? t('play.pictureCount', { n: reel.length }) : null,
     !busy && !played && facts.finished ? t('play.long') : null,
-    facts.errors === 0 && !missingRuns && !missingScenarios ? t('play.clean') : facts.errors ? t('play.errors', { n: facts.errors }) : null,
+    facts.errors === 0 && !running && !missingRuns && !missingScenarios ? t('play.clean') : facts.errors ? t('play.errors', { n: facts.errors }) : null,
     !busy && missingRuns && !headlineReportsMissingRuns(facts) && !runsUnseen(facts) ? t('play.cut', { k: played, n: facts.asked }) : null,
   ].filter(Boolean).join(' · ');
   const motionCount = facts.motionFaults.reduce((total, fault) => total + fault.count, 0);

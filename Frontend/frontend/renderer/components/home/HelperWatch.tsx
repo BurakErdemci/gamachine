@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useRef } from 'react';
 import { useLang, type TKey } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { NewsContext, useArrival, useNews } from '../../lib/arrival';
@@ -29,10 +29,14 @@ const TRIED = 3;
 
 const Tile: React.FC<{ helper: Helper; asking?: ReadonlySet<number>; workspacePath?: string | null; onOpen?: (h: Helper) => void }> = ({ helper, asking, workspacePath, onOpen }) => {
   const all = (helper.pictures ?? []).map(p => p.path);
-  const urls = useShots(all.slice(-TRIED), workspacePath);
-  const path = all.slice(-TRIED).reverse().find(p => urls.get(p));
+  // The picture on the page stays until a newer one is in hand, even when the list has forgotten it.
+  const held = useRef<string>();
+  const newest = all.slice(-TRIED);
+  const urls = useShots(held.current && !newest.includes(held.current) ? [held.current, ...newest] : newest, workspacePath);
+  const path = [...newest].reverse().find(p => urls.get(p)) ?? (held.current && urls.get(held.current) ? held.current : undefined);
+  useEffect(() => { if (path) held.current = path; }, [path]);
   if (!path) return null;
-  return <TileCard helper={helper} asking={asking} workspacePath={workspacePath} onOpen={onOpen} path={path} url={urls.get(path)!} paths={all.filter(p => urls.get(p) !== null)} />;
+  return <TileCard helper={helper} asking={asking} workspacePath={workspacePath} onOpen={onOpen} path={path} url={urls.get(path)!} paths={(all.includes(path) ? all : [...all, path]).filter(p => urls.get(p) !== null)} />;
 };
 
 const TileCard: React.FC<{ helper: Helper; asking?: ReadonlySet<number>; workspacePath?: string | null; onOpen?: (h: Helper) => void; path: string; url: string; paths: string[] }> = ({ helper, asking, workspacePath, onOpen, path, url, paths }) => {

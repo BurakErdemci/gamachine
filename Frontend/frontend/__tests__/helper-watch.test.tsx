@@ -51,6 +51,18 @@ describe('while helpers work', () => {
     expect(screen.queryByRole('img')).toBeNull()
   })
 
+  it('the picture stays until a newer one is in hand, though the list has moved on', async () => {
+    images()
+    const { rerender } = render(<HelperWatch helpers={[helper(1)]} workspacePath={WS} />)
+    const src = (await screen.findByRole('img')).getAttribute('src')
+    let arrive = (_: unknown) => {}
+    vi.stubGlobal('ipc', { invoke: () => new Promise(r => { arrive = r }) })
+    rerender(<HelperWatch helpers={[helper(1, { pictures: ['b', 'c', 'd', 'e'].map(n => ({ path: shot(n) })) })]} workspacePath={WS} />)
+    expect(screen.getByRole('img').getAttribute('src')).toBe(src)
+    arrive({ data: new Uint8Array([1]) })
+    await waitFor(() => expect(screen.getByRole('img').getAttribute('src')).not.toBe(src))
+  })
+
   it('at most three at once', async () => {
     images()
     render(<HelperWatch helpers={[1, 2, 3, 4, 5].map(n => helper(n))} workspacePath={WS} />)
