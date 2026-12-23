@@ -26,6 +26,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
         private const float Skin = 0.04f;
         private const float NearView = 1.2f;
         private const int MaxObstructedEyes = 32;
+        private const int MaxBlockerContacts = 8;
+        private const float BlockerContactSpacing = 1f;
         private delegate bool MeshRaycast(Ray ray, Mesh mesh, Matrix4x4 matrix, out RaycastHit hit);
         private static readonly MeshRaycast RaycastMesh = BindMeshRaycast();
         private static readonly Vector2Int[] Directions = {
@@ -73,7 +75,6 @@ namespace MCPForUnity.Editor.Tools.Playtest
             internal float Slope = 45;
             internal float EyeHeight => Height - Radius * 0.5f;
             internal int Mask = Physics3D.DefaultRaycastLayers;
-            internal readonly Dictionary<Collider, Vector3> BlockerApproaches = new();
 
             internal bool Solid(Collider other) => other != null && other != Body
                 && (Body == null || !(other.transform == PlayerRoot || other.transform.IsChildOf(PlayerRoot)
@@ -259,7 +260,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             var clock = Stopwatch.StartNew();
             var rayHits = new RaycastHit[32];
             var overlaps = new Collider[32];
-            var blockers = new Dictionary<Collider, Vector3>();
+            var blockers = new Dictionary<Collider, List<(Vector3 Point, Vector3 Approach)>>();
             float rise = Mathf.Max(walker.Step, 0.08f);
             float minNormal = Mathf.Cos(walker.Slope * Mathf.Deg2Rad);
             if (!Floor(walker.Origin, rise + Skin, walker.Body == null ? 6 : 0.5f, walker, rayHits, out var start)
@@ -286,8 +287,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
             (Mesh Mesh, Matrix4x4 Matrix, Bounds Bounds)[] blockerMeshes = null;
             foreach (var blocker in blockers)
             {
-                if (UnseenColliders.HasUnseenPart(blocker.Key, blocker.Value)
-                    && !DrawnAtContact(blocker.Value, walker.BlockerApproaches[blocker.Key]))
+                if (blocker.Value.Any(contact => UnseenColliders.HasUnseenPart(blocker.Key, contact.Point)
+                    && !DrawnAtContact(contact.Point, contact.Approach)))
                     result.Blocked.Add(UnseenColliders.Describe(blocker.Key));
                 if (result.Blocked.Count == 5) break;
             }
@@ -301,7 +302,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 foreach (var mesh in blockerMeshes ??= DrawnMeshes())
                 {
                     if (mesh.Bounds.SqrDistance(contact) > tolerance * tolerance
-                        || !mesh.Bounds.IntersectRay(ray) || !mesh.Mesh.isReadable) continue;
+                        || !mesh.Bounds.IntersectRay(ray)) continue;
                     if (RaycastMesh(ray, mesh.Mesh, mesh.Matrix, out var hit) && hit.distance <= 2 * tolerance)
                         return true;
                 }
@@ -355,7 +356,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
         }
 
         private static bool Advance(RaycastHit from, Vector3 offset, Walker walker, float rise, float minNormal,
-            RaycastHit[] rayHits, Collider[] overlaps, Dictionary<Collider, Vector3> blockers, out RaycastHit to)
+            RaycastHit[] rayHits, Collider[] overlaps, Dictionary<Collider, List<(Vector3 Point, Vector3 Approach)>> blockers, out RaycastHit to)
         {
             var destination = from.point + offset;
             float slopeRise = offset.magnitude * Mathf.Tan(walker.Slope * Mathf.Deg2Rad);
@@ -401,7 +402,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
         }
 
         private static bool Fits(RaycastHit floor, Walker walker, Collider[] overlaps,
-            Dictionary<Collider, Vector3> blockers, Vector3 approach = default)
+            Dictionary<Collider, List<(Vector3 Point, Vector3 Approach)>> blockers, Vector3 approach = default)
         {
             Capsule(floor.point, floor.normal.y, walker, out var bottom, out var top);
             int count = Physics3D.OverlapCapsuleNonAlloc(bottom, top, walker.Radius, overlaps, walker.Mask, QueryTriggerInteraction.Ignore);
@@ -410,14 +411,14 @@ namespace MCPForUnity.Editor.Tools.Playtest
             {
                 var collider = overlaps[i];
                 if (!walker.Solid(collider)) continue;
-                Remember(walker, blockers, collider, (bottom + top) * 0.5f, approach, overlap: true);
+                Remember(blockers, collider, (bottom + top) * 0.5f, approach, overlap: true);
                 fits = false;
             }
             return fits;
         }
 
         private static bool Sweep(RaycastHit from, Vector3 offset, float height, Walker walker, float minNormal,
-            RaycastHit[] hits, Dictionary<Collider, Vector3> blockers)
+            RaycastHit[] hits, Dictionary<Collider, List<(Vector3 Point, Vector3 Approach)>> blockers)
         {
             var start = new Vector3(from.point.x, height, from.point.z);
             Capsule(start, from.normal.y, walker, out var bottom, out var top);
@@ -429,16 +430,23 @@ namespace MCPForUnity.Editor.Tools.Playtest
             {
                 var hit = hits[i];
                 if (!walker.Solid(hit.collider) || hit.normal.y >= minNormal) continue;
-                Remember(walker, blockers, hit.collider, hit.point, approach);
+                Remember(blockers, hit.collider, hit.point, approach);
                 clear = false;
             }
             return clear;
         }
 
-        private static void Remember(Walker walker, Dictionary<Collider, Vector3> blockers, Collider collider,
-            Vector3 contact, Vector3 approach, bool overlap = false)
+        private static void Remember(Dictionary<Collider, List<(Vector3 Point, Vector3 Approach)>> blockers,
+            Collider collider, Vector3 contact, Vector3 approach, bool overlap = false)
         {
-            if (blockers.Count >= 128 || blockers.ContainsKey(collider)) return;
+            if (!blockers.TryGetValue(collider, out var contacts))
+            {
+                if (blockers.Count >= 128) return;
+                contacts = new List<(Vector3 Point, Vector3 Approach)>(MaxBlockerContacts);
+                blockers.Add(collider, contacts);
+            }
+            if (contacts.Count >= MaxBlockerContacts) return;
+
             if (overlap)
             {
                 // Overlap queries supply no surface point. Use the shape where Unity supports it.
@@ -446,8 +454,9 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     || collider is MeshCollider mesh && mesh.convex
                     ? collider.ClosestPoint(contact) : collider.bounds.ClosestPoint(contact);
             }
-            blockers.Add(collider, contact);
-            walker.BlockerApproaches[collider] = approach;
+            foreach (var sample in contacts)
+                if ((sample.Point - contact).sqrMagnitude < BlockerContactSpacing * BlockerContactSpacing) return;
+            contacts.Add((contact, approach));
         }
 
         private static void Pick(List<Vector3> points, int count, Random random, float eyeHeight, Walker walker,

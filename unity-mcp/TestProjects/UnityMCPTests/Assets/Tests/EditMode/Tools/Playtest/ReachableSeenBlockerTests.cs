@@ -1,8 +1,10 @@
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using MCPForUnity.Editor.Tools.Playtest;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
+using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 
@@ -13,6 +15,7 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
         private Camera camera;
         private Transform solids;
         private Transform visuals;
+        private BoxCollider floor;
         private readonly List<Mesh> meshes = new();
 
         [SetUp]
@@ -23,7 +26,7 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
             visuals = new GameObject("Visuals").transform;
             camera = new GameObject("Camera").AddComponent<Camera>();
             camera.transform.position = new Vector3(0, 1.6f, -3);
-            Box("Floor", new Vector3(0, -0.25f, 0), new Vector3(8, 0.5f, 10));
+            floor = Box("Floor", new Vector3(0, -0.25f, 0), new Vector3(8, 0.5f, 10));
         }
 
         [TearDown]
@@ -48,6 +51,50 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
         public void WallWithoutDrawingIsReported()
         {
             Assert.That(Reports(Wall()), Is.True);
+        }
+
+        [TestCase(0f)]
+        [TestCase(4f)]
+        public void ADrawnPostDoesNotHideTheRestOfAWideWall(float postX)
+        {
+            floor.size = new Vector3(12, 0.5f, 10);
+            var wall = Wall();
+            wall.size = new Vector3(12, 3, 0.2f);
+            Draw(RoomPart(new Vector3(postX, 1.5f, -0.2f), new Vector3(0.5f, 3, 0.2f)));
+
+            Assert.That(Reports(wall), Is.True);
+        }
+
+        [Test]
+        public void WallDrawnByAMeshWithDefaultImportSettingsIsNotReported()
+        {
+            var wall = Wall();
+            string folderName = $"ReachableSeenBlocker-{System.Guid.NewGuid():N}";
+            string folder = $"Assets/{folderName}";
+            string path = $"{folder}/Wall.obj";
+            AssetDatabase.CreateFolder("Assets", folderName);
+            try
+            {
+                File.WriteAllText(path,
+                    "o Wall\n" +
+                    "v -5 -1.5 -0.1\nv 5 -1.5 -0.1\nv 5 1.5 -0.1\nv -5 1.5 -0.1\n" +
+                    "v -5 -1.5 0.1\nv 5 -1.5 0.1\nv 5 1.5 0.1\nv -5 1.5 0.1\n" +
+                    "f 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\n");
+                AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceSynchronousImport);
+                var mesh = AssetDatabase.LoadAllAssetsAtPath(path).OfType<Mesh>().Single();
+                Assert.That(mesh.isReadable, Is.False);
+
+                var art = new GameObject("Imported wall", typeof(MeshFilter), typeof(MeshRenderer));
+                art.transform.SetParent(visuals);
+                art.transform.position = wall.transform.position;
+                art.GetComponent<MeshFilter>().sharedMesh = mesh;
+
+                Assert.That(Reports(wall), Is.False);
+            }
+            finally
+            {
+                AssetDatabase.DeleteAsset(folder);
+            }
         }
 
         [Test]

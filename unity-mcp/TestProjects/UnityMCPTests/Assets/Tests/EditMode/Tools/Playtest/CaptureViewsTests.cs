@@ -614,7 +614,7 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
             bool Move() => (bool)advance.Invoke(null, new object[]
             {
                 from, Vector3.right * 0.3f, walker, 0.35f, 0.7f, new RaycastHit[32], new Collider[32],
-                new System.Collections.Generic.Dictionary<Collider, Vector3>(), null,
+                Activator.CreateInstance(advance.GetParameters()[7].ParameterType), null,
             });
 
             Assert.That(Move(), Is.False);
