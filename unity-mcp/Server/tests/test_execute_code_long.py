@@ -28,7 +28,6 @@ def hub(monkeypatch):
     monkeypatch.setattr(PluginHub, "_registry", None)
     monkeypatch.setattr(PluginHub, "_connections", {"session": socket})
     monkeypatch.setattr(PluginHub, "_pending", {})
-    monkeypatch.setattr(PluginHub, "_send_queues", {})
     monkeypatch.setattr(PluginHub, "_resolve_session_id", AsyncMock(return_value="session"))
     monkeypatch.setattr("transport.plugin_hub._scoped_dialogs", lambda _: [])
     monkeypatch.setattr("services.tools.execute_code.get_unity_instance_from_context", AsyncMock(return_value="unity"))
@@ -43,6 +42,7 @@ async def start_command():
         task = asyncio.create_task(coro)
         tasks.append(task)
         await asyncio.sleep(0)
+        await asyncio.sleep(0)
         return task
 
     yield start
@@ -56,174 +56,147 @@ def reply_to(message, **result):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("action", "args"), [("execute", {"code": "return 42;"}), ("replay", {"index": 0})])
-async def test_long_command_and_short_overlap(hub, start_command, action, args):
-    async def send(message):
-        if message["name"] != "execute_code":
-            reply_to(message)
-
-    hub.send_json.side_effect = send
-    running = await start_command(execute_code(SimpleNamespace(), action=action, **args))
-    envelope = hub.send_json.await_args.args[0]
-    assert 200 <= envelope["timeout"] <= 220
-
-    waiting = await start_command(PluginHub.send_command_for_instance("unity", "get_editor_state", {}))
+@pytest.mark.parametrize("action", ["Execute", "rEpLaY"])
+async def test_later_command_sends_immediately_and_gets_its_own_budget(hub, monkeypatch, start_command, action):
+    running = await start_command(PluginHub.send_command("session", "execute_code", {"action": action}))
+    first = hub.send_json.await_args.args[0]
+    monkeypatch.setattr(PluginHub, "COMMAND_TIMEOUT", 0.025)
+    waiting = await start_command(PluginHub.send_command("session", "manage_scene", {}))
+    assert [call.args[0]["name"] for call in hub.send_json.await_args_list] == ["execute_code", "manage_scene"]
+    later = hub.send_json.await_args.args[0]
+    await asyncio.sleep(0.055)
     assert not waiting.done()
-    hub.send_json.assert_awaited_once()
-
-    reply_to(envelope, data=42)
-    assert (await asyncio.wait_for(running, 1))["data"] == 42
-    assert (await asyncio.wait_for(waiting, 1))["success"]
-    assert [call.args[0]["name"] for call in hub.send_json.await_args_list] == [
-        "execute_code", "get_editor_state",
-    ]
-    assert not PluginHub._pending
+    reply_to(first)
+    assert (await asyncio.wait_for(running, 0.5))["success"]
+    reply_to(later)
+    assert (await asyncio.wait_for(waiting, 0.5))["success"]
 
 
 @pytest.mark.asyncio
-async def test_waiters_keep_arrival_order_across_snippets(hub, start_command):
-    calls = []
-    replay_sent = asyncio.Event()
-
-    async def send(message):
-        if message["name"] != "execute_code":
-            # Yield before recording the send so a concurrent send can overtake it.
-            await asyncio.sleep(0)
-            reply_to(message)
-        calls.append(message)
-        if message["params"].get("action") == "replay":
-            replay_sent.set()
-
-    hub.send_json.side_effect = send
+async def test_later_snippet_gets_its_full_time_after_an_earlier_reply(hub, monkeypatch, start_command):
+    monkeypatch.setattr(PluginHub, "COMMAND_TIMEOUT", 0.25)
     running = await start_command(PluginHub.send_command("session", "execute_code", {}))
-    first = await start_command(PluginHub.send_command("session", "manage_scene", {}))
-    second = await start_command(PluginHub.send_command("session", "execute_code", {"action": "replay"}))
-    cancelled = await start_command(PluginHub.send_command("session", "manage_material", {}))
-    third = await start_command(PluginHub.send_command("session", "manage_camera", {}))
-    assert all(not waiter.done() for waiter in (first, second, cancelled, third))
-    cancelled.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await cancelled
-
-    reply_to(calls[0])
-    assert (await asyncio.wait_for(running, 1))["success"]
-    assert (await asyncio.wait_for(first, 1))["success"]
-    await asyncio.wait_for(replay_sent.wait(), 1)
-    assert not third.done()
-    assert [message["name"] for message in calls] == ["execute_code", "manage_scene", "execute_code"]
-    reply_to(calls[2])
-    assert (await asyncio.wait_for(second, 1))["success"]
-    assert (await asyncio.wait_for(third, 1))["success"]
-    assert calls[-1]["name"] == "manage_camera"
-    assert not PluginHub._pending
-    assert not PluginHub._send_queues
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("command", ["ping", "get_editor_state", "manage_scene"])
-async def test_overlap_expires_at_command_budget_without_sending(hub, monkeypatch, start_command, command):
-    async def send(message):
-        if message["name"] != "execute_code":
-            reply_to(message)
-
-    hub.send_json.side_effect = send
-    running = await start_command(PluginHub.send_command("session", "execute_code", {}))
-    envelope = hub.send_json.await_args.args[0]
+    first = hub.send_json.await_args.args[0]
     monkeypatch.setattr(PluginHub, "COMMAND_TIMEOUT", 0.08)
-    monkeypatch.setattr(PluginHub, "FAST_FAIL_TIMEOUT", 0.02)
-    waiting = await start_command(PluginHub.send_command_for_instance("unity", command, {}))
-    assert not waiting.done()
+    waiting = await start_command(PluginHub.send_command("session", "execute_code", {"action": "replay"}))
+    assert hub.send_json.await_count == 2
+    later = hub.send_json.await_args.args[0]
+    await asyncio.sleep(0.055)
+    reply_to(first)
+    await running
+    await asyncio.sleep(0.055)
+    reply_to(later)
+    assert (await asyncio.wait_for(waiting, 0.5))["success"]
 
-    result = await asyncio.wait_for(waiting, 0.5)
-    assert not result["success"]
-    assert result["data"]["reason"] == "execute_code_busy"
-    assert "still running" in result["error"]
-    hub.send_json.assert_awaited_once()
 
-    reply_to(envelope)
-    assert (await asyncio.wait_for(running, 1))["success"]
-    assert (await PluginHub.send_command("session", "manage_scene", {}))["success"]
+@pytest.mark.asyncio
+async def test_later_snippet_wait_is_capped_by_total_budget(hub, monkeypatch, start_command):
+    monkeypatch.setattr(PluginHub, "COMMAND_TIMEOUT", 0.5)
+    await start_command(PluginHub.send_command("session", "execute_code", {}))
+    monkeypatch.setattr(plugin_hub, "SNIPPET_CALL_BUDGET", 0.04)
+    response = await asyncio.wait_for(
+        PluginHub.send_command("session", "execute_code", {"action": "replay"}), 0.3,
+    )
+    assert hub.send_json.await_count == 2
+    assert_unknown(response)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["ping", "get_editor_state"])
+async def test_quick_read_is_sent_and_uses_short_deadline(hub, monkeypatch, start_command, command):
+    monkeypatch.setattr(PluginHub, "FAST_FAIL_TIMEOUT", 0.025)
+    owner = await start_command(PluginHub.send_command("session", "execute_code", {}))
+    response = await asyncio.wait_for(PluginHub.send_command_for_instance("unity", command, {}), 0.5)
+    assert response["data"]["reason"] == "execute_code_busy"
+    assert "busy with a snippet" in response["error"]
+    assert [call.args[0]["name"] for call in hub.send_json.await_args_list] == ["execute_code", command]
+    assert not owner.done()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["timeout", "cancel", "write_error", "stalled_write", "disconnect"])
+async def test_earlier_snippet_can_no_longer_extend_wait_after_it_ends(hub, monkeypatch, start_command, outcome):
+    async def send(message):
+        if message["name"] != "execute_code":
+            return
+        if outcome == "write_error":
+            raise OSError("write failed after accepting the frame")
+        if outcome == "stalled_write":
+            await asyncio.Event().wait()
+
+    hub.send_json.side_effect = send
+    monkeypatch.setattr(PluginHub, "COMMAND_TIMEOUT", 0.05)
+    owner = await start_command(PluginHub.send_command("session", "execute_code", {}))
+    monkeypatch.setattr(PluginHub, "COMMAND_TIMEOUT", 0.035)
+    request = await start_command(PluginHub.send_command("session", "manage_scene", {}))
     assert hub.send_json.await_count == 2
 
-
-@pytest.mark.asyncio
-async def test_fast_waiter_expires_while_ordinary_waiter_stays_queued(hub, monkeypatch, start_command):
-    async def send(message):
-        if message["name"] != "execute_code":
-            reply_to(message)
-
-    hub.send_json.side_effect = send
-    running = await start_command(PluginHub.send_command("session", "execute_code", {}))
-    envelope = hub.send_json.await_args.args[0]
-    monkeypatch.setattr(PluginHub, "FAST_FAIL_TIMEOUT", 0.02)
-    ordinary = await start_command(PluginHub.send_command("session", "manage_scene", {}))
-    ping = await start_command(PluginHub.send_command("session", "ping", {}))
-
-    result = await asyncio.wait_for(ping, 0.5)
-    assert result["data"]["reason"] == "execute_code_busy"
-    assert not ordinary.done()
-    hub.send_json.assert_awaited_once()
-
-    reply_to(envelope)
-    assert (await asyncio.wait_for(running, 1))["success"]
-    assert (await asyncio.wait_for(ordinary, 1))["success"]
-    assert not PluginHub._send_queues
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("owner_outcome", ["timeout", "cancelled", "send_error", "disconnect", "eviction"])
-async def test_lost_snippet_releases_waiters(hub, monkeypatch, start_command, owner_outcome):
-    fail_send = asyncio.Event()
-
-    async def send(message):
-        if message["name"] != "execute_code":
-            reply_to(message)
-        elif owner_outcome == "send_error":
-            await fail_send.wait()
-            raise OSError("send failed")
-
-    hub.send_json.side_effect = send
-    if owner_outcome == "timeout":
-        monkeypatch.setattr(PluginHub, "COMMAND_TIMEOUT", 0.07)
-    running = await start_command(PluginHub.send_command("session", "execute_code", {}))
-    envelope = hub.send_json.await_args.args[0]
-    monkeypatch.setattr(PluginHub, "COMMAND_TIMEOUT", 2)
-    waiters = [
-        await start_command(PluginHub.send_command("session", command, {}))
-        for command in ("manage_scene", "manage_material")
-    ]
-    assert all(not waiter.done() for waiter in waiters)
-
-    if owner_outcome == "cancelled":
-        running.cancel()
+    if outcome == "cancel":
+        owner.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await running
-    elif owner_outcome == "send_error":
-        fail_send.set()
-        with pytest.raises(OSError, match="send failed"):
-            await asyncio.wait_for(running, 1)
+            await owner
+    elif outcome == "disconnect":
+        handler = object.__new__(PluginHub)
+        await handler.on_disconnect(hub, 1001)
+    if outcome != "cancel":
+        assert_unknown(await asyncio.wait_for(owner, 0.3))
+    if outcome == "disconnect":
+        result = await asyncio.wait_for(request, 0.3)
+        assert not result["success"]
+        assert "disconnected" in result["error"]
     else:
-        if owner_outcome == "disconnect":
-            handler = PluginHub({"type": "websocket"}, AsyncMock(), AsyncMock())
-            await handler.on_disconnect(hub, 1001)
-        elif owner_outcome == "eviction":
-            await PluginHub._evict_connection("session", "test eviction")
-        result = await asyncio.wait_for(running, 1)
-        assert result["data"]["reason"] == "execute_code_reply_unknown"
-
-    results = await asyncio.wait_for(asyncio.gather(*waiters), 1)
-    if owner_outcome in ("disconnect", "eviction"):
-        assert all(not result["success"] for result in results)
-        hub.send_json.assert_awaited_once()
-        PluginHub._connections["session"] = hub
-    else:
-        assert all(result["success"] for result in results)
-
+        with pytest.raises(TimeoutError) as error:
+            await asyncio.wait_for(request, 0.3)
+        assert not str(error.value)
     assert not PluginHub._pending
-    assert not PluginHub._send_queues
-    handler = PluginHub({"type": "websocket"}, AsyncMock(), AsyncMock())
-    await handler._handle_command_result(CommandResultMessage(id=envelope["id"], result={"success": True}))
-    assert (await PluginHub.send_command("session", "manage_scene", {}))["success"]
+
+
+@pytest.mark.asyncio
+async def test_dialog_leaves_snippet_pending_until_unity_answers(hub, monkeypatch, start_command):
+    monkeypatch.setattr(plugin_hub, "_DIALOG_POLL_S", 0.008)
+    monkeypatch.setattr(plugin_hub, "_scoped_dialogs", lambda _: [{"title": "Build", "buttons": ["OK"]}])
+    owner = await start_command(PluginHub.send_command("session", "execute_code", {}))
+    first = hub.send_json.await_args.args[0]
+    response = await asyncio.wait_for(owner, 0.5)
+    assert_unknown(response)
+    assert "unity_dialog" in response["error"]
+    assert "waiting in Unity's queue" not in response["error"]
+    monkeypatch.setattr(plugin_hub, "_scoped_dialogs", lambda _: [])
+    monkeypatch.setattr(PluginHub, "COMMAND_TIMEOUT", 0.025)
+    next_call = await start_command(PluginHub.send_command("session", "manage_scene", {}))
+    later = hub.send_json.await_args.args[0]
+    assert later["name"] == "manage_scene"
+    await asyncio.sleep(0.055)
+    assert not next_call.done()
+    handler = object.__new__(PluginHub)
+    await handler._handle_command_result(CommandResultMessage(id=first["id"], result={"success": True}))
+    reply_to(later)
+    assert (await asyncio.wait_for(next_call, 0.5))["success"]
+    assert not PluginHub._pending
+
+
+def assert_unknown(response):
+    assert response["success"] is False
+    assert response["data"]["reason"] == "execute_code_reply_unknown"
+    assert "may still be running in Unity" in response["error"]
+    assert "get_history" in response["error"]
+    assert "Do not resend" in response["error"]
+    assert response.get("hint") != "retry"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["rpc", "batch"])
+async def test_reply_timeout_has_same_guidance_on_raw_and_batch_routes(hub, monkeypatch, route):
+    monkeypatch.setattr(PluginHub, "COMMAND_TIMEOUT", 0.025)
+    if route == "rpc":
+        response = await PluginHub.send_command("session", "execute_code", {})
+    else:
+        from transport.unity_transport import send_with_unity_instance
+        response = await send_with_unity_instance(None, "unity", "batch_execute", {
+            "commands": [{"tool": "execute_code", "params": {"action": "Replay"}}],
+        })
+    assert_unknown(response)
+    hub.send_json.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -240,7 +213,7 @@ async def test_other_editor_is_independent(hub, start_command):
     result = await asyncio.wait_for(PluginHub.send_command("other", "manage_scene", {}), 1)
     assert result["success"]
     other.send_json.assert_awaited_once()
-    hub.send_json.assert_awaited_once()
+    assert hub.send_json.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -325,7 +298,7 @@ async def test_background_pongs_keep_blocked_editor_connected(hub, monkeypatch, 
     monkeypatch.setattr(plugin_hub, "time", SimpleNamespace(monotonic=lambda: clock))
     monkeypatch.setattr(plugin_hub, "asyncio", SimpleNamespace(
         sleep=advance, get_running_loop=asyncio.get_running_loop, wait=asyncio.wait,
-        to_thread=asyncio.to_thread, TimeoutError=asyncio.TimeoutError, CancelledError=asyncio.CancelledError,
+        FIRST_COMPLETED=asyncio.FIRST_COMPLETED, create_task=asyncio.create_task, gather=asyncio.gather, to_thread=asyncio.to_thread, TimeoutError=asyncio.TimeoutError, CancelledError=asyncio.CancelledError,
     ))
     hub.send_json.side_effect = send
     result = asyncio.create_task(execute_code(SimpleNamespace(), code=f"return {seconds};"))
@@ -344,7 +317,122 @@ def test_legacy_transport_does_not_resend_code_after_receive_timeout(monkeypatch
     monkeypatch.setattr(conn, "_ensure_live_connection", Mock())
     monkeypatch.setattr(conn, "receive_full_response", Mock(side_effect=TimeoutError("Unity reply timed out")))
     monkeypatch.setattr("transport.legacy.unity_connection.Path.home", Mock())
-    result = conn.send_command("execute_code", {"action": "execute", "code": "return 42;"})
-    assert result["data"]["reason"] == "execute_code_reply_unknown"
+    monkeypatch.setattr(conn, "connect", lambda: setattr(conn, "sock", socket) or True)
+    monkeypatch.setattr("transport.legacy.unity_connection.stdio_port_registry.get_port", lambda _: 1)
+    monkeypatch.setattr("transport.legacy.unity_connection.time.sleep", Mock())
+    result = conn.send_command("execute_code", {"action": "execute", "code": "return 42;"}, max_attempts=1)
+    assert_unknown(result)
     socket.sendall.assert_called_once()
     socket.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elapsed", [181, 234])
+async def test_compile_cannot_dispatch_if_execution_budget_is_too_small(hub, monkeypatch, elapsed):
+    clock = 0
+
+    async def refresh(*_, **__):
+        nonlocal clock
+        clock = elapsed
+        return {"success": True, "data": {"compile": {"verdict": "clean"}}}
+
+    monkeypatch.setattr("services.tools.execute_code.monotonic", lambda: clock)
+    async def send(message):
+        reply_to(message)
+
+    hub.send_json.side_effect = send
+    monkeypatch.setattr("services.tools.refresh_unity.refresh_unity", refresh)
+    response = await execute_code(SimpleNamespace(), code="return 1;", refresh=True)
+    assert response["success"] is False
+    assert "Code did not run" in response["message"]
+    hub.send_json.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_standalone_tool_enforces_total_call_budget(hub, monkeypatch):
+    monkeypatch.setattr("services.tools.execute_code._CALL_BUDGET_SECONDS", 0.03)
+    hub.send_json.side_effect = lambda message: None
+    task = asyncio.create_task(execute_code(SimpleNamespace(), code="return 1;"))
+    done, _ = await asyncio.wait({task}, timeout=0.3)
+    if not done:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        pytest.fail("execute_code outlived its total call budget")
+    result = task.result()
+    assert not result["success"]
+    assert "may still be running" in result["message"]
+    hub.send_json.assert_awaited_once()
+
+
+@pytest.mark.parametrize("action", ["execute", "Replay"])
+def test_legacy_does_not_resend_reply_containing_reload(monkeypatch, action):
+    from transport.legacy import unity_connection
+
+    error = "Runtime error: could not reload level data"
+    reply = {"success": False, "code": error, "error": error}
+    send = Mock(return_value=reply)
+    monkeypatch.setattr(unity_connection, "get_unity_connection", lambda _: SimpleNamespace(send_command=send))
+    assert unity_connection.send_command_with_retry("execute_code", {"action": action}, max_retries=2) == reply
+    send.assert_called_once()
+
+
+def test_legacy_snippet_status_error_is_returned_without_retry(monkeypatch):
+    socket = Mock()
+    conn = UnityConnection(port=1, sock=socket)
+    monkeypatch.setattr(conn, "_ensure_live_connection", Mock())
+    monkeypatch.setattr("transport.legacy.unity_connection.Path.home", Mock())
+    response = Mock(return_value=b'{"status":"error","error":"Runtime error"}')
+    monkeypatch.setattr(conn, "receive_full_response", response)
+    reply = conn.send_command("execute_code", {}, max_attempts=0)
+    assert reply == {"success": False, "error": "Runtime error", "data": {"reason": "execute_code_error"}}
+    socket.sendall.assert_called_once()
+    socket.close.assert_not_called()
+
+
+def test_legacy_keeps_regular_receive_timeout_after_pre_send_retry(monkeypatch):
+    socket = Mock()
+    conn = UnityConnection(port=1, sock=socket)
+    monkeypatch.setattr(conn, "_ensure_live_connection", Mock(side_effect=[OSError("stale socket"), None]))
+    monkeypatch.setattr(conn, "connect", lambda: setattr(conn, "sock", socket) or True)
+    monkeypatch.setattr(conn, "receive_full_response", Mock(return_value=b'{"status":"success","result":{"success":true}}'))
+    monkeypatch.setattr("transport.legacy.unity_connection.Path.home", Mock())
+    monkeypatch.setattr("transport.legacy.unity_connection.time.sleep", Mock())
+    assert conn.send_command("execute_code", {}, max_attempts=1)["success"]
+    socket.sendall.assert_called_once()
+    socket.settimeout.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reply_for_earlier_read_is_not_blocked_by_a_later_snippet(hub, start_command):
+    read = await start_command(PluginHub.send_command_for_instance("unity", "read_console", {}))
+    probe = hub.send_json.await_args.args[0]
+    assert probe["name"] == "ping"
+    running = await start_command(PluginHub.send_command("session", "execute_code", {}))
+    snippet = hub.send_json.await_args.args[0]
+    read_sent = asyncio.Event()
+
+    async def send(message):
+        assert message["name"] == "read_console"
+        reply_to(message)
+        read_sent.set()
+
+    hub.send_json.side_effect = send
+    reply_to(probe, status="success", result={"message": "pong"})
+    await asyncio.wait_for(read_sent.wait(), 0.5)
+    assert (await asyncio.wait_for(read, 0.5))["success"]
+    assert not running.done()
+    reply_to(snippet)
+    assert (await asyncio.wait_for(running, 0.5))["success"]
+
+
+@pytest.mark.asyncio
+async def test_dialog_tracking_expires_without_unitys_reply(hub, monkeypatch):
+    monkeypatch.setattr(PluginHub, "COMMAND_TIMEOUT", 0.09)
+    monkeypatch.setattr(plugin_hub, "_DIALOG_POLL_S", 0.008)
+    monkeypatch.setattr(plugin_hub, "_scoped_dialogs", lambda _: [{"title": "Build", "buttons": ["OK"]}])
+    reply = await asyncio.wait_for(PluginHub.send_command("session", "execute_code", {}), 0.5)
+    assert reply["hint"] == "user_action"
+    entry = next(iter(PluginHub._pending.values()))
+    done, _ = await asyncio.wait({entry["future"]}, timeout=0.5)
+    assert done and entry["future"].cancelled()
+    assert not PluginHub._pending

@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 from transport.legacy.port_discovery import PortDiscovery
+from transport.plugin_hub import runs_snippet, snippet_reply_unknown, snippet_timed_out
 import random
 import socket
 import struct
@@ -281,7 +282,7 @@ class UnityConnection:
         attempts = max(config.max_retries,
                        5) if max_attempts is None else max_attempts
         base_backoff = max(0.5, config.retry_delay)
-        runs_code = command_type == "execute_code" and params.get("action", "execute") in ("execute", "replay")
+        runs_code = runs_snippet(command_type, params)
 
         def read_status_file(target_hash: str | None = None) -> dict | None:
             try:
@@ -403,8 +404,9 @@ class UnityConnection:
                         'message', 'Unknown Unity error')
                     if runs_code:
                         # The legacy Unity bridge may time out while the editor is still executing.
-                        reason = "execute_code_reply_unknown" if err.startswith("Command processing timed out") else "execute_code_error"
-                        return {"success": False, "error": err, "data": {"reason": reason}}
+                        if snippet_timed_out(command_type, err):
+                            return snippet_reply_unknown(err)
+                        return {"success": False, "error": err, "data": {"reason": "execute_code_error"}}
                     raise Exception(err)
                 return resp.get('result', {})
             except Exception as e:
@@ -418,11 +420,7 @@ class UnityConnection:
 
                 # After any part of an execute/replay is sent, retrying could run it twice.
                 if runs_code and send_started:
-                    return {
-                        "success": False,
-                        "error": str(e) or type(e).__name__,
-                        "data": {"reason": "execute_code_reply_unknown"},
-                    }
+                    return snippet_reply_unknown(str(e) or type(e).__name__)
 
                 # Re-discover the port for this specific instance
                 try:
@@ -866,6 +864,10 @@ def send_command_with_retry(
 
     response = conn.send_command(
         command_type, params, max_attempts=send_max_attempts)
+    # Only the connection can tell whether a failure occurred before writing bytes.
+    if runs_snippet(command_type, params):
+        return response
+
     retries = 0
     wait_started = None
     reason = _extract_response_reason(response)

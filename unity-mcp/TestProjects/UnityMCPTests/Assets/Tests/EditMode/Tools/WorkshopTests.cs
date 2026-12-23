@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -57,6 +58,26 @@ namespace MCPForUnityTests.Editor.Tools
             byte[] edited = File.ReadAllBytes(path);
             Assert.That(Add(name, destination), Does.Contain("differs"));
             Assert.That(File.ReadAllBytes(path), Is.EqualTo(edited));
+
+            string renamed = $"{folder}/{defaultFolder}/Renamed{name}.cs";
+            Assert.That(AssetDatabase.MoveAsset(path, renamed), Is.Empty);
+            string otherDestination = $"{folder}/Other";
+            Assert.That(Add(name, otherDestination), Does.Contain(renamed).And.Contain("differs"));
+            Assert.That(File.Exists($"{otherDestination}/{name}.cs"), Is.False);
+            Assert.That(File.ReadAllBytes(renamed), Is.EqualTo(edited));
+
+        }
+
+        [Test]
+        public void FindsTemplateSourceBeforeAssetImport()
+        {
+            AssetDatabase.CreateFolder("Assets", Path.GetFileName(folder));
+            string script = folder + "/LevelSettings.cs";
+            File.WriteAllText(script, "// A local edit.\npublic static class /* copied */ Tune { }\n");
+
+            string destination = folder + "/Other";
+            Assert.That(Add("Tune", destination), Does.Contain(script).And.Contain("differs"));
+            Assert.That(Directory.Exists(destination), Is.False);
         }
 
         [UnityTest, Order(-1)]
@@ -112,6 +133,68 @@ namespace MCPForUnityTests.Editor.Tools
             finally
             {
                 EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            }
+        }
+
+
+        [UnityTest, Order(-1)]
+        public IEnumerator TuneReloadsNumbersUnderCommaDecimalCultureWithoutFrameAllocations()
+        {
+            Assembly assembly = null;
+            yield return CompileTemplates(result => assembly = result);
+            var tune = assembly.GetType("Tune", throwOnError: true);
+            var refresh = (Action<bool>)tune.GetMethod("Refresh").CreateDelegate(typeof(Action<bool>));
+            var get = (Func<string, float>)tune.GetMethod("F").CreateDelegate(typeof(Func<string, float>));
+            AssetDatabase.CreateFolder("Assets", Path.GetFileName(folder));
+            string path = Path.GetFullPath(folder + "/tune.txt");
+            tune.GetField("file", BindingFlags.Static | BindingFlags.NonPublic).SetValue(null, path);
+            var previousCulture = CultureInfo.CurrentCulture;
+            var previousTint = Shader.GetGlobalVector("_workshop_test_tint");
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("tr-TR");
+                var stamp = new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                File.WriteAllText(path, "speed 2.5\n_workshop_test_tint 0.25 0.5 0.75 1\n");
+                File.SetLastWriteTimeUtc(path, stamp);
+                refresh(true);
+                Assert.That(get("speed"), Is.EqualTo(2.5f));
+                Assert.That(Shader.GetGlobalVector("_workshop_test_tint"), Is.EqualTo(new Vector4(.25f, .5f, .75f, 1)));
+
+                File.WriteAllText(path, "speed 8.75\n_workshop_test_tint 1 1 1 1\n");
+                File.SetLastWriteTimeUtc(path, stamp.AddSeconds(1));
+                refresh(true);
+                Assert.That(get("speed"), Is.EqualTo(8.75f));
+
+                File.WriteAllText(path, "speed 99\n_workshop_test_tint 1,5\n");
+                File.SetLastWriteTimeUtc(path, stamp.AddSeconds(2));
+                LogAssert.Expect(LogType.Error, "tune.txt line 2: '1,5' is not a finite number.");
+                refresh(true);
+                Assert.That(get("speed"), Is.EqualTo(8.75f));
+                Assert.That(Shader.GetGlobalVector("_workshop_test_tint"), Is.EqualTo(Vector4.one));
+
+                float speed = 0;
+                refresh(false);
+                get("speed");
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 128; i++)
+                {
+                    refresh(false);
+                    speed = get("speed");
+                }
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.That(speed, Is.EqualTo(8.75f));
+                Assert.That(allocated, Is.Zero, "Throttled frame reads");
+
+                refresh(true);
+                before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 32; i++) refresh(true);
+                allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.That(allocated, Is.Zero, "File checks with an unchanged timestamp");
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = previousCulture;
+                Shader.SetGlobalVector("_workshop_test_tint", previousTint);
             }
         }
 

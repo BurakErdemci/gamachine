@@ -21,16 +21,13 @@ from services.tools import get_unity_instance_from_context
 # Not from play_capture: importing a tool here would register it early and change the tool order.
 from services.tools._playtest_common import MAX_SIZE, MIN_SIZE, is_int, shape_image_result, validate_views
 from transport.unity_transport import send_with_unity_instance
+from transport.plugin_hub import SNIPPET_CALL_BUDGET, snippet_reply_unknown, snippet_timed_out
 from transport.legacy.unity_connection import async_send_command_with_retry
 
 
 # Leave time inside the 240 s client budget for session resolution and the hub's reply cushion.
 _EXECUTION_BUDGET_SECONDS = 210
-_CALL_BUDGET_SECONDS = 235
-_TIMEOUT_CHECK = (
-    "The program may still be running in Unity. Do not resend it. "
-    "When the Editor responds, check execute_code with action=get_history and inspect the scene or Console."
-)
+_CALL_BUDGET_SECONDS = SNIPPET_CALL_BUDGET
 
 
 @mcp_for_unity_tool(
@@ -193,10 +190,10 @@ async def execute_code(
             response = await asyncio.wait_for(request, timeout=_CALL_BUDGET_SECONDS - (monotonic() - started))
         else:
             response = await request
-    except TimeoutError:
+    except (asyncio.TimeoutError, TimeoutError):
         if not runs_code:
             raise
-        message = f"Timed out waiting for Unity. {_TIMEOUT_CHECK}"
+        message = snippet_reply_unknown("Timed out waiting for Unity.")["message"]
         if refresh:
             message = f"Project compile clean. {message}"
         return {"success": False, "message": message, "data": None}
@@ -209,12 +206,8 @@ async def execute_code(
         detail = response.get("error") or message or ""
         data = response.get("data")
         reason = data.get("reason") if isinstance(data, dict) else None
-        if reason == "execute_code_reply_unknown" or detail.startswith((
-            "Command 'execute_code' timed out",
-            "Command processing timed out",
-            "TimeoutError",
-        )):
-            message = f"{detail} {_TIMEOUT_CHECK}".strip()
+        if reason == "execute_code_reply_unknown" or snippet_timed_out("execute_code", detail):
+            message = snippet_reply_unknown(detail)["message"]
 
     result = {
         "success": response.get("success", False),

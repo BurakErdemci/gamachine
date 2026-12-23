@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using UnityEditor;
 using PackageInfo = UnityEditor.PackageManager.PackageInfo;
 using UnityEngine;
@@ -21,7 +22,8 @@ namespace MCPForUnity.Editor
                     segment.EndsWith(" ") || segment.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0))
                 return "Choose a folder under Assets.";
 
-            string destination = Directory.GetParent(Application.dataPath).FullName;
+            string project = Directory.GetParent(Application.dataPath).FullName;
+            string destination = project;
             foreach (var segment in segments)
             {
                 destination = Path.Combine(destination, segment);
@@ -37,25 +39,93 @@ namespace MCPForUnity.Editor
             string source = package == null ? null : Path.Combine(package.resolvedPath, "Templates~", filename);
             if (!File.Exists(source)) return $"The {name} template is missing from the MCP for Unity package.";
 
-            Directory.CreateDirectory(destination);
-            bool copied = false;
+            string existing = FindTemplate(name, project);
             string status;
-            try
+            if (existing != null)
             {
-                File.Copy(source, target, overwrite: false);
-                copied = true;
-                status = $"Copied {assetPath}.";
+                status = ExistingStatus(source, Path.Combine(project, existing), existing);
             }
-            catch (IOException) when (File.Exists(target))
+            else
             {
-                bool matches = File.ReadAllBytes(source).SequenceEqual(File.ReadAllBytes(target));
-                status = $"{assetPath} already exists and {(matches ? "matches" : "differs from")} the template.";
-            }
+                Directory.CreateDirectory(destination);
+                try
+                {
+                    File.Copy(source, target, overwrite: false);
+                    status = null;
+                }
+                catch (IOException) when (File.Exists(target))
+                {
+                    status = ExistingStatus(source, target, assetPath);
+                }
 
-            if (copied) AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceSynchronousImport);
+                if (status == null)
+                {
+                    AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceSynchronousImport);
+                    status = $"Copied {assetPath}.";
+                }
+            }
 
             string example = name == "SceneProgram" ? SceneExample : TuneExample;
             return $"{status} Use execute_code with refresh=true once, then run this example:\n{example}";
+        }
+
+        private static string ExistingStatus(string source, string target, string assetPath)
+        {
+            bool matches = File.ReadAllBytes(source).SequenceEqual(File.ReadAllBytes(target));
+            return $"{assetPath} already exists and {(matches ? "matches" : "differs from")} the template.";
+        }
+
+        // Match declarations on disk, including renamed scripts that Unity hasn't imported yet.
+        // Skip comments and literals so references to the template name are ignored.
+        private static readonly Regex SourceTokens = new Regex(
+            @"//[^\r\n]*|/\*[\s\S]*?\*/|(?<raw>""{3,})[\s\S]*?\k<raw>(?!"")|@""(?:""""|[^""])*""|""(?:\\.|[^""\\])*""|'(?:\\.|[^'\\])*'|(?<token>@?\w+|[{};<>])",
+            RegexOptions.CultureInvariant);
+
+        private static bool DeclaresTemplate(string source, string name)
+        {
+            if (source.IndexOf(name, StringComparison.Ordinal) < 0) return false;
+            var tokens = SourceTokens.Matches(source).Cast<Match>()
+                .Where(match => match.Groups["token"].Success)
+                .Select(match => match.Value)
+                .ToArray();
+            int scope = 0;
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                string token = tokens[i];
+                if (token == "{") scope++;
+                if (token == "}") scope--;
+                if (scope != 0) continue;
+                if (token == "namespace")
+                {
+                    while (i + 1 < tokens.Length && tokens[i + 1] != "{" && tokens[i + 1] != ";") i++;
+                    if (i + 1 < tokens.Length && tokens[i + 1] == ";") return false;
+                }
+
+                if (token == "class" && i + 2 < tokens.Length &&
+                    tokens[i + 1].TrimStart('@') == name && tokens[i + 2] != "<")
+                    return true;
+            }
+            return false;
+        }
+
+        private static string FindTemplate(string name, string project)
+        {
+            var options = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true,
+                AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System,
+            };
+            foreach (string path in Directory.EnumerateFiles(Application.dataPath, "*.cs", options))
+            {
+                string assetPath = Path.GetRelativePath(project, path).Replace('\\', '/');
+                if (assetPath.Split('/').Any(part => part.StartsWith(".", StringComparison.Ordinal) ||
+                                                    part.EndsWith("~", StringComparison.Ordinal)))
+                    continue;
+                if (DeclaresTemplate(File.ReadAllText(path), name)) return assetPath;
+            }
+
+            return null;
         }
 
         private const string SceneExample = @"return SceneProgram.Run(""Assets/Rink.prefab"", level =>

@@ -41,6 +41,45 @@ logger = logging.getLogger(__name__)
 _DIALOG_POLL_S = 2.0
 
 
+SNIPPET_CALL_BUDGET = 235
+SNIPPET_CHECK = (
+    "The program may still be running in Unity. Do not resend it. "
+    "When the Editor responds, check execute_code with action=get_history and inspect the scene or Console."
+)
+_DIALOG_ACTION = "Answer it with unity_dialog (action press) or ask the user to close it."
+
+
+def runs_snippet(command_type: str, params: dict[str, Any]) -> bool:
+    if command_type == "batch_execute":
+        commands = params.get("commands")
+        return isinstance(commands, list) and any(
+            isinstance(row, dict)
+            and row.get("tool") == "execute_code"
+            and runs_snippet("execute_code", row.get("params") or {})
+            for row in commands
+        )
+    if command_type != "execute_code":
+        return False
+    action = params.get("action") if isinstance(params, dict) else None
+    return action is None or isinstance(action, str) and action.lower() in ("execute", "replay")
+
+
+def snippet_reply_unknown(detail: str, hint: str | None = None) -> dict[str, Any]:
+    message = detail if SNIPPET_CHECK in detail else f"{detail} {SNIPPET_CHECK}".strip()
+    return MCPResponse(
+        success=False, message=message, error=message,
+        data={"reason": "execute_code_reply_unknown"}, hint=hint,
+    ).model_dump()
+
+
+def snippet_timed_out(command_type: str, error: str) -> bool:
+    return error.startswith((
+        f"Command '{command_type}' timed out",
+        "Command processing timed out",
+        "TimeoutError",
+    ))
+
+
 def _dialog_name(titles: list[str], dialogs: list[dict]) -> str:
     name = f'a dialog "{titles[0]}"' if titles[0] else "a dialog"
     first = next((dialog for dialog in dialogs if dialog["title"] == titles[0]), None)
@@ -146,8 +185,6 @@ class PluginHub(WebSocketEndpoint):
     _connections: dict[str, WebSocket] = {}
     # command_id -> future and session id
     _pending: dict[str, dict[str, Any]] = {}
-    # A session queues sends while a snippet holds the first slot or its waiters drain.
-    _send_queues: ClassVar[dict[str, dict[asyncio.Future[bool], None]]] = {}
     _lock: asyncio.Lock | None = None
     _loop: asyncio.AbstractEventLoop | None = None
     # session_id -> last pong timestamp (monotonic)
@@ -275,7 +312,6 @@ class PluginHub(WebSocketEndpoint):
                 (sid for sid, ws in cls._connections.items() if ws is websocket), None)
             if session_id:
                 cls._connections.pop(session_id, None)
-                cls._close_send_queue(session_id)
                 # Stop the ping loop for this session
                 ping_task = cls._ping_tasks.pop(session_id, None)
                 if ping_task and not ping_task.done():
@@ -309,186 +345,164 @@ class PluginHub(WebSocketEndpoint):
     # Public API
     # ------------------------------------------------------------------
     @classmethod
-    async def send_command(cls, session_id: str, command_type: str, params: dict[str, Any]) -> dict[str, Any]:
-        websocket = await cls._get_connection(session_id)
-        loop = asyncio.get_running_loop()
-        command_id = str(uuid.uuid4())
-        future: asyncio.Future = loop.create_future()
-        runs_code = command_type == "execute_code" and params.get("action", "execute") in ("execute", "replay")
-        # Compute a per-command timeout:
-        # - fast-path commands: short timeout (encourage retry)
-        # - long-running commands: allow caller to request a longer timeout via params
-        unity_timeout_s = float(cls.COMMAND_TIMEOUT)
-        server_wait_s = float(cls.COMMAND_TIMEOUT)
-        if command_type in cls._FAST_FAIL_COMMANDS:
-            fast_timeout = float(cls.FAST_FAIL_TIMEOUT)
-            unity_timeout_s = fast_timeout
-            server_wait_s = fast_timeout
-        else:
-            # Common tools pass a requested timeout in seconds (e.g., timeout_seconds=900).
-            requested = None
-            try:
-                if isinstance(params, dict):
-                    requested = params.get("timeout_seconds", None)
-                    if requested is None:
-                        requested = params.get("timeoutSeconds", None)
-            except Exception:
-                requested = None
+    def _unanswered_snippets(cls, session_id: str) -> set[asyncio.Future]:
+        return {
+            entry["future"] for entry in cls._pending.values()
+            if entry["session_id"] == session_id and entry.get("snippet") and not entry["future"].done()
+        }
 
+    @classmethod
+    async def send_command(cls, session_id: str, command_type: str, params: dict[str, Any]) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        websocket = await cls._get_connection(session_id)
+        session = await cls._registry.get_session(session_id) if cls._registry else None
+        project_name = session.project_name if session else None
+        if cls._connections.get(session_id) is not websocket:
+            return cls._unavailable_retry_response("stale_connection")
+
+        snippet = runs_snippet(command_type, params)
+        quick = command_type in cls._FAST_FAIL_COMMANDS
+        unity_timeout_s = float(cls.FAST_FAIL_TIMEOUT if quick else cls.COMMAND_TIMEOUT)
+        server_wait_s = unity_timeout_s
+        if not quick:
+            requested = params.get("timeout_seconds")
+            if requested is None:
+                requested = params.get("timeoutSeconds")
             if requested is not None:
                 try:
-                    requested_s = float(requested)
-                    # Clamp to a sane upper bound to avoid accidental infinite hangs.
-                    requested_s = max(1.0, min(requested_s, 60.0 * 60.0))
-                    unity_timeout_s = max(unity_timeout_s, requested_s)
-                    # Give the server a small cushion beyond the Unity-side timeout to account for transport overhead.
-                    server_wait_s = max(server_wait_s, requested_s + 5.0)
-                except Exception:
+                    requested_s = max(1.0, min(float(requested), 60.0 * 60.0))
+                except (TypeError, ValueError):
                     pass
+                else:
+                    unity_timeout_s = max(unity_timeout_s, requested_s)
+                    server_wait_s = max(server_wait_s, requested_s + 5.0)
 
-        deadline = loop.time() + server_wait_s
-        slot = None
-        queue = cls._send_queues.get(session_id)
-        if runs_code and queue is None:
-            queue = cls._send_queues[session_id] = {}
-        if queue is not None:
-            slot = loop.create_future()
-            queue[slot] = None
-            if len(queue) == 1:
-                slot.set_result(True)
+        earlier = cls._unanswered_snippets(session_id)
+        # Snapshot just the preceding snippets. Dispatch is immediate; only the reply clock pauses.
+        cap = started + SNIPPET_CALL_BUDGET if snippet or (earlier and not quick) else float("inf")
+        paused = bool(earlier) and not quick
+        deadline = cap if paused else min(cap, started + server_wait_s)
+        command_id = str(uuid.uuid4())
+        future = loop.create_future()
+        msg = ExecuteCommandMessage(id=command_id, name=command_type, params=params, timeout=unity_timeout_s)
+        if command_id in cls._pending:
+            raise RuntimeError(f"Duplicate command id generated: {command_id}")
+        cls._pending[command_id] = {"future": future, "session_id": session_id, "snippet": snippet}
 
-        try:
-            session = await cls._registry.get_session(session_id) if cls._registry else None
-            project_name = session.project_name if session else None
-            if slot is not None and not slot.done():
-                await asyncio.wait({slot}, timeout=max(0, deadline - loop.time()))
-            if cls._connections.get(session_id) is not websocket:
-                return cls._unavailable_retry_response("stale_connection")
-            if slot is not None:
-                if slot.done() and not slot.result():
-                    return cls._unavailable_retry_response("stale_connection")
-                if not slot.done() or loop.time() >= deadline:
-                    message = "An execute_code call is still running in this Unity Editor. Wait for it to finish."
-                    return MCPResponse(
-                        success=False, message=message, error=message, data={"reason": "execute_code_busy"}
-                    ).model_dump()
-
-            if command_id in cls._pending:
-                raise RuntimeError(f"Duplicate command id generated: {command_id}")
-            cls._pending[command_id] = {"future": future, "session_id": session_id}
-            if runs_code:
-                future.add_done_callback(lambda _: cls._release_send_slot(session_id, slot))
-
-            msg = ExecuteCommandMessage(
-                id=command_id,
-                name=command_type,
-                params=params,
-                timeout=unity_timeout_s,
-            )
-            await websocket.send_json(msg.model_dump())
-            if not runs_code:
-                cls._release_send_slot(session_id, slot)
-
-            try:
-                dialog_seen = False
-                while True:
-                    if future.done():
-                        return future.result()
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
-                        raise asyncio.TimeoutError
-                    await asyncio.wait({future}, timeout=min(_DIALOG_POLL_S, remaining))
-                    if future.done():
-                        return future.result()
-                    dialogs = await asyncio.to_thread(_scoped_dialogs, project_name)
-                    titles = list(dict.fromkeys(dialog["title"] for dialog in dialogs))
-                    # A reply or disconnect can arrive while the native probe runs.
-                    if future.done():
-                        return future.result()
-                    if titles and dialog_seen:
-                        return MCPResponse(
-                            success=False,
-                            error=(
-                                f"Unity is showing {_dialog_name(titles, dialogs)} that blocks the editor, so "
-                                f"'{command_type}' is waiting in Unity's queue and will run as soon as the dialog closes. "
-                                "Answer it with unity_dialog (action press) or ask the user to close it; "
-                                f"do not resend '{command_type}', check its effect after the dialog is closed."
-                            ),
-                            hint="user_action",
-                        ).model_dump()
-                    dialog_seen = bool(titles)
-            except PluginDisconnectedError as exc:
-                dialogs = await asyncio.to_thread(_scoped_dialogs, project_name)
-                titles = list(dict.fromkeys(dialog["title"] for dialog in dialogs))
-                error = str(exc)
-                if runs_code and not titles:
-                    return MCPResponse(
-                        success=False, error=error, data={"reason": "execute_code_reply_unknown"},
-                    ).model_dump()
-                if titles:
-                    error += (
-                        f" Unity is showing {_dialog_name(titles, dialogs)} that blocks the editor; "
-                        f"'{command_type}' may still run once it closes, so check its effect before resending. "
-                        "Answer it with unity_dialog (action press) or ask the user to close it."
-                    )
-                return MCPResponse(success=False, error=error, hint="user_action" if titles else "retry").model_dump()
-            except asyncio.TimeoutError:
-                # Match wait_for's cancellation on total timeout, never on a slice.
-                future.cancel()
-                dialogs = await asyncio.to_thread(_scoped_dialogs, project_name)
-                titles = list(dict.fromkeys(dialog["title"] for dialog in dialogs))
-                if runs_code:
-                    error = f"Unity did not respond to '{command_type}' within {server_wait_s:.1f}s."
-                    if titles:
-                        error += (
-                            f" Unity is showing {_dialog_name(titles, dialogs)} that blocks the editor. "
-                            "Answer it with unity_dialog (action press) or ask the user to close it."
-                        )
-                    return MCPResponse(
-                        success=False,
-                        error=error,
-                        data={"reason": "execute_code_reply_unknown"},
-                    ).model_dump()
-                if command_type in cls._FAST_FAIL_COMMANDS or titles:
-                    error = f"Unity did not respond to '{command_type}' within {server_wait_s:.1f}s; please retry"
-                    if titles:
-                        error += (
-                            f" Unity is showing {_dialog_name(titles, dialogs)} that blocks the editor; "
-                            f"'{command_type}' may still run once it closes, so check its effect before resending. "
-                            "Answer it with unity_dialog (action press) or ask the user to close it."
-                        )
-                    return MCPResponse(
-                        success=False,
-                        error=error,
-                        hint="user_action" if titles else "retry",
-                    ).model_dump()
-                raise
-        finally:
+        def forget() -> None:
             entry = cls._pending.get(command_id)
             if entry is not None and entry["future"] is future:
                 cls._pending.pop(command_id)
             if future.done() and not future.cancelled():
                 future.exception()
-            cls._release_send_slot(session_id, slot)
 
-    @classmethod
-    def _release_send_slot(cls, session_id: str, slot: asyncio.Future[bool] | None) -> None:
-        # Slot changes are synchronous on the hub event loop.
-        queue = cls._send_queues.get(session_id)
-        if queue is None or slot is None or slot not in queue:
-            return
-        was_first = next(iter(queue)) is slot
-        del queue[slot]
-        if not queue:
-            del cls._send_queues[session_id]
-        elif was_first:
-            next(iter(queue)).set_result(True)
+        write = asyncio.create_task(websocket.send_json(msg.model_dump()))
+        wait_for_write = {write}
+        retained = False
+        try:
+            dialog_seen = False
+            while True:
+                if future.done():
+                    result = future.result()
+                    if snippet and isinstance(result, dict) and (
+                        result.get("success") is False or result.get("status") == "error"
+                    ):
+                        error = result.get("error") or result.get("message")
+                        if isinstance(error, str) and snippet_timed_out(command_type, error):
+                            return snippet_reply_unknown(error)
+                    return result
+                earlier = {reply for reply in earlier if not reply.done()}
+                if paused and not earlier:
+                    paused = False
+                    deadline = min(cap, loop.time() + server_wait_s)
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                if write.done():
+                    try:
+                        write.result()
+                    except Exception as exc:
+                        if snippet:
+                            return snippet_reply_unknown(f"Unity command write failed: {exc or type(exc).__name__}.")
+                        raise
+                    wait_for_write.clear()
 
-    @classmethod
-    def _close_send_queue(cls, session_id: str) -> None:
-        for slot in cls._send_queues.pop(session_id, {}):
-            if not slot.done():
-                slot.set_result(False)
+                # A blocked predecessor or a stalled send still wakes on a reply, failure or deadline.
+                poll_dialog = not paused and not wait_for_write and not (quick and earlier)
+                watching = {future} | wait_for_write
+                if paused:
+                    watching.update(earlier)
+                wait = min(_DIALOG_POLL_S, remaining) if poll_dialog else remaining
+                ready, _ = await asyncio.wait(watching, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                if ready or not poll_dialog or loop.time() >= deadline:
+                    continue
+                dialogs = await asyncio.wait_for(
+                    asyncio.to_thread(_scoped_dialogs, project_name), timeout=max(0, deadline - loop.time())
+                )
+                titles = list(dict.fromkeys(dialog["title"] for dialog in dialogs))
+                if future.done():
+                    continue
+                if titles and dialog_seen:
+                    dialog = f"Unity is showing {_dialog_name(titles, dialogs)} that blocks the editor."
+                    if snippet:
+                        # The caller can address the dialog while subsequent clocks still see this snippet.
+                        expiration = loop.call_at(deadline, future.cancel)
+
+                        def finish(_: asyncio.Future) -> None:
+                            expiration.cancel()
+                            forget()
+
+                        future.add_done_callback(finish)
+                        retained = True
+                        return snippet_reply_unknown(f"{dialog} {_DIALOG_ACTION}", hint="user_action")
+                    return MCPResponse(
+                        success=False,
+                        error=(
+                            f"Unity is showing {_dialog_name(titles, dialogs)} that blocks the editor, so "
+                            f"'{command_type}' is waiting in Unity's queue and will run as soon as the dialog closes. "
+                            "Answer it with unity_dialog (action press) or ask the user to close it; "
+                            f"do not resend '{command_type}', check its effect after the dialog is closed."
+                        ),
+                        hint="user_action",
+                    ).model_dump()
+                dialog_seen = bool(titles)
+        except (PluginDisconnectedError, asyncio.TimeoutError) as exc:
+            disconnected = isinstance(exc, PluginDisconnectedError)
+            error = str(exc) if disconnected else f"Unity did not respond to '{command_type}' within {server_wait_s:.1f}s."
+            if not disconnected:
+                future.cancel()
+            if snippet:
+                detail = error if disconnected else f"Timed out waiting for Unity to answer '{command_type}'."
+                return snippet_reply_unknown(detail)
+            if quick and not disconnected and any(not reply.done() for reply in earlier):
+                message = "This Unity Editor is busy with a snippet. Wait for it to finish."
+                return MCPResponse(
+                    success=False, message=message, error=message, data={"reason": "execute_code_busy"}
+                ).model_dump()
+            # Preserve the existing dialog feedback on commands with no overlapping snippet.
+            dialogs = await asyncio.to_thread(_scoped_dialogs, project_name) if cap == float("inf") else []
+            titles = list(dict.fromkeys(dialog["title"] for dialog in dialogs))
+            if not disconnected and (quick or titles):
+                error = error.removesuffix(".") + "; please retry"
+            if titles:
+                error += (
+                    f" Unity is showing {_dialog_name(titles, dialogs)} that blocks the editor; "
+                    f"'{command_type}' may still run once it closes, so check its effect before resending. "
+                    f"{_DIALOG_ACTION}"
+                )
+            if disconnected or quick or titles:
+                return MCPResponse(success=False, error=error, hint="user_action" if titles else "retry").model_dump()
+            raise
+        finally:
+            if not retained:
+                if snippet and not future.done():
+                    future.cancel()
+                forget()
+            if not write.done():
+                write.cancel()
+            # Observe possible write failures even if a reply or disconnect arrived first.
+            await asyncio.gather(write, return_exceptions=True)
 
     @classmethod
     async def get_sessions(cls, user_id: str | None = None) -> SessionList:
@@ -616,7 +630,6 @@ class PluginHub(WebSocketEndpoint):
             # so they don't linger as orphans after a domain-reload reconnection race.
             if evicted_session_id:
                 evicted_ws = cls._connections.pop(evicted_session_id, None)
-                cls._close_send_queue(evicted_session_id)
                 old_ping = cls._ping_tasks.pop(evicted_session_id, None)
                 if old_ping and not old_ping.done():
                     old_ping.cancel()
@@ -892,7 +905,6 @@ class PluginHub(WebSocketEndpoint):
         pending_futures: list[asyncio.Future] = []
         async with lock:
             websocket = cls._connections.pop(session_id, None)
-            cls._close_send_queue(session_id)
             ping_task = cls._ping_tasks.pop(session_id, None)
             cls._last_pong.pop(session_id, None)
             keys_to_remove: list[object] = []
@@ -1163,13 +1175,12 @@ class PluginHub(WebSocketEndpoint):
         # the Unity Editor is unfocused). For fast-path commands, we do a bounded readiness probe using
         # a main-thread ping command (handled by TransportCommandDispatcher) rather than waiting on
         # register_tools (which can be delayed by EditorApplication.delayCall).
-        # An overlapping read queues directly, so its own short deadline and
-        # arrival order are preserved without an extra readiness round trip.
+        # During a snippet, send the actual read with its short deadline.
         if (
             retry_on_reload
             and command_type in cls._FAST_FAIL_COMMANDS
             and command_type != "ping"
-            and session_id not in cls._send_queues
+            and not cls._unanswered_snippets(session_id)
         ):
             # Play-stop / reimport sonrası domain reload 6 sn'yi rahat aşabiliyor;
             # 12 sn istemci tool-timeout'larının (Cursor ~30s) hâlâ güvenli altında.
@@ -1193,8 +1204,10 @@ class PluginHub(WebSocketEndpoint):
                         probe = None
 
                     data = probe.get("data") if isinstance(probe, dict) else None
-                    if isinstance(data, dict) and data.get("reason") in ("execute_code_busy", "stale_connection"):
+                    if isinstance(data, dict) and data.get("reason") == "stale_connection":
                         return probe
+                    if cls._unanswered_snippets(session_id):
+                        break
 
                     # The Unity-side dispatcher responds with {status:"success", result:{message:"pong"}}
                     if isinstance(probe, dict) and probe.get("status") == "success":
