@@ -1,5 +1,6 @@
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { BROWSER_CARD_CHANNEL, BrowserCard, privateAddress } from '../main/helpers/browser-card'
+import { BROWSER_CARD_CHANNEL, BrowserCard, FIELD_CHECK, privateAddress } from '../main/helpers/browser-card'
 import { remoteEventAllowed } from '../renderer/lib/remote/desktopRunner'
 
 const image = (jpeg: string, w = 1280, h = 800): any => ({
@@ -109,5 +110,21 @@ describe('pictures for the live card', () => {
   it('knows sign-in and payment addresses and leaves documentation alone', () => {
     for (const url of ['https://accounts.google.com/x', 'https://a.com/login', 'https://a.com/users/sign_in', 'https://a.com/checkout/1', 'https://a.com/login.php']) expect(privateAddress(url), url).toBe(true)
     for (const url of ['https://docs.unity3d.com/Manual/Authentication.html', 'https://a.com/blog/how-to-login-safely', 'about:blank']) expect(privateAddress(url), url).toBe(false)
+  })
+})
+
+describe('FIELD_CHECK', () => {
+  const asks = (html: string) => {
+    document.body.innerHTML = html
+    for (const input of document.querySelectorAll('input')) input.getClientRects = () => (input.dataset.hidden ? [] : [{}]) as unknown as DOMRectList
+    return (0, eval)(FIELD_CHECK) as boolean
+  }
+
+  it('knows a sign-in by its fields, also one that asks for the name first', () => {
+    expect(asks('<input type="password">')).toBe(true)
+    expect(asks('<input type="email" autocomplete="username webauthn">')).toBe(true)
+    expect(asks('<input autocomplete="one-time-code">')).toBe(true)
+    expect(asks('<input type="email" name="newsletter">')).toBe(false)
+    expect(asks('<input type="password" data-hidden="1">')).toBe(false)
   })
 })

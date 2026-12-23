@@ -64,8 +64,11 @@ export function privateAddress(raw: string): boolean {
   return PRIVATE_HOST.test(url.hostname) || url.pathname.split('/').some(part => PRIVATE_SEGMENT.test(part))
 }
 
-/** Asked inside a page and its frames; only `true` or `false` leaves them. */
-export const FIELD_CHECK = `!![...document.querySelectorAll('input[type=password],input[autocomplete~="one-time-code"],input[autocomplete^="cc-"]')].some(e=>e.getClientRects().length)`
+/**
+ * Asked inside a page and its frames; only `true` or `false` leaves them. A username field counts: many sign-ins
+ * ask for the account name first and for the password on the next page.
+ */
+export const FIELD_CHECK = `!![...document.querySelectorAll('input[type=password],input[autocomplete~="username"],input[autocomplete~="one-time-code"],input[autocomplete^="cc-"]')].some(e=>e.getClientRects().length)`
 
 export class BrowserCard {
   private chat: number | null = null
