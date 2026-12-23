@@ -29,7 +29,9 @@ public sealed class SceneProgram {
     readonly Dictionary<string, string> meshStamps = new();
     readonly bool overwrite;
 
-    string Stamp => "SceneProgram:" + Hash128.Compute(File.ReadAllBytes(path));
+    string Stamp => "SceneProgram:" + FileHash(path);
+    // Git may check the same file out with other line endings. That is not a hand edit.
+    static Hash128 FileHash(string file) => Hash128.Compute(Array.FindAll(File.ReadAllBytes(file), value => value != '\r'));
     static IEnumerable<Scene> Scenes => Enumerable.Range(0, SceneManager.sceneCount)
         .Select(SceneManager.GetSceneAt).Where(scene => scene.isLoaded);
 
@@ -374,7 +376,7 @@ public sealed class SceneProgram {
     }
 
     // Unity can flag freshly created skinned meshes dirty. Compare actual live and saved content.
-    static string Digest(string file) => Hash128.Compute(File.ReadAllBytes(file)) + "/" +
+    static string Digest(string file) => FileHash(file) + "/" +
         Hash128.Compute(EditorJsonUtility.ToJson(LoadAssetAtPath<Mesh>(file)));
 
     void CheckMesh(string file) {

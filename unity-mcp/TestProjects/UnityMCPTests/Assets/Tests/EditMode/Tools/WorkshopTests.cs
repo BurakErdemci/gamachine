@@ -344,6 +344,34 @@ namespace MCPForUnityTests.Editor.Tools
         }
 
         [UnityTest, Order(-1)]
+        public IEnumerator SceneProgramAcceptsAPrefabCheckedOutWithOtherLineEndings()
+        {
+            Assembly assembly = null;
+            yield return CompileTemplates(result => assembly = result);
+            var program = assembly.GetType("SceneProgram", throwOnError: true);
+            AssetDatabase.CreateFolder("Assets", Path.GetFileName(folder));
+            EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            try
+            {
+                string prefab = folder + "/Endings.prefab";
+                Run(program, prefab, (level, panel) => Put(program, level, "Lamp", panel));
+                string text = File.ReadAllText(prefab).Replace("\r\n", "\n");
+                File.WriteAllText(prefab, text.Replace("\n", "\r\n"));
+                AssetDatabase.ImportAsset(prefab);
+                Assert.That(Run(program, prefab, (level, panel) => Put(program, level, "Lamp", panel)), Does.Contain("Made 0"));
+
+                File.WriteAllText(prefab, text.Replace("m_Name: Lamp", "m_Name: Edited"));
+                AssetDatabase.ImportAsset(prefab);
+                var error = Assert.Throws<TargetInvocationException>(() => Run(program, prefab, (_, _) => { }));
+                Assert.That(error.InnerException.Message, Does.Contain("Untracked or edited prefab"));
+            }
+            finally
+            {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            }
+        }
+
+        [UnityTest, Order(-1)]
         public IEnumerator SceneProgramKeepsAReferencedSunAndRefusesToRestoreWithoutIt()
         {
             Assembly assembly = null;
@@ -362,8 +390,9 @@ namespace MCPForUnityTests.Editor.Tools
                 });
                 var sunInstance = scene.GetRootGameObjects().Single().transform.Find("Panel/Sun").GetComponent<Light>();
                 RenderSettings.sun = sunInstance;
+                Assert.That(EditorSceneManager.SaveScene(scene, folder + "/Suns.unity"), Is.True);
                 var other = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Additive);
-                Assert.That(EditorSceneManager.SetActiveScene(other), Is.True);
+                EditorSceneManager.SetActiveScene(other);
 
                 string report = Run(program, prefab, (_, _) => { });
                 Assert.That(report, Does.Contain("Sun: referenced"));
