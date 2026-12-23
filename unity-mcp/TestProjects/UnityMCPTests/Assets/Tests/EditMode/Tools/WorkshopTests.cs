@@ -108,7 +108,7 @@ namespace MCPForUnityTests.Editor.Tools
                     panel.AddComponent<BoxCollider>();
                     new GameObject("Direct Child").transform.SetParent(panel.transform, false);
                 });
-                Assert.That(report, Does.Contain("use Need: Panel/BoxCollider").And.Contain("use Put: Direct Child"));
+                Assert.That(report, Does.Contain("BoxCollider added without Need").And.Contain("Direct Child: added without Put"));
                 var instancePanel = scene.GetRootGameObjects()[0].transform.Find("Panel");
                 Assert.That(instancePanel.GetComponent<BoxCollider>(), Is.Not.Null);
                 Assert.That(instancePanel.Find("Direct Child"), Is.Not.Null);
