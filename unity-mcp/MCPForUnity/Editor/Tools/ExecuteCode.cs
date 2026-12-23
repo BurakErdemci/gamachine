@@ -511,6 +511,7 @@ namespace MCPForUnity.Editor.Tools
             foreach (var pattern in _blockedPatterns)
             {
                 if (code.IndexOf(pattern, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
                     // Mesaj bypass'ı ARTIK ÖĞRETMİYOR. Eski hâli
                     // "Disable safety checks with safety_checks=false if this is
                     // intentional" diyordu: engellenen bir deseni gören modele,
@@ -518,7 +519,11 @@ namespace MCPForUnity.Editor.Tools
                     // Bir savunmanın hata metni, o savunmanın kullanım kılavuzu
                     // olmamalı. Bayrak hâlâ var (kullanıcı bilinçli olarak
                     // kapatabilir) ama artık öneri olarak sunulmuyor.
-                    return $"Code contains blocked pattern: '{pattern}'. Rewrite the code without it, or ask the user to allow this explicitly.";
+                    string guidance = pattern == "AssetDatabase.DeleteAsset"
+                        ? "Use manage_asset(action=\"delete\", path=...) for asset deletion. Balanced mode asks for approval."
+                        : "Rewrite the code without it, or ask the user to allow this explicitly.";
+                    return $"Code contains blocked pattern: '{pattern}'. {guidance}";
+                }
             }
             return null;
         }

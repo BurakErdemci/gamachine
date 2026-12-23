@@ -207,6 +207,21 @@ namespace MCPForUnityTests.Editor.Tools
         }
 
         [UnityTest]
+        public IEnumerator Execute_SafetyChecks_BlocksAssetDeleteAndNamesApprovedTool()
+        {
+            var t = Execute("return \"assetdatabase.deleteasset\";");
+            while (!t.IsCompleted) yield return null;
+            var result = ToJObject(t.Result);
+
+            Assert.IsFalse(result.Value<bool>("success"), result.ToString());
+            var error = result.Value<string>("error");
+            StringAssert.Contains("Blocked pattern", error);
+            StringAssert.Contains("AssetDatabase.DeleteAsset", error);
+            StringAssert.Contains("manage_asset(action=\"delete\", path=...)", error);
+            StringAssert.Contains("Balanced mode asks for approval", error);
+        }
+
+        [UnityTest]
         public IEnumerator Execute_SafetyChecks_BlocksProcessStart()
         {
             var t = Execute("Process.Start(\"cmd\");");
