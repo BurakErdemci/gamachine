@@ -109,7 +109,8 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
                 Assert.AreEqual("ready", job.phase);
                 CollectionAssert.AreEqual(new[] { 1 }, job.queue[0]);
                 Assert.AreEqual(scale, Time.timeScale);
-                Assert.AreEqual(fixedDt, Time.fixedDeltaTime);
+                // Unity 6000.6 stores this as a fraction, so it comes back a rounding step away.
+                Assert.AreEqual(fixedDt, Time.fixedDeltaTime, 1e-6f);
                 Assert.AreEqual(captureDt, Time.captureDeltaTime);
                 Assert.AreEqual(background, Application.runInBackground);
                 Assert.AreEqual(gravity, UnityEngine.Physics.gravity);
