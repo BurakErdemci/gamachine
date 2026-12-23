@@ -110,9 +110,27 @@ export const HelperRoom: React.FC<{
   // Another card may be in hand: this helper's comes forward when its conversation is opened.
   const needsCard = !compacted && !approval && !!asking?.has(helper.chat_id);
   useEffect(() => { if (needsCard) onAskApproval(); }, [needsCard, helper.chat_id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.repeat) return;
+      // The message box keeps its words, so Escape leaves from there too, as it does in the crew view.
+      if (e.target instanceof Element && !e.target.closest('.helper-write') &&
+          e.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+      // The room stays mounted behind Home's full-page panels.
+      if (document.querySelector('.app[data-screen]')) return;
+      const overlays = document.querySelectorAll(
+        'dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], .chat-img-lightbox, .scene-pop, .unity.why-open',
+      );
+      if ([...overlays].some(el => !el.closest('[hidden], [aria-hidden="true"]'))) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      (onCrew ?? onBack)();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onCrew, onBack]);
   return (
-    <section className="hroom" aria-label={name} data-testid="helper-room"
-      onKeyDown={e => { if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); (onCrew ?? onBack)(); } }}>
+    <section className="hroom" aria-label={name} data-testid="helper-room">
       <header className="hroom-head">
         <div className="hroom-path">
           <button type="button" className="hroom-back" onClick={onBack} aria-label={t('tree.back', { title })} title={t('tree.back', { title })} data-testid="helper-room-back">
