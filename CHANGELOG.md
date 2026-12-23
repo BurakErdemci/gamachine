@@ -31,6 +31,11 @@ Agents can now build a good-looking place in Unity by writing the program that m
 - **Cards you decided fold into one line** and keep your choice, also after a restart.
 - **Answers are written at an even pace**, a message you send flies to its place, and pictures open without pushing the text around.
 
+### Connecting to Unity
+- **One press connects.** If Unity is closed, the switch opens your project and links up by itself. A card under the switch says where it is, and folds into one line while you keep working.
+- **It says what it does to your project.** The first time, Gamachine names the package it adds and where it lives.
+- **Every hold-up comes with its one button**: a Unity window waiting for an answer, another project open, a missing Unity version, a script error in the project. Giving up is always possible and never closes your Unity.
+
 ### Speed
 - **The window opens while the backend is still starting**, and starting no longer waits for services you do not use.
 - **Long chats stay smooth.** Only messages near the visible part are drawn, and unchanged rows are left alone while an answer comes in.
