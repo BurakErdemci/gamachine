@@ -7,7 +7,9 @@ import type { Helper } from '../../hooks/home/useHelpers';
 import { foldMarkdown } from '../../lib/foldMarkdown';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { PictureRow } from './PlayPictures';
-import { HelperLogo, StatusLamp, clock, familyOf, type HelperShown } from './HelperStrip';
+import { StillRobot } from '../robot/Robot';
+import { castOf } from '../../lib/robotPhase';
+import { StatusLamp, clock, familyOf, type HelperShown } from './HelperStrip';
 
 /** Backend `subagents.RESULT_MARKER` / `FUSE_MARKER`: how a stored system message says what it is. */
 export const HELPER_RESULT_MARKER = '[SUB-AGENT RESULT]';
@@ -61,10 +63,12 @@ const PREVIEW_CHARS = 420;
  * note, edged in the helper's model colour rather than amber, its first lines with "Show more",
  * and the "Started on its own" line under it when the parent went on because of it.
  */
-export const HelperResultCard = ({ content, helper, latest, startedTurn, workspacePath, onOpen, onOpenFile }: {
+export const HelperResultCard = ({ content, helper, no, latest, startedTurn, workspacePath, onOpen, onOpenFile }: {
   content: string;
   /** The live row from /subagents/list, when the strip has it: provider and time come from there. */
   helper?: Helper | null;
+  /** The number on its forehead (lib/robotPhase.ts `numbersOf`). */
+  no?: number;
   /** The helper's newest result: what it saw last belongs to this one and not to an older. */
   latest?: boolean;
   workspacePath?: string | null;
@@ -94,7 +98,7 @@ export const HelperResultCard = ({ content, helper, latest, startedTurn, workspa
   return <>
     <div className="msg-note is-agent" data-m={familyOf(ident)} data-testid="helper-result">
       <div className="msg-note-head">
-        <HelperLogo helper={ident} size={14} />
+        <StillRobot cast={castOf(ident.provider_type, ident.model_name)} no={no} mood={parsed.status === 'error' ? 'hurt' : parsed.status === 'done' ? 'glad' : 'shut'} className="note-bot" />
         <span className="nm">{stripBidi(parsed.name)}</span>
         <span className="md">{stripBidi(helper?.model_name || parsed.model)}</span>
         <StatusLamp status={parsed.status} t={t} />

@@ -2,29 +2,13 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useLang, type TKey } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { calm, FOLLOWED, GLIDE_PX_PER_MS, gliding } from '../../lib/motion';
-import { toolKind, toolTarget } from './ToolBlock';
 import { playCall } from '../../lib/playtest';
-import { picturePath } from '../../lib/playtest-motion';
+import { leadPhase, stepDoing, type Cast, type RobotPhase } from '../../lib/robotPhase';
+import { Robot } from '../robot/Robot';
 import type { ChatActivity, ToolCallEntry } from './types';
 
 /** A step's words stay this long, so a run of half-second steps reads as steps and not as flicker. */
 const DWELL_MS = 520;
-
-const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() || p;
-
-const NOW: Partial<Record<ReturnType<typeof toolKind>, [one: TKey, many: TKey]>> = {
-  read: ['now.readOne', 'now.read'],
-  wrote: ['now.writeOne', 'now.write'],
-  edited: ['now.editOne', 'now.edit'],
-  searched: ['now.search', 'now.search'],
-  ran: ['now.run', 'now.run'],
-  unity: ['now.unity', 'now.unity'],
-  script: ['now.unity', 'now.unity'],
-  computer: ['now.computer', 'now.computer'],
-  browser: ['now.browser', 'now.browser'],
-  planned: ['now.plan', 'now.plan'],
-  web: ['now.web', 'now.web'],
-};
 
 const plain = (s: string) => s.replace(/^\p{Extended_Pictographic}\uFE0F?\s*/u, '').replace(/(…|\.\.\.)$/, '');
 
@@ -41,11 +25,8 @@ export function nowText(
   if (running && running.success === undefined && (!detail || detail.startsWith('🔧'))) {
     const play = playCall(running);
     if (play) return t(play.args.action === 'stop' ? 'now.playEnd' : 'now.play');
-    const words = NOW[toolKind(running.tool)];
-    const target = toolTarget(running);
-    if (target && picturePath(target) && toolKind(running.tool) === 'read') return t('now.look', { ad: stripBidi(baseName(target)) });
-    if (words) return target ? t(words[0], { ad: stripBidi(baseName(target)) }) : t(words[1]);
-    return plain(t('activity.working'));
+    const doing = stepDoing(running.tool, running.args, running.summary);
+    return t(doing.key, doing.values);
   }
   if (!detail) return plain(t(text ? 'activity.writing' : 'now.think'));
   if (detail.startsWith('🔧')) return t('now.think');
@@ -55,8 +36,19 @@ export function nowText(
   return plain(stripBidi(detail));
 }
 
+/** The same moment as a phase, for the robot in front of the words: both are read from one set of facts. */
+export function nowPhase(t: Parameters<typeof nowText>[0], now: Parameters<typeof nowText>[1]): RobotPhase {
+  const detail = now.activity?.detail ?? '';
+  const last = now.steps?.length ? now.steps[now.steps.length - 1] : null;
+  const running = last && last.success === undefined && (!detail || detail.startsWith('🔧')) ? last : null;
+  if (running && !now.waiting && !now.playing && playCall(running)) return 'play';
+  const says = detail === t('activity.writing');
+  const thinks = !detail || detail.startsWith('🔧') || detail === t('activity.thinking');
+  return leadPhase({ waiting: now.waiting, playing: now.playing, running, writing: says ? !now.decided : !detail && !!now.text, detail: thinks ? null : detail });
+}
+
 /** Old words leave upwards, new ones come from below (approved motion #4), never faster than they can be read. */
-const StepText: React.FC<{ text: string }> = ({ text }) => {
+export const StepText: React.FC<{ text: string }> = ({ text }) => {
   const [shown, setShown] = useState(text);
   const [out, setOut] = useState<string | null>(null);
   const since = useRef(0);
@@ -139,21 +131,26 @@ export function useSteady(ref: React.RefObject<HTMLElement>) {
  * the thread's lower margin, so its coming and going moves nothing.
  */
 export const NowLine: React.FC<{
-  text: string; tokens?: string | null; elapsed: string; waiting?: boolean;
+  text: string; tokens?: string | null; elapsed?: string | null; waiting?: boolean;
   /** Something above already shows that work goes on: one moving sign is enough. */
   still?: boolean;
-}> = ({ text, tokens, elapsed, waiting, still }) => {
-  const ref = useRef<HTMLDivElement>(null);
+  /** Whose line it is: its robot stands at the front and acts out the same phase the words name. */
+  robot?: { cast: Cast; phase: RobotPhase };
+  lineRef?: React.RefObject<HTMLDivElement>;
+}> = ({ text, tokens, elapsed, waiting, still, robot, lineRef }) => {
+  const own = useRef<HTMLDivElement>(null);
+  const ref = lineRef ?? own;
   useSteady(ref);
   // At the start of a turn it waits for the sent words to land; they pass over this place.
   const first = useRef(elapsed === '0:00').current;
   return (
     <div ref={ref} className={`working is-on now-line${first ? ' is-first' : ''}`} data-waiting={waiting || undefined} data-still={still || undefined} aria-live="polite" data-testid="now-line">
-      {/* The seat for the agent's face; three slanted bars until it has one. */}
-      <span className="now-seat" aria-hidden="true"><i /><i /><i /></span>
-      <StepText text={text} />
+      {/* Three slanted bars where nobody's robot is given. */}
+      {robot ? <span className="now-seat has-robot" data-robots=""><Robot cast={robot.cast} phase={robot.phase} name="lead" /></span>
+        : <span className="now-seat" aria-hidden="true"><i /><i /><i /></span>}
+      {text && <StepText text={text} />}
       {tokens && <span className="working-meta">· {tokens}</span>}
-      <span className="working-meta num">{elapsed}</span>
+      {elapsed && <span className="working-meta num">{elapsed}</span>}
     </div>
   );
 };

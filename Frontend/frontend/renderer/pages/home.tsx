@@ -1210,7 +1210,7 @@ export default function Home() {
     phonePaired,
     queued: turnQueue.items, onRemoveQueued: turnQueue.remove,
     queuePaused: chat.queuePaused, onResumeQueue: chat.resumeQueue,
-    helpers: helpers.helpers, onOpenHelper: showHelper,
+    helpers: helpers.helpers, askingHelpers: helperAsking, pick: { provider: ai.aiConfig.provider_type, model: ai.aiConfig.model_name }, onOpenHelper: showHelper,
     fuse: fuseShown ? { onContinue: helpers.continueTurns, tripped: !!helpers.fuse?.tripped, held: helpers.fuse?.held ?? 0 } : null,
   };
   // Past the last message "next" is the jump-to-latest (re-arms auto-follow too).

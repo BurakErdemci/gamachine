@@ -26,17 +26,22 @@ function images(missing: string[] = []) {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
 describe('while helpers work', () => {
-  it('shows the newest picture of each, who it is and what it does; a click opens its conversation', async () => {
+  it('a robot for each at work, with what it does and the newest picture; a click opens its conversation', async () => {
     const invoke = images()
     const onOpen = vi.fn()
     const h = helper(1, { pictures: [{ path: shot('old') }, { path: shot('new') }] })
     render(<HelperWatch helpers={[h, helper(2, { pictures: [] }), helper(3, { status: 'done' })]} workspacePath={WS} onOpen={onOpen} />)
     const tile = await screen.findByTestId('helper-watch-1')
-    expect(within(tile).getByText(cevir('helper.watch.play'))).toBeTruthy()
+    const cell = screen.getByTestId('crew-cell-1')
+    expect(cell.contains(tile)).toBe(true)
+    expect(within(cell).getByText(cevir('now.play'))).toBeTruthy()
+    expect(cell.querySelector('.rb')?.getAttribute('data-phase')).toBe('play')
+    // Without a picture it is there all the same; one that was done before we looked is not.
+    expect(screen.getByTestId('crew-cell-2')).toBeTruthy()
     expect(screen.queryByTestId('helper-watch-2')).toBeNull()
-    expect(screen.queryByTestId('helper-watch-3')).toBeNull()
+    expect(screen.queryByTestId('crew-cell-3')).toBeNull()
     expect(invoke.mock.calls.every(c => c[0] === 'read-image-file' && c[2] === WS)).toBe(true)
-    fireEvent.click(within(tile).getByText('player-1'))
+    fireEvent.click(within(cell).getByText('player-1'))
     expect(onOpen).toHaveBeenCalledWith(h)
   })
 

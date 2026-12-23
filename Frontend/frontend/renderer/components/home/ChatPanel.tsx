@@ -18,8 +18,11 @@ import { messageAgent, type MessageModelCatalog } from './messageAgent';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { AnswerBody } from './AnswerBody';
 import { CardSlot, markCardDecision, showChat } from './CardSlot';
-import { NowLine, nowText } from './NowLine';
+import { nowPhase, nowText } from './NowLine';
+import { LeadLine, useLeadStand, type LeadEnd } from './LeadLine';
 import { HelperWatch } from './HelperWatch';
+import { NameSeat } from '../robot/Robot';
+import { castOf, numbersOf, type Cast } from '../../lib/robotPhase';
 import { useSendMotion } from '../../lib/sendMotion';
 import { foldClick } from '../../lib/foldMotion';
 import { addDecision, decisionsOf, deliveryVerdict, onDecisions, verdictKey, type Verdict } from '../../lib/decisions';
@@ -251,11 +254,22 @@ interface ChatPanelProps {
   onResumeQueue?: () => void;
   /** The chat's helpers, for the result cards' model and time. */
   helpers?: Helper[];
-  /** Opens a helper's read-only conversation in the workspace (by its id or its chat). */
+  /** The chat's current model, for the moment before a new turn says which one runs it. */
+  pick?: { provider?: string | null; model?: string | null };
+  /** Chats of helpers whose card is on the screen: known before their own record says so. */
+  askingHelpers?: ReadonlySet<number>;
+  /** Opens a helper's read-only conversation in the workspace (by its id or its chat). Pressing a robot ends here too. */
   onOpenHelper?: (ref: { agentId?: string; chatId?: number | null }) => void;
   /** The fuse held this chat after too many automatic turns in a row. */
   fuse?: { onContinue: () => Promise<ContinueAnswer | boolean>; tripped?: boolean; held?: number } | null;
 }
+
+/** How an answer ended, from what it carries itself. Null: nothing says so. */
+const endOf = (msg: Message | null | undefined): LeadEnd => !msg ? null
+  : msg.stopped ? 'stop'
+  : msg.took_ms != null ? 'done'
+  : msg.notices?.some(n => n.kind === 'stopped') || /(?:^|\n)❌ /.test(msg.content ?? '') ? 'fail' : null;
+const MOOD = { done: 'calm', fail: 'hurt', stop: 'shut' } as const;
 
 export const ChatPanel: React.FC<ChatPanelProps> = ({
   messages,
@@ -306,6 +320,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   queuePaused,
   onResumeQueue,
   helpers,
+  pick,
+  askingHelpers,
   onOpenHelper,
   fuse,
 }) => {
@@ -382,6 +398,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const onWriting = useCallback((id: number, on: boolean) => setWriting(was => (on ? id : was === id ? null : was)), []);
   const working = loading || (writing !== null && writing === messages[messages.length - 1]?.id);
   useEffect(() => { if (!working) setElapsedSec(0); }, [working]);
+  // Its turn is over but the results of its helpers will wake it: it waits for them, and says so.
+  const crewWaits = !loading && !(fuse?.held) && !!helpers?.some(h => h.status === 'running' && !h.dismissed);
+  const { stand: leadStand, came: leadCame, home: leadIsHome } = useLeadStand(activeConvId, working && messages.length > 0, crewWaits && messages.length > 0);
   const fmtElapsed = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 
   /**
@@ -441,8 +460,14 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
    * koddu. (API akışının kendi tipinde `gateId` alanı hiç yok:
    * `useChat.ts:29`.)
    */
-  const cardWaits = hasMcpCard || [pendingGenFiles, pendingDelete, pendingCommand, pendingQuestion].some(card => !!card && card.messageId === lastAnswer?.id);
+  // The card of a helper: that helper's robot raises its hand, not the one of the chat's own agent.
+  const cardWaits = (hasMcpCard && !mcpGate?.helper) || [pendingGenFiles, pendingDelete, pendingCommand, pendingQuestion].some(card => !!card && card.messageId === lastAnswer?.id);
   const game = loading ? playGoing(lastAnswer?.tool_calls, lastAnswer?.content ?? '') : null;
+  // The robot of the chat is the one that wrote the newest answer; its body is on the last line while it is at work.
+  const newestAnswer = messages.findLast(m => m.role === 'assistant');
+  const leadCast: Cast = loading && !newestAnswer?.provider ? castOf(pick?.provider, pick?.model) : castOf(newestAnswer?.provider, newestAnswer?.model);
+  const decidedLast = !!lastAnswer && decisionsOf(lastAnswer.id).some(d => d.at === lastAnswer.content.length && d.verdict !== 'undelivered' && d.verdict !== 'unsure');
+  const nowFacts = { waiting: cardWaits, playing: !!game, decided: decidedLast, activity, steps: lastAnswer?.tool_calls, text: lastAnswer?.content };
   const target = fixTarget.current;
   const prevRows = rowsRef.current;
   const rows: typeof prevRows = new Map();
@@ -491,7 +516,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           const settled = msgIdx < messages.length - 1 && !msg.authProvider
             && [pendingGenFiles, pendingDelete, pendingCommand, pendingQuestion, pendingFix].every(card => card?.messageId !== msg.id);
           const deps = [msg, messages[msgIdx - 1], messages[msgIdx + 1]?.role, now, t, workspacePath, handleExportToUnity,
-            openFile, mentionTitles, helpers, onOpenHelper, decisionsOf(msg.id)];
+            openFile, mentionTitles, isHelperResult(msg) ? helpers : null, onOpenHelper, decisionsOf(msg.id), leadStand !== null && msg === newestAnswer];
           const kept = settled ? prevRows.get(msg.id) : undefined;
           if (kept && kept.deps.every((d, i) => d === deps[i])) {
             rows.set(msg.id, kept);
@@ -535,6 +560,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               // "Started on its own" line when the parent went on because of it.
               <HelperResultCard
                 content={msg.content}
+                no={numbersOf(leadCast, (helpers ?? []).filter(h => !h.dismissed)).get(parseHelperResult(msg.content)?.agentId ?? '')}
                 helper={helpers?.find(h => h.agent_id === parseHelperResult(msg.content)?.agentId) ?? null}
                 latest={!messages.slice(msgIdx + 1).some(m => isHelperResult(m) && parseHelperResult(m.content)?.agentId === parseHelperResult(msg.content)?.agentId)}
                 workspacePath={workspacePath}
@@ -621,7 +647,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                 data-m={agent ? modelFamily(msg.model, agent.brand) : 'other'}
               >
                 <div className="msg-who">
-                  <span className="model-dot" aria-hidden="true" />
+                  {/* The dot keeps its place in the line; the robot hangs over it into the margin, and is away while it works below. */}
+                  <NameSeat home={msg === newestAnswer} away={leadStand !== null && msg === newestAnswer} cast={castOf(msg.provider, msg.model)} mood={MOOD[endOf(msg) ?? 'done']} />
                   <span className="who-name" data-testid="message-agent" lang="en">
                     {agent ? (agent.model ? `${agent.name} · ${agent.model}` : agent.name) : 'AI'}
                   </span>
@@ -671,7 +698,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                       msg={msg}
                       text={bodyText}
                       live={loading && msgIdx === messages.length - 1}
-                      card={cardWaits && msgIdx === messages.length - 1}
+                      card={(cardWaits || hasMcpCard) && msgIdx === messages.length - 1}
                       now={now}
                       decisions={decisionsOf(msg.id)}
                       workspacePath={workspacePath}
@@ -901,12 +928,20 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           onDecided={(gateId, verdict, what, more) => mcpTarget?.id != null && decided(mcpTarget.id, gateId, verdict, what, more)}
         />
 
-        <HelperWatch helpers={helpers} workspacePath={workspacePath} onOpen={h => onOpenHelper?.({ agentId: h.agent_id })} />
+        {/* The helpers at work. Pressing one opens its conversation today; the full-screen crew view will open from here. */}
+        <HelperWatch key={`crew${activeConvId}`} helpers={helpers} lead={leadCast} asking={askingHelpers} workspacePath={workspacePath} onOpen={h => onOpenHelper?.({ agentId: h.agent_id })} />
 
         {/* One line for the whole turn, always at the end: a counter that moves proves the turn is alive ("is it stuck?"). */}
-        {working && messages.length > 0 && (
-          <NowLine
-            text={nowText(t, { waiting: cardWaits, playing: !!game, decided: !!lastAnswer && decisionsOf(lastAnswer.id).some(d => d.at === lastAnswer.content.length && d.verdict !== 'undelivered' && d.verdict !== 'unsure'), activity, steps: lastAnswer?.tool_calls, text: lastAnswer?.content })}
+        {leadStand && (
+          <LeadLine
+            key={`lead${activeConvId}`}
+            cast={leadCast}
+            stand={leadStand}
+            came={leadCame}
+            phase={leadStand === 'crew' ? cardWaits ? 'ask' : 'wait' : nowPhase(t, nowFacts)}
+            text={leadStand === 'crew' ? t(cardWaits ? 'now.yours' : 'now.crew') : nowText(t, nowFacts)}
+            end={endOf(newestAnswer)}
+            onHome={leadIsHome}
             waiting={cardWaits}
             still={!!game && game.asked > 1}
             tokens={fmtTok(activity?.tokens) ? `${fmtTok(activity?.tokens)} token` : null}

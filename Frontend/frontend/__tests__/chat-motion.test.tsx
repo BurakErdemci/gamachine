@@ -272,7 +272,7 @@ describe('the words come at an even pace', () => {
     expect(Array.from(flow.children).map(c => c.className.split(' ')[0])).toEqual(['msg-body', 'tool-row'])
   })
 
-  it('the line of what happens now stays until the last word stands, also when the turn has ended', () => {
+  it('the line of what happens now stays until the last word stands, also when the turn has ended', async () => {
     const view = render(live(''))
     view.rerender(live(WORDS))
     pass(100)
@@ -281,7 +281,11 @@ describe('the words come at an even pace', () => {
     expect(screen.getByTestId('now-line')).toBeTruthy()
     pass(1500)
     expect(shown()).toBe(WORDS)
+    // Its words are gone with the work; the robot leaves the line for its place at the name.
+    expect(screen.queryByTestId('now-line')?.textContent ?? '').toBe('')
+    for (let i = 0; i < 4; i++) { await act(async () => {}); pass(700) }
     expect(screen.queryByTestId('now-line')).toBeNull()
+    expect(document.querySelector('[data-lead-home] .rb-still')).toBeTruthy()
   })
 
   it('only new words are wet: not a finished sentence after a pause, nor a caption that came with a picture', () => {

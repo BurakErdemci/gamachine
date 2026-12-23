@@ -7,6 +7,8 @@ import { ToolGroup } from './ToolGroup';
 import { Looks } from './PlayPictures';
 import { clockOf } from './ChatPanel';
 import type { Message } from './types';
+import { NameSeat } from '../robot/Robot';
+import { castOf } from '../../lib/robotPhase';
 import type { Helper } from '../../hooks/home/useHelpers';
 import { HelperLogo, StatusLamp, doingLine, familyOf, shownStatus } from './HelperStrip';
 
@@ -109,7 +111,7 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
           ) : msg.role === 'assistant' ? (
             <article key={msg.id ?? i} className="msg msg-ai" data-role="assistant" data-m={fam}>
               <div className="msg-who">
-                <span className="model-dot" aria-hidden="true" />
+                <NameSeat cast={castOf(helper.provider_type, helper.model_name)} />
                 <span className="who-name">{stripBidi(who)}</span>
                 {clockOf(msg.timestamp) && <time>{clockOf(msg.timestamp)}</time>}
               </div>
