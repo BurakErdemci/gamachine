@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import re
@@ -20,6 +21,48 @@ from routes.workspace_routes import require_saved_workspace_when_remote
 
 router = APIRouter(prefix="/mcp", tags=["mcp"])
 logger = logging.getLogger(__name__)
+
+_AUTO_RESUME_SETTING = "unity.auto_resume"
+_REMEMBERED_WORKSPACES_SETTING = "unity.remembered_workspaces"
+_MAX_REMEMBERED_WORKSPACES = 200
+_settings_store = None
+
+
+def _workspace_key(workspace: str) -> str:
+    return os.path.normcase(os.path.realpath(workspace))
+
+
+def _remembered_workspaces() -> list[str]:
+    if _settings_store is None:
+        return []
+    try:
+        value = json.loads(_settings_store.get_setting(_REMEMBERED_WORKSPACES_SETTING) or "[]")
+    except ValueError:
+        return []
+    return [path for path in value if isinstance(path, str)] if isinstance(value, list) else []
+
+
+def _remember_unity_intent(workspace: Optional[str], enabled: bool) -> None:
+    if not workspace or _settings_store is None or unity_mcp_disabled():
+        return
+    key = _workspace_key(workspace)
+    try:
+        previous = _remembered_workspaces()
+        updated = [path for path in previous if path != key]
+        if enabled:
+            updated.insert(0, key)
+        updated = updated[:_MAX_REMEMBERED_WORKSPACES]
+        if updated != previous:
+            _settings_store.set_setting(_REMEMBERED_WORKSPACES_SETTING, json.dumps(updated))
+    except Exception:
+        logger.exception("Could not save Unity connection intent")
+
+
+def _desktop_only() -> None:
+    from remote.ui_dispatch import REMOTE_DEVICE
+
+    if REMOTE_DEVICE.get() is not None:
+        raise HTTPException(status_code=403, detail="remote_forbidden")
 
 
 # ── A project's editor that is still opening ────────────────────────────────
@@ -197,6 +240,83 @@ class MCPFocusRequest(BaseModel):
     workspace_path: str
 
 
+class MCPAutoResumeSetting(BaseModel):
+    enabled: bool
+
+
+@router.get("/unity/auto-resume-setting")
+async def get_unity_auto_resume_setting(x_session_token: str = Header(alias="X-Session-Token", default="")):
+    _check_token(x_session_token)
+    _desktop_only()
+    return {"enabled": _auto_resume_enabled()}
+
+
+def _auto_resume_enabled() -> bool:
+    return _settings_store is not None and _settings_store.get_setting(_AUTO_RESUME_SETTING) != "0"
+
+
+@router.put("/unity/auto-resume-setting")
+async def set_unity_auto_resume_setting(
+    request: MCPAutoResumeSetting, x_session_token: str = Header(alias="X-Session-Token", default="")
+):
+    _check_token(x_session_token)
+    _desktop_only()
+    async with unity_mcp_manager.mcp_lock:
+        _settings_store.set_setting(_AUTO_RESUME_SETTING, "1" if request.enabled else "0")
+    return {"enabled": request.enabled}
+
+
+class MCPAutoResumeRequest(BaseModel):
+    workspace_path: str
+    language: Optional[str] = None
+
+
+@router.post("/unity/auto-resume")
+async def auto_resume_unity(
+    request: MCPAutoResumeRequest, background_tasks: BackgroundTasks,
+    x_session_token: str = Header(alias="X-Session-Token", default=""),
+):
+    _check_token(x_session_token)
+    _desktop_only()
+    if unity_mcp_disabled() or not request.workspace_path:
+        return {"status": "skipped"}
+    manager = unity_mcp_manager
+    workspace = request.workspace_path
+    key = _workspace_key(workspace)
+
+    def eligible():
+        if not _auto_resume_enabled() or key not in _remembered_workspaces():
+            return False
+        selected = _settings_store.get_last_workspace(1)
+        return bool(selected and _workspace_key(selected) == key and not manager.enabled and not manager.is_running())
+
+    async with manager.mcp_lock:
+        if key in manager.auto_resume_attempts or not eligible():
+            return {"status": "skipped"}
+        manager.auto_resume_attempts.add(key)
+        generation = manager.generation
+
+    current_package = await asyncio.to_thread(manager.package_is_current, workspace)
+    async with manager.mcp_lock:
+        if not current_package or generation != manager.generation or not eligible():
+            return {"status": "skipped"}
+        if not manager.start_server(reason="auto_resume"):
+            return {"status": "skipped"}
+        manager.reset_supervision()
+        if request.language in ("tr", "en"):
+            manager.language = request.language
+        manager.enabled = True
+        manager.generation += 1
+        manager.auto_resume_generation = manager.generation
+        manager.active_workspace = workspace
+        _remember_unity_intent(workspace, True)
+        background_tasks.add_task(
+            _schedule_readiness, manager, workspace, generation=manager.generation,
+            timeout=_SERVER_READY_TIMEOUT_S, bring_forward=False,
+        )
+        return {"status": "started", "generation": manager.generation}
+
+
 class MCPToggleRequest(BaseModel):
     enabled: bool
     workspace_path: Optional[str] = None
@@ -206,6 +326,8 @@ class MCPToggleRequest(BaseModel):
     wait_for_editor: bool = False
     press_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
     generation: Optional[int] = None
+    # Leaving a workspace cancels its in-flight press but keeps the user's saved preference.
+    preserve_memory: bool = False
 
 
 @router.post("/unity/toggle")
@@ -227,7 +349,13 @@ async def toggle_unity_mcp(req: MCPToggleRequest, background_tasks: BackgroundTa
             return await _stop_press(req)
         unity_mcp_manager.reset_supervision()
         if req.enabled:
-            return await start_mcp_for(req.workspace_path, background_tasks, language)
+            result = await start_mcp_for(req.workspace_path, background_tasks, language)
+            active = unity_mcp_manager.active_workspace
+            if req.workspace_path and active and unity_project_presence._same_dir(active, req.workspace_path):
+                _remember_unity_intent(req.workspace_path, True)
+            return result
+        if not req.preserve_memory:
+            _remember_unity_intent(req.workspace_path, False)
         return stop_mcp(req.workspace_path)
 
 
@@ -265,15 +393,23 @@ async def _resume_workspace(manager):
 async def _stop_press(req):
     manager = unity_mcp_manager
     if req.press_id is not None:
-        _cancelled_presses[(req.workspace_path, req.press_id)] = None
+        key = (req.workspace_path, req.press_id)
+        # An explicit cancel can also be followed by a stale cleanup for the same press.
+        _cancelled_presses[key] = _cancelled_presses.get(key, False) or not req.preserve_memory
         if len(_cancelled_presses) > 1024:
             _cancelled_presses.popitem(last=False)
         if manager.active_press != req.press_id:
             return {"status": "ignored"}
     generation = manager.active_press_generation if req.press_id is not None else manager.generation
-    if (req.generation is not None and generation != req.generation
-            or manager.active_workspace != req.workspace_path):
+    active = manager.active_workspace
+    same_workspace = active == req.workspace_path or (
+        req.press_id is None and active and req.workspace_path
+        and unity_project_presence._same_dir(active, req.workspace_path)
+    )
+    if (req.generation is not None and generation != req.generation) or not same_workspace:
         return {"status": "ignored"}
+    if not req.preserve_memory:
+        _remember_unity_intent(req.workspace_path, False)
     if req.press_id is not None and manager.press_owner != req.press_id:
         manager.enabled, manager.active_workspace = manager.press_origin
         manager.generation += 1
@@ -303,7 +439,13 @@ async def _prepare_press(workspace_path, background_tasks, language, press_id):
         raise _refused(409, "not_project")
 
     async with manager.mcp_lock:
-        if (workspace_path, press_id) in _cancelled_presses:
+        key = (workspace_path, press_id)
+        if key in _cancelled_presses:
+            if _cancelled_presses[key] and (
+                not manager.active_workspace
+                or not unity_project_presence._same_dir(manager.active_workspace, workspace_path)
+            ):
+                _remember_unity_intent(workspace_path, False)
             return {"status": "cancelled"}
         manager.reset_supervision()
         if language in ("tr", "en"):
@@ -356,6 +498,7 @@ async def _prepare_press(workspace_path, background_tasks, language, press_id):
     background_tasks.add_task(_schedule_readiness, manager, workspace_path, generation=generation,
                               timeout=_SERVER_READY_TIMEOUT_S, bring_forward=facts["editor"] == "open",
                               scoped_focus=True)
+    _remember_unity_intent(workspace_path, True)
     return {"status": "started" if started else "already_running", "generation": generation,
             "server_started": started, "port": manager.mcp_port, "package_installed": installed,
             "package_added": package_added, **facts}
@@ -477,6 +620,8 @@ async def get_unity_mcp_status(workspace: Optional[str] = None, x_session_token:
     status.update(facts)
     if workspace:
         status["workspace_active"] = isinstance(active, str) and unity_project_presence._same_dir(active, workspace)
+        if status["workspace_active"] and generation == unity_mcp_manager.auto_resume_generation:
+            status["auto_resuming"] = True
         if not status["workspace_active"]:
             if status.get("reason_code") in ("bridge_compile_failed", "project_compile_failed"):
                 status.pop("reason_code", None)
@@ -533,5 +678,7 @@ async def get_unity_console(x_session_token: str = Header(alias="X-Session-Token
         return {"logs": [], "connected": False, "error": str(e)}
 
 
-def create_mcp_router():
+def create_mcp_router(settings_store):
+    global _settings_store
+    _settings_store = settings_store
     return router

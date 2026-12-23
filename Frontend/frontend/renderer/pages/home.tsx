@@ -18,7 +18,7 @@ import { CliLoginPanel } from '../components/home/CliLoginPanel';
 import { ChatPanel } from '../components/home/ChatPanel';
 import type { ProviderReady } from '../components/home/types';
 import { SettingsScreen } from '../components/home/settings/SettingsScreen';
-import { APP_VERSION } from '../components/home/settings/SettingsPages';
+import { APP_VERSION, UnitySettingsAPI } from '../components/home/settings/SettingsPages';
 import type { SettingsPage } from '../components/home/settings/pages';
 import { ExportModal } from '../components/home/ExportModal';
 import { ModelSelector } from '../components/home/ModelSelector';
@@ -169,7 +169,7 @@ export default function Home() {
   const me = useDisplayName(API, !auth.isLoading);
   const fs = useFileSystem(API, auth.user, showToast as any);
   const unityLauncher = useRef<UnityLauncher | null>(null);
-  const ai = useAIConfig(API, auth.user, showToast as any, fs.workspacePath, unityLauncher);
+  const ai = useAIConfig(API, auth.user, showToast as any, fs.workspacePath, unityLauncher, fs.savedWorkspacePath);
   const hasAutoLoadedRef = useRef(false);
   
   const chat = useChat(
@@ -1201,27 +1201,29 @@ export default function Home() {
 
   // Pieces the desktop frame and the phone shell (components/phone/PhoneShell.tsx) both draw.
   const settingsScreen = (
-    <SettingsScreen
-      open={ai.showSettings} page={settingsPage} onPageChange={setSettingsPage}
-      aiConfig={ai.aiConfig} availableModels={ai.availableModels} providersWithKeys={ai.providersWithKeys}
-      providersWithKeysLoaded={ai.providersWithKeysLoaded}
-      onClose={closeSettings} onLogout={handleLogout} onDeleteKey={ai.deleteApiKey}
-      defaultModel={ai.defaultConfig} onSaveDefaultModel={ai.saveDefaultModel}
-      onSaveApiKey={ai.saveApiKey} onUseCustomModel={ai.applyCustomModel}
-      unityMcpStatus={ai.unityMcpStatus} unityMcpToggling={ai.unityMcpToggling} onToggleUnityMcp={ai.toggleUnityMcp}
-      unityProjectName={unityProjectName}
-      lang={lang} onLangChange={setLang}
-      approvalMode={chat.generationMode} onApprovalModeChange={(m) => chat.setGenerationMode(m, 'settings')}
-      autoTitles={autoTitles.autoTitles} autoTitlesSaving={autoTitles.autoTitlesSaving}
-      onToggleAutoTitles={autoTitles.toggleAutoTitles}
-      dictationAutoLang={dictation.autoLanguageCpu} dictationAutoLangSaving={dictation.autoLanguageCpuSaving}
-      onToggleDictationAutoLang={dictation.toggleAutoLanguageCpu}
-      onRemoteStatus={remote.setStatus}
-      usage={usage.data} user={auth.user} API={API} http={axios} showToast={showToast as any}
-      userName={me.name} onSaveName={me.saveName}
-      onOpenProfile={openProfile} onProfileReset={() => { void profileStats.afterReset(); }}
-      onOpenGuide={() => guide.openGuide()} onReplayTour={() => guide.openTour(1)} tourSteps={guide.coreSteps}
-    />
+    <UnitySettingsAPI.Provider value={backendReady && ipc && !isRemotePage() ? API : ''}>
+      <SettingsScreen
+        open={ai.showSettings} page={settingsPage} onPageChange={setSettingsPage}
+        aiConfig={ai.aiConfig} availableModels={ai.availableModels} providersWithKeys={ai.providersWithKeys}
+        providersWithKeysLoaded={ai.providersWithKeysLoaded}
+        onClose={closeSettings} onLogout={handleLogout} onDeleteKey={ai.deleteApiKey}
+        defaultModel={ai.defaultConfig} onSaveDefaultModel={ai.saveDefaultModel}
+        onSaveApiKey={ai.saveApiKey} onUseCustomModel={ai.applyCustomModel}
+        unityMcpStatus={ai.unityMcpStatus} unityMcpToggling={ai.unityMcpToggling} onToggleUnityMcp={ai.toggleUnityMcp}
+        unityProjectName={unityProjectName}
+        lang={lang} onLangChange={setLang}
+        approvalMode={chat.generationMode} onApprovalModeChange={(m) => chat.setGenerationMode(m, 'settings')}
+        autoTitles={autoTitles.autoTitles} autoTitlesSaving={autoTitles.autoTitlesSaving}
+        onToggleAutoTitles={autoTitles.toggleAutoTitles}
+        dictationAutoLang={dictation.autoLanguageCpu} dictationAutoLangSaving={dictation.autoLanguageCpuSaving}
+        onToggleDictationAutoLang={dictation.toggleAutoLanguageCpu}
+        onRemoteStatus={remote.setStatus}
+        usage={usage.data} user={auth.user} API={API} http={axios} showToast={showToast as any}
+        userName={me.name} onSaveName={me.saveName}
+        onOpenProfile={openProfile} onProfileReset={() => { void profileStats.afterReset(); }}
+        onOpenGuide={() => guide.openGuide()} onReplayTour={() => guide.openTour(1)} tourSteps={guide.coreSteps}
+      />
+    </UnitySettingsAPI.Provider>
   );
   // The chat's props as one object, and the panel itself passed in: the desktop stage keeps its
   // <ChatPanel> and <McpUnknownTray> inline, and each <ChatPanel> names the workspace-check prop
@@ -1540,6 +1542,7 @@ export default function Home() {
           <UnityMcpToggle
             status={ai.unityMcpStatus}
             toggling={ai.unityMcpToggling}
+            autoResuming={ai.unityAutoResuming}
             reason={ai.unityMcpReason}
             reasonCode={ai.unityMcpReasonCode}
             reasonLines={ai.unityMcpReasonLines}

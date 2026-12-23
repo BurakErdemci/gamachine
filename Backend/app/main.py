@@ -449,7 +449,7 @@ app.include_router(create_subagent_router(db, list_models=_config_router.list_mo
 app.include_router(create_profile_router(db))
 app.include_router(create_chat_files_router(db))
 app.include_router(create_usage_router(usage_service))
-app.include_router(create_mcp_router())
+app.include_router(create_mcp_router(db))
 app.include_router(create_scene_editor_router(db))
 app.include_router(create_transcribe_router(db))
 app.include_router(create_claude_session_router(db))
