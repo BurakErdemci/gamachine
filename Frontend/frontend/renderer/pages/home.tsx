@@ -61,6 +61,7 @@ import { useMCPApproval } from '../hooks/home/useMCPApproval';
 import { useHelpers, helperNudge } from '../hooks/home/useHelpers';
 import { useTurnQueue } from '../hooks/home/useTurnQueue';
 import { HelperStrip } from '../components/home/HelperStrip';
+import { CrewPill, type RobotsAre } from '../components/crew/CrewPill';
 import { HelperPane, HelperTabLabel } from '../components/home/HelperPane';
 import { useChatNotifications } from '../hooks/home/useChatNotifications';
 import { useAutoScroll } from '../hooks/home/useAutoScroll';
@@ -238,6 +239,10 @@ export default function Home() {
     API, token: auth.user?.sessionToken, conversationId: chat.activeConvId, active: chat.loading,
     local: chat.queue, removeLocal: chat.deleteQueued,
   });
+  // The crew, full screen, opened from outside the chat; and whether the chat's robots can be seen.
+  const [crewOpen, setCrewOpen] = useState(false);
+  const [robots, setRobots] = useState<RobotsAre>('none');
+  useEffect(() => { setCrewOpen(false); }, [chat.activeConvId]);
   // One helper conversation at a time in the workspace (D2): a new one takes the tab's place.
   const [openHelperId, setOpenHelperId] = useState<string | null>(null);
   useEffect(() => { setOpenHelperId(null); }, [chat.activeConvId]);
@@ -1211,15 +1216,23 @@ export default function Home() {
     queued: turnQueue.items, onRemoveQueued: turnQueue.remove,
     queuePaused: chat.queuePaused, onResumeQueue: chat.resumeQueue,
     helpers: helpers.helpers, askingHelpers: helperAsking, pick: { provider: ai.aiConfig.provider_type, model: ai.aiConfig.model_name }, onOpenHelper: showHelper,
+    crew: phone ? null : {
+      fetchedAt: helpers.fetchedAt, opened: crewOpen, onOpened: setCrewOpen, onRobots: setRobots,
+      onStop: id => { void helpers.stop(id); }, onStopAll: () => { void helpers.stopAll(); }, onClear: () => { void helpers.dismissFinished(); },
+      onBringCard: id => { void mcp.poll(id); },
+    },
     fuse: fuseShown ? { onContinue: helpers.continueTurns, tripped: !!helpers.fuse?.tripped, held: helpers.fuse?.held ?? 0 } : null,
   };
   // Past the last message "next" is the jump-to-latest (re-arms auto-follow too).
   const stepMessage = (direction: ChatNavDirection) => stepChatMessage(threadRef.current, direction, () => {
     chatScroll.scrollToBottom(); setHasUnreadBelow(false);
   });
-  // The helpers strip sits in the thread wrap, above the scroller: it is drawn whenever the open chat has a
-  // helper, not only while ChatPanel draws messages, and an opened list never scrolls out of reach.
-  const helperStrip = (
+  // Above the scroller, in the thread wrap. On the desktop only the way to the robots, when they are out of sight;
+  // the phone has no crew screen and keeps the strip with its list.
+  const helperStrip = !phone ? (
+    <CrewPill helpers={helpers.helpers} asking={helperAsking} robots={robots} onOpen={() => setCrewOpen(true)}
+      onFind={() => { chatScroll.scrollToBottom(); setHasUnreadBelow(false); }} />
+  ) : (
     <HelperStrip
       helpers={helpers.helpers}
       fetchedAt={helpers.fetchedAt}

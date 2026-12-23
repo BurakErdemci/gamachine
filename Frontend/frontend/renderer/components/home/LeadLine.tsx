@@ -41,7 +41,8 @@ export const LeadLine: React.FC<{
   /** It came to the line before our eyes. */
   came?: boolean;
   end: LeadEnd; onHome: () => void;
-}> = ({ cast, stand, came, phase, text, waiting, still, tokens, elapsed, end, onHome }) => {
+  onOpen?: (from: HTMLElement) => void;
+}> = ({ cast, stand, came, phase, text, waiting, still, tokens, elapsed, end, onHome, onOpen }) => {
   // The end of its own turn is worth a look; after a wait for others it just goes.
   const worked = useRef(false);
   if (stand !== 'bye') worked.current = stand === 'work';
@@ -74,6 +75,6 @@ export const LeadLine: React.FC<{
   }, [stand]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
-    <NowLine lineRef={place} text={now.text} waiting={waiting && now.phase === 'ask'} still={still} tokens={stand === 'work' ? tokens : null} elapsed={stand === 'work' ? elapsed : null} robot={{ cast, phase: now.phase }} />
+    <NowLine lineRef={place} text={now.text} waiting={waiting && now.phase === 'ask'} still={still} tokens={stand === 'work' ? tokens : null} elapsed={stand === 'work' ? elapsed : null} robot={{ cast, phase: now.phase }} onRobot={onOpen} />
   );
 };

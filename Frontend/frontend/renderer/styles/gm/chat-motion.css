@@ -214,6 +214,8 @@ code.decided-what { font-size: 13px; color: var(--ink); }
 /* the chat's own robot on the last line: it hangs into the margin, the words stand where they always stood */
 .now-seat.has-robot { --rb: 44px; position: relative; }
 .now-seat.has-robot .rb { position: absolute; right: -4px; bottom: -3px; }
+.now-open { position: absolute; right: -6px; bottom: -5px; width: 48px; height: 42px; padding: 0; border: 0; background: none; cursor: pointer; pointer-events: auto; }
+.now-open:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 /* and at a name */
 .who-dot { position: relative; }
 .model-dot.who-dot.is-taken { background: none; box-shadow: none; }

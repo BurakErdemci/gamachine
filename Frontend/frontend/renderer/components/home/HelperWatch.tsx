@@ -4,13 +4,13 @@ import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { NewsContext, useArrival, useNews } from '../../lib/arrival';
 import { calm, gliding, holdRoom } from '../../lib/motion';
-import { isScriptTool } from '../../lib/scriptReply';
-import { castOf, helperDoing, missedSteps, numbersOf, type Cast, type Doing } from '../../lib/robotPhase';
+import { castOf, numbersOf, type Cast } from '../../lib/robotPhase';
 import type { Helper } from '../../hooks/home/useHelpers';
 import { Robot } from '../robot/Robot';
 import { stage, type Rig } from '../robot/stage';
+import type { RobotsAre } from '../crew/CrewPill';
 import { NOD, SEND } from '../robot/poses';
-import { usePaced } from '../robot/usePaced';
+import { useDoing } from '../robot/useDoing';
 import { PlaytestGallery, useLightbox, useShots, type OpenPicture } from './PlayPictures';
 import { StepText, useSteady } from './NowLine';
 
@@ -19,20 +19,23 @@ const TRIED = 3;
 /** At most this many helpers have a picture in the chat; every one of them has its robot. */
 export const WATCH_MOST = 3;
 
-const CLI_NAME: Record<Cast, string> = {
+export const CLI_NAME: Record<Cast, string> = {
   claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', copilot: 'Copilot', cursor: 'Cursor', opencode: 'OpenCode', kimi: 'Kimi Code', other: '',
 };
 
-const Shot: React.FC<{ helper: Helper; workspacePath?: string | null; onShow: (picture: OpenPicture) => void }> = ({ helper, workspacePath, onShow }) => {
-  const all = (helper.pictures ?? []).map(p => p.path);
-  // The picture on the page stays until a newer one is in hand, even when the list has forgotten it.
+/** The newest of `all` that can be shown, and every one that can. The one shown stays until a newer one is in hand, even when the list has forgotten it. */
+export function useNewestPicture(all: string[], workspacePath?: string | null): { path: string; url: string; paths: string[]; urls: ReadonlyMap<string, string | null> } | null {
   const held = useRef<string>();
   const newest = all.slice(-TRIED);
   const urls = useShots(held.current && !newest.includes(held.current) ? [held.current, ...newest] : newest, workspacePath);
   const path = [...newest].reverse().find(p => urls.get(p)) ?? (held.current && urls.get(held.current) ? held.current : undefined);
   useEffect(() => { if (path) held.current = path; }, [path]);
-  if (!path) return null;
-  return <ShotPlace id={helper.agent_id} path={path} url={urls.get(path)!} paths={(all.includes(path) ? all : [...all, path]).filter(p => urls.get(p) !== null)} workspacePath={workspacePath} onShow={onShow} />;
+  return path ? { path, url: urls.get(path)!, paths: (all.includes(path) ? all : [...all, path]).filter(p => urls.get(p) !== null), urls } : null;
+}
+
+const Shot: React.FC<{ helper: Helper; workspacePath?: string | null; onShow: (picture: OpenPicture) => void }> = ({ helper, workspacePath, onShow }) => {
+  const newest = useNewestPicture((helper.pictures ?? []).map(p => p.path), workspacePath);
+  return newest && <ShotPlace id={helper.agent_id} path={newest.path} url={newest.url} paths={newest.paths} workspacePath={workspacePath} onShow={onShow} />;
 };
 
 /** The game as its player saw it last: a still picture that opens its place once and then only changes what is in it. */
@@ -53,29 +56,9 @@ const isFresh = (h: Helper) => h.status === 'running' && !!h.progress && (h.prog
 /** The bow a helper makes at the end of its work, before it goes. */
 const LAST_LOOK_MS = { done: 1200, fail: 1500, stop: 1100 } as const;
 
-/** What it does now, and the steps nobody saw because they began and ended between two reads of its record. */
-function useDoing(h: Helper, asking?: ReadonlySet<number>): Doing {
-  const before = useRef(h.progress ?? null);
-  const seen = useRef({ step: '', picture: h.pictures?.at(-1)?.path, plays: false });
-  const step = h.progress?.phase === 'running_tool' ? h.progress.step?.tool ?? '' : '';
-  const picture = h.pictures?.at(-1);
-  // A program says nothing about itself, but a new picture of the game while it runs does: it plays.
-  if (step !== seen.current.step) seen.current = { step, picture: seen.current.picture, plays: false };
-  if (picture && picture.path !== seen.current.picture) {
-    seen.current = { step, picture: picture.path, plays: picture.kind === 'game' && isScriptTool(step) };
-  }
-  let truth = helperDoing(h, asking);
-  if (seen.current.plays && truth.phase === 'run') truth = { phase: 'play', key: 'now.play' };
-  return usePaced(truth, `${truth.phase} ${truth.key} ${truth.values?.ad ?? truth.values?.n ?? ''} ${h.progress?.steps_done ?? ''}`, () => {
-    const missed = missedSteps(before.current, h.progress);
-    before.current = h.progress ?? null;
-    return missed;
-  });
-}
-
 const Member: React.FC<{
   helper: Helper; no?: number; asking?: ReadonlySet<number>; picture: boolean; workspacePath?: string | null;
-  onOpen?: (h: Helper) => void; onShow: (picture: OpenPicture) => void; onGone: (id: string) => void;
+  onOpen?: (h: Helper, from: HTMLElement) => void; onShow: (picture: OpenPicture) => void; onGone: (id: string) => void;
 }> = ({ helper, no, asking, picture, workspacePath, onOpen, onShow, onGone }) => {
   const { t } = useLang();
   const cell = useArrival<HTMLLIElement>();
@@ -131,7 +114,7 @@ const Member: React.FC<{
   return (
     <li ref={cell} className="crew-cell" data-id={helper.agent_id} data-phase={doing.phase} data-testid={`crew-cell-${helper.agent_id}`}>
       {picture && <Shot helper={helper} workspacePath={workspacePath} onShow={onShow} />}
-      <button type="button" className="crew-bot" title={t('helper.openConv')} onClick={() => onOpen?.(helper)}>
+      <button type="button" className="crew-bot" title={t('crewView.open', { ad: stripBidi(helper.name) })} onClick={e => onOpen?.(helper, e.currentTarget)}>
         <Robot ref={rig} cast={cast} phase={doing.phase} no={no} />
         <span className="crew-words">
           <span className="nm">{stripBidi(helper.name)}</span>
@@ -148,7 +131,7 @@ const Member: React.FC<{
  * out its real work, what that is in a few words, and over the one that plays the game as it saw it last.
  * One that is done carries its result down to the agent and its place closes.
  */
-export const HelperWatch: React.FC<{ helpers?: Helper[]; asking?: ReadonlySet<number>; workspacePath?: string | null; onOpen?: (h: Helper) => void; /** Somebody of the crew is still on the page, also after the work is over. */ onHere?: (on: boolean) => void }> = ({ helpers = [], asking, workspacePath, onOpen, onHere }) => {
+export const HelperWatch: React.FC<{ helpers?: Helper[]; asking?: ReadonlySet<number>; workspacePath?: string | null; onOpen?: (h: Helper, from: HTMLElement) => void; /** Somebody of the crew is still on the page, also after the work is over. */ onHere?: (on: boolean) => void; onRobots?: (are: RobotsAre) => void }> = ({ helpers = [], asking, workspacePath, onOpen, onHere, onRobots }) => {
   const [, redraw] = useReducer((n: number) => n + 1, 0);
   // Who is on the page: everybody at work, and those who finished before our eyes until they have left.
   const here = useRef(new Map<string, Helper>()).current;
@@ -162,11 +145,12 @@ export const HelperWatch: React.FC<{ helpers?: Helper[]; asking?: ReadonlySet<nu
   const gone = useRef((id: string) => { here.delete(id); flushSync(redraw); }).current;
   const anybody = crew.length > 0;
   useLayoutEffect(() => { onHere?.(anybody); return () => onHere?.(false); }, [anybody, onHere]);
+  useEffect(() => { if (!anybody) onRobots?.('none'); }, [anybody, onRobots]);
   // Here and not in the cell: a picture somebody is looking at stays when its helper is done.
   const [show, dialog] = useLightbox(workspacePath);
   return <>
     {crew.length > 0 && (
-      <Crew ids={crew.map(h => h.agent_id).join()} fresh={crew.some(isFresh)}>
+      <Crew ids={crew.map(h => h.agent_id).join()} fresh={crew.some(isFresh)} onRobots={onRobots}>
         {crew.map(h => <Member key={h.agent_id} helper={h} no={numbers.get(h.agent_id)} asking={asking} picture={pictured.has(h.agent_id)} workspacePath={workspacePath} onOpen={onOpen} onShow={show} onGone={gone} />)}
       </Crew>
     )}
@@ -174,7 +158,7 @@ export const HelperWatch: React.FC<{ helpers?: Helper[]; asking?: ReadonlySet<nu
   </>;
 };
 
-const Crew: React.FC<{ ids: string; fresh: boolean; children: React.ReactNode }> = ({ ids, fresh, children }) => {
+const Crew: React.FC<{ ids: string; fresh: boolean; onRobots?: (are: RobotsAre) => void; children: React.ReactNode }> = ({ ids, fresh, onRobots, children }) => {
   const { t } = useLang();
   const row = useRef<HTMLElement>(null);
   const news = useNews(fresh);
@@ -185,6 +169,13 @@ const Crew: React.FC<{ ids: string; fresh: boolean; children: React.ReactNode }>
     const el = row.current;
     return () => { if (el?.isConnected) holdRoom(el); };
   }, []);
+  useEffect(() => {
+    const el = row.current;
+    if (!el || !onRobots || typeof IntersectionObserver === 'undefined') return;
+    const eye = new IntersectionObserver(all => onRobots(all[all.length - 1].isIntersecting ? 'seen' : 'away'), { root: el.closest('.thread') });
+    eye.observe(el);
+    return () => eye.disconnect();
+  }, [onRobots]);
   // The others move up into the place of one who left; nobody is suddenly somewhere else.
   useLayoutEffect(() => {
     const el = row.current;

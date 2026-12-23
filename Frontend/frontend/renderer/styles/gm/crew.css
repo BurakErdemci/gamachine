@@ -1,0 +1,196 @@
+/* The crew, full screen (components/crew). A dark stage in every theme's own shell colours; what is read at
+   length (a card, a result, a conversation) lies on the theme's paper. Sizes follow `--u`, one thousandth of
+   the height or a sixteen-hundredth of the width, whichever is smaller. Opening and closing are transitions
+   between two states, so they can be turned round at any moment; only transform and opacity ever move. */
+.crew-screen {
+  --u: min(100vw / 1600, 100vh / 1000);
+  --floor: 79vh; --slope-l: 0.6vw; --slope-w: 40.5vw; --lean: calc(var(--floor) * .2126);
+  --sheet-l: 55vw; --edge: max(20px, 2.6vw);
+  /* the theme's one colour for "this waits for you", strong enough on the shell's ground */
+  --asks: color-mix(in oklab, var(--accent) 74%, var(--shell-text));
+  --out: cubic-bezier(.3, .7, .2, 1);
+  position: fixed; inset: 0; z-index: 150; overflow: hidden; outline: none; user-select: none;
+  color: var(--shell-text); font-family: var(--font-body); font-size: var(--f); line-height: 1.43; --f: max(14px, 16 * var(--u)); --fs: max(13px, 14.6 * var(--u));
+}
+.app[data-crew="here"] > :is(.sidebar-slot, .topbar, .app-body) { visibility: hidden; }
+[data-away].rb, [data-away].rb-still { visibility: hidden; }
+.cs-veil { position: absolute; inset: 0; background: var(--shell-bg); opacity: 0; transition: opacity 240ms linear 170ms; }
+.crew-screen[data-open] .cs-veil { opacity: 1; transition: opacity 260ms linear; }
+.cs-floor { position: absolute; inset: var(--floor) 0 0; overflow: hidden; background: var(--shell-bg-2); border-top: 2px solid var(--shell-line); transform: translateY(100%); transition: transform 300ms cubic-bezier(.5, 0, .8, .4); }
+.cs-floor i { position: absolute; inset: 0 -20%; opacity: .55; transform: skewX(-32deg); background: repeating-linear-gradient(90deg, transparent 0 calc(150 * var(--u) - 2px), var(--shell-line) 0 calc(150 * var(--u))); }
+.crew-screen[data-open] .cs-floor { transform: none; transition: transform 460ms var(--out) 60ms; }
+
+/* the slope: a slit where the robot was, then the whole colour behind it */
+.cs-slope { position: absolute; left: var(--slope-l); top: 0; width: var(--slope-w); height: var(--floor); transform-origin: 50% 100%;
+  transform: translateX(calc(var(--slit-x, 50vw) - var(--slope-l) - var(--slope-w) / 2 - (var(--floor) - var(--slit-y, 50vh)) * .2126)) skewX(-12deg) scaleX(.004);
+  opacity: 0; transition: transform 400ms cubic-bezier(.5, 0, .6, 1), opacity 90ms linear 330ms; }
+.crew-screen[data-open] .cs-slope { transform: skewX(-12deg); opacity: 1; transition: transform 540ms cubic-bezier(.5, .05, .15, 1) 50ms, opacity 60ms linear; }
+.cs-slope i { position: absolute; inset: 0; background: var(--c); }
+.cs-slope i::after { content: ""; position: absolute; left: calc(100% + 14 * var(--u)); top: 0; bottom: 0; width: calc(10 * var(--u)); background: var(--c2); }
+.cs-slope b { position: absolute; inset: 0; background: radial-gradient(circle, #141826 1.7px, transparent 2.1px) 0 0 / 13px 13px; opacity: .13; -webkit-mask-image: linear-gradient(transparent 38%, #000); mask-image: linear-gradient(transparent 38%, #000); }
+.cs-slope i[data-over] { animation: cs-over 420ms var(--out) backwards; }
+@keyframes cs-over { from { transform: translateX(-130%); } }
+
+/* the name, in letters as large as they can stand there */
+.cs-poster { position: absolute; z-index: 1; left: calc(var(--slope-l) + var(--lean) + 2.6vw); width: calc(var(--slope-w) - 6.4vw); top: calc(46 * var(--u)); color: #141826; pointer-events: none; }
+.cs-name { font-family: var(--font-title); font-weight: 700; letter-spacing: -.02em; text-transform: var(--btn-case); }
+.cs-name h1 { margin: 0; font: inherit; font-size: 40px; line-height: 1.02; letter-spacing: inherit; white-space: nowrap; }
+.cs-name h1 > span { display: block; overflow: hidden; padding: .16em 0 .14em; margin: -.16em 0 -.14em; }
+.cs-name h1 > span > span { display: block; animation: cs-rise 340ms var(--out) calc(var(--late, 60ms) + var(--i) * 60ms) backwards; }
+@keyframes cs-rise { from { transform: translateY(125%); } }
+.cs-who { margin: calc(6 * var(--u)) 0 0; font-size: max(13px, 17 * var(--u)); line-height: 1.35; font-weight: 600; animation: cs-fade 240ms linear calc(var(--late, 60ms) + 140ms) backwards; }
+/* on the way in the letters wait for the colour they stand on */
+.crew-screen[data-first] { --late: 430ms; }
+.cs-poster > * { transition: opacity 110ms linear; }
+.crew-screen:not([data-open]) .cs-poster > * { opacity: 0; }
+@keyframes cs-fade { from { opacity: 0; } }
+
+/* the one in front */
+.cs-big { position: absolute; z-index: 4; left: calc(var(--slope-l) + var(--slope-w) * .5 + 1.5vw); bottom: calc(66 * var(--u)); --rb: calc(660 * var(--u)); width: var(--rb); margin-left: calc(var(--rb) / -2); pointer-events: none; }
+.cs-body { display: block; line-height: 0; }
+.crew-screen .rb .rb-shadow { opacity: .45; }
+
+/* top right */
+.cs-top { position: absolute; z-index: 5; left: var(--sheet-l); right: var(--edge); top: max(16px, 26 * var(--u)); height: 36px; display: flex; align-items: center; gap: 6px; font-size: var(--fs); }
+.cs-sum { margin-right: auto; color: var(--shell-text-dim); white-space: nowrap; }
+.cs-quiet, .cs-back { height: 32px; padding: 0 10px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--shell-text-dim); font: 500 var(--fs)/1 var(--font-body); white-space: nowrap; cursor: pointer; }
+.cs-back { display: inline-flex; align-items: center; gap: 9px; margin-right: -10px; color: var(--shell-text); }
+.cs-back kbd { padding: 4px 7px; border-radius: var(--radius-sm); background: var(--shell-bg-active); font: 500 11px/14px var(--font-mono); }
+:is(.cs-quiet, .cs-back):hover { background: var(--shell-bg-active); color: var(--shell-text); }
+
+/* its work */
+.cs-sheet { position: absolute; z-index: 2; left: var(--sheet-l); right: var(--edge); top: max(66px, 82 * var(--u)); bottom: calc(var(--row-h) + 14px); display: flex; flex-direction: column; gap: 14px; --row-h: calc(162 * var(--u) + 34px + 2.8 * var(--f)); }
+.cs-in { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: calc(6px + 8 * var(--u)); }
+.cs-in[data-fresh] { animation: cs-in 260ms var(--out); }
+@keyframes cs-in { from { opacity: 0; transform: translateX(14px); } }
+:is(.cs-sheet, .cs-top) { opacity: 0; transform: translateX(20px); transition: opacity 110ms linear, transform 160ms ease-in; }
+.crew-screen[data-open] :is(.cs-sheet, .cs-top) { opacity: 1; transform: none; transition: opacity 240ms linear 300ms, transform 340ms var(--out) 280ms; }
+.cs-job { flex: none; min-height: 1.43em; color: var(--shell-text-dim); }
+.cs-job p, .cs-job > button { margin: 0; }
+.cs-job > button { display: flex; align-items: flex-start; width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.cs-job > button .ic { flex: none; margin: 3px 0 0 4px; transition: rotate 160ms var(--out); }
+.cs-job[data-open] > button .ic { rotate: 180deg; }
+.cs-job > button:hover { color: var(--shell-text); }
+.cs-from { flex: none; margin-right: 8px; color: var(--shell-text-dim); }
+.cs-from::after { content: ":"; }
+.cs-asked { flex: 1; min-width: 0; color: var(--shell-text); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.cs-job p { display: flex; }
+.cs-brief { max-height: 34vh; margin-top: 8px; padding: 14px 18px; overflow-y: auto; }
+.cs-now { flex: none; display: flex; align-items: baseline; gap: 14px; }
+.cs-now h2 { flex: 1; min-width: 0; margin: 0; font: 600 max(22px, 33 * var(--u))/1.25 var(--font-title); }
+.cs-now .step { position: relative; display: grid; min-width: 0; overflow: hidden; }
+.cs-now .step-text { grid-area: 1 / 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cs-now time { flex: none; font-size: max(15px, 18 * var(--u)); color: var(--shell-text-dim); font-variant-numeric: tabular-nums; }
+.cs-now[data-asks] h2 { color: var(--asks); }
+.cs-said { flex: none; margin: 0; color: var(--shell-text-dim); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+
+.cs-sight { flex: 0 1 auto; min-height: 90px; margin: 0; display: flex; flex-direction: column; gap: 8px; aspect-ratio: 16 / 9.6; }
+.cs-screen { flex: 1; position: relative; min-height: 0; }
+.cs-screen > button { position: absolute; inset: 0; width: 100%; padding: 0; border: 0; background: none; cursor: zoom-in; }
+.cs-screen > button:disabled { cursor: default; }
+.cs-screen img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; object-position: 0 0; }
+.cs-screen img.is-new { animation: cs-fade 240ms linear; }
+.cs-screen img.is-old { opacity: 0; animation: cs-gone 300ms linear; }
+@keyframes cs-gone { from { opacity: 1; } }
+.cs-screen > p { background: var(--shell-bg-2); clip-path: var(--clip-md); position: absolute; inset: 0; display: grid; place-items: center; margin: 0; padding: 0 24px; text-align: center; color: var(--shell-text-dim); }
+.cs-sight figcaption { flex: none; font-size: var(--fs); color: var(--shell-text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.cs-steps { flex: none; margin: 0; padding: 0; list-style: none; font-size: max(15px, 18 * var(--u)); line-height: 1.75; }
+.cs-steps li { display: flex; align-items: center; gap: 12px; min-width: 0; animation: cs-in 220ms var(--out); }
+.cs-steps li::before { content: ""; flex: none; width: 12px; height: 6px; margin-left: 2px; background: var(--c); transform: skewX(-24deg); }
+.cs-steps li > span:first-of-type { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cs-steps li[data-failed]::before { background: none; box-shadow: inset 0 0 0 1.5px var(--shell-text-dim); }
+.cs-times { flex: none; margin-left: -4px; font-size: var(--fs); color: var(--shell-text-dim); }
+
+.cs-paper { background: var(--paper-bg); color: var(--ink); border-radius: var(--radius-md); user-select: text; }
+.cs-result { flex: 0 1 auto; min-height: 0; padding: 16px 20px; overflow-y: auto; }
+.cs-result .looks-row { margin-top: 14px; }
+.cs-card { flex: 0 1 auto; min-height: 0; overflow-y: auto; background: none; padding: 0 4px 6px 0; }
+.cs-card .approval-who { display: none; }
+.cs-talk { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+.cs-talk .helper-pane { flex: 1; min-width: 0; }
+.crew-screen .cs-talk .helper-thread .thread-col { width: 100%; margin-inline: 0; padding: 16px 20px 24px; gap: 18px; }
+.cs-talk .ro-bar { display: none; }
+.cs-go { align-self: flex-start; }
+
+.cs-crew { margin: 0; padding: 0 2px 0 0; list-style: none; min-height: 0; overflow-y: auto; }
+.cs-crew button { position: relative; display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr) auto; align-items: baseline; gap: 14px; width: 100%; padding: calc(8px + 5 * var(--u)) 8px calc(8px + 5 * var(--u)) 22px; border: 0; border-top: 1px solid var(--shell-line); background: none; color: var(--shell-text); font: inherit; text-align: left; cursor: pointer; }
+.cs-crew li:last-child button { border-bottom: 1px solid var(--shell-line); }
+.cs-crew button::before { content: ""; position: absolute; left: 6px; top: 50%; width: 6px; height: 20px; margin-top: -10px; background: var(--c); transform: skewX(-12deg); }
+.cs-crew button:hover { background: var(--shell-bg-2); }
+.cs-crew :is(b, span) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cs-crew b { font-weight: 600; }
+.cs-crew span, .cs-crew time { color: var(--shell-text-dim); }
+.cs-crew time { font-variant-numeric: tabular-nums; }
+.cs-crew li[data-asks] span { color: var(--asks); }
+
+.cs-foot { --h: max(40px, 45 * var(--u)); flex: none; display: flex; align-items: flex-start; gap: 8px; margin-top: auto; }
+.cs-write { flex: 1; position: relative; display: flex; align-items: flex-end; min-width: 0; min-height: var(--h); background: var(--shell-bg-2); border-radius: var(--radius-md); box-shadow: inset 0 0 0 1px var(--shell-line); }
+.cs-write:focus-within { box-shadow: inset 0 0 0 1px var(--shell-text-dim); }
+.cs-write textarea { flex: 1; min-width: 0; max-height: 110px; padding: calc((var(--h) - 1.43 * var(--f)) / 2) 0 calc((var(--h) - 1.43 * var(--f)) / 2) 14px; border: 0; outline: 0; resize: none; background: none; color: var(--shell-text); font: var(--f)/1.43 var(--font-body); field-sizing: content; user-select: text; }
+.cs-write textarea::placeholder { color: var(--shell-text-dim); opacity: 1; white-space: nowrap; }
+.cs-write button { flex: none; display: grid; place-items: center; width: var(--h); height: var(--h); padding: 0; border: 0; background: none; color: var(--shell-text); cursor: pointer; }
+.cs-write button:disabled { color: var(--shell-text-dim); opacity: .5; cursor: default; }
+.cs-note { position: absolute; left: 14px; top: calc(100% + 2px); font-size: 12px; line-height: 14px; color: var(--shell-text-dim); white-space: nowrap; pointer-events: none; }
+.cs-act, .cs-go { flex: none; display: inline-flex; align-items: center; gap: 7px; height: var(--h, 40px); padding: 0 14px; border: 0; border-radius: var(--radius-md); background: none; box-shadow: inset 0 0 0 1px var(--shell-line); color: var(--shell-text); font: 600 var(--f)/1 var(--font-label); white-space: nowrap; cursor: pointer; }
+.cs-act:hover:not(:disabled), .cs-go:hover { background: var(--shell-bg-active); }
+.cs-act:disabled { opacity: .55; cursor: default; }
+.cs-act:active:not(:disabled) { transform: translateY(1px); }
+.crew-screen :is(button, textarea, [tabindex]):focus-visible { outline: 2px solid var(--shell-text); outline-offset: 2px; }
+.crew-screen .cs-write textarea:focus-visible, .crew-screen:focus-visible, .crew-screen:not([data-open]) button:focus-visible { outline: none; }
+
+/* the others, on the floor */
+.cs-row { position: absolute; z-index: 3; left: var(--row-l); right: calc(var(--edge) - 8px); bottom: calc(6px + 14 * var(--u)); }
+.cs-row ul { display: flex; justify-content: flex-start; gap: 0; margin: 0; padding: 0; list-style: none; --cell: min(178 * var(--u), (100vw - var(--row-l) - var(--edge) - 1.4vw) / var(--n)); }
+.cs-place { flex: none; width: var(--cell); }
+/* the one who gives out the work stands apart from those who do it */
+.cs-place:first-child { position: relative; margin-right: 1.4vw; }
+.cs-place:first-child:not(:last-child)::after { content: ""; position: absolute; right: -.7vw; bottom: 10px; width: 2px; height: 34px; background: var(--shell-line); transform: skewX(-32deg); }
+.cs-place > button { display: block; width: 100%; padding: 0 2px; border: 0; background: none; color: inherit; font: inherit; text-align: center; cursor: pointer; }
+.cs-stand { position: relative; display: flex; justify-content: center; align-items: flex-end; height: calc(162 * var(--u)); --rb: min(158 * var(--u), var(--cell) * 1.42); }
+.cs-stand > .cs-body { transition: translate 260ms var(--out), scale 260ms var(--out); transform-origin: 50% 96%; }
+.cs-place > button:hover .cs-body { translate: 0 calc(-5 * var(--u)); }
+/* a mark on the floor where the one in front stood */
+.cs-place[data-chosen] .cs-stand::after { content: ""; width: calc(var(--rb) * .56); height: 5px; margin-bottom: 4px; background: var(--c); transform: skewX(-24deg); animation: cs-fade 200ms linear var(--late, 160ms) backwards; }
+.crew-screen:not([data-open]) :is(.cs-stand::after, .cs-flag, .rb-held) { visibility: hidden; }
+.cs-label { display: block; padding-top: 4px; opacity: 0; transition: opacity 90ms linear; }
+.crew-screen[data-open] .cs-label { opacity: 1; transition: opacity 240ms linear 420ms; }
+.cs-label b, .cs-label small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cs-label b { font: 600 var(--f)/1.3 var(--font-label); }
+.cs-label small { font-size: var(--fs); line-height: 1.36; color: var(--shell-text-dim); }
+.cs-label .step { position: relative; display: grid; overflow: hidden; }
+.cs-label .step-text { grid-area: 1 / 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cs-place[data-done] :is(.cs-label b) { color: var(--shell-text-dim); }
+.cs-place[data-done] .cs-body { scale: .86; }
+.cs-place[data-chosen] .cs-label b { color: var(--shell-text); }
+/* whoever needs the user steps forward */
+.cs-place[data-asks]:not([data-chosen]) { z-index: 1; position: relative; }
+.cs-place[data-asks]:not([data-chosen]) .cs-body { translate: 0 calc(12 * var(--u)); scale: 1.16; }
+.cs-place[data-asks] .cs-label small { color: var(--asks); }
+.cs-flag { position: absolute; z-index: 2; left: 50%; bottom: calc(100% + 4px); padding: 6px 11px 13px; background: var(--accent); color: var(--accent-ink); font: 700 13px/16px var(--font-label); white-space: nowrap; clip-path: polygon(0 0, 100% 0, 100% calc(100% - 7px), 58% calc(100% - 7px), 50% 100%, 42% calc(100% - 7px), 0 calc(100% - 7px)); transform: translateX(-50%); transform-origin: 50% 100%; animation: cs-flag 340ms cubic-bezier(.3, 1.5, .5, 1) 180ms backwards; }
+@keyframes cs-flag { from { transform: translateX(-50%) scale(.2); opacity: 0; } }
+.crew-screen[data-crowd] .cs-label small { display: none; }
+.crew-screen[data-crowd] .cs-place[data-asks] .cs-flag { font-size: 12px; padding-inline: 8px; }
+.cs-alone { position: absolute; left: calc(190 * var(--u)); right: 0; bottom: 34px; margin: 0; color: var(--shell-text-dim); opacity: 0; transition: opacity 90ms linear; }
+.crew-screen[data-open] .cs-alone { opacity: 1; transition: opacity 240ms linear 420ms; }
+
+/* what passes from hand to hand */
+.cs-hand { position: absolute; z-index: 6; left: -26px; top: -18px; width: 52px; height: 36px; background: linear-gradient(#141826, #141826) 9px 17px / 26px 3px no-repeat, linear-gradient(#141826, #141826) 9px 24px / 18px 3px no-repeat, linear-gradient(var(--c) 11px, #F1EEE6 0); border: 3px solid #141826; pointer-events: none; }
+
+@media (max-width: 1080px) {
+  .crew-screen { --slope-w: 31vw; --sheet-l: 47vw; }
+  .cs-big { --rb: calc(500 * var(--u)); }
+  .cs-poster { width: calc(var(--slope-w) - 4vw); left: calc(var(--slope-l) + var(--lean) + 1vw); }
+  /* little room: a question comes before everything else */
+  .cs-sheet[data-card] .cs-foot { display: none; }
+}
+@media (max-width: 820px) {
+  .cs-foot { flex-wrap: wrap; }
+  .cs-write { flex-basis: 100%; }
+  .cs-sum { display: none; }
+  .cs-back { margin-left: auto; }
+}
+@media (max-height: 680px) { .cs-said, .cs-sight + .cs-steps { display: none; } }
+
+:root[data-motion="reduced"] .crew-screen :is(*, *::after) { animation: none !important; transition-duration: 0s !important; transition-delay: 0s !important; }
+@media (prefers-reduced-motion: reduce) { .crew-screen :is(*, *::after) { animation: none !important; transition-duration: 0s !important; transition-delay: 0s !important; } }

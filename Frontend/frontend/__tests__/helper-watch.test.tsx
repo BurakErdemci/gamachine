@@ -42,7 +42,7 @@ describe('while helpers work', () => {
     expect(screen.queryByTestId('crew-cell-3')).toBeNull()
     expect(invoke.mock.calls.every(c => c[0] === 'read-image-file' && c[2] === WS)).toBe(true)
     fireEvent.click(within(cell).getByText('player-1'))
-    expect(onOpen).toHaveBeenCalledWith(h)
+    expect(onOpen).toHaveBeenCalledWith(h, within(cell).getByText('player-1').closest('button'))
   })
 
   it('a refused picture gives way to the one before it, and with none there is nothing', async () => {

@@ -136,8 +136,11 @@ export const NowLine: React.FC<{
   still?: boolean;
   /** Whose line it is: its robot stands at the front and acts out the same phase the words name. */
   robot?: { cast: Cast; phase: RobotPhase };
+  /** Pressing the robot opens the whole crew. */
+  onRobot?: (from: HTMLElement) => void;
   lineRef?: React.RefObject<HTMLDivElement>;
-}> = ({ text, tokens, elapsed, waiting, still, robot, lineRef }) => {
+}> = ({ text, tokens, elapsed, waiting, still, robot, onRobot, lineRef }) => {
+  const { t } = useLang();
   const own = useRef<HTMLDivElement>(null);
   const ref = lineRef ?? own;
   useSteady(ref);
@@ -146,7 +149,10 @@ export const NowLine: React.FC<{
   return (
     <div ref={ref} className={`working is-on now-line${first ? ' is-first' : ''}`} data-waiting={waiting || undefined} data-still={still || undefined} aria-live="polite" data-testid="now-line">
       {/* Three slanted bars where nobody's robot is given. */}
-      {robot ? <span className="now-seat has-robot" data-robots=""><Robot cast={robot.cast} phase={robot.phase} name="lead" /></span>
+      {robot ? <span className="now-seat has-robot" data-robots="">
+        <Robot cast={robot.cast} phase={robot.phase} name="lead" />
+        {onRobot && <button type="button" className="now-open" aria-label={t('crewView.open', { ad: t('crewView.lead') })} title={t('crewView.open', { ad: t('crewView.lead') })} onClick={e => onRobot(e.currentTarget)} />}
+      </span>
         : <span className="now-seat" aria-hidden="true"><i /><i /><i /></span>}
       {text && <StepText text={text} />}
       {tokens && <span className="working-meta">· {tokens}</span>}
