@@ -233,7 +233,7 @@ describe('ComputerLiveIndicator: the plate', () => {
 
   it('says who, in which app, what, whose the mouse is and how long, with a face that stands still', async () => {
     const c = await show()
-    expect(screen.getByText(using('Codex'))).toBeTruthy()
+    expect(c.querySelector('.cul-tag-title')?.textContent).toBe(using('Codex'))
     expect(c.querySelector('.rb-still')!.getAttribute('data-cast')).toBe('codex')
     expect(c.querySelector('.rb')).toBeNull()
     expect(c.querySelector('.cul-tag-meta')!.textContent).toBe(`TextEdit·${tr['cu.plate.type']}·${tr['cu.plate.yours']}`)
@@ -243,10 +243,10 @@ describe('ComputerLiveIndicator: the plate', () => {
 
   it('names a helper by its own name, and an unknown agent after the app', async () => {
     const c = await show({ who: { ...CODEX, helper: 'Kapı ressamı' }, target: { app_name: 'mspaint.exe', pid: 1 } })
-    expect(screen.getByText(using('Kapı ressamı'))).toBeTruthy()
+    expect(c.querySelector('.cul-tag-title')?.textContent).toBe(using('Kapı ressamı'))
     expect(c.querySelector('.cul-app')!.textContent).toBe('mspaint')
     push(active({ who: null }))
-    expect(screen.getByText(using('Gamachine'))).toBeTruthy()
+    expect(c.querySelector('.cul-tag-title')?.textContent).toBe(using('Gamachine'))
   })
 
   it('is honest about the mouse and the keyboard', async () => {
@@ -269,10 +269,10 @@ describe('ComputerLiveIndicator: the plate', () => {
     ['computer_bring_to_front', 'front'], ['computer_launch_app', 'launch'], ['computer_invoke_menu', 'menu'], ['computer_zoom', 'look'], [null, 'work'],
   ])('%s has words of its own', (tool, key) => { expect(doingKey(tool)).toBe(`cu.plate.${key}`) })
 
-  it('Stop asks main to halt (main holds the conversation); the body opens the live tab', async () => {
-    await show()
+  it('Stop names the conversation on the plate and the body opens the live tab', async () => {
+    await show({ conversationId: 42 })
     fireEvent.click(screen.getByRole('button', { name: new RegExp(tr['cu.live.stop']) }))
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('computer-use-live', { op: 'halt' }))
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('computer-use-live', { op: 'halt', conversationId: 42 }))
     fireEvent.click(screen.getByRole('button', { name: new RegExp(using('Codex')) }))
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('computer-use-live', { op: 'open-panel' }))
     expect(invoke).not.toHaveBeenCalledWith('computer-use', expect.anything())
@@ -304,27 +304,45 @@ describe('ComputerLiveIndicator: the plate', () => {
   })
 
   it('small, it keeps the face and Stop and says the rest to a screen reader', async () => {
-    const c = await show({ plate: { form: 'small', preview: true } })
+    const c = await show({ conversationId: 42, plate: { form: 'small', preview: true } })
     expect(c.querySelector('.cul-ind')!.getAttribute('data-form')).toBe('small')
     expect(c.querySelector('.cul-ind-preview')).toBeNull()
     expect(screen.getAllByRole('button')).toHaveLength(2)
-    expect(screen.getByRole('button', { name: using('Codex') })).toBeTruthy()
+    expect(screen.getByRole('button', { name: new RegExp(using('Codex')) })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: new RegExp(tr['cu.live.stop']) }))
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('computer-use-live', { op: 'halt' }))
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('computer-use-live', { op: 'halt', conversationId: 42 }))
+  })
+
+  it('shows a visible marker and announces a failed Stop on the small plate', async () => {
+    await show({ plate: { form: 'small' } })
+    push(active({ plate: { form: 'small' }, haltError: true }))
+    const alert = screen.getByRole('alert')
+    const stop = screen.getByRole('button', { name: new RegExp(tr['cu.live.stop']) })
+    expect(stop.querySelector('.cul-small-alert')?.textContent).toBe('!')
+    expect(alert.textContent).toBe(tr['cu.live.stopFailed'])
+    expect(alert.closest('button')).toBeNull()
+    expect(stop).toHaveProperty('disabled', false)
+  })
+
+  it('gives the helper name its own element and removes blank filler from it', async () => {
+    const c = await show({ who: { ...CODEX, helper: 'A\u3164\u2800\uFFA0B' } })
+    const title = c.querySelector('.cul-tag-title')!
+    expect(title.querySelector('bdi.cul-agent-name')?.textContent).toBe('AB')
+    expect(title.querySelector('span')?.textContent?.trim()).toBe(using('').trim())
   })
 
   it('keeps its words while it fades after the end', async () => {
     const c = await show({ who: CODEX })
     push({ active: false, running: true, conversationId: null, last: null, target: null, who: null })
     expect(c.querySelector('.cul-ind')!.hasAttribute('data-leaving')).toBe(true)
-    expect(screen.getByText(using('Codex'))).toBeTruthy()
+    expect(c.querySelector('.cul-tag-title')?.textContent).toBe(using('Codex'))
     expect(c.querySelector('.cul-app')!.textContent).toBe('TextEdit')
   })
 
   it('the indicator page renders the plate on a transparent window', async () => {
     status = { ...active({ who: CODEX }), panelVisible: false }
     render(<ComputerLivePage />)
-    expect(await screen.findByText(using('Codex'))).toBeTruthy()
+    expect(await screen.findByText('Codex', { selector: '.cul-agent-name' })).toBeTruthy()
     expect(document.documentElement.classList.contains('cul-window')).toBe(true)
   })
 })

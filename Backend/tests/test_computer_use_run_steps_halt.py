@@ -270,6 +270,43 @@ def test_structured_report_preferred_and_all_failure_signals_stop(monkeypatch, f
     assert halted.await_count == (1 if failure else 2)
 
 
+@pytest.mark.parametrize("fails", [False, True])
+def test_foreground_dispatch_reports_completion_even_on_driver_error(monkeypatch, fails):
+    monkeypatch.setenv("GAMACHINE_CONVERSATION_ID", "42")
+    events = []
+
+    async def stop(params, check_only=False, *, input_event=None):
+        if input_event is not None:
+            assert check_only
+            events.append(input_event)
+        return None
+
+    async def call(tool, args):
+        if "drag" in args["steps"][0]:
+            assert len(events) == 1 and events[0]["phase"] == "start"
+            if fails:
+                raise RuntimeError("driver failed")
+        return CallToolResult(content=[TextContent(type="text", text='{"ok":true,"steps":[{"ok":true}]}')])
+
+    monkeypatch.setattr(server, "_batch_stop", stop)
+    monkeypatch.setattr(server, "_front_guard", AsyncMock(return_value=None))
+    driver = AsyncMock()
+    driver.list_running_apps.return_value = {42: ("com.apple.finder", "Finder")}
+    driver.call.side_effect = call
+    handler = ComputerServer()
+    run = handler._run_steps_split(driver, {"pid": 42, "steps": [
+        {"drag": {"delivery_mode": "foreground"}}, {"type_text": {"text": "next"}},
+    ]}, {"bundle_id": "com.apple.finder"})
+    if fails:
+        with pytest.raises(RuntimeError, match="driver failed"):
+            asyncio.run(run)
+    else:
+        assert asyncio.run(run).is_error is False
+    assert [event["phase"] for event in events] == ["start", "end"]
+    assert events[0]["id"] == events[1]["id"]
+    assert events[0]["step_tool"] == "computer_drag"
+
+
 def test_each_step_of_a_batch_says_whether_it_takes_the_mouse(monkeypatch):
     bodies = []
     client_class = httpx.AsyncClient

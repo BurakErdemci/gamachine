@@ -247,7 +247,7 @@ export async function downscaleLiveFrame(frame: string, wrap: (frame: string) =>
  * Forwards computer-use-live events with a downscaled JPEG frame. Per subscription at most one encode
  * runs; a newer frame only replaces the single waiting slot. A finished encode is sent (it is recent)
  * unless the subscription ended, carrying the state of the newest event seen (only `frame` comes from the
- * encode; a newest event with `active: false` drops the frame), and the next waiting frame starts once
+ * encode; an inactive event or a different computer capture identity drops the frame), and the next waiting frame starts once
  * `LIVE_FRAME_GAP_MS` have passed since the last send (monotonic clock). A state-only event (frame null)
  * goes at once, drops the waiting frame and leaves the encode running. An encode that does not settle in
  * `LIVE_ENCODE_TIMEOUT_MS` counts as failed and sends nothing.
@@ -256,12 +256,15 @@ function liveForwarder(channel: string, send: (args: unknown[]) => void): { push
   let alive = true;
   let encoding = false;
   let latest: Record<string, any> = {};
+  let captureIdentity = '';
+  let captureGeneration = 0;
   let lastSent = -Infinity;
   let pending: unknown[] | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   const startEncode = async (args: unknown[]) => {
     encoding = true;
+    const generation = captureGeneration;
     const live = (args[0] ?? {}) as Record<string, any>;
     let jpeg: string | null | typeof TIMED_OUT = null;
     let guard: ReturnType<typeof setTimeout> | undefined;
@@ -274,7 +277,7 @@ function liveForwarder(channel: string, send: (args: unknown[]) => void): { push
       clearTimeout(guard);
       encoding = false;
     }
-    if (alive && jpeg !== TIMED_OUT && latest.active !== false) {
+    if (alive && jpeg !== TIMED_OUT && latest.active !== false && generation === captureGeneration) {
       lastSent = liveNow();
       // A browser picture carries the chat it was encoded from, not the newest event's (computer use keeps the newest state).
       send([{ ...latest, ...(channel === BROWSER_FRAME ? { conversationId: live.conversationId } : {}), frame: jpeg }]);
@@ -297,7 +300,18 @@ function liveForwarder(channel: string, send: (args: unknown[]) => void): { push
     push(args) {
       if (!alive) return;
       const live = args[0] as Record<string, any> | undefined;
-      if (live && typeof live === 'object') latest = live;
+      if (live && typeof live === 'object') {
+        latest = live;
+        if (channel === LIVE) {
+          const identity = JSON.stringify([live.active !== false, live.conversationId, live.startedAt,
+            live.target?.pid, live.target?.window_id, live.target?.bundle_id]);
+          if (identity !== captureIdentity) {
+            captureIdentity = identity;
+            captureGeneration++;
+            pending = null;
+          }
+        }
+      }
       if (!live || typeof live.frame !== 'string') {
         pending = null;
         send(args);

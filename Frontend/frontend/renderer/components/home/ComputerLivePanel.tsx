@@ -29,6 +29,7 @@ export interface LiveState {
   who: { provider: string | null; model: string | null; helper: string | null } | null;
   /** The agent has the mouse or the keyboard now, not only a window in the background. */
   front: boolean;
+  frontTool?: string | null;
   /** The floating plate's shape (ComputerLiveIndicator.tsx). */
   plate: { form: 'full' | 'small'; preview: boolean };
 }
@@ -56,6 +57,7 @@ function toState(raw: any): LiveState {
     haltError: raw.haltError === true,
     who: raw.who && typeof raw.who === 'object' ? { provider: name(raw.who.provider), model: name(raw.who.model), helper: name(raw.who.helper) } : null,
     front: raw.front === true,
+    frontTool: name(raw.frontTool),
     plate: { form: raw.plate?.form === 'small' ? 'small' : 'full', preview: raw.plate?.preview === true },
     appName: name(target?.app_name) ?? name(last?.app_name) ?? name(target?.bundle_id) ?? name(last?.bundle_id),
   };

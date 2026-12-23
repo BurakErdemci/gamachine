@@ -28,6 +28,10 @@
 export const stripBidi = (s: string): string =>
   s.replace(/[\u061C\u202A-\u202E\u2066-\u2069\u200B\u200E\u200F\u2060\uFEFF]/g, '');
 
+/** Remove blank filler glyphs from the helper name shown in the plate. */
+export const displayHelperName = (s: string): string =>
+  stripBidi(s).replace(/[\u115F\u1160\u2800\u3164\uFFA0]/g, '').trim();
+
 /** A subscription plan as the CLI reports it ("plus", "max"), shown as a name: "Plus planı", "Plus plan". */
 export const planName = (s?: string): string => {
   const name = stripBidi(s || '');

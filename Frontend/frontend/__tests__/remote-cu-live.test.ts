@@ -213,16 +213,29 @@ describe('second audit round', () => {
   const slowDecoder = (ms: number) => vi.stubGlobal('createImageBitmap', vi.fn(
     () => new Promise(resolve => setTimeout(() => resolve({ width: 2560, height: 1440, close: vi.fn() }), ms))))
 
-  it('R5: a finished encode keeps the newest state (haltError, conversation), not the older one', async () => {
+  it('a finished encode uses the newest state for the same capture identity', async () => {
     slowDecoder(200)
     emit({ active: true, conversationId: 1, haltError: true, frame: PNG(10) })
     await vi.advanceTimersByTimeAsync(50)
-    emit({ active: true, conversationId: 2, haltError: false, frame: null })
+    emit({ active: true, conversationId: 1, haltError: false, frame: null })
     await vi.advanceTimersByTimeAsync(400)
     const last = post.mock.calls[post.mock.calls.length - 1][1].args[0]
     expect(last.frame.startsWith('data:image/jpeg')).toBe(true)
-    expect(last.conversationId).toBe(2)
+    expect(last.conversationId).toBe(1)
     expect(last.haltError).toBe(false)
+  })
+
+  it.each([
+    { conversationId: 2, target: { pid: 8, window_id: 9 } },
+    { conversationId: 1, target: { pid: 10, window_id: 9 } },
+    { conversationId: 1, target: { pid: 8, window_id: 10 } },
+  ])('drops an old JPEG when the capture identity changes to %j', async next => {
+    slowDecoder(200)
+    emit({ active: true, conversationId: 1, target: { pid: 8, window_id: 9 }, frame: PNG(10) })
+    await vi.advanceTimersByTimeAsync(50)
+    emit({ active: true, ...next, frame: null })
+    await vi.advanceTimersByTimeAsync(400)
+    expect(sentArgs()).toEqual([{ active: true, ...next, frame: null }])
   })
 
   it('R5: the frame is dropped when the newest event is active:false', async () => {

@@ -172,6 +172,35 @@ def test_most_recent_active_conversation_wins_and_old_ones_are_forgotten():
     assert set(activity._conversations) == {7}
 
 
+def test_observation_keeps_the_screen_action_and_mouse_ownership():
+    activity.record(1, "mcp__local__computer_drag", {**PARAMS, "foreground": True}, "approved",
+                    now=100, input_id="one", input_tool="computer_drag")
+    activity.record(1, "computer_window_state", PARAMS, "allow", now=100.2)
+    activity.record(2, "computer_click", {**PARAMS, "pid": 2}, "allow", now=107)
+    live = activity.snapshot(now=108)
+    assert live["conversation_id"] == 1
+    assert live["last"]["tool"] == "computer_window_state"
+    assert live["last_screen"]["tool"] == "mcp__local__computer_drag"
+    assert live["foreground"] == {"tool": "computer_drag", "start_at": 100_000,
+                                  "end_at": None, "expires_at": (100 + activity.INPUT_SECONDS) * 1000}
+    activity.finish_input(1, "another token", now=109)
+    assert activity.snapshot(now=109)["foreground"]["end_at"] is None
+    activity.finish_input(1, "one", now=110)
+    assert activity.snapshot(now=110)["foreground"]["end_at"] == 110_000
+    activity.record(2, "computer_click", PARAMS, "allow", now=111)
+    assert activity.snapshot(now=111)["conversation_id"] == 2
+
+
+def test_lost_input_completion_expires_and_cannot_revive_ownership():
+    activity.record(1, "computer_type_text", PARAMS, "allow", now=100, input_id="lost")
+    assert activity.snapshot(now=100 + activity.ACTIVE_SECONDS + 1)["conversation_id"] == 1
+    deadline = 100 + activity.INPUT_SECONDS
+    activity.record(2, "computer_click", PARAMS, "allow", now=deadline - 1)
+    assert activity.snapshot(now=deadline)["conversation_id"] == 2
+    activity.finish_input(1, "lost", now=deadline + 1)
+    assert activity.snapshot(now=deadline + 1)["conversation_id"] == 2
+
+
 def test_route_requires_app_token(env, monkeypatch):
     monkeypatch.setenv("LOCAL_APP_TOKEN", "token")
     assert env.client.get("/computer-use/activity").status_code == 401
@@ -186,7 +215,8 @@ def test_granted_call_through_the_gate_becomes_active(env):
     snap = env.client.get("/computer-use/activity").json()
     assert snap["active"] is True and snap["conversation_id"] == 1
     assert snap["last"]["decision"] == "allow" and snap["last"]["window_id"] == 77
-    assert set(snap) == {"active", "conversation_id", "started_at", "last", "target", "ended", "who"}
+    assert set(snap) == {"active", "conversation_id", "started_at", "last", "target", "ended", "who",
+                         "last_screen", "foreground"}
     assert "secret" not in json.dumps(snap).lower()
 
 

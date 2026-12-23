@@ -82,6 +82,23 @@ def test_halted_owner_or_unverified_claim_cannot_refresh(env, cid):
     env.journal.assert_not_called()
 
 
+def test_stop_ends_the_foreground_dispatch_for_that_conversation(env):
+    dispatch = {"id": "a" * 32, "phase": "start", "tool": "computer_run_steps", "step_tool": "computer_drag"}
+    body = {"conversation_id": 1, "params": PARAMS, "check": True, "input": dispatch}
+    assert heartbeat(env, body).json() == {"stop": None}
+    heartbeat(env, {"conversation_id": 2, "params": PARAMS})
+    assert activity.snapshot()["conversation_id"] == 1
+    assert activity.snapshot()["foreground"]["tool"] == "computer_drag"
+    halt(env, 1)
+    assert activity.snapshot()["conversation_id"] == 2
+    stopped = activity._conversations[1]
+    assert stopped["inputs"] == {}
+    assert stopped["last_input"]["end_at"] == stopped["ended_at"]
+    assert heartbeat(env, body).json() == {"stop": "halted"}
+    heartbeat(env, {**body, "input": {**dispatch, "phase": "end"}})
+    assert activity.snapshot()["conversation_id"] == 2
+
+
 def test_unclaimed_batch_stops_when_any_conversation_halted(env):
     halt(env, 2)
     assert heartbeat(env, {"params": PARAMS}).json() == {"stop": "halted"}
