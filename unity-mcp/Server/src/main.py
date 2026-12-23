@@ -1120,8 +1120,11 @@ Examples:
         # a URL gets written to disk and printed; a header does not.
         transport_middleware = build_transport_middleware()
         logger.info(f"Starting FastMCP with HTTP transport on {host}:{port}")
+        # Unity can send application pongs while its receiver awaits a long
+        # command. Let PluginHub detect stale sessions through that heartbeat.
         mcp.run(transport=transport, host=host, port=port, path=mcp_path,
-                middleware=transport_middleware)
+                middleware=transport_middleware,
+                uvicorn_config={"ws_ping_interval": None})
     else:
         # Use stdio transport for traditional MCP
         logger.info("Starting FastMCP with stdio transport")
