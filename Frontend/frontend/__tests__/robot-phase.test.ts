@@ -142,6 +142,13 @@ describe('the pace', () => {
     expect(p.tell(d('run'), 90).phase).toBe('run')
     expect(p.tell(d('done'), 120).phase).toBe('done')
   })
+  it('handing out work comes soon, and stays as long as any pose', () => {
+    const p = createPacer(d('say'), 0)
+    expect(p.tell(d('lead'), 300).phase).toBe('say')
+    expect(p.tell(d('think'), 360).phase).toBe('say')
+    expect(p.at(HOLD_MS * 0.35).phase).toBe('lead')
+    expect(p.due()).toBe(HOLD_MS * 1.35)
+  })
   it('a real run keeps every pose for its time', () => {
     // The Claude helper of the recorded run: seconds of its steps, each over within 0.1 s.
     const p = createPacer(d('think'), 0)

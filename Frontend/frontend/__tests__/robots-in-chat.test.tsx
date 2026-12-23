@@ -63,6 +63,38 @@ describe('the drawing', () => {
   })
 })
 
+describe('who moves', () => {
+  /** Everybody is on the screen. */
+  class Seen { constructor(private tell: (e: any[]) => void) {} observe(target: Element) { this.tell([{ target, isIntersecting: true }]) } unobserve() {} disconnect() {} }
+  it('one at a time, and nobody while the window is hidden or once they are gone', async () => {
+    vi.resetModules()
+    vi.stubGlobal('IntersectionObserver', Seen)
+    const { Robot: Fresh } = await import('../renderer/components/robot/Robot')
+    const moves: { at: number; ms: number; who: Element }[] = []
+    Element.prototype.animate = vi.fn(function (this: Element, _k: any, o: any) { moves.push({ at: performance.now(), ms: o.duration, who: this.closest('.rb')! }); return { cancel() {}, playState: 'running', finished: new Promise(() => {}) } }) as any
+    const { unmount } = render(<>{(['write', 'play', 'read', 'think'] as const).map(p => <Fresh key={p} cast="codex" phase={p} />)}</>)
+    await pass(20000)
+    expect(new Set(moves.map(m => m.who)).size).toBe(4)
+    for (const a of moves) for (const b of moves) if (a.who !== b.who) expect(b.at >= a.at + a.ms || a.at >= b.at + b.ms, `${a.at} ${b.at}`).toBe(true)
+    const hidden = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    document.dispatchEvent(new Event('visibilitychange'))
+    await pass(3000)
+    const then = moves.length
+    await pass(20000)
+    expect(moves.length).toBe(then)
+    hidden.mockRestore()
+    document.dispatchEvent(new Event('visibilitychange'))
+    await pass(5000)
+    expect(moves.length).toBeGreaterThan(then)
+    unmount()
+    const last = moves.length
+    await pass(10000)
+    expect(moves.length).toBe(last)
+    expect(vi.getTimerCount()).toBe(0)
+    vi.unstubAllGlobals()
+  })
+})
+
 describe('the helpers', () => {
   it('a step that was over before anybody looked is still seen, and pose and words change together', async () => {
     const view = render(<HelperWatch helpers={[helper(1)]} />)

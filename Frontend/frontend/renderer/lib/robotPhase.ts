@@ -204,6 +204,7 @@ const isWork = (p: RobotPhase) => !AT_ONCE.has(p) && p !== 'think' && p !== 'say
  * Follows the truth at a speed the eye can take. What is shown stays for `HOLD_MS`; a step that came and went
  * meanwhile is shown next instead of being lost, but never more than the newest one, so the robot is at most
  * one pose behind. Asking the user and ending are shown at once, and an answered question is over at once.
+ * Handing out work comes soon: the helper that sets off a moment later is the other half of the same picture.
  */
 export function createPacer<T extends { phase: RobotPhase }>(first: T, now: number, hold = HOLD_MS) {
   let shown = first;
@@ -211,10 +212,11 @@ export function createPacer<T extends { phase: RobotPhase }>(first: T, now: numb
   let since = now;
   let owed: T | null = null;
   const show = (next: T, at: number) => { if (next.phase !== shown.phase) since = at; shown = next; if (owed?.phase === next.phase) owed = null; };
+  const until = () => since + ((owed ?? truth).phase === 'lead' ? hold * 0.35 : hold);
   const step = (at: number) => {
     if (AT_ONCE.has(truth.phase)) { owed = null; show(truth, at); return; }
     if (truth.phase === shown.phase) { shown = truth; if (owed?.phase === shown.phase) owed = null; }
-    if (at - since < hold && shown.phase !== 'ask') return;
+    if (at < until() && shown.phase !== 'ask') return;
     const next = owed ?? truth;
     owed = null;
     if (next.phase !== shown.phase) show(next, at);
@@ -230,6 +232,6 @@ export function createPacer<T extends { phase: RobotPhase }>(first: T, now: numb
     },
     at(now: number): T { step(now); return shown; },
     /** When there will be something else to show; null: nothing is waiting. */
-    due: (): number | null => (owed || truth.phase !== shown.phase ? since + hold : null),
+    due: (): number | null => (owed || truth.phase !== shown.phase ? until() : null),
   };
 }
