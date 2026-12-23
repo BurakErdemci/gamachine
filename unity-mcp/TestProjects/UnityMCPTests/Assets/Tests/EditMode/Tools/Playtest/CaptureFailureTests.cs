@@ -141,7 +141,13 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
             EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
             new GameObject("Play camera", typeof(Camera)).tag = "MainCamera";
             yield return new EnterPlayMode();
+            ScreenshotWithoutCaptureModule();
+            yield return new ExitPlayMode();
+        }
 
+        // Entering Play mode can reload the domain, which drops anything the test captured before it.
+        private static void ScreenshotWithoutCaptureModule()
+        {
             var availability = typeof(ScreenshotUtility).GetField("s_screenCaptureModuleAvailable", Static);
             var oldAvailability = availability.GetValue(null);
             var seam = RenderSeam;
@@ -161,7 +167,6 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
                 availability.SetValue(null, oldAvailability);
             }
 
-            yield return new ExitPlayMode();
             Assert.That(renders, Is.EqualTo(3));
             Assert.That(reply.Value<bool>("success"), Is.False);
             Assert.That(reply.Value<string>("error"), Does.Contain("No picture"));
