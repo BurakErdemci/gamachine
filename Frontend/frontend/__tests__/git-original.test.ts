@@ -176,6 +176,18 @@ describe('a repository whose settings name programs', () => {
     const tree = path.join(dir, 'linked-tree')
     git(other, 'worktree', 'add', '-q', '--detach', tree)
     expect(await ask(tree)).toEqual({ content: 'hello' })
+    // The same file in another folder: the repository names the worktree, not this one.
+    const copied = path.join(dir, 'copied')
+    fs.mkdirSync(copied)
+    fs.copyFileSync(path.join(tree, '.git'), path.join(copied, '.git'))
+    expect(await ask(copied)).toBeNull()
+    // Its own `.git`, whose objects and refs are links to another's. A junction needs no rights on Windows.
+    const linked = path.join(dir, 'linked')
+    fs.mkdirSync(path.join(linked, '.git'), { recursive: true })
+    fs.copyFileSync(path.join(other, '.git', 'HEAD'), path.join(linked, '.git', 'HEAD'))
+    for (const store of ['objects', 'refs']) fs.symlinkSync(path.join(other, '.git', store), path.join(linked, '.git', store), 'junction')
+    expect(git(linked, 'cat-file', 'blob', 'HEAD:a.dat')).toBe('hello')
+    expect(await ask(linked)).toBeNull()
     const parent = path.join(dir, 'parent')
     fs.mkdirSync(parent)
     git(parent, 'init', '-q')

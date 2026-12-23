@@ -72,10 +72,17 @@ export async function ownRepository(run: RunGit, top: string, trusted: (root: st
     const [gitDir, common] = (await run(['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'])).split(/\r?\n/).filter(Boolean).map(real)
     const home = real(top)
     const known = (dir: string) => within(dir, home) || trusted(dir)
+    // Its own stores, not links to another's. Alternates stay allowed: git writes them for a shared clone.
+    for (const store of ['HEAD', 'objects', 'refs']) {
+      const at = path.join(common, store)
+      if (fs.existsSync(at) && !within(real(at), common)) return false
+    }
     if (known(gitDir) && known(common)) return true
     if (gitDir !== common) {
       if (path.dirname(gitDir) !== path.join(common, 'worktrees')) return false
-      return real(path.resolve(gitDir, fs.readFileSync(path.join(gitDir, 'gitdir'), 'utf8').trim())) === real(path.join(top, '.git'))
+      // The folder is compared, not its `.git`: that one may itself be a link to another worktree's.
+      const back = path.resolve(gitDir, fs.readFileSync(path.join(gitDir, 'gitdir'), 'utf8').trim())
+      return path.basename(back) === '.git' && real(path.dirname(back)) === home
     }
     const tree = (await run(['config', '--file', path.join(gitDir, 'config'), 'core.worktree'])).trim()
     return !!tree && real(path.resolve(gitDir, tree)) === home
