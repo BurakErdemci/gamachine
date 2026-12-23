@@ -70,7 +70,7 @@ function ProjectSwitch() {
     <UnityMcpToggle status={ai.unityMcpStatus} toggling={ai.unityMcpToggling}
       autoResuming={ai.unityAutoResuming} reason={ai.unityMcpReason} error={ai.unityMcpError}
       workspaceConnected={ai.unityWorkspaceConnected} editorOpen={ai.unityEditorOpen}
-      attempt={ai.unityAttempt} onLaunchUnity={launch} onToggle={ai.toggleUnityMcp} />
+      attempt={ai.unityAttempt} onLaunchUnity={async () => (await launch()).opened} onToggle={ai.toggleUnityMcp} />
   </>;
 }
 

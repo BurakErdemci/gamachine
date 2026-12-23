@@ -17,7 +17,7 @@
  * birleştirme kopyala-yapıştır sapmasını engellemek içindi ve akışların
  * ayrılmasıyla gereksizleşti.
  */
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useMemo } from 'react';
 import { AlertTriangle, FolderOpen, Loader2 } from 'lucide-react';
 import { DiffViewer } from './DiffViewer';
 import { FileCreationApproval, PendingFile } from './FileCreationApproval';
@@ -37,6 +37,7 @@ import { GateFailure, gateFailure, postMcpDecision, postComputerDecision, postBr
 import { MCP_MSG_ID, McpActiveGate } from '../../hooks/home/useMCPApproval';
 import { useLang, type TKey } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
+import { presentedGateCard, stateForGate, useGateCardState } from '../../lib/gateCardState';
 
 /**
  * Bir karar denemesinin sonucu — ÜÇ durum, iki değil.
@@ -214,33 +215,28 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
   onDecided,
 }) => {
   const { t } = useLang();
-  // A late reply belongs to its presentation. It must not latch the next one after a switch.
-  const presentation = useMemo(() => ({ decided: false }), [gate?.gateId]);
-  const inFlightRef = useRef(new Set<string>());
-  /** Uçuş sırasında kartı kilitlemek için — ref değil state, çünkü çizimi etkiliyor. */
-  const [inFlight, setInFlight] = useState<ReadonlySet<string>>(inFlightRef.current);
+  const gateId = gate?.gateId;
+  const ownedState = stateForGate(gate);
+  const cardState = useMemo(() => ownedState ?? (gateId ? presentedGateCard(gateId) : undefined), [ownedState, gateId]);
+  const { status } = useGateCardState(cardState);
 
   if (!gate) return null;
 
-  const gateId = gate.gateId;
-  const busy = inFlight.has(gateId);
+  const busy = status === 'in-flight';
 
   /** Kararı gönderir; uçuşta ya da sonuçlanmış bir karar varsa GÖNDERMEZ ve bunu söyler. */
   const sendDecision = async (send: () => Promise<GateFailure | null>): Promise<DecisionResult> => {
-    if (inFlightRef.current.has(gateId)) return { sent: false, reason: 'in-flight' };
-    if (presentation.decided) return { sent: false, reason: 'already-decided' };
+    const reason = cardState.begin();
+    if (reason) return { sent: false, reason };
     markCardDecision(gateId);
     const release = target && holdDecision(target);
-    inFlightRef.current.add(gateId);
-    setInFlight(new Set(inFlightRef.current));
     try {
       const failure = await send();
-      presentation.decided = true;
+      cardState.finish(failure ? 'failed' : 'decided');
       return { sent: true, failure };
     } finally {
       release?.();
-      inFlightRef.current.delete(gateId);
-      setInFlight(new Set(inFlightRef.current));
+      cardState.finish('open');
     }
   };
 
@@ -327,8 +323,9 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
    * (jsdom `fieldset` devralmasını tam uygulamıyor), o yüzden testler mantık
    * katmanını ölçüyor.
    */
-  const lock = (node: React.ReactNode) => (
-    <fieldset disabled={busy} aria-busy={busy} className="contents">{node}</fieldset>
+  // The file result card still needs its Close button after delivery.
+  const lock = (node: React.ReactNode, canDismiss = false) => (
+    <fieldset disabled={busy || (!canDismiss && status !== 'open')} aria-busy={busy} className="contents">{node}</fieldset>
   );
 
   // The source strip sits on top of every card. The risk line goes INTO the card as its
@@ -398,7 +395,10 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
     const approve = async (approved: boolean) => {
       if (!onApproveCommand) return;
       const result = await sendDecision(() => onApproveCommand(gateId, approved));
-      if (!result.sent) return;
+      if (result.sent === false) {
+        reportDecision(result, '');
+        return;
+      }
       const said = helperCard.kind === 'command' && keep(result, approved ? 'approved' : 'rejected', helperCard.command, true);
       if (!result.failure && !said) showToast(t(approved ? 'mcp.sentCommand' : 'mcp.commandCancelled'), 'info');
       onResolved();
@@ -409,7 +409,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
       if (result.sent) {
         keep(result, 'answered', Object.values(answers).join('\n') || '–');
         onResolved();
-      }
+      } else reportDecision(result, '');
     };
     return (
       <ApprovalSourceContext.Provider value={source}>
@@ -417,7 +417,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
           {lock(helperCard.kind === 'command'
             ? <CommandApproval command={helperCard.command} {...risk}
                 onConfirm={() => void approve(true)} onCancel={() => void approve(false)} />
-            : <QuestionApproval questions={helperCard.questions} phonePaired={phonePaired} onSubmit={answer} />)}
+            : <QuestionApproval questions={helperCard.questions} state={cardState} phonePaired={phonePaired} onSubmit={answer} />)}
         </CardSlot>
       </ApprovalSourceContext.Provider>
     );
@@ -534,7 +534,7 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             })}
             onDone={() => { void closeWithoutDecision(); }}
             onCancel={() => { void rejectByUser(namesForWrite(pendingGenFiles.files.map(f => f.name))); }}
-          />)}
+          />, true)}
         </CardSlot>
       )}
 
@@ -573,7 +573,8 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             onConfirm={async () => {
               const result = await decide(true);
               const said = keep(result, 'approved', pendingCommand.command, true);
-              setPendingCommand(null);
+              // The polling hook clears its own slot and checks that it still holds this gate.
+              if (!ownedState) setPendingCommand(null);
               onResolved();
               // "çalışıyor" iddiası onay iletilse BİLE erken: komutu köprü
               // bundan sonra başlatıyor ve başlatma da düşebilir.
@@ -582,7 +583,8 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
             onCancel={async () => {
               const result = await decide(false);
               const said = keep(result, 'rejected', pendingCommand.command, true);
-              setPendingCommand(null);
+              // The polling hook clears its own slot and checks that it still holds this gate.
+              if (!ownedState) setPendingCommand(null);
               onResolved();
               // RET tarafı ASİMETRİK ve bilerek "oldu" diyor: köprü kararı
               // fail-closed okuyor, yani iletilmiş bir ret komutun
@@ -618,14 +620,14 @@ export const McpApprovalCards: React.FC<McpApprovalCardsProps> = ({
               // sonucunu editörde göstermek aynı yalanın başka biçimi.
               if (result.sent && !result.failure) setCode?.(fixedCode);
               const said = keep(result, 'approved', pendingFix.data?.editor_hint?.split('/').pop() || t('diff.fileFallback'));
-              setPendingFix(null);
+              if (!ownedState) setPendingFix(null);
               onResolved();
               refreshFileTree();
               // "Onaylandı" değil "gönderildi": dosyayı MCP köprüsü
               // BUNDAN SONRA yazıyor ve orada düşebiliyor.
               reportDecision(result, t('mcp.sentDiff'), said);
             }}
-            onReject={() => { const name = pendingFix.data?.editor_hint?.split('/').pop(); setPendingFix(null); void rejectByUser(name || t('diff.fileFallback')); }}
+            onReject={() => { const name = pendingFix.data?.editor_hint?.split('/').pop(); if (!ownedState) setPendingFix(null); void rejectByUser(name || t('diff.fileFallback')); }}
             phonePaired={phonePaired}
           />)}
         </CardSlot>

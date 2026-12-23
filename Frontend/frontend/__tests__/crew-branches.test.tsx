@@ -99,18 +99,20 @@ describe('branches in the chat list', () => {
 
 describe('the conversation of a helper in the middle', () => {
   const room = (helper: Helper, over: Record<string, unknown> = {}) => <HelperRoom {...({ helper, parentId: 1, parentTitle: 'Alpha', parentWaits: false, onAskApproval: noop, onBack: noop, onWrite: noop, onStop: noop, ...over } as any)} />
-  it('leads back by button and Escape, stops a running one and says that it only listens to the main agent', () => {
+  it('leads back by button and Escape, stops a running helper and explains when it reads your message', () => {
     const onBack = vi.fn(); const onStop = vi.fn(); const onWrite = vi.fn()
     render(room(h(1), { onBack, onStop, onWrite }))
     fireEvent.click(screen.getByTestId('helper-room-back')); fireEvent.keyDown(screen.getByTestId('helper-room'), { key: 'Escape' })
     expect(onBack).toHaveBeenCalledTimes(2)
     fireEvent.click(screen.getByTestId('helper-room-stop')); expect(onStop).toHaveBeenCalledWith('1')
     fireEvent.click(screen.getByTestId('helper-room-write')); expect(onWrite).toHaveBeenCalled()
-    expect(screen.getByText(/yalnız ana ajanı dinler/)).toBeTruthy()
+    expect(screen.getByText(/Elindeki işi bitirince okur/)).toBeTruthy()
+    expect(screen.getByRole('textbox')).toBeTruthy()
   })
-  it('a finished one says plainly that nothing can be written to it here', () => {
+  it('a finished helper offers to continue from its last turn', () => {
     render(room(h(1, { status: 'done', progress: null })))
-    expect(screen.getByText(/işini bitirdi, buradan yazılmaz/)).toBeTruthy()
+    expect(screen.getByText(/Kaldığı yerden devam eder/)).toBeTruthy()
+    expect(screen.getByRole('textbox')).toBeTruthy()
     expect(screen.queryByTestId('helper-room-stop')).toBeNull()
   })
   it('asks for its card when another one is in hand, and shows it in place', () => {

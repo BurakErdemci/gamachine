@@ -9,7 +9,7 @@ import type { FuseState, Helper } from '../../hooks/home/useHelpers';
 type T = (key: any, values?: Record<string, string | number>) => string;
 
 /** A helper's state as the strip shows it: the backend's status, or "asks" while a card waits. */
-export type HelperShown = Helper['status'] | 'asks';
+export type HelperShown = Helper['status'] | 'asks' | 'stale' | 'started';
 
 /** "no activity" starts here (INFO_DESIGN.md D6); the backend's progress record uses the same. */
 export const IDLE_WARN_S = 90;
@@ -19,13 +19,14 @@ export const STRIP_CHIP_MAX = 4;
 const STATUS_WORD: Record<HelperShown, string> = {
   running: 'helper.st.running', idle: 'helper.st.idle', done: 'helper.st.done', stopped: 'helper.st.stopped',
   interrupted: 'helper.st.interrupted', error: 'helper.st.error', asks: 'helper.st.asks',
+  stale: 'helper.st.stale', started: 'crew.started',
 };
 
 const KNOWN_PHASES: ReadonlySet<string> = new Set(['thinking', 'writing', 'running_tool', 'waiting_approval', 'queued', 'lane_starting', 'lane_failed']);
 
 export const shownStatus = (h: Helper, asking?: ReadonlySet<number>): HelperShown =>
-  (h.status === 'running' || h.status === 'idle') && (asking?.has(h.chat_id) || h.progress?.phase === 'waiting_approval')
-    ? 'asks' : h.status;
+  h.stale ? 'stale' : (h.status === 'running' || h.status === 'idle') && (asking?.has(h.chat_id) || h.progress?.phase === 'waiting_approval')
+    ? 'asks' : h.status === 'running' && !h.progress?.phase ? 'started' : h.status;
 
 /** m:ss, the timer format the app's working line uses. */
 export const clock = (s: number) => {
@@ -63,6 +64,7 @@ export interface DoingLine { text: string; tone?: 'asks' | 'stale' | 'bad'; stal
 export function doingLine(h: Helper, t: T, drift = 0, asking?: ReadonlySet<number>, finished = false, ignoreIdle = false): DoingLine | null {
   const p = h.progress || null;
   const shown = shownStatus(h, asking);
+  if (shown === 'stale') return { text: t('helper.st.stale'), tone: 'stale', stale: true };
   const steps = p?.steps_done ?? 0;
   if (shown === 'asks') {
     const waited = (p?.card?.waiting_s ?? 0) + drift;
@@ -254,7 +256,7 @@ export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onO
   const hasFinished = visible.some(h => h.status !== 'running');
   if (!open) {
     const waiting = count('asks');
-    const pillText = waiting > 0 ? t('helper.pill.waiting', { n: waiting }) : !hasFinished
+    const pillText = count('stale') ? t('helper.st.stale') : waiting > 0 ? t('helper.pill.waiting', { n: waiting }) : !hasFinished
       ? t('helper.pill.working', { n: visible.length })
       : (visible.length === 1 ? t('helper.pill.countOne') : t('helper.pill.count', { n: visible.length }));
     const needsAttn = problem.length > 0;
@@ -303,6 +305,8 @@ export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onO
           <span className="crew-sum num" data-testid="helper-summary">
             <span>{t('helper.count', { n: visible.length })}</span>
             {count('running') > 0 && <><span className="sep">·</span><span className="st" data-s="running"><span className="st-l" />{t('helper.sum.working', { n: count('running') })}</span></>}
+            {count('stale') > 0 && <><span className="sep">·</span><span>{t('helper.st.stale')}</span></>}
+            {count('started') > 0 && <><span className="sep">·</span><span>{count('started')} {t('crew.started')}</span></>}
             {count('done') > 0 && <><span className="sep">·</span><span className="st" data-s="done"><span className="st-l" />{t('helper.sum.done', { n: count('done') })}</span></>}
             {count('error') > 0 && <><span className="sep">·</span><span className="st" data-s="error"><span className="st-l" />{t('helper.sum.error', { n: count('error') })}</span></>}
             {count('asks') > 0 && <><span className="sep">·</span><span className="st" data-s="asks"><span className="st-l" />{t('helper.sum.asks', { n: count('asks') })}</span></>}
@@ -324,8 +328,8 @@ export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onO
           </div>
           {visible.map((h, i) => {
             const line = doingLine(h, t, drift, asking, true);
-            const said = h.status === 'running' ? h.progress?.last_said : null;
-            const elapsed = h.progress?.elapsed_s;
+            const said = !h.stale && h.status === 'running' ? h.progress?.last_said : null;
+            const elapsed = h.stale ? null : h.progress?.elapsed_s;
             return (
               <div key={h.agent_id} role="row" data-testid={`helper-row-${h.agent_id}`}>
                 <span className="nm-cell"><HelperLogo helper={h} /><span className="nm">{stripBidi(h.name)}</span></span>

@@ -20,7 +20,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from fastapi import APIRouter, Header, HTTPException
 
-from agentic import subagent_cleanup, subagents
+from agentic import approval_mode, subagent_cleanup, subagents
 from auth_utils import _check_token, get_current_user
 
 logger = logging.getLogger(__name__)
@@ -126,6 +126,20 @@ def create_subagent_router(db: Any,
         _caller(x_session_token, parent, live=True)
         try:
             return subagents.message(parent, _as_id(body.get("agent_id")), body.get("text"))
+        except subagents.SubagentError as exc:
+            raise _refused(exc)
+
+    @router.post("/subagents/say")
+    async def subagent_say(body: dict,
+                           x_session_token: str = Header(alias="X-Session-Token", default=""),
+                           x_ui_secret: str = Header(alias="X-Gamachine-UI-Secret", default="")):
+        _check_token(x_session_token)
+        if not approval_mode.check_ui_secret(x_ui_secret):
+            raise HTTPException(status_code=403, detail="Only the user interface can send a user's message.")
+        parent = _as_id(body.get("conversation_id"))
+        _caller(x_session_token, parent)
+        try:
+            return subagents.message(parent, _as_id(body.get("agent_id")), body.get("text"), from_user=True)
         except subagents.SubagentError as exc:
             raise _refused(exc)
 

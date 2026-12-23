@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
 import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { castOf, helperDoing } from '../../lib/robotPhase';
-import type { Helper } from '../../hooks/home/useHelpers';
+import type { Helper, SayHelper } from '../../hooks/home/useHelpers';
+import { useHelperDraft } from '../../lib/helperDrafts';
 import type { ToolCallEntry } from './types';
 import { usePaced } from '../robot/usePaced';
 import { HelperPane } from './HelperPane';
@@ -44,6 +45,36 @@ const LiveTail: React.FC<{ helper: Helper; asking?: ReadonlySet<number>; fetched
   </>;
 };
 
+export function HelperWrite({ helper, parentId, onSay }: { helper: Helper; parentId: number | null; onSay?: SayHelper }) {
+  const { t } = useLang();
+  const draft = useHelperDraft(parentId, helper.chat_id);
+  const hintId = useId();
+  if (helper.compacted_at != null) return <p className="helper-write-note">{t('helper.writeCleaned')}</p>;
+  const label = t('crewView.write', { ad: stripBidi(helper.name) });
+  const send = () => { if (onSay) void draft.send(onSay, helper.agent_id); };
+  const hint = helper.stale ? 'helper.st.stale' : helper.status === 'running' ? 'helper.writeRunning' : 'helper.writeResume';
+  return (
+    <div className="helper-write">
+      <form className="cs-write" onSubmit={e => { e.preventDefault(); send(); }}>
+        <textarea rows={1} value={draft.text} placeholder={label} aria-label={label} aria-describedby={hintId}
+          onChange={e => draft.setText(e.target.value)}
+          onKeyDown={e => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              send();
+            }
+          }} />
+        <button type="submit" disabled={!onSay || draft.sending || !draft.text.trim()} aria-label={t('crewView.send')} title={t('crewView.send')}>
+          <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 10h12M10.5 4.5L16 10l-5.500 5.500" /></svg>
+        </button>
+      </form>
+      <p className="helper-write-note" id={hintId} role={draft.error !== null ? 'alert' : 'status'}>
+        {draft.error !== null ? stripBidi(draft.error) || t('helper.writeError') : t(hint)}
+      </p>
+    </div>
+  );
+}
+
 /**
  * One helper's conversation in the middle of the window, opened from its branch in the chat list. It is the
  * helper panel's own conversation with a header that leads back to the main chat, its approval card in place,
@@ -66,18 +97,19 @@ export const HelperRoom: React.FC<{
   /** Back to the crew's own screen, when it was opened from there. */
   onCrew?: () => void;
   onWrite: () => void;
+  onSay?: SayHelper;
   onStop: (agentId: string) => void;
-}> = ({ API, helper, parentId, parentTitle, parentWaits, asking, fetchedAt, workspacePath, approval, onAskApproval, onBack, onCrew, onWrite, onStop }) => {
+}> = ({ API, helper, parentId, parentTitle, parentWaits, asking, fetchedAt, workspacePath, approval, onAskApproval, onBack, onCrew, onWrite, onSay, onStop }) => {
   const { t } = useLang();
   const name = stripBidi(helper.name);
   const title = stripBidi(parentTitle);
   const compacted = helper.compacted_at != null;
-  const status = compacted ? helper.status : shownStatus(helper, asking);
+  const status = shownStatus(helper, asking);
   const running = !compacted && helper.status === 'running';
+  const { outgoing, confirm } = useHelperDraft(parentId, helper.chat_id);
   // Another card may be in hand: this helper's comes forward when its conversation is opened.
   const needsCard = !compacted && !approval && !!asking?.has(helper.chat_id);
   useEffect(() => { if (needsCard) onAskApproval(); }, [needsCard, helper.chat_id]); // eslint-disable-line react-hooks/exhaustive-deps
-  const told = running ? 'tree.toldBy' : status === 'done' || status === 'idle' ? 'tree.ended.done' : 'tree.ended.other';
   return (
     <section className="hroom" aria-label={name} data-testid="helper-room"
       onKeyDown={e => { if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); (onCrew ?? onBack)(); } }}>
@@ -102,14 +134,15 @@ export const HelperRoom: React.FC<{
         </div>
       </header>
       <HelperPane API={API} helper={helper} parentId={parentId} asking={asking} fetchedAt={fetchedAt} workspacePath={workspacePath} onStop={onStop}
-        room={running ? <LiveTail key={helper.agent_id} helper={helper} asking={asking} fetchedAt={fetchedAt} workspacePath={workspacePath} /> : null} />
-      {!compacted && <footer className="hroom-foot">
-        {approval && <div className="hroom-card">{approval}</div>}
+        outgoing={outgoing} onHistory={confirm}
+        room={running && !helper.stale ? <LiveTail key={helper.agent_id} helper={helper} asking={asking} fetchedAt={fetchedAt} workspacePath={workspacePath} /> : null} />
+      <footer className="hroom-foot">
+        {!compacted && approval && <div className="hroom-card">{approval}</div>}
         <div className="hroom-told">
-          <p>{t(told, { name })}</p>
+          <HelperWrite helper={helper} parentId={parentId} onSay={onSay} />
           <button type="button" className="btn btn-ghost btn-sm" onClick={onWrite} data-testid="helper-room-write">{t('tree.write')}</button>
         </div>
-      </footer>}
+      </footer>
     </section>
   );
 };

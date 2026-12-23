@@ -4,7 +4,7 @@ A paired browser runs the desktop's own renderer; its HTTP calls arrive as
 `ui_http` / `ui_stream_open` frames and its `window.ipc` calls as `ui_ipc`.
 Only the allow-listed routes run, in-process against the FastAPI app with the
 desktop's app token added here; the token never travels back. The UI secret is
-added only for the two routes in `secret_elevated`. IPC runs in the desktop
+added only for the routes in `secret_elevated`. IPC runs in the desktop
 renderer (it holds `window.ipc`): the backend publishes a `remote_ipc` frame on
 `/wake-stream-all` and the renderer posts the answer to
 `/remote/ui-ipc-result/{request_id}`. A card answer (`/mcp-approval-respond`)
@@ -125,7 +125,7 @@ _ALLOW: List[Tuple[Tuple[str, ...], str]] = [
     (("GET",), rf"/conversations/{_ID}/queue"),
     (("DELETE",), rf"/conversations/{_ID}/queue/{_ID}"),
     (("GET",), r"/subagents/(list|overview|fuse|retention)"),
-    (("POST",), r"/subagents/(continue|stop|dismiss|restore)"),
+    (("POST",), r"/subagents/(continue|stop|dismiss|restore|say)"),
     # workspace and files
     (("POST",), r"/save-workspace"),
     (("POST",), r"/remove-workspace"),
@@ -177,6 +177,7 @@ _DENY: List[Tuple[Optional[Tuple[str, ...]], str]] = [
 
 # The only routes that get the UI secret, and only for these methods.
 _SECRET = [("POST", re.compile(rf"/mcp-approval-respond/{_ID}")),
+           ("POST", re.compile(r"/subagents/say")),
            ("POST", re.compile(rf"/computer-use/halt/{_ID}")),
            ("POST", re.compile(r"/computer-use/settings(/cards)?")),
            ("DELETE", re.compile(rf"/computer-use/grants/{_ID}")),

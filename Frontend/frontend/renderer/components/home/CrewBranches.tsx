@@ -120,7 +120,8 @@ const Branch = React.memo(function Branch({ helper, asks, active, onOpen, onClea
 }) {
   const { t } = useLang();
   const truth = helperDoing(helper, asks ? new Set([helper.chat_id]) : undefined);
-  const doing = usePaced(truth, `${truth.phase} ${truth.key} ${truth.values?.ad ?? truth.values?.n ?? ''}`);
+  const paced = usePaced(truth, `${truth.phase} ${truth.key} ${truth.values?.ad ?? truth.values?.n ?? ''}`);
+  const doing = helper.stale ? truth : paced;
   const cast = castOf(helper.provider_type, helper.model_name);
   const ended = ENDED.has(doing.phase) && !isWorking(helper);
   const name = stripBidi(helper.name);

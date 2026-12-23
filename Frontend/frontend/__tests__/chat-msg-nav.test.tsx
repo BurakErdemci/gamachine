@@ -149,7 +149,7 @@ describe('the buttons', () => {
 
   it('are not rendered in the phone layout (the phone shell calls threadWrap without them)', () => {
     expect(home).toMatch(/threadWrap = \(panel: React\.ReactNode, showNav = true\)/)
-    expect(home).toMatch(/thread: threadWrap\(<ChatPanel [^\n]*\/>, false\)/)
+    expect(home).toMatch(/thread: helperRoomPanel \?\? threadWrap\(<ChatPanel [^\n]*\/>, false\)/)
   })
 })
 

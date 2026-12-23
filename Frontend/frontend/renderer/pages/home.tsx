@@ -277,8 +277,9 @@ export default function Home() {
   // A branch of the chat list opens its helper's conversation in the middle, in place of the main chat's.
   const [room, setRoom] = useState<{ chat: number; agent: string; helper?: Helper; /** It was opened from the crew's screen: the way back leads there. */ fromCrew?: boolean } | null>(null);
   useEffect(() => { setRoom(r => (r && r.chat === chat.activeConvId ? r : null)); }, [chat.activeConvId]);
-  const roomHelper = room && room.chat === chat.activeConvId
+  const selectedRoomHelper = room && room.chat === chat.activeConvId
     ? helpers.helpers.find(h => h.agent_id === room.agent) ?? crew.get(room.chat).find(h => h.agent_id === room.agent) ?? room.helper ?? null : null;
+  const roomHelper = selectedRoomHelper && helpers.stale ? { ...selectedRoomHelper, stale: true } : selectedRoomHelper;
   const openBranch = (h: Helper) => {
     const parent = chat.conversations.find(c => c.id === h.parent_conv);
     if (!parent || chat.editingId) return;
@@ -557,9 +558,14 @@ export default function Home() {
   const showHelper = useCallback((ref: { agentId?: string; chatId?: number | null }) => {
     const h = helpers.helpers.find(x => (ref.agentId != null ? x.agent_id === ref.agentId : x.chat_id === ref.chatId));
     if (!h) return;
+    if (phone && chat.activeConvId != null) {
+      readAt.current = readingPlace(threadRef.current);
+      setRoom({ chat: chat.activeConvId, agent: h.agent_id, helper: h });
+      return;
+    }
     setOpenHelperId(h.agent_id);
     wsReveal('yardimci');
-  }, [helpers.helpers, wsReveal]);
+  }, [helpers.helpers, wsReveal, phone, chat.activeConvId]);
   // The helper tab's own X: forget the open helper and go back to the tab shown before it; the panel stays open.
   const closeHelperTab = useCallback(() => { setOpenHelperId(null); wsLeaveHelper(); }, [wsLeaveHelper]);
   const [hierarchyVisible, setHierarchyVisible] = useState(false);
@@ -914,12 +920,12 @@ export default function Home() {
     openInPanel(hedef);
   };
 
-  const handleSendMessage = async (msg?: string, images?: string[], videos?: any[], files?: UserFileAttachment[]) => {
+  const handleSendMessage = async (msg?: string, images?: string[], videos?: any[], files?: UserFileAttachment[], source?: 'crew') => {
     // `??`, not `||`: an image-only send passes '' and must not pick up the parent's copy, which
     // typing never updates (a card's deleted prompt went out with the image).
-    const draft = msg ?? chat.chatInput;
+    const draft = msg ?? (source === 'crew' ? '' : chat.chatInput);
     let input = draft.trim();
-    if (!input && (!images || images.length === 0) && (!videos || videos.length === 0) && (!files || files.length === 0) && !hasBrowserChips(chat.activeConvId)) return false;
+    if (!input && (!images || images.length === 0) && (!videos || videos.length === 0) && (!files || files.length === 0) && (source === 'crew' || !hasBrowserChips(chat.activeConvId))) return false;
 
     // Send-gate: aktif bulut sağlayıcının API key'i yoksa göndermeyi engelle (net uyarı +
     // Ayarlar). Optimistic model seçimiyle beraber → keyless modele geçilse bile sessizce
@@ -958,10 +964,11 @@ export default function Home() {
     // dosyayı kendisi okuyabilir; yalnız kaydedilmemiş buffer ayrıca gönderilir.
     const unsavedEditorContext = getUnsavedEditorContext(fs.code, fs.isDirty);
     const dispatch = (onDispatch?: (sizeError?: PhoneChatSizeError) => void) =>
-      chat.sendMessage(input, unsavedEditorContext, lang, chat.generationMode, thinkingLevel, fs.setPendingGenFiles, fs.setPendingDelete, images, ultracode, videos, 'user', undefined, draft, undefined, undefined, files, onDispatch);
-    if (isRemotePage()) {
+      chat.sendMessage(input, unsavedEditorContext, lang, chat.generationMode, thinkingLevel, fs.setPendingGenFiles, fs.setPendingDelete, images, ultracode, videos, 'user', undefined, draft, undefined, undefined, files, onDispatch, undefined, source);
+    if (source === 'crew' || isRemotePage()) {
       return new Promise<void | false | PhoneChatSizeError>(resolve => {
-        void dispatch(resolve).then(() => resolve(false), () => resolve(false));
+        void dispatch(error => resolve(source === 'crew' && error ? false : error))
+          .then(() => resolve(false), () => resolve(false));
       });
     }
     void dispatch();
@@ -1303,7 +1310,8 @@ export default function Home() {
     helpers: helpers.helpers, askingHelpers: helperAsking, pick: { provider: ai.aiConfig.provider_type, model: ai.aiConfig.model_name }, onOpenHelper: showHelper,
     crew: phone ? null : {
       fetchedAt: helpers.fetchedAt, opened: crewOpen, onClosed: closeCrew, onRobots: setRobots,
-      onStop: id => { void helpers.stop(id); }, onStopAll: () => { void helpers.stopAll(); }, onClear: () => { void helpers.dismissFinished(); },
+      onStop: id => { void helpers.stop(id); }, onStopAll: helpers.stopAll, onClear: () => { void helpers.dismissFinished(); },
+      onSay: helpers.say, stale: helpers.stale,
       onBringCard: id => { void mcp.poll(id); },
       onTalk: agent => { if (chat.activeConvId != null) { readAt.current = chatScroll.isPinned ? null : readingPlace(threadRef.current); setRoom({ chat: chat.activeConvId, agent, fromCrew: true }); } },
     },
@@ -1428,6 +1436,27 @@ export default function Home() {
     </>
   );
 
+  const helperRoomPanel = roomHelper ? (
+    <HelperRoom
+      key={roomHelper.chat_id} API={API} helper={roomHelper} parentId={chat.activeConvId} parentTitle={activeConversation?.title ?? ''}
+      parentWaits={chat.activeConvId != null && chat.convStatus[chat.activeConvId] === 'awaiting' && !helperAsking.has(roomHelper.chat_id)}
+      asking={helperAsking} fetchedAt={helpers.fetchedAt} workspacePath={fs.savedWorkspacePath}
+      approval={mcp.activeGate?.helper?.chatId === roomHelper.chat_id ? (
+        <McpApprovalCards {...roomCardProps} workspaceCheckPending={mcp.gateWorkspaceCheckPending} />
+      ) : undefined}
+      onAskApproval={() => { void mcp.poll(roomHelper.chat_id); }}
+      onBack={() => setRoom(null)}
+      onCrew={room?.fromCrew ? () => { setCrewOpen({ first: roomHelper.agent_id, fromTalk: true }); setRoom(null); } : undefined}
+      onWrite={() => {
+        setRoom(null);
+        const start = t('tree.draft', { ref: helperRef(roomHelper, t) });
+        requestAnimationFrame(() => composerPickers.current?.editDraft(now => (now.trim() ? now : start)));
+      }}
+      onSay={helpers.say}
+      onStop={id => { void helpers.stop(id); }}
+    />
+  ) : null;
+
   if (phone) {
     return (
       <LangContext.Provider value={langCtxValue}>
@@ -1474,7 +1503,7 @@ export default function Home() {
           selectConversation={chat.selectConversation}
           createNewConversation={() => chat.createNewConversation()}
           chat={{
-            thread: threadWrap(<ChatPanel {...chatPanelProps} mcpWorkspaceCheckPending={mcp.gateWorkspaceCheckPending} />, false), tray: <McpUnknownTray {...unknownTrayProps} />,
+            thread: helperRoomPanel ?? threadWrap(<ChatPanel {...chatPanelProps} mcpWorkspaceCheckPending={mcp.gateWorkspaceCheckPending} />, false), tray: <McpUnknownTray {...unknownTrayProps} />,
             composer, contextUsage: chat.contextUsage,
             // Back from the Ekran tab: follow the stream if the user was at the bottom, else offer the jump.
             onThreadShown: () => { if (chatScroll.isPinned) chatScroll.scrollToBottom('auto'); else setHasUnreadBelow(true); },
@@ -1733,25 +1762,7 @@ export default function Home() {
         {/* The scroll listener sits on `.thread`, the element that actually scrolls (measured
             before the swap: ChatPanel's own root never overflows, so a handler there would
             never fire). The empty new chat takes the thread's place. */}
-        {roomHelper ? (
-          <HelperRoom
-            key={roomHelper.chat_id} API={API} helper={roomHelper} parentId={chat.activeConvId} parentTitle={activeConversation?.title ?? ''}
-            parentWaits={chat.activeConvId != null && chat.convStatus[chat.activeConvId] === 'awaiting' && !helperAsking.has(roomHelper.chat_id)}
-            asking={helperAsking} fetchedAt={helpers.fetchedAt} workspacePath={fs.savedWorkspacePath}
-            approval={mcp.activeGate?.helper?.chatId === roomHelper.chat_id ? (
-              <McpApprovalCards {...roomCardProps} workspaceCheckPending={mcp.gateWorkspaceCheckPending} />
-            ) : undefined}
-            onAskApproval={() => { void mcp.poll(roomHelper.chat_id); }}
-            onBack={() => setRoom(null)}
-            onCrew={room?.fromCrew ? () => { setCrewOpen({ first: roomHelper.agent_id, fromTalk: true }); setRoom(null); } : undefined}
-            onWrite={() => {
-              setRoom(null);
-              const start = t('tree.draft', { ref: helperRef(roomHelper, t) });
-              requestAnimationFrame(() => composerPickers.current?.editDraft(now => (now.trim() ? now : start)));
-            }}
-            onStop={id => { void helpers.stop(id); }}
-          />
-        ) : (
+        {helperRoomPanel ?? (
           <LiveWorkContext.Provider value={liveWork}>{threadWrap(<ChatPanel {...chatPanelProps} mcpWorkspaceCheckPending={mcp.gateWorkspaceCheckPending} />)}</LiveWorkContext.Provider>
         )}
 

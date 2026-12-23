@@ -1060,6 +1060,31 @@ handleSecure('approval-mode-set', async (_event, mode: unknown, source: unknown)
   return response.data
 })
 
+handleSecure('subagent-say', async (_event, conversationId: unknown, agentId: unknown, text: unknown) => {
+  if (!Number.isSafeInteger(conversationId) || !Number.isSafeInteger(agentId) ||
+      typeof text !== 'string' || !text.trim()) {
+    throw new Error('Invalid helper message.')
+  }
+  try {
+    const { data } = await axios.post(
+      getBackendBaseUrl() + '/subagents/say',
+      { conversation_id: conversationId, agent_id: agentId, text },
+      {
+        timeout: 10000,
+        headers: { 'X-Session-Token': localAppToken, 'X-Gamachine-UI-Secret': uiSecret },
+      },
+    )
+    return data
+  } catch (error) {
+    const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
+    if (typeof detail === 'string') return { error: detail }
+    if (detail && typeof detail === 'object' && 'message' in detail && typeof detail.message === 'string') {
+      return { error: detail.message }
+    }
+    return null
+  }
+})
+
 // Maker profile reset (Settings > Account): the UI secret stays here (helpers/profile-reset.ts).
 const profileReset = createProfileReset({
   baseUrl: getBackendBaseUrl,

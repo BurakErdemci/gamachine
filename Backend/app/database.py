@@ -16,6 +16,9 @@ from providers.agy_model_ids import normalize_model
 
 logger = logging.getLogger(__name__)
 
+HELPER_USER_ORIGIN = "helper_user"
+_HELPER_USER_NOTE = "[GAMACHINE USER MESSAGE] The user wrote to you directly.\n\n"
+
 
 class _LedgerWriter:
     """The one thread that writes approval-ledger rows.
@@ -299,7 +302,8 @@ class DatabaseManager:
             # `provider` is the agent family (claude/codex/agy/opencode/...,
             # `api-<name>` for API loops), `model` the id the turn ran with.
             # Rows written before this stay NULL and show no model at all.
-            for col_def in ("provider TEXT", "model TEXT"):
+            # A direct helper message is 1 until reported to the parent, then 2.
+            for col_def in ("provider TEXT", "model TEXT", "helper_user INTEGER NOT NULL DEFAULT 0"):
                 try:
                     cursor.execute(f"ALTER TABLE messages ADD COLUMN {col_def}")
                 except sqlite3.OperationalError:
@@ -968,6 +972,8 @@ class DatabaseManager:
         mark in one transaction. The message id."""
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             message_id = self.insert_message_in(conn, conv_id, role, content)[0]
+            if origin == HELPER_USER_ORIGIN:
+                conn.execute("UPDATE messages SET helper_user = 1 WHERE id = ?", (message_id,))
             conn.execute('INSERT INTO turn_inputs (conversation_id, message_id, origin) '
                          'VALUES (?, ?, ?)', (conv_id, message_id, origin))
             conn.commit()
@@ -1006,8 +1012,28 @@ class DatabaseManager:
                 'WHERE t.conversation_id = ? ORDER BY t.id ASC', (conv_id,)).fetchall()
             conn.execute('DELETE FROM turn_inputs WHERE conversation_id = ?', (conv_id,))
             conn.commit()
-        return [{"message_id": r[0], "role": r[1], "content": r[2], "origin": r[3], "mark_id": r[4]}
-                for r in rows]
+        return [
+            {"message_id": r[0], "role": r[1],
+             "content": _HELPER_USER_NOTE + r[2] if r[3] == HELPER_USER_ORIGIN else r[2],
+             "origin": r[3], "mark_id": r[4]}
+            for r in rows
+        ]
+
+    def unreported_helper_user_messages(self, conv_id: int, excerpt_chars: int) -> List[Tuple[int, str]]:
+        """Recent excerpts for the next result's one-line note to the parent."""
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return conn.execute(
+                "SELECT id, substr(content, 1, ?) FROM messages "
+                "WHERE conversation_id = ? AND helper_user = 1 ORDER BY id DESC LIMIT 3",
+                (excerpt_chars + 1, conv_id),
+            ).fetchall()
+
+    def mark_helper_user_messages_reported(self, conv_id: int, through_id: int) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "UPDATE messages SET helper_user = 2 WHERE conversation_id = ? AND id <= ? AND helper_user = 1",
+                (conv_id, through_id),
+            )
 
     def restore_turn_inputs(self, conv_id: int, rows: List[Dict[str, Any]]) -> None:
         """Put claimed inputs back under their old mark ids (so their order
@@ -1842,13 +1868,16 @@ class DatabaseManager:
     def get_conversation_messages(self, conversation_id: int) -> List[Dict[str, Any]]:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             rows = conn.execute(
-                'SELECT id, role, content, smells_json, timestamp, provider, model FROM messages '
-                'WHERE conversation_id = ? ORDER BY id ASC',
+                'SELECT m.id, m.role, m.content, m.smells_json, m.timestamp, m.provider, m.model, '
+                'm.helper_user, CASE WHEN m.helper_user > 0 THEN EXISTS ('
+                'SELECT 1 FROM turn_inputs t WHERE t.conversation_id = m.conversation_id AND t.message_id = m.id'
+                ') ELSE 0 END FROM messages m WHERE m.conversation_id = ? ORDER BY m.id ASC',
                 (conversation_id,)
             ).fetchall()
             return [
                 {"id": r[0], "role": r[1], "content": r[2], "smells": json.loads(r[3]), "timestamp": r[4],
-                 "provider": r[5], "model": r[6]}
+                 "provider": r[5], "model": r[6],
+                 **({"helper_user": True, "helper_user_pending": bool(r[8])} if r[7] else {})}
                 for r in rows
             ]
 
