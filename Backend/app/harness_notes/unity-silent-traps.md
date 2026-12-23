@@ -12,7 +12,7 @@ Read `no_effect` in the capture first: it catches several of them. A quick test 
 - **The scene looks different after reopening.** `shadowDistance` and its neighbours live on the shared pipeline asset, not in the scene. A builder set it after `OnEnable`, so the fresh scene and the reopened one used different values. Set it where both paths run, remember that other scenes share the asset, and compare a picture after reopening. The eye missed this one; a pixel comparison did not.
 - **A skinned figure keeps one pose over several pictures.** `forceMatrixRecalculationPerRender` is not saved with the scene, and without it pictures drawn in the same editor frame share a pose. Set it from a component at runtime. Before you repair a walk, check that the picture is not what is wrong.
 - **Black spots or missing pieces.** `Vector3.normalized` returns zero for vectors shorter than 1e-5, and a shader turned that zero into NaN. Check the length before you normalise, in C# and in HLSL.
-- **Shader globals fall back to nothing.** They are lost with every domain reload and scene load. Set them again in `OnEnable` or each frame, not once from the builder.
+- **Shader globals fall back to nothing.** They are lost with every domain reload and scene load, and a global texture also dropped out after saving: the reflections were gone, and turning up their strength did nothing. Set them again in `OnEnable` or each frame, not once from the builder.
 - **The second UV channel holds the first one.** A mesh without uv1 was handed uv0. If your shader reads uv1, write it on every mesh, or put a mark in it that the shader can test.
 - **The picture is an old one.** On a busy graphics card Unity gave up waiting and handed back the previous picture. play_capture now draws a fresh one or fails; your own render code has no such check. Two identical pictures from different views are the sign.
 
@@ -28,6 +28,7 @@ Read `no_effect` in the capture first: it catches several of them. A quick test 
 
 ## Code, sound and speed
 - **A Burst job is suddenly slow.** One `bool` in a struct made Burst refuse the job; the plain version ran instead and only the log said so. With an int the step went from 15 ms to 2.4 ms, for a finer cloth. Read the log after adding a job.
+- **Work put off with `EditorApplication.delayCall` never starts.** In an editor in the background nothing ran it for minutes. Call the work directly in execute_code; it may take up to 235 s. Split longer work into several calls.
 - **`a ?? b` returns a destroyed or missing object.** `??` does not use Unity's own idea of null. Write `a ? a : b`.
 - **A recorded film has no sound.** `AudioRenderer` reported that it had started in a player build and then gave only zero samples. Measure the level of the file. That agent mixed the sound itself.
 - **The frame time is bad for no reason.** Four of seven measurements were spoiled by other programs on the machine: the slowest 1 % read 24.8 fps, and 94.1 on the same build minutes later. When play_run says `trust: false`, measure again.
