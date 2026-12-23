@@ -1,0 +1,42 @@
+import React, { forwardRef, useImperativeHandle, useLayoutEffect, useMemo, useRef } from 'react';
+import type { Cast, RobotPhase } from '../../lib/robotPhase';
+import { robotMarkup, stillRobot, type Mood } from './robotArt';
+import { Rig, stage } from './stage';
+
+/**
+ * One agent as a robot that acts out what it really does (lib/robotPhase.ts). Its width is the CSS variable
+ * `--rb`; everything else follows from it. `full`: the whole body, for a place with room; otherwise its face,
+ * two gloves and the thing in its hands. Decoration for the eye: whoever places it says the same in words.
+ */
+export const Robot = React.memo(forwardRef<Rig | null, {
+  cast: Cast;
+  phase: RobotPhase;
+  /** On the forehead, when another of its kind is around (`numbersOf`). */
+  no?: number;
+  full?: boolean;
+  className?: string;
+  /** Lets others find it on the page: `data-robot`. */
+  name?: string;
+}>(function Robot({ cast, phase, no, full = false, className = '', name }, ref) {
+  const root = useRef<HTMLSpanElement>(null);
+  const rig = useRef<Rig | null>(null);
+  const html = useMemo(() => ({ __html: `<span class="rb-x"><span class="rb-y"><span class="rb-body">${robotMarkup(cast, full, no)}</span></span></span>` }), [cast, full, no]);
+  const now = useRef(phase);
+  now.current = phase;
+
+  useLayoutEffect(() => {
+    const mine = new Rig(root.current!, full);
+    rig.current = mine;
+    mine.pose(now.current, true);
+    stage.join(mine);
+    return () => { stage.leave(mine); rig.current = null; };
+  }, [html, full]);
+  useLayoutEffect(() => { if (rig.current && rig.current.phase !== phase) rig.current.pose(phase); }, [phase]);
+  useImperativeHandle(ref, () => rig.current!, [html, full]);
+
+  return <span ref={root} className={`rb${full ? ' is-full' : ''}${className && ` ${className}`}`} data-cast={cast} data-robot={name} aria-hidden="true" dangerouslySetInnerHTML={html} />;
+}));
+
+/** A robot at rest beside something that is over: a picture, nothing in it ever runs. */
+export const StillRobot: React.FC<{ cast: Cast; mood?: Mood; no?: number; className?: string; name?: string }> = ({ cast, mood, no, className = '', name }) =>
+  <span className={`rb-still${className && ` ${className}`}`} data-cast={cast} data-robot={name} aria-hidden="true" style={{ backgroundImage: stillRobot(cast, mood, no) }} />;

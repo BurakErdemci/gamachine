@@ -1,0 +1,57 @@
+/* The crew's robots (components/robot). A robot is a stack of sheets that lie on each other; a pose moves
+   them with translate, rotate and scale, a gesture with transform, so both run without the page's help. */
+.rb, .rb-still { flex: none; display: inline-block; width: var(--rb, 44px); aspect-ratio: 376 / 306; user-select: none; -webkit-user-select: none; pointer-events: none; }
+.rb-still { background: center / 100% 100% no-repeat; }
+.rb { position: relative; contain: layout style; }
+.rb.is-full { aspect-ratio: 600 / 640; }
+.rb :is(.rb-x, .rb-y, .rb-body, .rb-p, .rb-shadow) { position: absolute; inset: 0; display: block; }
+.rb svg { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: visible; }
+.rb :is(.rb-body, .rb-head, .rb-gear, .rb-eyes, .rb-mouth, .rb-held, .rb-glove, .rb-upper, .rb-arm, .rb-fore) { will-change: transform; }
+.rb .rb-p { transition: translate 260ms var(--rb-move), rotate 260ms var(--rb-move), scale 260ms var(--rb-move), opacity 120ms linear; }
+.rb :is(.rb-glove, .rb-arm, .rb-fore) { transition-duration: 320ms, 320ms, 280ms, 120ms; transition-timing-function: var(--rb-spring), var(--rb-spring), var(--rb-spring), linear; }
+.rb { --rb-move: cubic-bezier(.3, .7, .2, 1); --rb-spring: cubic-bezier(.3, 1.35, .5, 1); }
+.rb.is-set .rb-p { transition: none; }
+
+/* joints */
+.rb .rb-y { transform-origin: 50% 100%; }
+.rb .rb-body { transform-origin: 50% 100%; }
+.rb .rb-head { transform-origin: 50% 94%; }
+.rb .rb-gear { transform-origin: 50% 32%; }
+.rb .rb-eyes { transform-origin: 50% 56%; }
+.rb .rb-mouth { transform-origin: 50% 68.6%; }
+.rb .rb-held { transform-origin: 50% 100%; }
+.rb .rb-glove.rb-left { transform-origin: 25% 91.5%; }
+.rb .rb-glove.rb-right { transform-origin: 75% 91.5%; }
+.rb.is-full .rb-body { transform-origin: 50% 96%; }
+.rb.is-full .rb-upper { transform-origin: 50% 79%; }
+.rb.is-full .rb-head { transform-origin: 50% 58%; }
+.rb.is-full .rb-gear { transform-origin: 50% 28.4%; }
+.rb.is-full .rb-eyes { transform-origin: 50% 40%; }
+.rb.is-full .rb-mouth { transform-origin: 50% 46%; }
+.rb.is-full .rb-held { transform-origin: 50% 74%; }
+.rb.is-full .rb-arm { transform-origin: 34.33% 62.8%; }
+.rb.is-full .rb-fore { transform-origin: 34.33% 70%; }
+.rb.is-full .rb-leg { transform-origin: 42.3% 79%; }
+.rb .rb-flip { transform: scaleX(-1); }
+.rb .rb-shadow { inset: 95.4% 31% 2.4%; border-radius: 50%; background: #141826; opacity: .35; }
+
+/* of every look, mouth and thing only the one of the pose is there */
+.rb :is(.rb-eyes, .rb-mouth, .rb-held) svg > g { display: none; }
+.rb[data-eyes="open"] .e-open, .rb[data-eyes="wide"] .e-wide, .rb[data-eyes="busy"] .e-busy, .rb[data-eyes="up"] .e-up, .rb[data-eyes="glad"] .e-glad, .rb[data-eyes="shut"] .e-shut, .rb[data-eyes="hurt"] .e-hurt,
+.rb[data-mouth="calm"] .m-calm, .rb[data-mouth="small"] .m-small, .rb[data-mouth="open"] .m-open, .rb[data-mouth="glad"] .m-glad, .rb[data-mouth="down"] .m-down,
+.rb[data-held="book"] .h-book, .rb[data-held="keys"] .h-keys, .rb[data-held="button"] .h-button, .rb[data-held="pad"] .h-pad, .rb[data-held="window"] .h-window, .rb[data-held="plan"] .h-plan, .rb[data-held="card"] .h-card { display: inline !important; }
+.rb .g-open, .rb[data-open] .g-fist { display: none; }
+.rb[data-open] .g-open { display: inline; }
+
+/* a thought rises once when it begins, then stands */
+.rb .rb-thought circle { transform-box: fill-box; transform-origin: center; transform: scale(0); transition: transform 200ms var(--rb-spring); }
+.rb[data-thought] .rb-thought circle { transform: scale(1); }
+.rb[data-thought] .rb-thought :is(.rb-b2) { transition-delay: 90ms; }
+.rb[data-thought] .rb-thought :is(.rb-b3) { transition-delay: 180ms; }
+
+/* on its way it passes over everything between its two places */
+.rb.is-flying { z-index: 5; }
+[data-robots].is-lifted { z-index: 4; }
+
+:root[data-motion="reduced"] .rb :is(.rb-p, .rb-thought circle) { transition: none; }
+@media (prefers-reduced-motion: reduce) { .rb :is(.rb-p, .rb-thought circle) { transition: none; } }
