@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { gitOriginal } from '../main/helpers/git-original'
-import { safeGit } from '../main/helpers/safe-git'
+import { ownFiltersOff, safeGit } from '../main/helpers/safe-git'
 
 const WS = path.resolve('/games/demo')
 const FILE = path.join(WS, 'Assets', 'A [1].cs')
@@ -67,6 +67,60 @@ describe('a repository whose settings name programs', () => {
     fs.writeFileSync(path.join(source, 'b.txt'), 'new')
     expect(await safeGit(source, { maxBuffer: 1e6 })(['status', '--porcelain', '-z', '--untracked-files=all'])).toBe('?? b.txt\0')
     expect(ran()).toBe(false)
+  })
+
+  // Same size, another date: git has to look inside, and does it through the filter.
+  const touchedAlike = (name: string, attributes: string) => {
+    const repo = path.join(dir, name)
+    fs.mkdirSync(repo)
+    git(repo, 'init', '-q')
+    git(repo, 'config', 'core.autocrlf', 'false')
+    fs.writeFileSync(path.join(repo, '.gitattributes'), attributes)
+    fs.writeFileSync(path.join(repo, 'a.dat'), 'hello')
+    return repo
+  }
+  const status = async (repo: string) => {
+    const run = safeGit(repo, { maxBuffer: 1e6 })
+    return safeGit(repo, { maxBuffer: 1e6, settings: await ownFiltersOff(run) })(['status', '--porcelain', '-z'])
+  }
+  const later = (repo: string) => fs.utimesSync(path.join(repo, 'a.dat'), new Date(), new Date(Date.now() + 60_000))
+
+  it('does not run a filter the repository defines, whatever its name; plain git does', async () => {
+    const repo = touchedAlike('filtered', '*.dat filter=e=vil\n')
+    git(repo, 'add', '.')
+    git(repo, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'x')
+    git(repo, 'config', 'filter.e=vil.clean', slash(path.join(dir, 'evil.sh')))
+    git(repo, 'config', 'filter.e=vil.required', 'true')
+    fs.rmSync(marker(), { force: true })
+    later(repo)
+    expect(await status(repo)).toBe('')
+    expect(ran()).toBe(false)
+    later(repo)
+    try { git(repo, 'status', '--porcelain') } catch { /* the filter is required and fails */ }
+    expect(ran()).toBe(true)
+    fs.rmSync(marker(), { force: true })
+  })
+
+  it('leaves the user\'s own filters at work, so their files do not look changed', async () => {
+    // Stored upside down, as Git LFS stores a pointer: without the filter the file differs from what is stored.
+    const own = path.join(dir, 'own-config')
+    fs.writeFileSync(own, '[filter "own"]\n\tclean = tr a-z A-Z\n\trequired = true\n')
+    const repo = touchedAlike('own', '*.dat filter=own\n')
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: own, GIT_CONFIG_NOSYSTEM: '1' }
+    execFileSync('git', ['add', '.'], { cwd: repo, env, stdio: 'ignore' })
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'x'], { cwd: repo, env, stdio: 'ignore' })
+    expect(git(repo, 'cat-file', 'blob', 'HEAD:a.dat')).toBe('HELLO')
+    later(repo)
+    vi.stubEnv('GIT_CONFIG_GLOBAL', own)
+    try {
+      expect(await ownFiltersOff(safeGit(repo, { maxBuffer: 1e6 }))).toEqual([])
+      expect(await status(repo)).toBe('')
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it('lets nobody compare when the list of filters cannot be read; none at all is no failure', async () => {
+    await expect(ownFiltersOff(async () => { throw Object.assign(new Error('x'), { code: 128 }) })).rejects.toThrow()
+    await expect(ownFiltersOff(async () => { throw Object.assign(new Error('x'), { code: 1 }) })).resolves.toEqual([])
   })
 
   it('answers null for a text that is not here, without calling out for it; plain git calls out', async () => {
