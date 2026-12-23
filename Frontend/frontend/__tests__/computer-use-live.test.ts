@@ -237,7 +237,7 @@ describe('computer-use-live: active', () => {
     const names = f.windowCalls().map(c => c.params.name)
     expect(names[0]).toBe('list_windows')
     expect(names.filter(n => n === 'list_windows')).toHaveLength(1)
-    expect(f.windowCalls()[1].params.arguments).toMatchObject({ pid: 4242, window_id: 9 })
+    expect(f.windowCalls()[1].params.arguments).toMatchObject({ pid: 4242, window_id: 8 })
     f.live.shutdown()
   })
 
@@ -453,10 +453,10 @@ describe('computer-use-live: indicator position', () => {
 })
 
 describe('pickWindow', () => {
-  it('prefers on-screen windows, then the lowest z_index, and reads structured content too', () => {
+  it('prefers on-screen windows, then the highest z_index, and reads structured content too', () => {
     expect(pickWindow({ structuredContent: { windows: [
       { window_id: 1, pid: 5, z_index: 0, is_on_screen: false }, { window_id: 2, pid: 5, z_index: 4 }, { window_id: 3, pid: 5, z_index: 1 },
-    ] } }, 5)).toBe(3)
+    ] } }, 5)).toBe(2)
     expect(pickWindow({ content: [{ type: 'text', text: '[{"window_id": 4, "pid": 6}]' }] }, 5)).toBeNull()
     expect(pickWindow({ content: [{ type: 'text', text: 'not json' }] }, 5)).toBeNull()
     expect(pickWindow(null, 5)).toBeNull()

@@ -181,12 +181,12 @@ function windowRows(result: any): any[] {
   return []
 }
 
-/** The window to mirror: on screen first, then frontmost (lowest z_index). */
+/** The window to mirror: on screen first, then frontmost (highest z_index). */
 export function pickWindow(result: unknown, pid: number): number | null {
   const rows = windowRows(result)
     .filter(row => row && isInt(row.window_id) && (row.pid === undefined || row.pid === pid))
   rows.sort((a, b) => (Number(b.is_on_screen !== false) - Number(a.is_on_screen !== false))
-    || ((isInt(a.z_index) ? a.z_index : Infinity) - (isInt(b.z_index) ? b.z_index : Infinity)))
+    || ((isInt(b.z_index) ? b.z_index : -1) - (isInt(a.z_index) ? a.z_index : -1)))
   return rows.length ? rows[0].window_id : null
 }
 
