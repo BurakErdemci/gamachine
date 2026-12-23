@@ -85,7 +85,7 @@ const HelperRetentionRow = ({ saved }: { saved: () => void }) => {
     name={name} testId="helper-retention-row"
     hint={failed ? <>{t('set.helperRetentionHint')} <span role="alert">{t('set.helperRetentionFailed')}</span></>
       : t('set.helperRetentionHint')}
-    control={<span className="gm-select"><select aria-label={name} value={days}
+    control={<span className="set-select"><select aria-label={name} value={days}
       disabled={!ready || busy || connection.readOnly} onChange={event => { void change(Number(event.target.value) as RetentionDays); }}>
       {RETENTION_DAYS.map(value => <option key={value} value={value}>
         {value === 0 ? t('set.helperRetentionNever') : t('set.helperRetentionDays', { n: value })}
