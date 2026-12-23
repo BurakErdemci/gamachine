@@ -37,7 +37,9 @@ describe('older crew branches', () => {
     render(<Branches store={store} />)
 
     expect(screen.queryByTestId('branch-3')).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: '+2 eski' }))
+    // Folded, the line only counts: the older ones are offered once the group is open.
+    if (!screen.queryByRole('button', { name: '+2 eski' })) fireEvent.click(screen.getByTestId('crew-cleanup-line'))
+    fireEvent.click(await screen.findByRole('button', { name: '+2 eski' }))
     expect(await screen.findByTestId('branch-3')).toBeTruthy()
     expect(load).toHaveBeenNthCalledWith(1, 7, undefined)
     fireEvent.click(screen.getByRole('button', { name: '+1 eski' }))

@@ -104,7 +104,8 @@ const LINE_KEY = {
 } as const;
 export const useLineText = () => {
   const { t } = useLang();
-  return (l: CrewLine) => t(LINE_KEY[l.key], { n: l.n, f: l.f ?? 0, name: stripBidi(l.name ?? '') });
+  // With only older helpers unread there is nothing to count yet.
+  return (l: CrewLine) => l.n === 0 ? t('helper.strip') : t(LINE_KEY[l.key], { n: l.n, f: l.f ?? 0, name: stripBidi(l.name ?? '') });
 };
 
 const ENDED: ReadonlySet<Doing['phase']> = new Set(['done', 'fail', 'stop']);
@@ -216,7 +217,8 @@ export const CrewBranches: React.FC<{
           : <span className="br-line-text is-named">{before && <span>{before}</span>}<span className="br-line-name">{stripBidi(line.name ?? '')}</span><span>{after}</span></span>}
         {shape !== 'open' && !asks && <span className="br-faces" aria-hidden="true">{helpers.slice(0, 4).map(h => <StillRobot key={h.agent_id} cast={castOf(h.provider_type, h.model_name)} />)}</span>}
       </button>
-        {older > 0 && showOlder && (
+        {/* Folded, the sidebar has no room for this next to the count and the robots: the count was cut to "4." */}
+        {older > 0 && showOlder && (show === 'open' || !helpers.length) && (
           <button type="button" className="br-older" aria-controls={show === 'open' ? id : undefined}
             onClick={showOlder}>{t('tree.older', { n: older })}</button>
         )}
