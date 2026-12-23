@@ -98,7 +98,7 @@ async def manage_graphics(
     box_projection: Annotated[Optional[bool], "For reflection probes."] = None,
     positions: Annotated[Optional[list[list[float]]], "Light probe positions [x,y,z]."] = None,
     index: Annotated[Optional[int], "Feature selector, or use name."] = None,
-    active: Annotated[Optional[bool], "feature_toggle defaults to false."] = None,
+    active: Annotated[Optional[bool], "feature_toggle defaults to true."] = None,
     order: Annotated[Optional[list[int]], "Each feature index once."] = None,
     # bake_start
     async_bake: Annotated[Optional[bool], "bake_start defaults to true."] = None,

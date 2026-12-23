@@ -308,11 +308,11 @@ Tools for the Unity Editor. Paths are relative to Assets/ unless a tool says oth
 
 Tool list: fixed by the URL. /mcp has the groups enabled in the Editor, /mcp/gamachine core, playtest and scripting_ext, /mcp/full every group. manage_tools(action="list_groups") shows yours; it cannot change them.
 
-Several editors: mcpforunity://instances lists them (Name@hash). With one connected, calls go to it. With more, pass unity_instance on each call (name, hash prefix, or port in stdio), or fix it for the connection with ?instance=Name@hash or an X-Unity-Instance header; otherwise the call is refused.
+Several editors: mcpforunity://instances lists them (Name@hash). With one connected, calls go to it. With more, a Gamachine chat goes to the editor of its own project. Otherwise pass unity_instance on each call (name, hash prefix, or port in stdio) or fix it for the connection with ?instance=Name@hash or an X-Unity-Instance header; a call without a target is refused.
 
 Compile: after writing .cs files with your own file tools call refresh_unity; the script tools here wait by themselves. New types work only after a "clean" verdict. An empty read_console is not one: compile_status gives the live verdict.
 
-Reading: resources read state (mcpforunity://editor/state, mcpforunity://editor/selection for what the user has selected, mcpforunity://scene/gameobject/{{instance_id}}/components). Large lists are paged: use page_size and follow next_cursor.
+Reading: resources read state (mcpforunity://editor/state, mcpforunity://editor/selection for what the user has selected, mcpforunity://scene/gameobject/{{instance_id}}/components). Large lists are paged with page_size: follow next_cursor, or page_number in manage_asset search.
 
 Prefabs: manage_prefabs(action="create_from_gameobject"), not manage_asset.
 
