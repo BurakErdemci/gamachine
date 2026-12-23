@@ -16,7 +16,13 @@ using Assembly = System.Reflection.Assembly;
 
 namespace MCPForUnityTests.Editor.Tools
 {
-    public sealed class WorkshopTests
+    // Unity uses the matching file name to persist the script reference in the asset.
+    public sealed class WorkshopTests : ScriptableObject
+    {
+        public GameObject Spawn;
+    }
+
+    public sealed class WorkshopEditModeTests
     {
         private string folder;
 
@@ -293,6 +299,144 @@ namespace MCPForUnityTests.Editor.Tools
                 EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
             }
         }
+
+        [UnityTest, Order(-1)]
+        public IEnumerator SceneProgramKeepsHandEditsAndSkipsIdenticalWritesWithCompanions()
+        {
+            Assembly assembly = null;
+            yield return CompileTemplates(result => assembly = result);
+            var program = assembly.GetType("SceneProgram", throwOnError: true);
+            AssetDatabase.CreateFolder("Assets", Path.GetFileName(folder));
+            var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            try
+            {
+                string prefab = folder + "/Companions.prefab";
+                void Build(object level, GameObject panel, float range)
+                {
+                    Need<ParticleSystem>(program, level, panel);
+                    Need<HingeJoint>(program, level, panel);
+                    var light = Need<Light>(program, level, panel);
+                    light.intensity = 2;
+                    light.range = range;
+                }
+
+                Run(program, prefab, (level, panel) => Build(level, panel, 10));
+                var instance = scene.GetRootGameObjects().Single().transform.Find("Panel");
+                var lightOverride = instance.GetComponent<Light>();
+                lightOverride.intensity = 7;
+                PrefabUtility.RecordPrefabInstancePropertyModifications(lightOverride);
+                Assert.That(instance.GetComponent<ParticleSystemRenderer>(), Is.Not.Null);
+                Assert.That(instance.GetComponent<Rigidbody>(), Is.Not.Null);
+                string unchanged = RunWithoutWrites(prefab, () => Run(program, prefab, (level, panel) => Build(level, panel, 10)));
+                Assert.That(unchanged, Does.Contain("Changed 0").And.Contain("Removed 0"));
+                Assert.That(instance.GetComponent<ParticleSystemRenderer>(), Is.Not.Null);
+                Assert.That(instance.GetComponent<Rigidbody>(), Is.Not.Null);
+
+                Run(program, prefab, (level, panel) => Build(level, panel, 20));
+                Assert.That(lightOverride.intensity, Is.EqualTo(7));
+                Assert.That(lightOverride.range, Is.EqualTo(20));
+                LogAssert.NoUnexpectedReceived();
+            }
+            finally
+            {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            }
+        }
+
+        [UnityTest, Order(-1)]
+        public IEnumerator SceneProgramKeepsAReferencedSunAndRefusesToRestoreWithoutIt()
+        {
+            Assembly assembly = null;
+            yield return CompileTemplates(result => assembly = result);
+            var program = assembly.GetType("SceneProgram", throwOnError: true);
+            AssetDatabase.CreateFolder("Assets", Path.GetFileName(folder));
+            var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            try
+            {
+                string prefab = folder + "/Suns.prefab";
+                Run(program, prefab, (_, _) => { });
+                Run(program, prefab, (level, panel) =>
+                {
+                    var sun = Need<Light>(program, level, Put(program, level, "Sun", panel));
+                    sun.type = LightType.Directional;
+                });
+                var sunInstance = scene.GetRootGameObjects().Single().transform.Find("Panel/Sun").GetComponent<Light>();
+                RenderSettings.sun = sunInstance;
+                var other = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Additive);
+                Assert.That(EditorSceneManager.SetActiveScene(other), Is.True);
+
+                string report = Run(program, prefab, (_, _) => { });
+                Assert.That(report, Does.Contain("Sun: referenced"));
+                Assert.That(EditorSceneManager.GetActiveScene(), Is.EqualTo(other));
+                Assert.That(sunInstance != null, Is.True);
+
+                string before = File.ReadAllText(prefab);
+                var error = Assert.Throws<TargetInvocationException>(() =>
+                    program.GetMethod("Restore").Invoke(null, new object[] { prefab, 1, false }));
+                Assert.That(error.InnerException, Is.TypeOf<InvalidOperationException>());
+                Assert.That(error.InnerException.Message, Does.Contain("Restore would lose edits").And.Contain("Sun"));
+                Assert.That(File.ReadAllText(prefab), Is.EqualTo(before));
+                Assert.That(EditorSceneManager.GetActiveScene(), Is.EqualTo(other));
+                EditorSceneManager.SetActiveScene(scene);
+                Assert.That(RenderSettings.sun, Is.EqualTo(sunInstance));
+            }
+            finally
+            {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            }
+        }
+
+        [UnityTest, Order(-1)]
+        public IEnumerator SceneProgramKeepsAChildReferencedFromAScriptableObjectAsset()
+        {
+            Assembly assembly = null;
+            yield return CompileTemplates(result => assembly = result);
+            var program = assembly.GetType("SceneProgram", throwOnError: true);
+            AssetDatabase.CreateFolder("Assets", Path.GetFileName(folder));
+            EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            try
+            {
+                string prefab = folder + "/Sources.prefab";
+                string consumer = folder + "/Consumer.asset";
+                Run(program, prefab, (level, panel) => Put(program, level, "Spawn", panel));
+                var source = AssetDatabase.LoadAssetAtPath<GameObject>(prefab).transform.Find("Panel/Spawn").gameObject;
+
+                var config = ScriptableObject.CreateInstance<WorkshopTests>();
+                config.Spawn = source;
+                AssetDatabase.CreateAsset(config, consumer);
+                AssetDatabase.SaveAssetIfDirty(config);
+                AssetDatabase.ImportAsset(consumer, ImportAssetOptions.ForceSynchronousImport);
+                Assert.That(AssetDatabase.GetDependencies(consumer), Does.Contain(prefab));
+
+                string report = Run(program, prefab, (_, _) => { });
+                Assert.That(report, Does.Contain(consumer));
+                var retained = AssetDatabase.LoadAssetAtPath<GameObject>(prefab).transform.Find("Panel/Spawn");
+                Assert.That(retained, Is.Not.Null);
+                var imported = AssetDatabase.LoadAssetAtPath<WorkshopTests>(consumer);
+                Assert.That(imported.Spawn, Is.EqualTo(retained.gameObject));
+            }
+            finally
+            {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            }
+        }
+
+        private static string RunWithoutWrites(string prefab, Func<string> run)
+        {
+            string[] paths = { prefab, prefab + ".meta", $"Library/SceneProgram/{AssetDatabase.AssetPathToGUID(prefab)}.zip" };
+            var bytes = paths.Select(path => File.Exists(path) ? File.ReadAllBytes(path) : null).ToArray();
+            var stamps = paths.Select(File.GetLastWriteTimeUtc).ToArray();
+            string report = run();
+            Assert.That(paths.Select(path => File.Exists(path) ? File.ReadAllBytes(path) : null), Is.EqualTo(bytes));
+            Assert.That(paths.Select(File.GetLastWriteTimeUtc), Is.EqualTo(stamps));
+            return report;
+        }
+
+        private static T Need<T>(Type program, object level, GameObject node) where T : Component =>
+            (T)program.GetMethod("Need").MakeGenericMethod(typeof(T)).Invoke(level, new object[] { node });
+
+        private static GameObject Put(Type program, object level, string name, GameObject parent) =>
+            (GameObject)program.GetMethod("Put").Invoke(level, new object[] { name, Vector3.zero, null, null, null, parent });
 
         private static string Run(Type program, string path, Action<object, GameObject> build)
         {

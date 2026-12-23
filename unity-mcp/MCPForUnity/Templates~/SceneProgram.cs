@@ -17,6 +17,7 @@ public sealed class SceneProgram {
     readonly Dictionary<string, (Mesh draft, Mesh asset)> meshes = new();
     readonly Dictionary<string, GameObject> requested = new();
     readonly HashSet<Component> needed = new();
+    readonly Dictionary<Type, Type[]> companions = new();
     Dictionary<string, GameObject> nodes;
     GameObject root;
     readonly List<GameObject> instances = new();
@@ -34,6 +35,9 @@ public sealed class SceneProgram {
 
     SceneProgram(string path, bool overwrite) {
         if (EditorApplication.isPlayingOrWillChangePlaymode) throw new InvalidOperationException("Edit mode only");
+        var stage = PrefabStageUtility.GetCurrentPrefabStage();
+        if (stage != null && stage.scene.isDirty && string.Equals(stage.assetPath, path, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Save or discard unsaved changes in Prefab Mode before updating " + path + ".");
         this.path = path;
         this.overwrite = overwrite;
         origin = "@" + Hash128.Compute(path);
@@ -102,10 +106,25 @@ public sealed class SceneProgram {
     }
 
     public T Need<T>(GameObject node) where T : Component {
+        var parts = node.GetComponents<Component>();
         var component = node.TryGetComponent<T>(out var existing) ? existing : node.AddComponent<T>();
+        if (!existing) needed.UnionWith(node.GetComponents<Component>().Except(parts));
         needed.Add(component);
         return component;
     }
+
+    Type[] Companions(Type type) {
+        if (companions.TryGetValue(type, out var added)) return added;
+        return companions[type] = WithDefaultComponent(type, (probe, owner) => probe.GetComponents<Component>()
+            .Where(part => part && part != owner && part is not Transform).Select(part => part.GetType()).ToArray());
+    }
+
+    bool Required(Component part, IEnumerable<Component> owners, bool includeCompanions = false) => owners
+        .Where(owner => owner && owner != part && owner is not Transform)
+        .Any(owner => Attribute.GetCustomAttributes(owner.GetType(), typeof(RequireComponent)).Cast<RequireComponent>()
+            .Any(dependency => new[] { dependency.m_Type0, dependency.m_Type1, dependency.m_Type2 }
+                .Any(type => type != null && type.IsInstanceOfType(part)))
+            || (includeCompanions && owner is not MonoBehaviour && Companions(owner.GetType()).Contains(part.GetType())));
 
     public Mesh Mesh(string name, Mesh draft) {
         if (name != Path.GetFileName(name) || EditorUtility.IsPersistent(draft)) throw new ArgumentException(name);
@@ -141,15 +160,12 @@ public sealed class SceneProgram {
         if (!File.Exists(path)) return;
         if (retiring || instances.Count == 0) {
             var open = Scenes.Select(scene => scene.path).ToHashSet();
-            var closed = FindAssets("t:Scene", new[] { "Assets" }).Select(GUIDToAssetPath)
-                .FirstOrDefault(file => !open.Contains(file) && GetDependencies(file).Contains(path));
-            if (closed != null) uncertain = "open " + closed + " to inspect its edits";
+            var consumer = FindAssets(retiring ? "" : "t:Scene", new[] { "Assets" }).Select(GUIDToAssetPath)
+                .FirstOrDefault(file => file != path && !open.Contains(file) && !IsValidFolder(file)
+                    && GetDependencies(file).Contains(path));
+            if (consumer != null) uncertain = consumer.EndsWith(".unity", StringComparison.OrdinalIgnoreCase)
+                ? "open " + consumer + " to inspect its edits" : "cannot verify edits in " + consumer;
             else if (instances.Count == 0) uncertain = "open the scene containing " + path;
-            else if (uncertain == null) {
-                var consumer = FindAssets("t:Prefab", new[] { "Assets" }).Select(GUIDToAssetPath)
-                    .FirstOrDefault(file => file != path && GetDependencies(file).Contains(path));
-                if (consumer != null) uncertain = "cannot verify edits in " + consumer;
-            }
         }
         foreach (var instance in instances) {
             if (GetOutermostPrefabInstanceRoot(instance) != instance || !HasPrefabInstanceAnyOverrides(instance, false)) continue;
@@ -179,15 +195,19 @@ public sealed class SceneProgram {
         if (uncertain != null) notes.Add((instances.Count == 0 ? "Warning: instance absent, " : "No retirement: ") + uncertain);
     }
 
-    static List<string> ChangedCompanionFields(Component part) {
-        // Added overrides have no prefab source to compare against.
-        var fields = new List<string>();
+    static T WithDefaultComponent<T>(Type type, Func<GameObject, Component, T> inspect) {
         var preview = EditorSceneManager.NewPreviewScene();
         try {
             var node = new GameObject();
             SceneManager.MoveGameObjectToScene(node, preview);
             node.SetActive(false);
-            var baseline = node.AddComponent(part.GetType());
+            return inspect(node, node.AddComponent(type));
+        } finally { EditorSceneManager.ClosePreviewScene(preview); }
+    }
+
+    static List<string> ChangedCompanionFields(Component part) =>
+        WithDefaultComponent(part.GetType(), (_, baseline) => {
+            var fields = new List<string>();
             using var actual = new SerializedObject(part);
             using var defaults = new SerializedObject(baseline);
             using var field = actual.GetIterator();
@@ -198,11 +218,8 @@ public sealed class SceneProgram {
                 if (value == null || !SerializedProperty.DataEquals(field, value))
                     fields.Add(field.name.StartsWith("m_") ? field.name.Substring(2) : field.name);
             }
-        } finally {
-            EditorSceneManager.ClosePreviewScene(preview);
-        }
-        return fields;
-    }
+            return fields;
+        });
 
     void Reference(Object target) {
         if (!(target is Component || target is GameObject) || !target) return;
@@ -212,16 +229,23 @@ public sealed class SceneProgram {
 
     // Program-owned links are not hand edits. Their override values were inspected above.
     void References() {
-        foreach (var scene in Scenes)
-        foreach (var top in scene.GetRootGameObjects())
-        foreach (var part in top.GetComponentsInChildren<Component>(true)) {
-            if (!part) { uncertain = "missing script in " + scene.name; return; }
-            if (part is Transform) continue;
-            bool generated = GetCorrespondingObjectFromSourceAtPath(part, path);
-            using var serialized = new SerializedObject(part);
-            foreach (var field in Links(serialized))
-                if (!generated || field.prefabOverride) Reference(field.objectReferenceValue);
-        }
+        var active = SceneManager.GetActiveScene();
+        try {
+            foreach (var scene in Scenes.ToArray()) {
+                if (scene != SceneManager.GetActiveScene() && !SceneManager.SetActiveScene(scene))
+                    throw new InvalidOperationException("Cannot inspect lighting settings in " + scene.name + ".");
+                var parts = scene.GetRootGameObjects().SelectMany(top => top.GetComponentsInChildren<Component>(true));
+                // RenderSettings.sun links to a scene light, and only the active scene exposes its settings.
+                foreach (var obj in parts.Append(Unsupported.GetRenderSettings())) {
+                    if (!obj) { uncertain = "missing script in " + scene.name; return; }
+                    if (obj is Transform) continue;
+                    bool generated = obj is Component && GetCorrespondingObjectFromSourceAtPath(obj, path);
+                    using var serialized = new SerializedObject(obj);
+                    foreach (var field in Links(serialized))
+                        if (!generated || field.prefabOverride) Reference(field.objectReferenceValue);
+                }
+            }
+        } finally { SceneManager.SetActiveScene(active); }
     }
 
     IEnumerable<SerializedProperty> Links(SerializedObject serialized) {
@@ -263,12 +287,14 @@ public sealed class SceneProgram {
         foreach (var node in liveNodes.Append(root)) {
             if (node != root && !objectsBefore.Contains(node) && !declared.Contains(node))
                 Protect(node.name, "added without Put");
-            foreach (var part in node.GetComponents<Component>()) {
-                if (!part) { uncertain = "missing component on " + node.name; continue; }
-                if (part is Transform || needed.Contains(part)) continue;
+            var parts = node.GetComponents<Component>();
+            if (parts.Any(part => !part)) uncertain = "missing component on " + node.name;
+            var unneeded = parts.Where(part => part && part is not Transform && !needed.Contains(part)).ToHashSet();
+            while (unneeded.RemoveWhere(part => Required(part, parts.Where(owner => !unneeded.Contains(owner)), includeCompanions: true)) > 0) { }
+            foreach (var part in unneeded) {
                 if (!partsBefore.Contains(part) && (!IsPartOfPrefabInstance(part) || IsAddedComponentOverride(part))) {
                     Protect(node.name, part.GetType().Name + " added without Need");
-                    if (node.GetComponents(part.GetType()).Any(partsBefore.Contains)) Object.DestroyImmediate(part);
+                    if (node.GetComponents(part.GetType()).Any(partsBefore.Contains) && !Required(part, parts)) Object.DestroyImmediate(part);
                 } else if (declared.Contains(node) && !IsPartOfPrefabInstance(node)) retired.Add(part);
             }
         }
@@ -276,16 +302,21 @@ public sealed class SceneProgram {
         Inspect(removed.Count + retired.Count > 0);
         bool Protected(string name) => uncertain != null || edits.ContainsKey(name);
         var kept = new List<string>();
-        var dropped = new List<string>();
-        foreach (var part in retired) {
-            var label = part.name + "/" + part.GetType().Name;
-            if (Protected(part.name)) kept.Add(label);
-            else { Object.DestroyImmediate(part); dropped.Add(label); }
-        }
+        string Label(Component part) => part.name + "/" + part.GetType().Name;
+        kept.AddRange(retired.Where(part => Protected(part.name)).Select(Label));
+        var candidates = retired.Where(part => !Protected(part.name)).ToDictionary(part => part, Label);
+        int remaining;
+        do {
+            remaining = candidates.Keys.Count(part => part);
+            foreach (var part in candidates.Keys.Where(part => part && !Required(part, part.GetComponents<Component>())))
+                Object.DestroyImmediate(part);
+        } while (candidates.Keys.Count(part => part) < remaining);
+        var dropped = candidates.Where(pair => !pair.Key).Select(pair => pair.Value).ToList();
         foreach (var node in liveNodes.Where(node => Protected(node.name)))
             for (var parent = node.transform; parent && parent != root.transform; parent = parent.parent)
                 if (removed.Remove(parent.name)) kept.Add(parent.name);
         foreach (var name in removed) if (nodes[name]) Object.DestroyImmediate(nodes[name]);
+        removed.RemoveWhere(name => nodes[name]);
         var made = requested.Keys.Except(nodes.Keys).ToList();
         var changed = requested.Keys.Intersect(nodes.Keys).Where(name => before[name] != State(nodes[name])).ToList();
         Save(made.Count + changed.Count + removed.Count > 0 || liveNodes.Any(node => node && !objectsBefore.Contains(node))
