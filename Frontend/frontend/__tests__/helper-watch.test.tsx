@@ -57,8 +57,10 @@ describe('while helpers work', () => {
     const src = (await screen.findByRole('img')).getAttribute('src')
     let arrive = (_: unknown) => {}
     vi.stubGlobal('ipc', { invoke: () => new Promise(r => { arrive = r }) })
+    // One read at a time: the first to be asked for answers when told to, the others at once.
     rerender(<HelperWatch helpers={[helper(1, { pictures: ['b', 'c', 'd', 'e'].map(n => ({ path: shot(n) })) })]} workspacePath={WS} />)
     expect(screen.getByRole('img').getAttribute('src')).toBe(src)
+    images()
     arrive({ data: new Uint8Array([1]) })
     await waitFor(() => expect(screen.getByRole('img').getAttribute('src')).not.toBe(src))
   })

@@ -2,11 +2,13 @@ import type { CSSProperties } from 'react';
 
 /**
  * How large a picture is, read before anything of it is drawn, so its place opens once at the right size.
- * Remembered for the window's life: a chat opened again keeps the exact place while the picture loads.
+ * Remembered for a while: a chat opened again keeps the exact place while the picture loads.
  */
 export interface Size { w: number; h: number }
 
 const known = new Map<string, Size>();
+/** Enough for what a person scrolls back to; the oldest read goes first. */
+const KNOWN_MOST = 1000;
 export const knownSize = (id: string): Size | null => known.get(id) ?? null;
 
 /** Resolves once the picture can be painted whole; null when its size cannot be told. */
@@ -16,7 +18,9 @@ export async function readSize(id: string, url: string): Promise<Size | null> {
   try { await image.decode?.(); } catch { return null; }
   if (!image.naturalWidth || !image.naturalHeight) return null;
   const size = { w: image.naturalWidth, h: image.naturalHeight };
+  known.delete(id);
   known.set(id, size);
+  if (known.size > KNOWN_MOST) known.delete(known.keys().next().value!);
   return size;
 }
 

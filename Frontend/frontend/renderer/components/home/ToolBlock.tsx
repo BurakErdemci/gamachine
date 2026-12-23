@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
-import { picturePath } from '../../lib/playtest-motion';
+import { readJson } from '../../lib/playtest-json';
+import { asObject, picturePath } from '../../lib/playtest-motion';
 import { isScriptTool } from '../../lib/scriptReply';
 import { browserStepLabel, describeComputerArgs, describeComputerOutput, unwrapComputerArgs, userStopped } from '../../lib/computerStep';
 
@@ -40,8 +41,15 @@ export const toolTarget = (tc: { args?: any; summary?: string }): string | null 
 
 /** The picture a finished step opened to look at (Claude's Read, Codex's view_image). */
 export const lookedAt = (tc: { tool: string; args?: any; success?: boolean }): string | null => {
-  const path = toolTarget(tc);
-  return tc.success === true && picturePath(path) && (toolKind(tc.tool) === 'read' || /(?:^|_)view_image$/.test(tc.tool)) ? path : null;
+  if (tc.success !== true) return null;
+  // Codex and agy put a server's tool and its arguments inside one call of their own.
+  const outer = asObject(tc.args);
+  const inner = outer.tool ?? outer.ToolName;
+  const wrapped = typeof inner === 'string' && /^(?:mcpToolCall|call_mcp_tool|mcp_tool)$/.test(tc.tool);
+  const given = wrapped ? outer.arguments ?? outer.Arguments : tc.args;
+  const tool = wrapped ? inner as string : tc.tool;
+  const path = toolTarget({ args: typeof given === 'string' ? readJson(given).value : given });
+  return picturePath(path) && (toolKind(tool) === 'read' || /(?:^|[_.])(?:view_image|view_file)$/.test(tool)) ? path : null;
 };
 
 /**

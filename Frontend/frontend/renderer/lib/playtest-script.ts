@@ -17,15 +17,17 @@ const PLAYS_IN_CODE = /\b(?:play_step|play_run|play_capture|run_playtest)\b/;
 /** The folder every play tool writes its pictures to; any other picture in a returned value is not a look at the game. */
 const CAPTURE = /[\\/]GamachineCaptures[\\/]/i;
 const MOST = 80;
+const MOST_VALUES = 4000;
 
 /** The captures inside a returned value, in its order. */
 export function gameShots(value: unknown, most = MOST): Shot[] {
   const found = new Map<string, Shot>();
+  let left = MOST_VALUES;
   const look = (v: unknown, depth: number, frame?: number) => {
-    if (found.size >= most || depth > 8) return;
+    if (found.size >= most || depth > 8 || --left < 0) return;
     if (typeof v === 'string') {
       if (picturePath(v) && CAPTURE.test(v) && !found.has(v)) found.set(v, frame === undefined ? { path: v } : { path: v, frame });
-    } else if (Array.isArray(v)) v.forEach(item => look(item, depth + 1));
+    } else if (Array.isArray(v)) { for (const item of v) { if (left <= 0) return; look(item, depth + 1); } }
     else if (v && typeof v === 'object') {
       const o = asObject(v);
       if (o.error != null && picturePath(o.path)) return;
@@ -44,8 +46,8 @@ export interface ScriptPlay {
   /** Play tools that answered, each once. While it runs: empty. */
   tools: string[];
   shots: Shot[];
-  /** The whole reply of a play tool, when that is what the program returned. */
-  handed: Record<string, any> | null;
+  /** The reply of a play tool, when that is what the program returned, with what is known of where it was cut. */
+  handed: ReturnType<typeof readJson> | null;
 }
 
 /** Codex keeps the tool's name and arguments inside its own call, and the reply inside `content`. */
@@ -86,9 +88,9 @@ function readPlay(entry: ToolCallEntry): ScriptPlay | null {
   const tools = [...new Set(reply.calls.filter(c => c.status === 'ok' && PLAYS.test(c.tool)).map(c => c.tool))];
   if (!tools.length) return null;
   const text = (reply.result ?? '').replace(/\n… \[[^\]]*\]\s*$/, '');
-  const value = /^\s*[[{"]/.test(text) ? readJson(text).value : undefined;
-  const shots = new Map([...seen, ...gameShots(value)].map(shot => [shot.path, shot]));
-  const top = asObject(value);
-  const handed = tools.includes('play_run') && 'success' in top && 'job_id' in asObject(top.data) ? top : null;
+  const result = /^\s*[[{"]/.test(text) ? readJson(text, { whole: true }) : null;
+  const shots = new Map([...seen, ...gameShots(result?.value)].map(shot => [shot.path, shot]));
+  const top = asObject(result?.value);
+  const handed = tools.includes('play_run') && 'success' in top && 'job_id' in asObject(top.data) ? result : null;
   return { running: false, reply, tools, shots: [...shots.values()], handed };
 }

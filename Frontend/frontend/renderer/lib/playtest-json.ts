@@ -1,5 +1,9 @@
-/** JSON as far as `text` goes. An object the text was cut in is in `open`; a number or word cut short is dropped. */
-export function readJson(text: string): { value: unknown; cut: boolean; open: Set<unknown> } {
+/**
+ * JSON as far as `text` goes. An object the text was cut in is in `open`; a number or word cut short is
+ * dropped. A string cut short is kept as a sentence is, or dropped too with `whole`, where half of it would
+ * be another value (a path).
+ */
+export function readJson(text: string, { whole = false } = {}): { value: unknown; cut: boolean; open: Set<unknown> } {
   let i = 0;
   let cut = false;
   const open = new Set<unknown>();
@@ -25,7 +29,7 @@ export function readJson(text: string): { value: unknown; cut: boolean; open: Se
     space();
     if (i >= text.length) { cut = true; return END; }
     const c = text[i];
-    if (c === '"') return string();
+    if (c === '"') { const s = string(); return whole && cut ? END : s; }
     if (c === '{' || c === '[') {
       const list = c === '[';
       const out: any = list ? [] : {};

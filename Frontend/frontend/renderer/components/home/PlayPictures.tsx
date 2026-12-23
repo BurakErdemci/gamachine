@@ -5,12 +5,13 @@ import { useLang } from '../../lib/i18n';
 import { useArrival, NewsContext } from '../../lib/arrival';
 import { calm, glideHeight } from '../../lib/motion';
 import { knownSize, readSize } from '../../lib/imageSize';
+import { readPictureFile } from '../../lib/pictureReads';
 
 /** One picture from disk through the guarded channel, decoded, as an address the page can draw; null when there is none to show. */
-async function readPicture(path: string, workspacePath?: string | null): Promise<string | null> {
-  const read = workspacePath ? await (window as any).ipc?.invoke?.('read-image-file', path, workspacePath).catch(() => null) : null;
-  if (!read?.data) return null;
-  const url = URL.createObjectURL(new Blob([read.data], { type: /\.png$/i.test(path) ? 'image/png' : 'image/jpeg' }));
+async function readPicture(path: string, workspacePath: string | null | undefined, ask: Parameters<typeof readPictureFile>[2]): Promise<string | null> {
+  const bytes = workspacePath ? await readPictureFile(path, workspacePath, ask) : null;
+  if (!bytes) return null;
+  const url = URL.createObjectURL(new Blob([bytes], { type: /\.png$/i.test(path) ? 'image/png' : 'image/jpeg' }));
   await readSize(path, url);
   return url;
 }
@@ -23,7 +24,7 @@ export function useShot(path: string | undefined, workspacePath?: string | null)
     let gone = false;
     let url: string | null = null;
     void (async () => {
-      const got = await readPicture(path, workspacePath);
+      const got = await readPicture(path, workspacePath, { first: true, wanted: () => !gone });
       if (gone) { if (got) URL.revokeObjectURL(got); return; }
       url = got;
       setShot({ path, url });
@@ -121,7 +122,7 @@ export function useShots(paths: string[], workspacePath?: string | null): Readon
     for (const path of paths) {
       if (asked.current.has(path)) continue;
       asked.current.add(path);
-      void readPicture(path, workspacePath).then(url => {
+      void readPicture(path, workspacePath, { wanted: () => !gone.current && asked.current.has(path) }).then(url => {
         if (gone.current || !asked.current.has(path)) { if (url) URL.revokeObjectURL(url); return; }
         if (url) urls.current.set(path, url);
         setShots(was => new Map(was).set(path, url));

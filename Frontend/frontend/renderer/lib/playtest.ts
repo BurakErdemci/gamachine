@@ -16,7 +16,7 @@ export { readJson } from './playtest-json';
 const PLAY = /(?:^|[_./:])(play_session|play_step|play_run|play_capture|run_playtest|execute_code)$/;
 export type PlayTool = 'play_session' | 'play_step' | 'play_run' | 'play_capture' | 'run_playtest' | 'execute_code' | 'run_script';
 
-export interface PlayCall { tool: PlayTool; args: Record<string, unknown>; entry: ToolCallEntry; /** The reply came out of a program (`openScript`). */ handed?: boolean }
+export interface PlayCall { tool: PlayTool; args: Record<string, unknown>; entry: ToolCallEntry; /** The reply came out of a program (`openScript`), read already. */ handed?: ReturnType<typeof readJson> }
 
 export function playCall(entry: ToolCallEntry): PlayCall | null {
   const args = asObject(entry.args);
@@ -52,6 +52,10 @@ function readReply(entry: ToolCallEntry): Reply | null {
     if (!text) return null;
     read = readJson(text.slice(text.indexOf('{')));
   }
+  return toReply(read);
+}
+
+function toReply(read: ReturnType<typeof readJson>): Reply | null {
   const top = asObject(read.value);
   if (!('success' in top) && !('data' in top)) return null;
   const error = top.error ?? asObject(top.data).error;
@@ -177,7 +181,7 @@ function newJob(call?: PlayCall): PlayJob {
 function openScript(call: PlayCall): PlayCall[] {
   const handed = call.tool === 'run_script' ? scriptPlay(call.entry)?.handed : null;
   if (!handed) return [call];
-  return [call, { tool: 'play_run', args: { action: 'start' }, handed: true, entry: { tool: 'play_run', success: true, output: JSON.stringify(handed) } }];
+  return [call, { tool: 'play_run', args: { action: 'start' }, handed, entry: { tool: 'play_run', success: true } }];
 }
 
 /** `earlier`: the test's calls before a word was said in between; they started the runs these calls report. */
@@ -195,7 +199,8 @@ export function playFacts(given: PlayCall[], before: PlayCall[] = []): PlayFacts
     if (picturePath(path) && !reel.has(path)) reel.set(path, typeof frame === 'number' ? { path, frame } : { path });
   };
   const jobs = new Set<PlayJob>();
-  const acceptedStart = (call: PlayCall, reply = readReply(call.entry)) =>
+  const replyOf = (call: PlayCall) => call.handed ? toReply(call.handed) : readReply(call.entry);
+  const acceptedStart = (call: PlayCall, reply = replyOf(call)) =>
     call.tool === 'play_run' && startsRun(call) && (reply?.ok ?? call.entry.success !== false);
   const earlierStart = earlier.findLast(call => acceptedStart(call));
   let current = newJob(earlierStart);
@@ -228,9 +233,9 @@ export function playFacts(given: PlayCall[], before: PlayCall[] = []): PlayFacts
       const last = play.shots[play.shots.length - 1];
       if (last) { facts.shot = last.path; facts.moreShots = []; }
       const { progress } = call.entry;
+      if (progress && (progress.frames || progress.errors)) stepErrors.push(progress.errors);
       if (progress?.frames) {
         facts.frames = facts.frames === null ? null : facts.frames + progress.frames;
-        stepErrors.push(progress.errors);
       } else if (how.stepped && !facts.frames) facts.frames = null;
       if (!play.running) {
         facts.failed = undefined;
@@ -239,7 +244,7 @@ export function playFacts(given: PlayCall[], before: PlayCall[] = []): PlayFacts
       }
       continue;
     }
-    const reply = readReply(call.entry);
+    const reply = replyOf(call);
     const starting = acceptedStart(call, reply);
     if (starting) {
       current = newJob(call);
@@ -269,7 +274,7 @@ export function playFacts(given: PlayCall[], before: PlayCall[] = []): PlayFacts
       }
       jobs.add(now);
       now.over = data.status === 'done';
-      now.handed = call.handed === true;
+      now.handed = !!call.handed;
       if (data.headless === true) facts.bench = true;
       if (typeof data.runs === 'number') now.asked = data.runs;
       const rows = Array.isArray(data.results) ? data.results : Array.isArray(data.completed_results) ? data.completed_results : null;

@@ -9,7 +9,9 @@ export interface MotionFault {
 
 export interface MotionReport { faults: MotionFault[]; shots: string[] }
 
-export const picturePath = (path: unknown): path is string => typeof path === 'string' && /\.(png|jpe?g)$/i.test(path);
+/** The same rule as the backend's `is_picture` (Backend/app/game_pictures.py); both read __tests__/fixtures/capture-paths.json. */
+export const picturePath = (path: unknown): path is string =>
+  typeof path === 'string' && path.length <= 600 && /\.(png|jpe?g)$/i.test(path) && !/[\x00-\x1f]/.test(path);
 
 export const asObject = (v: unknown): Record<string, any> => (v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, any> : {});
 

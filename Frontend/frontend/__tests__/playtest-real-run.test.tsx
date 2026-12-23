@@ -9,6 +9,8 @@ import { nowText } from '../renderer/components/home/NowLine'
 import { cevir } from '../renderer/lib/i18n'
 import { playCall, playFacts, playGoing, type PlayCall } from '../renderer/lib/playtest'
 import { gameShots } from '../renderer/lib/playtest-script'
+import { lookedAt } from '../renderer/components/home/ToolBlock'
+import shared from './fixtures/capture-paths.json'
 import type { ToolCallEntry } from '../renderer/components/home/types'
 
 const WS = 'C:\\Game'
@@ -51,6 +53,23 @@ describe('a program that plays', () => {
       .toEqual([{ path: shot('b'), frame: 3 }])
     const cut = PLAYED.slice(0, PLAYED.indexOf('step_f857') + 6) + '\n… [çıktı kırpıldı]'
     expect(facts(script('', cut)).reel.map(s => s.frame)).toEqual([217, 357, 547])
+  })
+
+  it.each(shared)('the list shared with the backend: $name', ({ value, shots }) => {
+    expect(gameShots(value)).toEqual(shots)
+  })
+
+  it('a reply cut inside a path or a run holds neither', () => {
+    const head = 'run_script finished in 2.0 s · 1 tool call(s) (1 ok)\nTool calls in order:\n1 play_run ok\nResult:\n'
+    const paths = JSON.stringify([{ path: shot('intact') }, { path: shot('other') + '.backup' }])
+    expect(facts(script('', head + paths.slice(0, paths.indexOf('.backup')))).reel.map(s => s.path)).toEqual([shot('intact')])
+    const cut = facts(script('', head + '{"success":true,"data":{"job_id":"87","status":"done","runs":1,"results":[{"index":0,"seed":1'))
+    expect(cut).toMatchObject({ runs: [], errors: null, finished: 1 })
+  })
+
+  it('an error before the first frame is not lost', () => {
+    const direct = step('mcp__unityMCP__play_step', {}, '{"success":true,"data":{"frames_stepped":0,"errors":0}}')
+    expect(facts(script('', BLIND, { progress: { calls: 1, frames: 0, errors: 1, shots: [] } }), direct).errors).toBe(1)
   })
 
   it('is one card with the last frame large and every frame in a strip; a click brings one on the stage', async () => {
@@ -168,6 +187,13 @@ describe('pictures the agent looked at', () => {
     // The frame that is on the card already is an ordinary step.
     expect(screen.getByTestId('tool-summary').textContent).toContain('step_f357.png')
     expect(new Set(invoke.mock.calls.map(c => c[0]))).toEqual(new Set(['read-image-file']))
+  })
+
+  it('inside the wrapper calls of Codex and agy too', () => {
+    const path = `${WS}\\a.png`
+    expect(lookedAt({ tool: 'mcpToolCall', args: { server: 's', tool: 'view_image', arguments: JSON.stringify({ path }) }, success: true })).toBe(path)
+    expect(lookedAt({ tool: 'call_mcp_tool', args: { ToolName: 'read_file', Arguments: { file_path: path } }, success: true })).toBe(path)
+    expect(lookedAt({ tool: 'mcpToolCall', args: { tool: 'write_file', arguments: { path } }, success: true })).toBeNull()
   })
 
   it('a picture that is gone leaves one quiet line', async () => {
