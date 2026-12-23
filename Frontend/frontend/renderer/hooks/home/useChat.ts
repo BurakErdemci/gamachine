@@ -2391,6 +2391,8 @@ export const useChat = (
     patchConv(key, r => ({
       pendingCommand: null, commandQueue: [], pendingQuestion: null, questionQueue: [],
       activity: null, loading: false,
+      ...(r.loading && r.messages[r.messages.length - 1]?.role === 'assistant'
+        ? { messages: r.messages.map((m, i) => (i === r.messages.length - 1 ? { ...m, stopped: true } : m)) } : {}),
       // "Send now" without inject keeps its old rule: the queue waits paused
       // unless that message is still there to go out.
       ...(drainAfter ? {} : { queuePaused: r.queue.length > 0 }),
