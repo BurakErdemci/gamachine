@@ -4661,11 +4661,27 @@ Max 300 kelime. Türkçe yaz.
     mailbox.set_service(types.SimpleNamespace(
         list_chats=_service_list_chats, send_and_wait=_service_send_and_wait))
 
+    def _computer_agent(conversation_id: Any) -> Optional[dict]:
+        """Who is at the computer, for the plate on the screen: a helper by its name, else the chat's own agent."""
+        if type(conversation_id) is not int:
+            return None
+        try:
+            helper = db.get_subagent_by_child(conversation_id)
+            if isinstance(helper, dict):
+                who = (helper.get("provider_type"), helper.get("model_name"), helper.get("name"))
+            else:
+                who = (*(db.get_conversation_model(conversation_id) or (None, None)), None)
+        except Exception:
+            logger.exception("[computer-use] agent of the live run not read")
+            return None
+        return dict(zip(("provider", "model", "helper"), (v if isinstance(v, str) and v else None for v in who)))
+
     @router.get("/computer-use/activity")
     async def get_computer_use_activity(
         x_session_token: str = Header(alias="X-Session-Token", default=""),
     ):
         _check_token(x_session_token)
-        return computer_activity.snapshot()
+        live = computer_activity.snapshot()
+        return {**live, "who": _computer_agent(live["conversation_id"])}
 
     return router

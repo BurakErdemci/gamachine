@@ -44,6 +44,8 @@ def record(conversation_id, tool, params, decision, now=None):
         "window_id": _int_or_none(params.get("window_id")),
         "at": int(now * 1000),
         "decision": decision,
+        # The call takes the real mouse or keyboard, or raises the window (server.py `_foreground`).
+        "foreground": params.get("foreground") is True,
     }
     with _lock:
         for cid, entry in list(_conversations.items()):

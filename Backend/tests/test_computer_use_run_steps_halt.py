@@ -268,3 +268,26 @@ def test_structured_report_preferred_and_all_failure_signals_stop(monkeypatch, f
     assert merged["observation"] == {"ok": True}
     assert result.content[1:] == [image]
     assert halted.await_count == (1 if failure else 2)
+
+
+def test_each_step_of_a_batch_says_whether_it_takes_the_mouse(monkeypatch):
+    bodies = []
+    client_class = httpx.AsyncClient
+
+    def respond(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"stop": None})
+
+    monkeypatch.setattr(server.approval_bridge, "_get_headers", lambda: {})
+    monkeypatch.setattr(server.httpx, "AsyncClient",
+                        lambda **kwargs: client_class(transport=httpx.MockTransport(respond), **kwargs))
+    monkeypatch.setattr(server, "_front_guard", AsyncMock(return_value=None))
+    driver = AsyncMock()
+    driver.list_running_apps.return_value = {42: ("com.apple.finder", "Finder")}
+    driver.call.return_value = CallToolResult(content=[TextContent(
+        type="text", text=json.dumps({"ok": True, "steps": [{"ok": True}]}))])
+    batch = [{"type_text": {"text": "a"}}, {"click": {"x": 1, "y": 2, "delivery_mode": "foreground"}}]
+    asyncio.run(ComputerServer()._run_steps_split(
+        driver, {"steps": batch, "pid": 42}, {"foreground": True, "pid": 42, "bundle_id": "com.apple.finder"}))
+    asked = [b["params"].get("foreground") for b in bodies if not b.get("check")]
+    assert asked == [None, True]
