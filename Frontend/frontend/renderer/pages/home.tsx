@@ -244,6 +244,10 @@ export default function Home() {
     nudge: helperNudge(chat),
   });
   const helperAsking = useMemo(() => new Set(helperAskingIds), [helperAskingIds]);
+  // A card that came or was decided changes what its helper does: read at once, or its hand stays up until the next poll.
+  const cardNow = mcp.activeGate?.gateId;
+  const { refresh: readHelpers } = helpers;
+  useEffect(() => { void readHelpers(); }, [cardNow, readHelpers]);
   // Shown once the fuse holds results back; Continue is the backend's to release them.
   // Results held back (the fuse, or a Stop): the notice and Continue show whenever any wait.
   const fuseShown = (helpers.fuse?.held ?? 0) > 0;

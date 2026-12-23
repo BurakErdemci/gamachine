@@ -150,7 +150,7 @@
 .cs-place > button:hover .cs-body { translate: 0 calc(-5 * var(--u)); }
 /* a mark on the floor where the one in front stood */
 .cs-place[data-chosen] .cs-stand::after { content: ""; width: calc(var(--rb) * .56); height: 5px; margin-bottom: 4px; background: var(--c); transform: skewX(-24deg); animation: cs-fade 200ms linear var(--late, 160ms) backwards; }
-.crew-screen:not([data-open]) :is(.cs-stand::after, .cs-flag, .rb-held) { visibility: hidden; }
+.crew-screen:not([data-open]) .cs-stand::after, .crew-screen:not([data-open]) :is(.cs-flag, .rb-held) { visibility: hidden; }
 .cs-label { display: block; padding-top: 4px; opacity: 0; transition: opacity 90ms linear; }
 .crew-screen[data-open] .cs-label { opacity: 1; transition: opacity 240ms linear 420ms; }
 .cs-label b, .cs-label small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -190,5 +190,5 @@
 }
 @media (max-height: 680px) { .cs-said, .cs-sight + .cs-steps { display: none; } }
 
-:root[data-motion="reduced"] .crew-screen :is(*, *::after) { animation: none !important; transition-duration: 0s !important; transition-delay: 0s !important; }
-@media (prefers-reduced-motion: reduce) { .crew-screen :is(*, *::after) { animation: none !important; transition-duration: 0s !important; transition-delay: 0s !important; } }
+:root[data-motion="reduced"] .crew-screen *, :root[data-motion="reduced"] .crew-screen *::after { animation: none !important; transition-duration: 0s !important; transition-delay: 0s !important; }
+@media (prefers-reduced-motion: reduce) { .crew-screen *, .crew-screen *::after { animation: none !important; transition-duration: 0s !important; transition-delay: 0s !important; } }
