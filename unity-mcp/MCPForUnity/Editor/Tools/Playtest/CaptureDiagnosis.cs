@@ -157,12 +157,12 @@ namespace MCPForUnity.Editor.Tools.Playtest
         }
 
         internal static void AddNoEffect(Camera camera, JObject fields, Renderer[] renderers = null,
-            NoEffectNotes sharedReport = null)
+            NoEffectNotes sharedReport = null, Camera sourceCamera = null)
         {
             try
             {
                 var report = sharedReport ?? new NoEffectNotes();
-                NoEffect.Inspect(camera, renderers ?? UnityFindObjectsCompat.FindAll<Renderer>(), report);
+                NoEffect.Inspect(camera, renderers ?? UnityFindObjectsCompat.FindAll<Renderer>(), report, sourceCamera);
                 if (sharedReport == null)
                 {
                     var notes = report.ToArray();
@@ -226,14 +226,14 @@ namespace MCPForUnity.Editor.Tools.Playtest
             "UnityEngine.Rendering.IPostProcessComponent, Unity.RenderPipelines.Core.Runtime");
         private static readonly MethodInfo IsPostProcessActive = PostProcessType?.GetMethod("IsActive");
 
-        internal static void CheckCameraSettings(Camera camera, RenderPipelineAsset pipeline, bool urp, NoEffectNotes notes)
+        internal static void CheckCameraSettings(Camera camera, RenderPipelineAsset pipeline, bool urp, NoEffectNotes notes, Camera sourceCamera)
         {
             bool playing = Application.isPlaying;
             if (!playing && camera.clearFlags == CameraClearFlags.Skybox && RenderSettings.skybox == null)
             {
                 var skybox = camera.GetComponent<Skybox>();
                 if (skybox == null || !skybox.enabled || skybox.material == null)
-                    notes.Add("skybox", camera, "Camera", "clears to Skybox without a skybox material, so assign one in Lighting or on the camera.");
+                    notes.Add("skybox", sourceCamera, "Camera", "clears to Skybox without a skybox material, so assign one in Lighting or on the camera.");
             }
             if (!urp || VolumeType == null) return;
 
@@ -288,7 +288,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 if (hasCollider && postActive)
                 {
                     if (postOff && !playing)
-                        notes.Add("cameraPost", camera, "Camera", "has Post Processing off while a volume applies, so turn it on.");
+                        notes.Add("cameraPost", sourceCamera, "Camera", "has Post Processing off while a volume applies, so turn it on.");
                     if (missingData)
                         notes.Add("rendererPost", renderer, "Renderer asset", "has no Post-process Data while a volume applies, so assign the data.");
                 }

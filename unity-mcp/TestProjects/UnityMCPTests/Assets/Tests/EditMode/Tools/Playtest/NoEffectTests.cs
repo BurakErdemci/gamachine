@@ -37,6 +37,7 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
             material = Keep(new Material(Shader.Find(GraphicsSettings.currentRenderPipeline == null
                 ? "Standard" : "Universal Render Pipeline/Lit")));
             material.name = "Diagnosis material";
+            material.globalIlluminationFlags = MaterialGlobalIlluminationFlags.BakedEmissive;
             material.color = new Color(0.22f, 0.22f, 0.22f);
             renderer.sharedMaterial = material;
             light = Keep(new GameObject("Diagnosis light")).AddComponent<Light>();
@@ -68,6 +69,7 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
             {
                 var item = Keep(new GameObject($"Missing mesh {i}"));
                 item.layer = 30;
+                item.AddComponent<MeshFilter>();
                 item.AddComponent<MeshRenderer>();
             }
             var notes = (JArray)Diagnose()["no_effect"];
@@ -91,6 +93,19 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
             Assert.That(Diagnose()["no_effect"], Is.Null);
             camera.cullingMask = 1 << 30;
             Prove("mesh", "Diagnosis cube", "mesh", () => filter.sharedMesh = mesh);
+        }
+
+        [Test]
+        public void LegacyTextMeshSuppliesItsOwnGeometry()
+        {
+            var item = Keep(new GameObject("Legacy text"));
+            item.layer = 30;
+            var text = item.AddComponent<TextMesh>();
+            text.text = "visible";
+            text.font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+            item.GetComponent<MeshRenderer>().sharedMaterial = text.font.material;
+            Assert.That(item.GetComponent<MeshFilter>(), Is.Null);
+            Assert.That(Diagnose()["no_effect"], Is.Null);
         }
 
         [Test]
@@ -124,6 +139,28 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
         {
             material.SetColor("_EmissionColor", Color.red * 3);
             Prove("emission", "Diagnosis material", "_EMISSION", () => material.EnableKeyword("_EMISSION"));
+        }
+
+        [Test]
+        public void EmissionSwitchedOffStaysSilent()
+        {
+            material.SetColor("_EmissionColor", Color.red);
+            material.DisableKeyword("_EMISSION");
+            material.globalIlluminationFlags |= MaterialGlobalIlluminationFlags.EmissiveIsBlack;
+            Assert.That(Diagnose()["no_effect"], Is.Null);
+            material.globalIlluminationFlags &= ~MaterialGlobalIlluminationFlags.EmissiveIsBlack;
+            WarnsAbout(material.name, "_EMISSION");
+        }
+
+        [Test]
+        public void ZeroNormalStrengthStaysSilent()
+        {
+            material.SetTexture("_BumpMap", Texture2D.normalTexture);
+            material.DisableKeyword("_NORMALMAP");
+            material.SetFloat("_BumpScale", 0);
+            Assert.That(Diagnose()["no_effect"], Is.Null);
+            material.SetFloat("_BumpScale", 1);
+            WarnsAbout(material.name, "_NORMALMAP");
         }
 
         private static readonly string[] ProofMaps = { "_BumpMap", "_MetallicGlossMap", "_OcclusionMap", "_ParallaxMap" };
@@ -365,6 +402,7 @@ ENDCG
 
         [TestCase("camera-switch", "Post Processing off")]
         [TestCase("overlay", null)]
+        [TestCase("stack", null)]
         [TestCase("renderer-data", "Post-process Data")]
         [TestCase("profile", "without a profile")]
         [TestCase("weight", null)]
@@ -404,6 +442,7 @@ ENDCG
             Assert.That(postData, Is.Not.Null, "The healthy URP fixture needs Post-process Data.");
             var renderType = cameraData.GetType().GetProperty("renderType");
             var previousType = renderType.GetValue(cameraData);
+            IList stack = null;
             switch (fault)
             {
                 case "camera-switch": Set(cameraData, "renderPostProcessing", false); break;
@@ -413,7 +452,19 @@ ENDCG
                     break;
                 case "renderer-data": Set(rendererData, "postProcessData", null); Invalidate(rendererData); break;
                 case "profile": Set(volume, "sharedProfile", null); break;
-                case "weight": Set(volume, "weight", 0f); break;
+                case "weight":
+                    Set(volume, "weight", 0f);
+                    Set(cameraData, "renderPostProcessing", false);
+                    break;
+                case "stack":
+                    var overlay = Keep(new GameObject("Diagnosis overlay")).AddComponent<Camera>();
+                    var overlayData = overlay.gameObject.AddComponent(cameraData.GetType());
+                    renderType.SetValue(overlayData, Enum.Parse(renderType.PropertyType, "Overlay"));
+                    Set(overlayData, "renderPostProcessing", true);
+                    stack = (IList)Get(cameraData, "cameraStack");
+                    stack.Add(overlay);
+                    Set(cameraData, "renderPostProcessing", false);
+                    break;
                 case "override": Set(vignette, "active", false); break;
                 case "parameter": Set(intensity, "overrideState", false); break;
                 case "collider": Set(volume, "isGlobal", false); collider.enabled = false; break;
@@ -431,7 +482,8 @@ ENDCG
                     case "camera-switch": Set(cameraData, "renderPostProcessing", true); break;
                     case "renderer-data": Set(rendererData, "postProcessData", postData); Invalidate(rendererData); break;
                     case "profile": Set(volume, "sharedProfile", profile); break;
-                    case "weight": Set(volume, "weight", 1f); break;
+                    case "weight": Set(volume, "weight", 1f); goto case "camera-switch";
+                    case "stack": stack.Clear(); goto case "camera-switch";
                     case "override": Set(vignette, "active", true); break;
                     case "parameter": Set(intensity, "overrideState", true); break;
                     case "collider": collider.enabled = true; break;
@@ -496,6 +548,32 @@ ENDCG
                 Prove("shadow-distance", "Diagnosis light", "beyond Shadow Distance", () => Change(30));
             }
             finally { Change(assetDistance is float original ? original : previous); }
+        }
+
+        [TestCase("distance")]
+        [TestCase("strength")]
+        [TestCase("colour")]
+        public void DeliberatelyDisabledShadowsStaySilent(string setting)
+        {
+            SetUpShadows();
+            var pipeline = GraphicsSettings.currentRenderPipeline;
+            float previous = pipeline == null ? QualitySettings.shadowDistance : (float)Get(pipeline, "shadowDistance");
+            void SetDistance(float distance)
+            {
+                if (pipeline == null) QualitySettings.shadowDistance = distance;
+                else Set(pipeline, "shadowDistance", distance);
+            }
+
+            try
+            {
+                SetDistance(1);
+                WarnsAbout(light.name, "beyond Shadow Distance");
+                if (setting == "distance") SetDistance(0);
+                else if (setting == "strength") light.shadowStrength = 0;
+                else light.color = Color.black;
+                Assert.That(Diagnose()["no_effect"], Is.Null);
+            }
+            finally { SetDistance(previous); }
         }
 
         [Test]
@@ -566,6 +644,19 @@ ENDCG
                 Assert.That(Diagnose()["no_effect"], Is.Null);
             }
             finally { Change(previous); }
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void DeliberatelyUnusedProbeStaysSilent(bool disableProbeUsage)
+        {
+            var probe = Keep(new GameObject("Unused bake")).AddComponent<ReflectionProbe>();
+            probe.mode = ReflectionProbeMode.Baked;
+            probe.size = Vector3.one * 12;
+            WarnsAbout(probe.name, "without a cubemap");
+            if (disableProbeUsage) renderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
+            else probe.intensity = 0;
+            Assert.That(Diagnose()["no_effect"], Is.Null);
         }
 
         [UnityTest, Order(100)]
@@ -656,9 +747,11 @@ ENDCG
             var parent = Keep(new GameObject("Budget parent"));
             renderer.transform.SetParent(parent.transform);
             renderers[0] = renderer;
-            for (int i = 0; i < 100; i++)
+            var shadowLights = new Light[100];
+            for (int i = 0; i < shadowLights.Length; i++)
             {
                 var shadow = Keep(new GameObject($"Budget light {i}")).AddComponent<Light>();
+                shadowLights[i] = shadow;
                 shadow.type = LightType.Point;
                 shadow.shadows = LightShadows.Hard;
                 shadow.cullingMask = camera.cullingMask;
@@ -679,16 +772,25 @@ ENDCG
                 renderers[i] = itemRenderer;
             }
 
-            Assert.That(NoEffect.Inspect(camera, renderers, out int surfaceVisits), Is.Empty);
+            int Inspect(out JArray notes)
+            {
+                var report = new CaptureDiagnosis.NoEffectNotes();
+                int visits = NoEffect.Inspect(camera, renderers, report);
+                notes = report.ToArray();
+                return visits;
+            }
+
+            int surfaceVisits = Inspect(out var initialNotes);
+            Assert.That(initialNotes, Is.Empty);
             Assert.That(surfaceVisits, Is.InRange(100, 1000), "100 lights should find relevant nearby surfaces without full rescans.");
-            for (int i = 0; i < 4; i++) NoEffect.Inspect(camera, renderers);
+            for (int i = 0; i < 4; i++) NoEffect.Inspect(camera, renderers, new CaptureDiagnosis.NoEffectNotes());
             var times = new double[15];
             long used = UnityEngine.Profiling.Profiler.GetMonoUsedSizeLong();
             var watch = new System.Diagnostics.Stopwatch();
             for (int i = 0; i < times.Length; i++)
             {
                 watch.Restart();
-                NoEffect.Inspect(camera, renderers);
+                NoEffect.Inspect(camera, renderers, new CaptureDiagnosis.NoEffectNotes());
                 watch.Stop();
                 times[i] = watch.Elapsed.TotalMilliseconds;
             }
@@ -699,8 +801,19 @@ ENDCG
             TestContext.Out.WriteLine($"Light queries visited {surfaceVisits} surfaces.");
 
             foreach (var item in renderers) item.shadowCastingMode = ShadowCastingMode.Off;
-            NoEffect.Inspect(camera, renderers, out surfaceVisits);
+            surfaceVisits = Inspect(out _);
             Assert.That(surfaceVisits, Is.InRange(100, 1000), "A view without shadow casters should not be searched for one.");
+
+            foreach (var item in renderers) item.shadowCastingMode = ShadowCastingMode.On;
+            foreach (var spot in shadowLights)
+            {
+                spot.type = LightType.Spot;
+                spot.range = 1000f;
+                spot.transform.rotation = Quaternion.Euler(0, 180, 0);
+            }
+            surfaceVisits = Inspect(out var awayNotes);
+            Assert.That(awayNotes, Is.Empty);
+            Assert.That(surfaceVisits, Is.Zero, "Cells behind every spotlight should reject without checking their surfaces.");
         }
 
         private RenderPipelineAsset UrpAsset()

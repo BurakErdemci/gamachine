@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Reflection;
 using MCPForUnity.Editor.Helpers;
 using MCPForUnity.Runtime.Helpers;
-using Newtonsoft.Json.Linq;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Pool;
@@ -28,7 +27,6 @@ namespace MCPForUnity.Editor.Tools.Playtest
         private readonly Notes notes;
         private readonly bool playing = Application.isPlaying;
         private readonly HashSet<Renderer> hiddenLods = new HashSet<Renderer>();
-        private readonly Dictionary<Transform, bool> scriptedParents = new Dictionary<Transform, bool>();
         private readonly List<Material> materials = new List<Material>();
         private readonly List<(string Cause, string Detail)> materialIssues = new List<(string, string)>();
         private readonly Dictionary<Shader, ShaderKind> shaders;
@@ -96,16 +94,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             useRenderingLayers = pipeline == PipelineKind.Universal && Member(pipelineAsset, "supportsLightLayers") is true;
         }
 
-        internal static JArray Inspect(Camera camera, Renderer[] renderers, out int surfaceVisits)
-        {
-            var report = new Notes();
-            surfaceVisits = Inspect(camera, renderers, report);
-            return report.ToArray();
-        }
-
-        internal static JArray Inspect(Camera camera, Renderer[] renderers) => Inspect(camera, renderers, out _);
-
-        internal static int Inspect(Camera camera, Renderer[] renderers, Notes report)
+        internal static int Inspect(Camera camera, Renderer[] renderers, Notes report, Camera sourceCamera = null)
         {
             using (ListPool<Surface>.Get(out var surfaces))
             using (DictionaryPool<Shader, ShaderKind>.Get(out var shaders))
@@ -113,12 +102,12 @@ namespace MCPForUnity.Editor.Tools.Playtest
             {
                 var check = new NoEffect(camera, report, surfaces, shaders, checkedMaterials);
                 if (check.pipeline != PipelineKind.BuiltIn && check.pipeline != PipelineKind.Universal) return 0;
-                CheckCameraSettings(camera, check.pipelineAsset, check.pipeline == PipelineKind.Universal, report);
+                CheckCameraSettings(camera, check.pipelineAsset, check.pipeline == PipelineKind.Universal, report, sourceCamera ?? camera);
                 check.FindSurfaceChecks();
                 check.FindHiddenLods();
                 foreach (var renderer in renderers) check.CheckRenderer(renderer);
-                if (check.checkLightSurfaces && surfaces.Count != 0) check.CheckLights();
-                if (check.checkProbeSurfaces && surfaces.Count != 0) check.CheckReflectionProbes();
+                if (check.checkLightSurfaces) check.CheckLights();
+                if (check.checkProbeSurfaces) check.CheckReflectionProbes();
                 return check.surfaceVisits;
             }
         }
@@ -177,14 +166,15 @@ namespace MCPForUnity.Editor.Tools.Playtest
             if ((cameraMask & layer) == 0) return;
 
             Mesh mesh = null;
-            bool needsMesh = renderer is MeshRenderer || renderer is SkinnedMeshRenderer;
+            bool needsMesh = true;
             if (renderer is SkinnedMeshRenderer skinned) mesh = skinned.sharedMesh;
             else if (renderer is MeshRenderer && renderer.TryGetComponent<MeshFilter>(out var filter)) mesh = filter.sharedMesh;
+            else needsMesh = false;
 
             if (needsMesh && mesh == null)
             {
-                if (shadowMode != ShadowCastingMode.ShadowsOnly && !playing && !MayFillMesh(renderer.transform)
-                    && Sees(renderer.transform.position))
+                if (shadowMode != ShadowCastingMode.ShadowsOnly && !playing
+                    && renderer.GetComponentInParent<MonoBehaviour>() == null && Sees(renderer.transform.position))
                     notes.Add("mesh", renderer, "Renderer", "has no mesh to draw, so assign a mesh.");
                 return;
             }
@@ -203,7 +193,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             {
                 if (checkLightSurfaces)
                     AddSurface(new Surface { Bounds = bounds, Layer = layer,
-                        RenderingLayers = useRenderingLayers ? renderer.renderingLayerMask : 0, CastsShadows = true });
+                        RenderingLayers = renderer.renderingLayerMask, CastsShadows = true });
                 return;
             }
             renderer.GetSharedMaterials(materials);
@@ -276,23 +266,11 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 AddSurface(new Surface
                 {
                     Bounds = bounds, Layer = layer, Lit = lit,
-                    RenderingLayers = useRenderingLayers ? renderer.renderingLayerMask : 0,
+                    RenderingLayers = renderer.renderingLayerMask,
                     CastsShadows = shadowMode != ShadowCastingMode.Off, Reflects = reflects,
                     ProbePosition = anchor != null ? anchor.position : bounds.center,
                 });
             }
-        }
-
-        private bool MayFillMesh(Transform item)
-        {
-            var parent = item.parent;
-            if (parent != null)
-            {
-                if (!scriptedParents.TryGetValue(parent, out bool scripted))
-                    scriptedParents.Add(parent, scripted = MayFillMesh(parent));
-                if (scripted) return true;
-            }
-            return item.GetComponent<MonoBehaviour>() != null;
         }
 
         private void FindHiddenLods()
@@ -396,12 +374,12 @@ namespace MCPForUnity.Editor.Tools.Playtest
             var main = mainOff ? MainDirectional(lights) : null;
             foreach (var light in lights)
             {
-                if (!light.isActiveAndEnabled || light.intensity <= 0f) continue;
+                if (!light.isActiveAndEnabled || light.intensity <= 0f || light.color.maxColorComponent <= 0f) continue;
                 var type = light.type;
                 bool directional = type == LightType.Directional;
                 bool bakedArea = IsBakedArea(light) && !light.bakingOutput.isBaked;
                 bool shadows = light.lightmapBakeType != LightmapBakeType.Baked && light.shadows != LightShadows.None
-                    && (directional || type == LightType.Point || type == LightType.Spot);
+                    && light.shadowStrength > 0f && distance != 0f && (directional || type == LightType.Point || type == LightType.Spot);
                 if (!shadows && !bakedArea) continue;
                 float range = light.range;
                 if (!directional && range <= 0f) continue;
@@ -412,12 +390,20 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 float radiusSquared = directional ? float.PositiveInfinity : range * range;
                 Vector3 spotDirection = type == LightType.Spot ? light.transform.forward : Vector3.zero;
                 float spotCosine = type == LightType.Spot ? Mathf.Cos(light.spotAngle * Mathf.Deg2Rad * 0.5f) : -1f;
+                var spotExtents = new Vector3(Mathf.Abs(spotDirection.x), Mathf.Abs(spotDirection.y), Mathf.Abs(spotDirection.z));
                 bool off = globallyOff || main == light || (additionalOff && !directional);
                 bool hasLit = false, hasCaster = false, near = false;
                 foreach (var cell in cells.Values)
                 {
                     if ((layers & cell.Layers) == 0 || (renderingLayers & cell.RenderingLayers) == 0
                         || cell.Bounds.SqrDistance(origin) >= radiusSquared) continue;
+                    if (spotCosine > 0f)
+                    {
+                        // A sphere enclosing the cell can reject it without excluding intersecting casters.
+                        var offset = cell.Bounds.center - origin;
+                        float radius = cell.Bounds.extents.magnitude;
+                        if (Vector3.Dot(spotDirection, offset) + radius < spotCosine * (offset.magnitude - radius)) continue;
+                    }
                     if ((hasLit || !cell.Lit) && (!shadows || !cell.CastsShadows
                         || (hasCaster && (off || near || cell.NearestCaster > distance.GetValueOrDefault(float.PositiveInfinity)))))
                         continue;
@@ -426,7 +412,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                         var surface = surfaces[i];
                         surfaceVisits++;
                         if ((layers & surface.Layer) == 0
-                            || (useRenderingLayers && (renderingLayers & surface.RenderingLayers) == 0)
+                            || (renderingLayers & surface.RenderingLayers) == 0
                             || surface.Bounds.SqrDistance(origin) >= radiusSquared) continue;
 
                         // A caster can intersect a spot cone without its centre being inside it.
@@ -454,9 +440,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
             }
         }
 
-        private bool IsBakedArea(Light light) =>
-            (pipeline == PipelineKind.BuiltIn || pipeline == PipelineKind.Universal)
-            && (light.type == LightType.Rectangle || light.type == LightType.Disc)
+        private static bool IsBakedArea(Light light) =>
+            (light.type == LightType.Rectangle || light.type == LightType.Disc)
             && light.lightmapBakeType == LightmapBakeType.Baked;
 
         private static uint RenderingLayers(Light light)
@@ -491,7 +476,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
         }
 
         private static bool MissingProbeBake(ReflectionProbe probe) =>
-            probe.isActiveAndEnabled && probe.mode == ReflectionProbeMode.Baked && probe.bakedTexture == null;
+            probe.isActiveAndEnabled && probe.intensity > 0f && probe.mode == ReflectionProbeMode.Baked && probe.bakedTexture == null;
 
         private void CheckReflectionProbes()
         {

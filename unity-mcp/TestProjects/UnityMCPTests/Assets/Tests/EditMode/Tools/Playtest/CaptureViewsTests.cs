@@ -168,6 +168,72 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
         }
 
         [Test]
+        public void FreeViewsRenderAndIdentifyTheGameCamerasSkybox()
+        {
+            var previous = RenderSettings.skybox;
+            var sky = new Material(Shader.Find("Skybox/Procedural"));
+            try
+            {
+                RenderSettings.skybox = null;
+                camera.clearFlags = CameraClearFlags.Skybox;
+                var skybox = camera.gameObject.AddComponent<Skybox>();
+                skybox.material = sky;
+                const string request = @"{'views':['Views Camera',
+                    {'eye':[0,1.6,-3],'yaw':0,'pitch':0}, {'eye':[4,1.6,-3],'yaw':30,'pitch':0}]}";
+
+                var enabled = Handle(request);
+                var namedSky = ReadPixels(enabled["views"][0]);
+                var freeSky = ReadPixels(enabled["views"][1]);
+                Assert.That(ChangedPixels(namedSky, freeSky), Is.LessThan(namedSky.Length / 100));
+                Assert.That(enabled["no_effect"], Is.Null, enabled.ToString());
+
+                skybox.enabled = false;
+                var disabled = Handle(request);
+                var namedClear = ReadPixels(disabled["views"][0]);
+                var freeClear = ReadPixels(disabled["views"][1]);
+                Assert.That(ChangedPixels(namedSky, namedClear), Is.GreaterThan(namedSky.Length / 2));
+                Assert.That(ChangedPixels(namedClear, freeClear), Is.LessThan(namedClear.Length / 100));
+                var notes = (JArray)disabled["no_effect"];
+                Assert.That(notes, Has.Count.EqualTo(1), disabled.ToString());
+                Assert.That(notes[0].Value<string>(),
+                    Does.Contain(camera.name).And.Contain("skybox").And.Not.Contain("affected").And.Not.Contain("Capture view"));
+            }
+            finally
+            {
+                RenderSettings.skybox = previous;
+                Object.DestroyImmediate(sky);
+            }
+        }
+
+        [Test]
+        public void FreeEyeWithoutGameCameraExplainsWhatToEnable()
+        {
+            camera.enabled = false;
+            var reply = Handle("{'views':[{'eye':[0,2,-3],'yaw':0,'pitch':0}]}");
+            Assert.That(reply["views"][0].Value<string>("error"),
+                Does.Contain("No enabled game camera").And.Not.Contain("Capture view"));
+        }
+
+        private static Color32[] ReadPixels(JToken row)
+        {
+            Assert.That(row["error"], Is.Null, row.ToString());
+            var image = new Texture2D(2, 2);
+            try
+            {
+                Assert.That(image.LoadImage(File.ReadAllBytes(row.Value<string>("path"))), Is.True);
+                return image.GetPixels32();
+            }
+            finally { Object.DestroyImmediate(image); }
+        }
+
+        private static int ChangedPixels(Color32[] first, Color32[] second)
+        {
+            Assert.That(second.Length, Is.EqualTo(first.Length));
+            return first.Zip(second, (a, b) =>
+                Math.Abs(a.r - b.r) > 3 || Math.Abs(a.g - b.g) > 3 || Math.Abs(a.b - b.b) > 3).Count(changed => changed);
+        }
+
+        [Test]
         public void WalkSpreadsAcrossALargeFloorWithoutCrossingAThinWall()
         {
             Box("Floor", new Vector3(0, -0.25f, 0), new Vector3(1000, 0.5f, 1000));
@@ -447,7 +513,8 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
         public void FreeViewsCopyUrpPostProcessing()
         {
             var urp = Type.GetType("UnityEngine.Rendering.Universal.UniversalAdditionalCameraData, Unity.RenderPipelines.Universal.Runtime");
-            if (urp == null) Assert.Ignore("This project does not contain URP.");
+            if (urp == null || UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline == null)
+                Assert.Ignore("Requires the URP fixture.");
             var source = camera.gameObject.AddComponent(urp);
             var postProcessing = urp.GetProperty("renderPostProcessing");
             postProcessing.SetValue(source, true);

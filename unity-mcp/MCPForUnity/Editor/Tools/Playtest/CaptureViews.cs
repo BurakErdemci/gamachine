@@ -144,7 +144,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                         camera.fieldOfView = view.Fov.Value;
                         camera.ResetProjectionMatrix();
                     }
-                    CopyPipelineCameraData(gameCamera, camera);
+                    CopyCameraComponents(gameCamera, camera);
                 }
 
                 if (named)
@@ -164,7 +164,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 if (!tile.LoadImage(File.ReadAllBytes(capture.Path)))
                     throw new IOException($"Could not load the picture at '{capture.Path}'.");
                 if (!named || diagnosedCameras.Add(camera))
-                    CaptureDiagnosis.AddNoEffect(camera, response, renderers, diagnosis);
+                    CaptureDiagnosis.AddNoEffect(camera, response, renderers, diagnosis, named ? camera : gameCamera);
             }
             catch (Exception e)
             {
@@ -189,13 +189,13 @@ namespace MCPForUnity.Editor.Tools.Playtest
 
         private static double RoundedPitch(float pitch) => Math.Round(Mathf.DeltaAngle(0, pitch), 1);
 
-        private static void CopyPipelineCameraData(Camera source, Camera destination)
+        private static void CopyCameraComponents(Camera source, Camera destination)
         {
             foreach (var component in source.GetComponents<Component>())
             {
                 if (component == null) continue;
                 var type = component.GetType();
-                if (type.FullName != "UnityEngine.Rendering.Universal.UniversalAdditionalCameraData"
+                if (!(component is Skybox) && type.FullName != "UnityEngine.Rendering.Universal.UniversalAdditionalCameraData"
                     && type.FullName != "UnityEngine.Rendering.HighDefinition.HDAdditionalCameraData") continue;
                 var copy = destination.gameObject.AddComponent(type);
                 EditorUtility.CopySerialized(component, copy);
