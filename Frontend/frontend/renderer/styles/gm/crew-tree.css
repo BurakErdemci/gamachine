@@ -32,7 +32,9 @@
 .br[data-shape="open"] .br-chev { transform: rotate(90deg); }
 .br[data-asks]:not([data-shape="open"]) .br-line { color: var(--accent); font-weight: 600; }
 .br-line.is-holding { background: var(--shell-bg-active); color: var(--shell-text); }
-.br-faces { --rb: 19px; display: inline-flex; flex: none; padding-left: 5px; opacity: .9; }
+/* The count comes first: the robots take what is left, and one that does not fit wraps out of sight whole. */
+.br-line-text:not(.is-named):has(+ .br-faces) { flex: 0 1 auto; }
+.br-faces { --rb: 19px; display: flex; flex: 1 1 0; min-width: 0; flex-wrap: wrap; row-gap: 4px; justify-content: flex-end; align-content: flex-start; height: 16px; overflow: hidden; padding-left: 5px; opacity: .9; }
 .br-faces .rb-still { margin-left: -5px; }
 
 /* one helper */
