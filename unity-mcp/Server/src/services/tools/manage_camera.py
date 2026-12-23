@@ -34,42 +34,10 @@ ALL_ACTIONS = SETUP_ACTIONS + CREATION_ACTIONS + CONFIGURATION_ACTIONS + EXTENSI
 @mcp_for_unity_tool(
     group="core",
     description=(
-        "Manage cameras (Unity Camera + Cinemachine). Works without Cinemachine using basic Camera; "
-        "unlocks presets, pipelines, and blending when Cinemachine is installed. "
-        "Use ping to check Cinemachine availability.\n\n"
-        "SETUP:\n"
-        "- ping: Check if Cinemachine is available\n"
-        "- ensure_brain: Ensure CinemachineBrain exists on main camera\n"
-        "- get_brain_status: Get Brain state (active camera, blend, etc.)\n\n"
-        "CAMERA CREATION:\n"
-        "- create_camera: Create camera with preset (third_person, freelook, "
-        "follow, dolly, static, top_down, side_scroller). Falls back to basic Camera without Cinemachine.\n\n"
-        "CAMERA CONFIGURATION:\n"
-        "- set_target: Set Follow and/or LookAt targets on a camera\n"
-        "- set_priority: Set camera priority for Brain selection\n"
-        "- set_lens: Configure lens (fieldOfView, nearClipPlane, farClipPlane, orthographicSize, dutch)\n"
-        "- set_body: Configure Body component (bodyType to swap, plus component properties)\n"
-        "- set_aim: Configure Aim component (aimType to swap, plus component properties)\n"
-        "- set_noise: Configure Noise component (amplitudeGain, frequencyGain)\n\n"
-        "EXTENSIONS:\n"
-        "- add_extension: Add extension (extensionType: CinemachineConfiner2D, CinemachineDeoccluder, "
-        "CinemachineImpulseListener, CinemachineFollowZoom, CinemachineRecomposer, etc.)\n"
-        "- remove_extension: Remove extension by type\n\n"
-        "CAMERA CONTROL:\n"
-        "- set_blend: Configure default blend (style: Cut/EaseInOut/Linear/etc., duration)\n"
-        "- force_camera: Override Brain to use specific camera\n"
-        "- release_override: Release camera override\n"
-        "- list_cameras: List all cameras with status\n\n"
-        "CAPTURE:\n"
-        "- screenshot: Capture a screenshot. By default (no camera specified) uses ScreenCapture API, "
-        "which captures all render layers including Screen Space - Overlay UI canvases. "
-        "Specifying a camera uses direct camera rendering, which EXCLUDES Screen Space - Overlay canvases "
-        "(use only when you need a specific viewpoint without UI). "
-        "Supports include_image=true for inline base64 PNG, "
-        "batch='surround' for 6-angle contact sheet, batch='orbit' for configurable grid, "
-        "view_target/view_position for positioned capture, and capture_source='scene_view' to capture "
-        "the active Unity Scene View viewport.\n"
-        "- screenshot_multiview: Shorthand for screenshot with batch='surround' and include_image=true."
+        "Create and configure Unity and Cinemachine cameras.\n"
+        "ping reports Cinemachine availability. create_camera falls back to a basic Camera.\n"
+        "Use play_capture for pictures. Legacy screenshot remains available, and "
+        "screenshot_multiview forces surround and inline PNG."
     ),
     annotations=ToolAnnotations(
         title="Manage Camera",
@@ -78,54 +46,65 @@ ALL_ACTIONS = SETUP_ACTIONS + CREATION_ACTIONS + CONFIGURATION_ACTIONS + EXTENSI
 )
 async def manage_camera(
     ctx: Context,
-    action: Annotated[str, "The camera action to perform."],
-    target: Annotated[str | None, "Target camera (name, path, or instance ID)."] = None,
+    action: Annotated[str, "One of: " + ", ".join(ALL_ACTIONS)],
+    target: Annotated[str | None, "Camera name, hierarchy path or instance ID."] = None,
     search_method: Annotated[
         Literal["by_id", "by_name", "by_path"] | None,
-        "How to find target.",
+        "Target lookup defaults to by_name.",
     ] = None,
     properties: Annotated[
         dict[str, Any] | str | None,
-        "Action-specific parameters (dict or JSON string).",
+        "ensure_brain: camera defaults to main.\n"
+        "create_camera: name, preset (Cinemachine default follow).\n"
+        "set_target: follow or lookAt. set_priority: priority (basic Camera depth).\n"
+        "set_lens: fieldOfView, nearClipPlane, farClipPlane, orthographicSize, dutch.\n"
+        "set_body/set_aim: bodyType/aimType to swap, plus component properties.\n"
+        "set_noise: amplitudeGain, frequencyGain.\n"
+        "add_extension/remove_extension: extensionType (e.g. CinemachineConfiner2D).\n"
+        "set_blend: style (e.g. Cut, EaseInOut, Linear), duration in seconds.",
     ] = None,
     # --- screenshot params ---
-    screenshot_file_name: Annotated[str | None,
-        "Screenshot file name (optional). Defaults to timestamp."] = None,
-    screenshot_super_size: Annotated[int | str | None,
-        "Screenshot supersize multiplier (integer >= 1)."] = None,
-    camera: Annotated[str | None,
-        "Camera to capture from (name, path, or instance ID). "
-        "Omit to use ScreenCapture API (captures all layers including Screen Space Overlay UI). "
-        "Specify only when you need a particular camera viewpoint; note that Screen Space - Overlay "
-        "canvases will NOT appear in camera-rendered captures."] = None,
-    include_image: Annotated[bool | str | None,
-        "If true, return screenshot as inline base64 PNG. Default false."] = None,
-    max_resolution: Annotated[int | str | None,
-        "Max resolution (longest edge px) for inline image. Default 640."] = None,
-    capture_source: Annotated[Literal["game_view", "scene_view"] | None,
-        "Screenshot source. 'game_view' (default) captures the game/camera path; "
-        "'scene_view' captures the active Unity Scene View viewport."] = None,
-    batch: Annotated[str | None,
-        "Batch capture mode: 'surround' (6 angles) or 'orbit' (configurable grid)."] = None,
-    view_target: Annotated[str | int | list[float] | None,
-        "Target to focus on. GameObject name/path/ID or [x,y,z]. "
-        "For game_view: aims camera at target. For scene_view: frames the Scene View on the target."] = None,
-    view_position: Annotated[list[float] | str | None,
-        "World position [x,y,z] to place camera for positioned capture."] = None,
-    view_rotation: Annotated[list[float] | str | None,
-        "Euler rotation [x,y,z] for camera. Overrides view_target if both provided."] = None,
-    orbit_angles: Annotated[int | str | None,
-        "Number of azimuth samples for batch='orbit' (default 8, max 36)."] = None,
-    orbit_elevations: Annotated[list[float] | str | None,
-        "Elevation angles in degrees for batch='orbit' (default [0, 30, -15])."] = None,
-    orbit_distance: Annotated[float | str | None,
-        "Camera distance from target for batch='orbit' (default auto)."] = None,
-    orbit_fov: Annotated[float | str | None,
-        "Camera FOV in degrees for batch='orbit' (default 60)."] = None,
-    output_folder: Annotated[str | None,
-        "Optional folder for screenshot output. Project-relative (e.g. 'Assets/Screenshots' or 'Captures') "
-        "or absolute path inside the project. Overrides the user's Editor preference. "
-        "If omitted, falls back to the Editor preference, then to the built-in default (Assets/Screenshots)."] = None,
+    screenshot_file_name: Annotated[str | None, "Default: timestamp."] = None,
+    screenshot_super_size: Annotated[int | str | None, "Integer scale multiplier ≥1, default 1."] = None,
+    camera: Annotated[
+        str | None,
+        "Camera name, path or ID. Standard game capture includes Screen Space - Overlay UI when "
+        "omitted. Direct rendering excludes it.",
+    ] = None,
+    include_image: Annotated[
+        bool | str | None,
+        "Inline PNG, default false for a standard screenshot.",
+    ] = None,
+    max_resolution: Annotated[
+        int | str | None,
+        "Inline longest edge in pixels, default 640 (batch tiles: 480).",
+    ] = None,
+    capture_source: Annotated[
+        Literal["game_view", "scene_view"] | None,
+        "Default game_view. scene_view uses the active Scene View.",
+    ] = None,
+    batch: Annotated[str | None, "surround (6 angles) or orbit (configurable grid)."] = None,
+    view_target: Annotated[
+        str | int | list[float] | None,
+        "GameObject name/path/ID or [x,y,z]. Aims game camera or frames Scene View.",
+    ] = None,
+    view_position: Annotated[list[float] | str | None, "World [x,y,z] for positioned capture."] = None,
+    view_rotation: Annotated[
+        list[float] | str | None,
+        "Euler [x,y,z] in degrees, takes precedence over view_target.",
+    ] = None,
+    orbit_angles: Annotated[int | str | None, "Orbit azimuth samples, default 8, max 36."] = None,
+    orbit_elevations: Annotated[
+        list[float] | str | None,
+        "Orbit elevations in degrees, default [0,30,-15].",
+    ] = None,
+    orbit_distance: Annotated[float | str | None, "Orbit radius, default auto."] = None,
+    orbit_fov: Annotated[float | str | None, "Orbit FOV in degrees, default 60."] = None,
+    output_folder: Annotated[
+        str | None,
+        "Project-relative or absolute inside project. Defaults to Editor preference, then "
+        "Assets/Screenshots.",
+    ] = None,
 ) -> dict[str, Any] | ToolResult:
     """Unified camera management tool (Unity Camera + Cinemachine)."""
 

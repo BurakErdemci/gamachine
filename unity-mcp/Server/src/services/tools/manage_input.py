@@ -54,49 +54,14 @@ ALL_ACTIONS = (
 @mcp_for_unity_tool(
     group="core",
     description=(
-        "Send simulated player input to a RUNNING Unity game (play mode only). "
-        "This is how you actually play the game rather than only watch it.\n"
-        "\n"
-        "Typical loop: manage_editor(action='play') -> manage_input(...) -> "
-        "manage_camera(action='screenshot', include_image=true) -> read_console.\n"
-        "\n"
-        "Actions:\n"
-        "- describe: which reflected members resolved, which virtual devices exist, which keys and "
-        "buttons are held, cached stick/trigger values, the project's Active Input Handling "
-        "setting, and playMode.frameCount. START HERE when input seems ignored. Safe to call "
-        "outside play mode. If the game looks unresponsive, call describe TWICE and compare "
-        "playMode.frameCount: if it does not advance the engine is frozen, not the input path — "
-        "and no focus flag will tell you that.\n"
-        "- key: properties {key|keys, state: down|up|tap, duration_ms}. 'tap' presses and releases; "
-        "duration_ms defaults to 50.\n"
-        "- mouse_move: properties {x, y} for absolute, or {dx, dy} for relative.\n"
-        "- mouse_button: properties {button|buttons, state: down|up|tap, duration_ms}. Buttons are "
-        "Left|Right|Middle|Forward|Back; a list presses several at once.\n"
-        "- scroll: properties {y: 1} for vertical, {x: 1} for horizontal, or {amount: -1}.\n"
-        "- gamepad: properties {left_stick:{x,y}, right_stick:{x,y}, left_trigger, right_trigger, "
-        "buttons_down:[...], buttons_up:[...]}. Sticks, triggers and buttons are all REMEMBERED "
-        "between calls, so updating one control does not release the others.\n"
-        "- ui_click: target='Canvas/StartButton'. Fires the uGUI Button's onClick directly. This is "
-        "the one action that does not need the Input System package at all, so it works in projects "
-        "whose gameplay code uses the legacy Input API. Note it bypasses the EventSystem entirely: "
-        "it ignores raycast blocking and a parent CanvasGroup, so it can click a button a real "
-        "player could not reach. It also runs every listener wired to that button, which may be any "
-        "public method in the project - not only what the button appears to do.\n"
-        "- sequence: properties {steps:[...]} runs several steps in ONE call. Use this for anything "
-        "timed — one round trip per keystroke is far too slow to play a game. Step types: wait "
-        "({ms}), key, mouse_move, mouse_button, scroll, gamepad, ui_click. Max total 20s, and steps "
-        "without an explicit duration still count 50ms each. Negative durations are rejected. If a "
-        "step fails the sequence stops and the reply reports what is still held down.\n"
-        "- reset: remove the virtual devices and clear all held keys, buttons, sticks and triggers. "
-        "Call this if a sequence failed midway and something may still be held down.\n"
-        "\n"
-        "IMPORTANT: injected events are only seen by code written against the Input System package. "
-        "Gameplay code using the legacy UnityEngine.Input API will NOT see them - that API is "
-        "read-only and cannot be fed from outside, so movement/aim in such projects cannot be "
-        "driven; ui_click still works there. 'describe' reports the PROJECT-WIDE Active Input "
-        "Handling setting, which is a strong hint but not proof: a project set to 'Both' can still "
-        "have gameplay scripts reading the legacy API. If keys are ignored while describe says the "
-        "bridge is available, that mismatch is the likely cause."
+        "Send simulated Unity player input in unpaused Play mode.\n"
+        "Virtual input reaches Input System code only. describe works outside Play mode and "
+        "reports bridge/device state, held keys/buttons, cached sticks/triggers, project-wide "
+        "Active Input Handling and playMode.frameCount. Both can still mean legacy gameplay "
+        "input. Compare frameCount across calls to detect a stall.\n"
+        "ui_click needs only uGUI. It runs all onClick listeners directly, bypassing EventSystem "
+        "raycasts and parent CanvasGroup checks. reset clears held controls and removes virtual "
+        "devices."
     ),
     annotations=ToolAnnotations(
         title="Manage Input",
@@ -105,14 +70,25 @@ ALL_ACTIONS = (
 )
 async def manage_input(
     ctx: Context,
-    action: Annotated[str, "The input action to perform."],
+    action: Annotated[str, "One of: " + ", ".join(ALL_ACTIONS)],
     target: Annotated[
         str | None,
-        "For ui_click: the GameObject hierarchy path or name of the Button (e.g. 'Canvas/StartButton').",
+        "ui_click: active uGUI Button name or hierarchy path. Sequence ui_click sets target on "
+        "the step.",
     ] = None,
     properties: Annotated[
         dict[str, Any] | str | None,
-        "Action-specific parameters (dict or JSON string). See the action list in the description.",
+        "key: key or keys[]. mouse_button: button or buttons[] (Left, Right, Middle, Forward, "
+        "Back). Both use state down/up/tap. Default tap presses and releases after duration_ms "
+        "(50).\n"
+        "mouse_move: {x,y} absolute or {dx,dy} relative. scroll: x horizontal, y or amount "
+        "vertical.\n"
+        "gamepad: left_stick/right_stick {x,y}, left_trigger/right_trigger, "
+        "buttons_down/buttons_up arrays. Omitted controls keep their state.\n"
+        "sequence: steps[] objects with type and action fields at the same level. Types: wait "
+        "({ms}), key, mouse_move, mouse_button, scroll, gamepad, ui_click. Max 200 steps and 20 "
+        "s. Default taps count 50 ms and negative durations are rejected. Step failure stops "
+        "execution and reports stillHeld.",
     ] = None,
 ) -> dict[str, Any]:
     """Send simulated player input into a running Unity play mode session."""

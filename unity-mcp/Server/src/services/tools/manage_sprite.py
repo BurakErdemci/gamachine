@@ -40,17 +40,11 @@ def _sprite_image_result(result: dict[str, Any], image_base64: str) -> ToolResul
 @mcp_for_unity_tool(
     group="animation",
     description=(
-        "Slice 2D sprite sheets and build AnimationClips and an AnimatorController from the frames. "
-        "Actions: get_info returns a sheet's import settings and slices (paged with page_size / cursor) "
-        "and, for a PNG or JPEG source, the sheet as an image block for vision analysis; "
-        "slice_sheet applies a grid, replacing the sheet's existing slices; "
-        "setup_clips creates AnimationClips from the slices; "
-        "setup_controller builds a controller from clip names (idle = default state, one walk/run "
-        "clip = a plain state and two or more = a Speed-driven 1D blend tree, jump/attack/hurt-type "
-        "names = trigger states that fire from any state, other names = plain states); "
-        "full_setup runs slice → clips → controller in one call. "
-        "add_keyframe_anim: add transform/property keyframe animation to any GameObject "
-        "(position, rotation, scale, alpha, color). Works without a sprite sheet."
+        "Slice sprite sheets, build clips and controllers, or keyframe GameObjects without a "
+        "sheet.\n"
+        "get_info returns import settings, paged slices and a first-page PNG/JPEG preview when "
+        "available.\n"
+        "full_setup runs slice, clips, then controller."
     ),
     annotations=ToolAnnotations(
         title="Manage Sprite",
@@ -59,112 +53,78 @@ def _sprite_image_result(result: dict[str, Any], image_base64: str) -> ToolResul
 )
 async def manage_sprite(
     ctx: Context,
-    action: Annotated[SpriteAction, "Action to perform."],
-    path: Annotated[
-        str | None,
-        "Sprite texture asset path (e.g. 'Assets/Sprites/hero_walk.png'). Required for get_info, slice_sheet, setup_clips, full_setup.",
-    ] = None,
+    action: Annotated[SpriteAction, ""],
+    path: Annotated[str | None, "Sprite texture asset under Assets/."] = None,
     cols: Annotated[
         int | None,
-        "Number of columns in the sprite sheet grid. Used by slice_sheet and full_setup.",
+        "slice_sheet/full_setup grid columns. Slicing replaces existing slices.",
     ] = None,
-    rows: Annotated[
-        int | None,
-        "Number of rows in the sprite sheet grid. Default: 1, or derived from frame_height when that is given.",
-    ] = None,
-    frame_width: Annotated[
-        int | None,
-        "Frame width in pixels. Alternative to cols.",
-    ] = None,
-    frame_height: Annotated[
-        int | None,
-        "Frame height in pixels. Alternative to rows.",
-    ] = None,
-    base_name: Annotated[
-        str | None,
-        "Base name for sliced sprite frames (default: texture filename).",
-    ] = None,
+    rows: Annotated[int | None, "Default 1 or derived from frame_height."] = None,
+    frame_width: Annotated[int | None, "Pixels, alternative to cols."] = None,
+    frame_height: Annotated[int | None, "Pixels, alternative to rows."] = None,
+    base_name: Annotated[str | None, "Frame prefix, default texture filename."] = None,
     filter_mode: Annotated[
         Literal["point", "bilinear", "trilinear"] | None,
-        "slice_sheet and full_setup: texture filter the sliced sheet is imported with, in lowercase "
-        "(get_info reports it as Point, Bilinear or Trilinear). Default: point, which keeps pixel art "
-        "sharp; bilinear or trilinear suits high-resolution art. Every slice sets it, so a filter set "
-        "by hand does not survive a re-slice.",
+        "Reapplied on every slice, default point. get_info reports Point, Bilinear or Trilinear.",
     ] = None,
     clips: Annotated[
         list[dict[str, Any]] | None,
-        "Clip definitions: [{name, start_frame (default 0), end_frame (default the last frame), "
-        "fps (default 12), loop (default from the name)}]. "
-        "For setup_controller: [{name, path}] where path is the .anim asset path.",
+        "{name,start_frame=0,end_frame=last,fps=12,loop=name-based}. setup_controller uses "
+        "{name,path} with .anim paths. Idle is default, one walk/run is a plain state, 2+ use a "
+        "1D Speed blend tree. Jump/attack/hurt-type names use Any State triggers. Others are "
+        "plain states.",
     ] = None,
     animation_name: Annotated[
         str | None,
-        "full_setup without clips: name of the one clip made from every frame at 12 fps "
-        "(default: the sheet's file name). It loops only for an idle, walk or run-type name.",
+        "full_setup without clips: all frames at 12 fps, default sheet name. Idle/walk/run-type "
+        "names loop.",
     ] = None,
     output_dir: Annotated[
         str | None,
-        "setup_clips and full_setup: folder for the .anim assets, and for full_setup's default "
-        "controller (default: the sprite's folder).",
+        "Clips and full_setup controller default to the sheet folder.",
     ] = None,
     controller_path: Annotated[
         str | None,
-        "Path for the .controller asset (e.g. 'Assets/Animators/Hero.controller'); '.controller' is "
-        "appended if missing. Required for setup_controller; full_setup defaults to "
-        "'<output_dir>/<sheet_name>_Controller.controller'.",
+        "Appends .controller as needed. full_setup defaults to "
+        "<output_dir>/<sheet_name>_Controller.controller.",
     ] = None,
     overwrite: Annotated[
         bool,
-        "Replace an existing .anim or .controller at the target path. Off by default: an existing "
-        "clip is skipped with a CLIP_EXISTS warning, and an existing controller fails the call with "
-        "CONTROLLER_EXISTS. Slicing is not covered: it always replaces the sheet's slices.",
+        "Replace .anim/.controller. Otherwise skip clips (CLIP_EXISTS) and fail on an existing "
+        "controller (CONTROLLER_EXISTS).",
     ] = False,
     add_to_scene: Annotated[
         bool,
-        "full_setup: give scene_target an Animator with the new controller, replacing any controller "
-        "it had, and a SpriteRenderer if it has none (warning SCENE_SPRITE_RENDERER_ADDED).",
+        "full_setup assigns the controller, adding Animator and SpriteRenderer if absent "
+        "(SCENE_SPRITE_RENDERER_ADDED for renderer).",
     ] = False,
     scene_target: Annotated[
         str | None,
-        "full_setup with add_to_scene: name of exactly one existing GameObject (inactive ones count). "
-        "A missing, unmatched or ambiguous target fails at step 'add_to_scene', after the clips and "
-        "controller are written.",
+        "With add_to_scene, name one GameObject (inactive counts). Missing, unmatched or "
+        "ambiguous names fail at add_to_scene after asset writes.",
     ] = None,
     # The numbers below are documentation, not enforcement: SpriteParams and
     # SpriteImportSetup.GetInfo are what actually refuse an out-of-range page_size, and
     # this text is what the generated reference publishes to callers. Two copies, so
     # changing the C# bounds means changing this line in the same commit.
-    page_size: Annotated[
-        int | None,
-        "get_info: how many entries of the 'slices' list to return (1-4096, default 512). "
-        "A sheet sliced by hand can hold more slices than one response should carry.",
-    ] = None,
+    page_size: Annotated[int | None, "get_info slices, 1–4096, default 512."] = None,
     cursor: Annotated[
         int | None,
-        "get_info: index to start the 'slices' page at. Pass back the 'next_cursor' from "
-        "the previous response; next_cursor is null on the last page. The image "
-        "is returned only on the first page.",
+        "get_info slice offset. Reuse next_cursor (null on last page).",
     ] = None,
-    target: Annotated[
-        str | None,
-        "GameObject name or hierarchy path for add_keyframe_anim.",
-    ] = None,
-    clip_name: Annotated[
-        str | None,
-        "Animation clip name for add_keyframe_anim.",
-    ] = None,
+    target: Annotated[str | None, "GameObject name or path for add_keyframe_anim."] = None,
+    clip_name: Annotated[str | None, "add_keyframe_anim default NewAnimation."] = None,
     property: Annotated[
         Literal["position", "rotation", "scale", "alpha", "color"] | None,
-        "Property to animate for add_keyframe_anim. "
-        "position/rotation/scale: Transform. alpha: CanvasGroup (auto-added) or Image.color.a. color: SpriteRenderer or Image.",
+        "Transform for position/rotation/scale, CanvasGroup (auto-added) or Image.color.a for "
+        "alpha, SpriteRenderer or Image for color.",
     ] = None,
     keyframes: Annotated[
         list[dict[str, Any]] | None,
-        "Keyframes for add_keyframe_anim: [{time, value, easing}]. "
-        "value is [x,y,z] for position/rotation/scale, float for alpha, [r,g,b] for color. "
-        "easing: 'linear' | 'ease_in' | 'ease_out' | 'ease_in_out'.",
+        "[{time in seconds,value,easing}]. Value: [x,y,z] for transform, float for alpha, [r,g,b] "
+        "for color. Easing: linear, ease_in, ease_out, ease_in_out.",
     ] = None,
-    loop: Annotated[bool | None, "Loop the animation (default: auto-detect from name)."] = None,
+    loop: Annotated[bool | None, "Default: auto-detect from clip name."] = None,
 ) -> dict[str, Any] | ToolResult:
     """2D sprite animation tool."""
 
