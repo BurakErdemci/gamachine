@@ -184,20 +184,26 @@ export class BrowserCard {
     const at = () => ({ conversationId, url: wc.getURL(), title: wc.getTitle(), frame: null, width: 0, height: 0 })
     if (page.held) return { ...at(), held: true }
     if (/^(about:blank)?$/.test(wc.getURL())) return null
-    const before = await this.isPrivate(conversationId, wc, false)
-    if (before !== false) return before === 'unsure' ? 'failed' : { ...at(), private: true }
-    while (this.inFlight) await this.inFlight
-    // The user may have taken the tab, or the page moved on, while the look above waited: read again, then start at once.
+    // Recheck the page after every wait and start capture without yielding after the last privacy check.
     const same = () => {
       const now = this.deps.page(conversationId)
       return now && now.wc === wc && now.generation === page.generation && !now.held && !wc.isDestroyed() ? now : null
     }
-    const ready = same()
-    if (!ready || this.stuck.has(wc) || !this.deps.windowVisible()) return 'failed'
+    let ready: CardPage | null
+    do {
+      while (this.inFlight) await this.inFlight
+      if (!same() || this.stuck.has(wc) || !this.deps.windowVisible()) return 'failed'
+      const before = await this.isPrivate(conversationId, wc)
+      ready = same()
+      if (!ready || !this.deps.windowVisible()) return 'failed'
+      if (before !== false) return before === 'unsure' ? 'failed' : { ...at(), private: true }
+    } while (this.inFlight)
+    if (this.stuck.has(wc)) return 'failed'
     const image = await this.capture(ready)
     // What was captured is judged by the page it was, or thrown away.
     if (!image || !same()) return 'failed'
-    const after = await this.isPrivate(conversationId, wc, true)
+    const after = await this.isPrivate(conversationId, wc)
+    if (!same()) return 'failed'
     if (after !== false) return after === 'unsure' ? 'failed' : { ...at(), private: true }
     const { width, height } = image.getSize()
     const scale = Math.min(1, side / width, MAX_TALL / height)
@@ -225,21 +231,23 @@ export class BrowserCard {
   }
 
   /**
-   * `deep` also asks the frames inside the page: a sign-in form often sits in one. 'unsure': the page did not
+   * Ask the page and its embedded frames: a sign-in form often sits in one. 'unsure': the page did not
    * answer in time (it is loading), so nothing is shown of it and the picture before it stays.
    */
-  private async isPrivate(conversationId: number, wc: WebContents, deep: boolean): Promise<boolean | 'unsure'> {
+  private async isPrivate(conversationId: number, wc: WebContents): Promise<boolean | 'unsure'> {
     if (privateAddress(wc.getURL())) return true
     try {
       const { guarded } = await this.inTime(this.deps.ask(conversationId, 'guarded', {}))
       if (guarded !== false) return guarded === true || 'unsure'
     } catch { return 'unsure' }
-    if (!deep) return false
     let frames: WebFrameMain[] = []
     try { frames = (wc.mainFrame?.framesInSubtree ?? []).filter(frame => frame !== wc.mainFrame) } catch { return 'unsure' }
     // A frame that does not answer may be the sign-in form still loading; one that is gone or empty shows nothing.
     const gone = (frame: WebFrameMain) => { try { return frame.detached || frame.url === '' || frame.url === 'about:blank' } catch { return true } }
-    const answers = await Promise.all(frames.map(frame => this.inTime(frame.executeJavaScript(FIELD_CHECK)).catch(() => (gone(frame) ? false : 'unsure'))))
+    const answers = await Promise.all(frames.map(async frame => {
+      try { return await this.inTime(frame.executeJavaScript(FIELD_CHECK)) }
+      catch { return gone(frame) ? false : 'unsure' }
+    }))
     return answers.some(answer => answer === true) || (answers.every(answer => answer === false) ? false : 'unsure')
   }
 
