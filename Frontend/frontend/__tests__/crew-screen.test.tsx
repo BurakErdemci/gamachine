@@ -44,6 +44,8 @@ describe('who is there', () => {
   it('who works stands before who has finished; one that was cleared away is not there', () => {
     const all = [helper(3, { status: 'done' }), helper(10), helper(2), helper(4, { dismissed: true }), helper(1, { status: 'error' })]
     expect(inOrder(all).map(h => h.agent_id)).toEqual(['2', '10', '1', '3'])
+    // One that left the list for its age comes without its result: it is not shown as somebody who has none.
+    expect(inOrder(all.map(h => (h.agent_id === '3' ? { ...h, older: true } : h))).map(h => h.agent_id)).toEqual(['2', '10', '1'])
   })
   it('one that is cleared away while it stands in front leaves its place to the main agent', () => {
     const view = render(<CrewScreen {...props()} />)

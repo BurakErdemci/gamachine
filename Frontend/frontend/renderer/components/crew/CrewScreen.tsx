@@ -70,7 +70,7 @@ export interface CrewScreenProps {
 
 const over = (h: Helper) => h.status !== 'running' && h.status !== 'idle';
 /** Who works stands in front of who has finished; otherwise everybody keeps the place they came to. */
-export const inOrder = (helpers: Helper[]): Helper[] => helpers.filter(h => !h.dismissed)
+export const inOrder = (helpers: Helper[]): Helper[] => helpers.filter(h => !h.dismissed && !h.older)
   .sort((a, b) => (Number(over(a)) - Number(over(b))) || (Number(a.agent_id) - Number(b.agent_id)) || 0);
 
 const helperAgent = (h: Helper, catalog?: MessageModelCatalog) => {

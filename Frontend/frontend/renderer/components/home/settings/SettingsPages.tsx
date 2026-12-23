@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { createContext, useContext, useEffect, useState } from 'react';
 import axios from 'axios';
 
 import { useLang, type Lang, type TKey } from '../../../lib/i18n';
@@ -618,11 +618,53 @@ export const AppearancePage = ({ saved }: { saved: () => void }) => {
 
 // ───────────────────────────── Unity ─────────────────────────────
 
+export const UnitySettingsAPI = createContext('');
+
+function UnityAutoResumeSetting({ api, saved }: { api: string; saved: () => void }) {
+  const { t } = useLang();
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(false);
+  const endpoint = api + '/mcp/unity/auto-resume-setting';
+
+  useEffect(() => {
+    let live = true;
+    axios.get(endpoint).then(({ data }) => {
+      if (live && typeof data?.enabled === 'boolean') setEnabled(data.enabled);
+    }).catch(() => { if (live) setError(true); });
+    return () => { live = false; };
+  }, [endpoint]);
+
+  const toggle = async () => {
+    if (enabled === null || saving) return;
+    setSaving(true);
+    setError(false);
+    try {
+      await axios.put(endpoint, { enabled: !enabled });
+      setEnabled(!enabled);
+      saved();
+    } catch {
+      setError(true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <SetRow name={t('set.unity.autoResume')}
+      hint={error ? t('settings.saveFailed') : t('set.unity.autoResumeHint')}
+      control={<SetSwitch checked={enabled ?? true} label={t('set.unity.autoResume')}
+        testId="unity-auto-resume-setting" disabled={enabled === null || saving} onToggle={toggle} />}
+    />
+  );
+}
+
 export const UnityPage = ({ status, toggling, onToggle, projectName, saved }: {
   status: UnityMCPStatus; toggling: boolean; onToggle: () => Promise<boolean> | void; projectName?: string | null; saved: () => void;
 }) => {
   const { t } = useLang();
   const [sceneEditor, setSceneEditor] = useSceneEditorSetting();
+  const settingsApi = useContext(UnitySettingsAPI);
   // Each Unity state maps to a tone; settings.css turns the tone into colour.
   // The `blocked` entry is load-bearing: the backend has returned that value
   // since `b4065f1`, and a missing key crashed the old modal on open whenever a
@@ -674,6 +716,7 @@ export const UnityPage = ({ status, toggling, onToggle, projectName, saved }: {
             </button>
           </div>
           <SetRow name={t('set.unity.offTitle')} hint={t('set.unity.offHint')} />
+          {settingsApi && <UnityAutoResumeSetting key={settingsApi} api={settingsApi} saved={saved} />}
         </SetCard>
       </SetGroup>
       <SetGroup>

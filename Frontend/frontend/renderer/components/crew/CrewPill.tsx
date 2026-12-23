@@ -14,7 +14,7 @@ const CrewIc = () => <svg className="ic" viewBox="0 0 20 20" aria-hidden="true">
  */
 export const CrewPill: React.FC<{ helpers: Helper[]; asking?: ReadonlySet<number>; robots: RobotsAre; onFind: () => void; onOpen: () => void }> = ({ helpers, asking, robots, onFind, onOpen }) => {
   const { t } = useLang();
-  const all = helpers.filter(h => !h.dismissed);
+  const all = helpers.filter(h => !h.dismissed && !h.older);
   if (!all.length || robots === 'seen') return null;
   const waiting = all.filter(h => shownStatus(h, asking) === 'asks').length;
   const working = all.filter(h => h.status === 'running').length;
