@@ -4,6 +4,7 @@ import { stripBidi } from '../../lib/modelText';
 import { calm, FOLLOWED, GLIDE_PX_PER_MS, gliding } from '../../lib/motion';
 import { toolKind, toolTarget } from './ToolBlock';
 import { playCall } from '../../lib/playtest';
+import { picturePath } from '../../lib/playtest-motion';
 import type { ChatActivity, ToolCallEntry } from './types';
 
 /** A step's words stay this long, so a run of half-second steps reads as steps and not as flicker. */
@@ -42,6 +43,7 @@ export function nowText(
     if (play) return t(play.args.action === 'stop' ? 'now.playEnd' : 'now.play');
     const words = NOW[toolKind(running.tool)];
     const target = toolTarget(running);
+    if (target && picturePath(target) && toolKind(running.tool) === 'read') return t('now.look', { ad: stripBidi(baseName(target)) });
     if (words) return target ? t(words[0], { ad: stripBidi(baseName(target)) }) : t(words[1]);
     return plain(t('activity.working'));
   }

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
+import { picturePath } from '../../lib/playtest-motion';
 import { isScriptTool } from '../../lib/scriptReply';
 import { browserStepLabel, describeComputerArgs, describeComputerOutput, unwrapComputerArgs, userStopped } from '../../lib/computerStep';
 
@@ -26,7 +27,7 @@ const KIND: Record<string, ToolKind> = {
 };
 
 export const toolKind = (tool: string): ToolKind =>
-  KIND[tool] ?? (isScriptTool(tool) ? 'script' : browserStepLabel(tool) !== null ? 'browser' : tool.startsWith('mcp__gamachineComputer__') || tool.startsWith('computer_') ? 'computer' : tool.startsWith('mcp__') ? 'unity' : 'other');
+  KIND[tool] ?? (isScriptTool(tool) ? 'script' : browserStepLabel(tool) !== null ? 'browser' : tool.startsWith('mcp__gamachineComputer__') || tool.startsWith('computer_') ? 'computer' : /^mcp__[^_]*unity/i.test(tool) ? 'unity' : 'other');
 
 /** The file or thing a step acted on: its path argument first, then the stream's summary. */
 export const toolTarget = (tc: { args?: any; summary?: string }): string | null => {
@@ -35,6 +36,12 @@ export const toolTarget = (tc: { args?: any; summary?: string }): string | null 
     if (a && typeof a[k] === 'string' && a[k]) return a[k];
   }
   return null;
+};
+
+/** The picture a finished step opened to look at (Claude's Read, Codex's view_image). */
+export const lookedAt = (tc: { tool: string; args?: any; success?: boolean }): string | null => {
+  const path = toolTarget(tc);
+  return tc.success === true && picturePath(path) && (toolKind(tc.tool) === 'read' || /(?:^|_)view_image$/.test(tc.tool)) ? path : null;
 };
 
 /**
@@ -56,7 +63,7 @@ export const ToolBlock = ({ tool, args, summary, success, output }: ToolBlockPro
   const browserLabel = browserStepLabel(tool);
   const target = browserLabel !== null ? browserLabel : kind === 'computer'
     ? computerName + (computerName === 'run_steps' && Array.isArray(steps) ? ' · ' + t('tool.cu.stepsCount', { n: steps.length }) : '')
-    : toolTarget({ args, summary }) || summary || (kind === 'unity' ? unityName : tool);
+    : toolTarget({ args, summary }) || summary || (kind === 'unity' || kind === 'other' ? unityName : tool);
   const hasArgs = args != null && (typeof args !== 'object' || Object.keys(args).length > 0);
   const hasOutput = !!(output && output.trim());
   const computerArgs = kind === 'computer' && hasArgs ? describeComputerArgs(tool, args) : null;

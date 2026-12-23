@@ -1,12 +1,13 @@
-import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { useDialogKeys } from '../../hooks/useDialogKeys';
+import React, { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLang, type TKey } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { calm, glideHeight } from '../../lib/motion';
 import { playFacts, playShows, type Outcome, type PlayCall, type PlayFacts } from '../../lib/playtest';
 import { NewsContext, useArrival } from '../../lib/arrival';
-import { knownSize, readSize } from '../../lib/imageSize';
+import { knownSize } from '../../lib/imageSize';
+import { scriptPlay } from '../../lib/playtest-script';
+import { FilmStrip, PlaytestGallery, stripOf, useShot, useShots } from './PlayPictures';
+import { ScriptBlock, scriptVerdict } from './ScriptBlock';
 import { ToolBlock } from './ToolBlock';
 import { ZoomableImage } from './ZoomableImage';
 
@@ -20,8 +21,11 @@ export const spokenTime = (seconds: number, t: T): string => {
 
 const count = (f: PlayFacts, o: Outcome) => f.runs.filter(r => r.outcome === o).length;
 
+/** The runs are over or on their way, but none of their rows is here: said as it is, not as a missing result. */
+const runsUnseen = (f: PlayFacts) => !f.runs.length && (f.finished > 0 || f.launched > 0);
+
 function headlineReportsMissingRuns(f: PlayFacts): boolean {
-  return f.asked > f.runs.length && !f.scenarios && (f.runs.length > 0 || (!f.frames && !f.shot && !f.failed));
+  return !runsUnseen(f) && f.asked > f.runs.length && !f.scenarios && (f.runs.length > 0 || (!f.frames && !f.shot && !f.failed));
 }
 
 /** One sentence for what the test showed. Wins are named only when the game itself said so. */
@@ -52,6 +56,8 @@ export function playHeadline(f: PlayFacts, t: T): string {
       missing ? t('play.partial', { n: f.asked, k: n }) : null,
     ].filter(Boolean).join(' · ');
   }
+  if (!n && f.finished) return f.finished > 1 ? t(f.bench ? 'play.benchMany' : 'play.timeAll', { n: f.finished }) : t(f.bench ? 'play.benchOne' : 'play.played');
+  if (!n && f.launched) return f.launched > 1 ? t('play.launched', { n: f.launched }) : t('play.launchedOne');
   if (missing) {
     if (!n) return t('play.noRunResult');
     return won || lost
@@ -66,114 +72,70 @@ export function playHeadline(f: PlayFacts, t: T): string {
     if (goal) return goal === n ? t('play.goalAll', { n }) : t('play.goalSome', { n, k: goal });
     return t('play.timeAll', { n });
   }
-  if (f.frames) return t('play.stepped');
+  if (f.scripted?.ran) return t('play.played');
+  if (f.frames || f.scripted?.stepped) return t('play.stepped');
   if (f.moreShots.length) return t('play.lookedMany', { n: f.moreShots.length + 1 });
   return t(f.shot ? 'play.looked' : 'play.opened');
-}
-
-/** The picture the test left on disk. Read through the same guarded channel as the preview panel; nothing is shown until it is decoded. */
-function useShot(path: string | undefined, workspacePath?: string | null) {
-  const [shot, setShot] = useState<{ path: string; url: string | null } | null>(null);
-  useEffect(() => {
-    if (!path) return;
-    let gone = false;
-    let url: string | null = null;
-    const ipc = (window as any).ipc;
-    void (async () => {
-      const read = workspacePath ? await ipc?.invoke?.('read-image-file', path, workspacePath).catch(() => null) : null;
-      if (gone) return;
-      if (read?.data) {
-        url = URL.createObjectURL(new Blob([read.data], { type: /\.png$/i.test(path) ? 'image/png' : 'image/jpeg' }));
-        await readSize(path, url);
-      }
-      if (!gone) setShot({ path, url });
-    })();
-    return () => { gone = true; if (url) URL.revokeObjectURL(url); };
-  }, [path, workspacePath]);
-  // The last frame stays until the next one is ready, so the picture never blinks.
-  return { url: shot?.url ?? null, waiting: !!path && shot?.path !== path };
-}
-
-function PlaytestGallery({ paths, firstUrl, workspacePath }: { paths: string[]; firstUrl: string; workspacePath?: string | null }) {
-  const { t } = useLang();
-  const opener = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
-  const close = useCallback(() => {
-    setOpen(false);
-    opener.current?.focus();
-  }, []);
-  const label = t('play.pictureOf', { k: 1, n: paths.length });
-  return (
-    <>
-      <button ref={opener} className="chat-zoom-image" type="button"
-        aria-label={t('chat.image.enlarge', { name: label })} onClick={() => setOpen(true)}>
-        <img src={firstUrl} alt={label} />
-      </button>
-      {open && <PlaytestLightbox paths={paths} firstUrl={firstUrl} workspacePath={workspacePath} onClose={close} />}
-    </>
-  );
-}
-
-function PlaytestLightbox({ paths, firstUrl, workspacePath, onClose }: {
-  paths: string[]; firstUrl: string; workspacePath?: string | null; onClose: () => void;
-}) {
-  const { t } = useLang();
-  const panel = useRef<HTMLDivElement>(null);
-  const close = useRef<HTMLButtonElement>(null);
-  const [page, setPage] = useState(0);
-  const total = paths.length;
-  const index = Math.min(page, total - 1);
-  const move = useCallback((by: number) => {
-    setPage(current => Math.max(0, Math.min(total - 1, Math.min(current, total - 1) + by)));
-  }, [total]);
-  const navigate = useCallback((event: KeyboardEvent) => {
-    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    move(event.key === 'ArrowLeft' ? -1 : 1);
-  }, [move]);
-  useDialogKeys(panel, close, onClose, navigate);
-  const label = t('play.pictureOf', { k: index + 1, n: total });
-  return createPortal(
-    <div ref={panel} className="chat-img-lightbox play-lightbox" role="dialog" aria-modal="true" aria-label={t('play.pictures')}
-      onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
-      <button ref={close} className="chat-img-close" type="button" aria-label={t('chat.image.close')} onClick={onClose}>×</button>
-      {index === 0
-        ? <img src={firstUrl} alt={label} />
-        : <LightboxPicture key={paths[index]} path={paths[index]} workspacePath={workspacePath} label={label} />}
-      <div className="play-lightbox-nav">
-        <button type="button" className="chat-img-close" aria-label={t('play.previousPicture')} disabled={index === 0} onClick={() => move(-1)}>‹</button>
-        <span className="num" aria-live="polite" aria-label={label}>{index + 1} / {total}</span>
-        <button type="button" className="chat-img-close" aria-label={t('play.nextPicture')} disabled={index === total - 1} onClick={() => move(1)}>›</button>
-      </div>
-    </div>,
-    document.body,
-  );
-}
-
-function LightboxPicture({ path, workspacePath, label }: { path: string; workspacePath?: string | null; label: string }) {
-  const { t } = useLang();
-  const { url, waiting } = useShot(path, workspacePath);
-  return url ? <img src={url} alt={label} /> : <p role="status">{t(waiting ? 'chat.image.loading' : 'chat.image.failed')}</p>;
 }
 
 const Pips: React.FC<{ facts: PlayFacts; busy: boolean }> = ({ facts, busy }) => {
   const { t } = useLang();
   const total = Math.max(facts.asked, facts.runs.length);
-  if (total < 2) return null;
+  if (total < 2 || !busy && !facts.runs.length && facts.launched) return null;
+  const over = facts.finished >= total;
   return (
     <ol className="play-pips" aria-label={t('play.runs')}>
       {Array.from({ length: Math.min(total, 24) }, (_, i) => {
         const run = facts.runs[i];
-        const state = run ? run.outcome : busy ? (i === facts.runs.length ? 'now' : 'next') : 'unknown';
+        const state = run ? run.outcome : busy ? (i === facts.runs.length ? 'now' : 'next') : over ? 'over' : 'unknown';
         const said = run
           ? t('play.run', { n: i + 1, what: t(`play.o.${run.outcome}` as TKey) }) + (run.seconds ? ` · ${spokenTime(run.seconds, t)}` : '')
-          : t('play.run', { n: i + 1, what: t(busy ? 'play.o.next' : 'play.o.unknown') });
+          : t('play.run', { n: i + 1, what: t(busy ? 'play.o.next' : over ? 'play.o.over' : 'play.o.unknown') });
         return <li key={i} data-o={state} title={said}><span className="sr-only">{said}</span></li>;
       })}
     </ol>
   );
 };
+
+/** When each running program was first seen here: a chat that is left and opened again goes on counting. */
+const began = new Map<string, number>();
+const Since: React.FC<{ id: string }> = ({ id }) => {
+  const { t } = useLang();
+  if (!began.has(id)) began.set(id, Date.now());
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer); }, []);
+  return <>{spokenTime((now - began.get(id)!) / 1000, t)}</>;
+};
+
+/** How long each frame of a new film stands on the stage when it is shown once. */
+const FRAME_MS = 640;
+/**
+ * New frames of a test that has moved on in time go over the stage once, in their order, and it comes to
+ * rest on the last. A frame the user picks stays. Returns the frame on the stage, undefined for the resting one.
+ */
+function useFilm(strip: string[], urls: ReadonlyMap<string, string | null>, ready: boolean, moves: boolean) {
+  const news = useContext(NewsContext);
+  const [on, setOn] = useState<string>();
+  const seen = useRef(new Set<string>());
+  const timer = useRef(0);
+  const loaded = strip.filter(path => urls.get(path));
+  const whole = strip.every(path => urls.has(path));
+  useEffect(() => {
+    if (!ready || !whole) return;
+    const fresh = loaded.filter(path => !seen.current.has(path));
+    fresh.forEach(path => seen.current.add(path));
+    if (fresh.length < 3 || !moves || !news.current || calm()) return;
+    clearInterval(timer.current);
+    let i = 0;
+    setOn(fresh[0]);
+    timer.current = window.setInterval(() => {
+      if (++i < fresh.length) setOn(fresh[i]);
+      else { clearInterval(timer.current); setOn(undefined); }
+    }, FRAME_MS);
+  }, [loaded.join('\n'), whole, ready]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => { clearInterval(timer.current); seen.current.clear(); }, []);
+  return [on && urls.get(on) ? on : undefined, (path: string) => { clearInterval(timer.current); setOn(path); }] as const;
+}
 
 /** A card opens with its picture in it; a picture slower than this comes into the room kept for it. */
 const PICTURE_MS = 700;
@@ -226,14 +188,23 @@ function useCarry(slot: React.RefObject<HTMLElement>, full: boolean) {
  * game, then the runs as they end, the last frame and what the game reported. Every raw reply stays one
  * click away. It shows only what the tools sent.
  */
-export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; live?: boolean; workspacePath?: string | null }> = ({ calls, earlier, live, workspacePath }) => {
+export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; live?: boolean; workspacePath?: string | null; onOpenFile?: (path: string) => void }> = ({ calls, earlier, live, workspacePath, onOpenFile }) => {
   const { t } = useLang();
   const facts = useMemo(() => playFacts(calls, earlier), [calls, earlier]);
-  const { url, waiting } = useShot(facts.shot, workspacePath);
+  const { url: restUrl, waiting } = useShot(facts.shot, workspacePath);
   const news = useContext(NewsContext);
   const busy = !!live && facts.busy;
-  const rows = calls[calls.length - 1]?.tool === 'play_run' || facts.runs.length > 0;
-  const shows = playShows(facts);
+  const newest = calls[calls.length - 1];
+  const rows = newest?.tool === 'play_run' || newest?.tool === 'run_script' || facts.runs.length > 0;
+  const running = busy && newest?.tool === 'run_script' && newest.entry.success === undefined ? newest.entry.id : undefined;
+  // A test that ended in a program that stopped: its own sentence says where and what stays.
+  const stop = useMemo(() => {
+    const reply = newest?.tool === 'run_script' ? scriptPlay(newest.entry)?.reply : null;
+    const verdict = reply && !reply.finished ? scriptVerdict(reply, t as any) : null;
+    return verdict ? [verdict.head, verdict.tail].filter(Boolean).join(' ') : null;
+  }, [newest, newest?.entry.output, t]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Without a picture or a result there is one sentence to say, and a line says it.
+  const shows = playShows(facts) && (facts.reel.length > 0 || facts.runs.length > 0 || facts.motionFaults.length > 0 || !!facts.scenarios || facts.state.length > 0 || !!stop);
   // From the line to the card in one step, with the picture already in hand.
   const [late, setLate] = useState(!news.current);
   const card = useRef(false);
@@ -246,6 +217,18 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
   }, [shows]);
   // The room keeps the shape of the first picture; a later one of another shape fits itself into it whole.
   const shape = useRef<number | null>(null);
+  // Three pictures or more are a film: a strip under the stage.
+  const reel = useMemo(() => facts.reel.map(shot => shot.path), [facts]);
+  const strip = reel.length > 2 ? stripOf(reel, busy) : [];
+  const urls = useShots(strip, workspacePath);
+  const [on, pick] = useFilm(strip, urls, full && !waiting, facts.runs.length > 0 || !!facts.frames || !!facts.scripted?.stepped || !!facts.scripted?.ran);
+  // The resting picture may be gone from the disk while others are there.
+  const stage = on ?? (restUrl ? facts.shot : waiting ? undefined : [...strip].reverse().find(path => urls.get(path)));
+  const url = (stage && stage !== facts.shot && urls.get(stage)) || restUrl;
+  const at = facts.reel.find(shot => shot.path === stage)?.frame;
+  // Where the game is played by hand the stage is wide from its first picture: it does not change size as others come.
+  const wide = useRef(false);
+  if (strip.length || facts.scripted || facts.frames) wide.current = true;
   const size = url && facts.shot ? knownSize(facts.shot) : null;
   if (size) shape.current ??= Math.max(LOWEST, size.w / size.h);
   const slot = useArrival<HTMLDivElement>();
@@ -288,49 +271,58 @@ export const PlaytestCard: React.FC<{ calls: PlayCall[]; earlier?: PlayCall[]; l
   const small = [
     seconds ? t('play.gameTime', { sure: spokenTime(seconds, t) }) : null,
     facts.frames && !played ? t('play.frames', { n: facts.frames }) : null,
+    !busy && !seconds && facts.scripted?.seconds ? t('play.took', { sure: spokenTime(facts.scripted.seconds, t) }) : null,
+    reel.length > 2 ? t('play.pictureCount', { n: reel.length }) : null,
+    !busy && !played && facts.finished ? t('play.long') : null,
     facts.errors === 0 && !missingRuns && !missingScenarios ? t('play.clean') : facts.errors ? t('play.errors', { n: facts.errors }) : null,
-    !busy && missingRuns && !headlineReportsMissingRuns(facts) ? t('play.cut', { k: played, n: facts.asked }) : null,
+    !busy && missingRuns && !headlineReportsMissingRuns(facts) && !runsUnseen(facts) ? t('play.cut', { k: played, n: facts.asked }) : null,
   ].filter(Boolean).join(' · ');
   const motionCount = facts.motionFaults.reduce((total, fault) => total + fault.count, 0);
   const motionKinds = [...new Set(facts.motionFaults.map(fault => fault.kind))];
   const motionLabels = motionKinds.map(kind => t(`play.motion.${kind}`)).join(', ');
   const motionDetail = [...new Set(facts.motionFaults.map(fault => stripBidi(fault.message)))].join('\n');
-  const bad = !busy && (!!facts.failed || !!facts.errors || facts.runs.some(r => r.outcome === 'error' || !!r.errors) || !!facts.scenarios?.failed);
+  const bad = !busy && (!!facts.failed || !!stop || !!facts.errors || facts.runs.some(r => r.outcome === 'error' || !!r.errors) || !!facts.scenarios?.failed);
 
   return (
     <div ref={slot} className="play-slot" data-settling={waiting && shows ? '' : undefined}>
-      <div ref={inner} className="play" data-full={full || undefined} data-busy={busy || undefined} data-bad={bad || undefined} data-testid="playtest-card">
+      <div ref={inner} className="play" data-wide={wide.current || undefined} data-full={full || undefined} data-busy={busy || undefined} data-bad={bad || undefined} data-testid="playtest-card">
         <div className="play-main">
           <div className="play-text">
             <span className="tag-cut">{t(busy ? 'play.tagNow' : 'play.tag')}</span>
             <p className="play-title" role="status">{title}</p>
             <Pips facts={facts} busy={busy} />
-            {small && <p className="play-small num">{small}</p>}
+            {(small || running) && <p className="play-small num">{small}{running && <>{small && ' · '}<Since id={running} /></>}</p>}
             {motionCount > 0 && (
               <p className="play-small" title={motionDetail}>
                 {t(motionCount === 1 ? 'play.motionOne' : 'play.motionMany', { n: motionCount, kinds: motionLabels })}
               </p>
             )}
-            {(facts.failed || facts.firstError) && !busy && <p className="play-error">{stripBidi(facts.failed || facts.firstError || '')}</p>}
+            {(facts.failed || facts.firstError || stop) && !busy && <p className="play-error">{stripBidi(facts.failed || facts.firstError || stop || '')}</p>}
             {full && facts.state.length > 0 && (
               <dl className="play-state">
                 {facts.state.slice(0, 4).map(([k, v]) => <div key={k}><dt>{stripBidi(k)}</dt><dd className="num">{stripBidi(v)}</dd></div>)}
               </dl>
             )}
+            {full && strip.length > 0 && at !== undefined && <p className="play-at num">{t('play.frameAt', { n: at })}</p>}
           </div>
           {drawn && url && (
             <div className="play-shot" style={{ aspectRatio: shape.current ?? undefined }}>
-              {facts.shot && facts.moreShots.length > 0 && !waiting
+              {stage && strip.length > 0 && (on || !waiting)
+                ? <PlaytestGallery paths={reel} at={Math.max(0, reel.indexOf(stage))} firstUrl={url} workspacePath={workspacePath} />
+                : facts.shot && facts.moreShots.length > 0 && !waiting
                 ? <PlaytestGallery key={facts.shot} paths={[facts.shot, ...facts.moreShots]} firstUrl={url} workspacePath={workspacePath} />
                 : <ZoomableImage src={url} name={t('play.shot')} alt={t('play.shot')} />}
             </div>
           )}
         </div>
+        {full && strip.length > 0 && <FilmStrip paths={strip} all={reel} urls={urls} on={stage} onPick={pick} />}
         <details className="play-steps fold-host">
           <summary>{t('play.steps', { n: calls.length })}<svg className="ic ic-sm tool-chev" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 8l4 4 4-4" /></svg></summary>
           <div className="fold"><div className="fold-in">
             <ol className="tool-steps">
-              {calls.map(({ entry }, i) => <ToolBlock key={entry.id || i} tool={entry.tool} args={entry.args} summary={entry.summary} success={entry.success} output={entry.output} />)}
+              {calls.map(({ tool, entry }, i) => tool === 'run_script'
+                ? <li key={entry.id || i} className="play-script"><ScriptBlock args={entry.args} output={entry.output} success={entry.success} live={live} onOpenFile={onOpenFile} /></li>
+                : <ToolBlock key={entry.id || i} tool={entry.tool} args={entry.args} summary={entry.summary} success={entry.success} output={entry.output} />)}
             </ol>
           </div></div>
         </details>

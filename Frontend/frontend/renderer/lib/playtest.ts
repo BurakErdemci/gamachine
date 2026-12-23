@@ -1,6 +1,6 @@
 /**
  * What the agent's own play tests say about themselves (unity-mcp: play_session, play_step, play_run,
- * play_capture, run_playtest). Only facts that reached the page are read; nothing here guesses.
+ * play_capture, run_playtest, and programs that call them). Only facts that reached the page are read; nothing here guesses.
  *
  * The reply is the tool's JSON, but it seldom arrives whole: Claude and Codex cut it at 3000 characters
  * and Codex wraps it in its own result object. `readJson` therefore reads as far as the text goes and
@@ -8,14 +8,19 @@
  */
 import type { ToolCallEntry } from '../components/home/types';
 import { asObject, captureShots, picturePath, readMotion, type MotionFault, type MotionReport } from './playtest-motion';
+import { readJson } from './playtest-json';
+import { scriptPlay, type Shot } from './playtest-script';
+
+export { readJson } from './playtest-json';
 
 const PLAY = /(?:^|[_./:])(play_session|play_step|play_run|play_capture|run_playtest|execute_code)$/;
-export type PlayTool = 'play_session' | 'play_step' | 'play_run' | 'play_capture' | 'run_playtest' | 'execute_code';
+export type PlayTool = 'play_session' | 'play_step' | 'play_run' | 'play_capture' | 'run_playtest' | 'execute_code' | 'run_script';
 
-export interface PlayCall { tool: PlayTool; args: Record<string, unknown>; entry: ToolCallEntry }
+export interface PlayCall { tool: PlayTool; args: Record<string, unknown>; entry: ToolCallEntry; /** The reply came out of a program (`openScript`). */ handed?: boolean }
 
 export function playCall(entry: ToolCallEntry): PlayCall | null {
   const args = asObject(entry.args);
+  if (scriptPlay(entry)) return { tool: 'run_script', args, entry };
   const direct = PLAY.exec(typeof entry.tool === 'string' ? entry.tool : '');
   // Codex names every MCP call the same and keeps the tool and its (JSON text) arguments inside.
   const match = direct ?? (typeof args.tool === 'string' ? PLAY.exec(args.tool) : null);
@@ -30,79 +35,14 @@ export function playCall(entry: ToolCallEntry): PlayCall | null {
   return { tool, args: asObject(given), entry };
 }
 
-/** JSON as far as `text` goes. An object the text was cut in is in `open`; a number or word cut short is dropped. */
-export function readJson(text: string): { value: unknown; cut: boolean; open: Set<unknown> } {
-  let i = 0;
-  let cut = false;
-  const open = new Set<unknown>();
-  const END = Symbol('end');
-  const space = () => { while (i < text.length && ' \t\r\n'.includes(text[i])) i++; };
-  const string = (): string => {
-    let out = '';
-    i++;
-    while (i < text.length && text[i] !== '"') {
-      if (text[i] === '\\') {
-        const code = text[i + 1];
-        if (code === 'u') {
-          const n = parseInt(text.slice(i + 2, i + 6), 16);
-          if (!Number.isNaN(n)) out += String.fromCharCode(n);
-          i += 6;
-        } else { out += ({ n: '\n', t: '\t', r: '\r', b: '\b', f: '\f' } as Record<string, string>)[code] ?? code ?? ''; i += 2; }
-      } else out += text[i++];
-    }
-    if (i >= text.length) cut = true; else i++;
-    return out;
-  };
-  const value = (): unknown => {
-    space();
-    if (i >= text.length) { cut = true; return END; }
-    const c = text[i];
-    if (c === '"') return string();
-    if (c === '{' || c === '[') {
-      const list = c === '[';
-      const out: any = list ? [] : {};
-      i++;
-      for (;;) {
-        space();
-        if (i >= text.length) { cut = true; open.add(out); return out; }
-        if (text[i] === (list ? ']' : '}')) { i++; return out; }
-        if (text[i] === ',') { i++; continue; }
-        let key = '';
-        if (!list) {
-          if (text[i] !== '"') throw new Error('not json');
-          key = string();
-          space();
-          if (cut || i >= text.length) { cut = true; open.add(out); return out; }
-          if (text[i++] !== ':') throw new Error('not json');
-        }
-        const v = value();
-        if (v !== END) { if (list) out.push(v); else out[key] = v; }
-        if (cut) { open.add(out); return out; }
-      }
-    }
-    const word = /^[^,\]}\s]*/.exec(text.slice(i))![0];
-    if (!word) throw new Error('not json');
-    i += word.length;
-    if (i >= text.length && !/^(true|false|null)$/.test(word)) { cut = true; return END; }
-    if (word === 'true') return true;
-    if (word === 'false') return false;
-    if (word === 'null' || word === 'NaN') return null;
-    const n = Number(word);
-    if (Number.isNaN(n)) throw new Error('not json');
-    return n;
-  };
-  try {
-    const v = value();
-    return { value: v === END ? undefined : v, cut, open };
-  } catch { return { value: undefined, cut: false, open }; }
-}
-
 interface Reply { ok: boolean; error?: string; data: Record<string, any>; capture: Record<string, unknown>; cut: boolean; open: Set<unknown> }
 
 function readReply(entry: ToolCallEntry): Reply | null {
   // agy puts the whole reply in `summary`; the others keep one line of it there.
   const output = entry.output || entry.summary;
-  const raw = (typeof output === 'string' ? output : '').replace(/\n… \[[^\]]*\]\s*$/, '');
+  const raw = (typeof output === 'string' ? output : '').replace(/\n… \[[^\]]*\]\s*$/, '')
+    // Claude Code keeps a long reply in a file and hands on its first 2 KB in this wrapper.
+    .replace(/^<persisted-output>[\s\S]*?\nPreview \([^\n]*\n/, '').replace(/\n\.\.\.\n<\/persisted-output>\s*$/, '');
   const start = raw.indexOf('{');
   if (start < 0) return null;
   let read = readJson(raw.slice(start));
@@ -141,6 +81,13 @@ export interface PlayFacts {
   /** Full-size picture on disk (Library/GamachineCaptures). */
   shot?: string;
   moreShots: string[];
+  /** Every picture of the game in the order it came, `shot` and `moreShots` among them. */
+  reel: Shot[];
+  /** Programs that played (run_script): how, and for how many seconds of the user's time. */
+  scripted: { stepped: boolean; ran: boolean; looked: boolean; seconds: number } | null;
+  /** Runs whose job said it is over, with or without their rows; and runs a program only set going. */
+  finished: number;
+  launched: number;
   motionFaults: MotionFault[];
   scenarios?: { passed: number | null; failed: number | null };
   /** Speed test only (no pictures). */
@@ -213,23 +160,39 @@ interface PlayJob {
   motion: MotionReport[];
   lastShot?: string;
   cut: boolean;
+  over: boolean;
+  /** A program started it and handed its reply on. */
+  handed: boolean;
 }
 
 function newJob(call?: PlayCall): PlayJob {
   return {
-    runs: [], motion: [], cut: false,
+    runs: [], motion: [], cut: false, over: false, handed: false,
     asked: Array.isArray(call?.args.seeds) ? call.args.seeds.length : 1,
     until: asObject(call?.args.until),
   };
 }
 
+/** A program that returned a play_run reply as it was: that reply counts like a direct one, after the program itself. */
+function openScript(call: PlayCall): PlayCall[] {
+  const handed = call.tool === 'run_script' ? scriptPlay(call.entry)?.handed : null;
+  if (!handed) return [call];
+  return [call, { tool: 'play_run', args: { action: 'start' }, handed: true, entry: { tool: 'play_run', success: true, output: JSON.stringify(handed) } }];
+}
+
 /** `earlier`: the test's calls before a word was said in between; they started the runs these calls report. */
-export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFacts {
+export function playFacts(given: PlayCall[], before: PlayCall[] = []): PlayFacts {
+  const calls = given.flatMap(openScript);
+  const earlier = before.flatMap(openScript);
   const facts: PlayFacts = {
-    calls: calls.length,
+    calls: given.length,
     // Closing the game or asking about it is not playing.
     busy: calls.some(c => c.entry.success === undefined && !(c.tool === 'play_session' && c.args.action !== 'start')),
-    runs: [], asked: 0, cut: false, frames: 0, errors: null, state: [], moreShots: [], motionFaults: [], bench: false,
+    runs: [], asked: 0, cut: false, frames: 0, errors: null, state: [], moreShots: [], reel: [], scripted: null, finished: 0, launched: 0, motionFaults: [], bench: false,
+  };
+  const reel = new Map<string, Shot>();
+  const film = (path: unknown, frame?: unknown) => {
+    if (picturePath(path) && !reel.has(path)) reel.set(path, typeof frame === 'number' ? { path, frame } : { path });
   };
   const jobs = new Set<PlayJob>();
   const acceptedStart = (call: PlayCall, reply = readReply(call.entry)) =>
@@ -249,10 +212,33 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
   const seeShots = (paths: string[]) => {
     if (!paths.length) return;
     [facts.shot, ...facts.moreShots] = new Set(paths);
+    paths.forEach(path => film(path));
   };
   const seeShot = (path: unknown) => { if (picturePath(path)) seeShots([path]); };
 
   for (const call of calls) {
+    if (call.tool === 'run_script') {
+      const play = scriptPlay(call.entry)!;
+      const how = facts.scripted ??= { stepped: false, ran: false, looked: false, seconds: 0 };
+      how.stepped ||= play.tools.includes('play_step');
+      how.ran ||= play.tools.includes('play_run') || play.tools.includes('run_playtest');
+      how.looked ||= play.tools.includes('play_capture');
+      how.seconds += play.reply?.seconds ?? 0;
+      play.shots.forEach(shot => film(shot.path, shot.frame));
+      const last = play.shots[play.shots.length - 1];
+      if (last) { facts.shot = last.path; facts.moreShots = []; }
+      const { progress } = call.entry;
+      if (progress?.frames) {
+        facts.frames = facts.frames === null ? null : facts.frames + progress.frames;
+        stepErrors.push(progress.errors);
+      } else if (how.stepped && !facts.frames) facts.frames = null;
+      if (!play.running) {
+        facts.failed = undefined;
+        // Its steps are over: the game stands still until the next call, however long the session stays open.
+        playing = false;
+      }
+      continue;
+    }
     const reply = readReply(call.entry);
     const starting = acceptedStart(call, reply);
     if (starting) {
@@ -282,6 +268,9 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
         byId.set(id, now);
       }
       jobs.add(now);
+      now.over = data.status === 'done';
+      now.handed = call.handed === true;
+      if (data.headless === true) facts.bench = true;
       if (typeof data.runs === 'number') now.asked = data.runs;
       const rows = Array.isArray(data.results) ? data.results : Array.isArray(data.completed_results) ? data.completed_results : null;
       let lastShot: string | undefined;
@@ -311,11 +300,13 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
           const first = asObject(Array.isArray(row.first_errors) ? row.first_errors[0] : null).message;
           if (typeof first === 'string') facts.firstError ??= first.split('\n')[0].slice(0, 160);
           for (const c of Array.isArray(row.captures) ? row.captures : []) {
-            const { why, path } = asObject(c);
+            const { why, path, frame, error } = asObject(c);
+            if (error == null) film(path, frame);
             if (why !== 'fault' && picturePath(path)) lastShot = path;
           }
         }
       } else if (reply.cut && now.runs.length < now.asked) now.cut = true;
+      film(data.sheet_path);
       const finalFrame = asObject(data.last_frame).path;
       if (picturePath(finalFrame)) lastShot = finalFrame;
       if (lastShot) now.lastShot = lastShot;
@@ -328,7 +319,7 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
       if (typeof data.errors === 'number' || reply.cut) stepErrors.push(replyCount(data.errors, null));
       if (Array.isArray(data.first_errors) && typeof data.first_errors[0] === 'string') facts.firstError ??= data.first_errors[0].split('\n')[0].slice(0, 160);
       seeState(data.state);
-      for (const c of Array.isArray(data.captures) ? data.captures : []) seeShot(asObject(c).path);
+      for (const c of Array.isArray(data.captures) ? data.captures : []) { film(asObject(c).path, asObject(c).frame); seeShot(asObject(c).path); }
       seeShot(asObject(data.image).path);
     } else if (call.tool === 'play_capture' || call.tool === 'execute_code') {
       seeShots(captureShots(call.tool === 'play_capture' ? data : reply.capture, reply.open));
@@ -338,11 +329,14 @@ export function playFacts(calls: PlayCall[], earlier: PlayCall[] = []): PlayFact
     }
   }
   facts.busy ||= playing;
+  facts.reel = [...reel.values()];
   for (const job of jobs) {
     facts.runs.push(...job.runs);
     facts.motionFaults.push(...job.motion.flatMap(report => report.faults));
     facts.asked += job.asked;
     facts.cut ||= job.cut;
+    if (job.over) facts.finished += Math.max(job.asked, job.runs.length);
+    else if (job.handed && !job.runs.length) facts.launched += job.asked;
   }
   const errors = [...stepErrors, ...facts.runs.map(run => run.errors)];
   if (errors.length && errors.every(n => n !== null)) facts.errors = errors.reduce((sum, n) => sum + (n ?? 0), 0);
@@ -365,4 +359,4 @@ export function playGoing(steps: ToolCallEntry[] | undefined, text: string): Pla
 }
 
 /** Something was really played or seen, so it is worth more than a line in the step list. */
-export const playShows = (f: PlayFacts): boolean => f.runs.length > 0 || f.motionFaults.length > 0 || !!f.shot || (f.frames ?? 0) > 0 || !!f.scenarios || f.asked > 0 && !f.failed;
+export const playShows = (f: PlayFacts): boolean => f.runs.length > 0 || f.motionFaults.length > 0 || !!f.shot || (f.frames ?? 0) > 0 || !!f.scripted && (f.scripted.stepped || f.scripted.ran || f.scripted.looked) || !!f.scenarios || f.asked > 0 && !f.failed;

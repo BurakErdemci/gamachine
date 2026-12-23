@@ -1532,6 +1532,11 @@ export const useChat = (
                     const args = typeof data.arguments === 'string' ? JSON.parse(data.arguments) : data.arguments;
                     (updated.tool_calls ||= []).push({ tool: data.tool, args: args, summary: data.summary || undefined, id: data.tool_id || undefined, at: updated.content.length });
                   }
+                  else if (data.type === 'script_progress') {
+                    // Cumulative, so one that was missed changes nothing.
+                    const running = updated.tool_calls?.find(t => t.id === data.tool_id);
+                    if (running && Array.isArray(data.shots)) running.progress = { calls: Number(data.calls) || 0, frames: Number(data.frames) || 0, errors: Number(data.errors) || 0, shots: data.shots };
+                  }
                   else if (data.type === 'tool_result') {
                     updated.tool_calls ||= [];
                     // 1) tool_id ile birebir eşle (en güvenilir); 2) sondan geriye ilk

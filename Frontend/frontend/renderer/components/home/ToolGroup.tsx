@@ -1,11 +1,12 @@
 import React from 'react';
-import { ToolBlock, toolKind, toolTarget, type ToolKind } from './ToolBlock';
+import { ToolBlock, lookedAt, toolKind, toolTarget, type ToolKind } from './ToolBlock';
 import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { userStopped } from '../../lib/computerStep';
 import { isScriptTool } from '../../lib/scriptReply';
 import { ScriptBlock } from './ScriptBlock';
 import { PlaytestCard } from './PlaytestCard';
+import { Looks } from './PlayPictures';
 import { playCall, playFacts, playShows, type PlayCall } from '../../lib/playtest';
 import { useArrival } from '../../lib/arrival';
 
@@ -65,31 +66,66 @@ export const ToolGroup = ({ tools, onOpenFile, live, last: newest = true, earlie
   workspacePath?: string | null;
 }) => {
   if (!tools || tools.length === 0) return null;
-  // The calls that play the game are one card, at the place of the first of them; alone, a call that
-  // showed nothing (the session closing) stays an ordinary step.
-  const plays = tools.map(playCall).filter((c): c is PlayCall => c !== null);
-  const facts = plays.length ? playFacts(plays, earlier) : null;
-  const played = !!facts && (playShows(facts) || !!facts.failed || (!!live && newest && facts.busy));
-  const isPlay = (tc: ToolItem) => played && plays.some(c => c.entry === tc);
-  if (!played && !tools.some(tc => isScriptTool(tc.tool))) return <ToolRow tools={tools} onOpenFile={onOpenFile} live={live} />;
-  // A script is its own row (INFO_DESIGN.md A): the steps around it keep their summary rows,
-  // in the order they ran.
-  const segments: (ToolItem | ToolItem[] | 'play')[] = [];
-  for (const tc of tools) {
+  // A look at a picture the game cards of this answer do not show already.
+  const all = tools.map(playCall);
+  const onCards = new Set(playFacts([...(earlier ?? []), ...all.filter((c): c is PlayCall => c !== null)]).reel.map(shot => samePath(shot.path)));
+  const look = (tc: ToolItem) => {
+    const path = lookedAt(tc);
+    return path && !onCards.has(samePath(path)) ? path : null;
+  };
+  // The calls that play the game are one card, at the place of the first of them. A program that plays
+  // after the agent has looked at a picture is the next test: played, looked, played again. A test
+  // that showed nothing (the session closing alone) stays ordinary steps.
+  const tests: PlayCall[][] = [];
+  let looked = false;
+  tools.forEach((tc, i) => {
+    const call = all[i];
+    if (!call) { looked ||= !!look(tc); return; }
+    if (!tests.length || (looked && call.tool === 'run_script')) { tests.push([]); looked = false; }
+    tests[tests.length - 1].push(call);
+  });
+  const cards = tests.map((calls, i) => {
+    const before = [...(earlier ?? []), ...tests.slice(0, i).flat()];
+    const facts = playFacts(calls, before);
+    const going = !!live && newest && i === tests.length - 1;
+    return { calls, before, going, shows: playShows(facts) || !!facts.failed || (going && facts.busy) };
+  }).filter(card => card.shows);
+  if (!cards.length && !tools.some(tc => isScriptTool(tc.tool) || look(tc))) return <ToolRow tools={tools} onOpenFile={onOpenFile} live={live} />;
+  // A script is its own row (INFO_DESIGN.md A), and so are pictures the agent looked at: the steps
+  // around them keep their summary rows, in the order they ran.
+  type Segment = { kind: 'steps'; tools: ToolItem[] } | { kind: 'script'; tool: ToolItem } | { kind: 'card'; card: typeof cards[number] } | { kind: 'looks'; paths: string[] };
+  const segments: Segment[] = [];
+  let looks: string[] | null = null;
+  tools.forEach((tc, i) => {
     const last = segments[segments.length - 1];
-    if (isPlay(tc)) { if (!segments.includes('play')) segments.push('play'); }
-    else if (isScriptTool(tc.tool)) segments.push(tc);
-    else if (Array.isArray(last)) last.push(tc);
-    else segments.push([tc]);
-  }
+    const card = cards.find(c => c.calls.includes(all[i]!));
+    const path = look(tc);
+    if (card) {
+      if (!segments.some(s => s.kind === 'card' && s.card === card)) { segments.push({ kind: 'card', card }); looks = null; }
+    } else if (isScriptTool(tc.tool)) { segments.push({ kind: 'script', tool: tc }); looks = null; }
+    else if (path) {
+      if (!looks) segments.push({ kind: 'looks', paths: looks = [] });
+      if (!looks.includes(path)) looks.push(path);
+    } else if (last?.kind === 'steps') last.tools.push(tc);
+    else segments.push({ kind: 'steps', tools: [tc] });
+  });
   return <>
-    {segments.map((seg, i) => seg === 'play'
-      ? <PlaytestCard key="play" calls={plays} earlier={earlier} live={live && newest} workspacePath={workspacePath} />
-      : Array.isArray(seg)
-      ? <ToolRow key={i} tools={seg} onOpenFile={onOpenFile} live={live} />
-      : <ScriptBlock key={seg.id || i} args={seg.args} output={seg.output} success={seg.success}
+    {segments.map((seg, i) => seg.kind === 'card'
+      ? <PlaytestCard key={`play${cards.indexOf(seg.card)}`} calls={seg.card.calls} earlier={seg.card.before} live={seg.card.going} workspacePath={workspacePath} onOpenFile={onOpenFile} />
+      : seg.kind === 'looks' ? <LookRow key={`look${seg.paths[0]}`} paths={seg.paths} workspacePath={workspacePath} />
+      : seg.kind === 'steps'
+      ? <ToolRow key={i} tools={seg.tools} onOpenFile={onOpenFile} live={live} />
+      : <ScriptBlock key={seg.tool.id || i} args={seg.tool.args} output={seg.tool.output} success={seg.tool.success}
           live={live} onOpenFile={onOpenFile} />)}
   </>;
+};
+
+const samePath = (p: string) => p.replace(/\\/g, '/').toLowerCase();
+
+const LookRow = ({ paths, workspacePath }: { paths: string[]; workspacePath?: string | null }) => {
+  const { t } = useLang();
+  return <Looks paths={paths} workspacePath={workspacePath}
+    line={paths.length === 1 ? renderNamed(t('tool.look.one', { ad: '\u0000' }), stripBidi(baseName(paths[0]))) : t('tool.look.many', { n: paths.length })} />;
 };
 
 /** While the turn runs only finished steps are in the line: "read BellGlow.cs" is not true yet while it reads. */
