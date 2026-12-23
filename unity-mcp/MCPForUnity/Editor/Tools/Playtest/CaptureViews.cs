@@ -138,8 +138,6 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     camera = temporary.GetComponent<Camera>();
                     camera.CopyFrom(gameCamera);
                     camera.enabled = false;
-                    // A split-screen game camera draws only part of its target.
-                    camera.rect = new Rect(0, 0, 1, 1);
                     camera.targetTexture = gameCamera.targetTexture;
                     var target = camera.targetTexture;
                     resolution ??= target != null ? new Vector2Int(target.width, target.height) : DefaultFreeResolution;

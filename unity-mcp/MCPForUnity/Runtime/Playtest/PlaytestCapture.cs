@@ -70,21 +70,29 @@ namespace MCPForUnity.Runtime.Playtest
             Action<Texture2D> inspectImage, bool includeOverlay = true, Vector2Int? resolution = null)
         {
             if (cam == null) throw new ArgumentNullException(nameof(cam));
-            int w = resolution?.x ?? Mathf.Max(1, cam.pixelWidth > 0 ? cam.pixelWidth : Screen.width);
-            int h = resolution?.y ?? Mathf.Max(1, cam.pixelHeight > 0 ? cam.pixelHeight : Screen.height);
             var previousTarget = cam.targetTexture;
+            var previousRect = cam.rect;
+            var fullRect = new Rect(0, 0, 1, 1);
+            bool expandViewport = previousRect != fullRect;
+            bool bindTarget = resolution.HasValue || expandViewport;
             float previousAspect = cam.aspect;
             bool setAspect = false;
             bool hadCustomAspect = false;
             var sw = Stopwatch.StartNew();
-            var rt = RenderTexture.GetTemporary(w, h, 24, RenderTextureFormat.ARGB32);
+            RenderTexture rt = null;
             var prevActive = RenderTexture.active;
             int prevCullingMask = cam.cullingMask;
             var canvasStates = new List<CanvasState>();
             Texture2D tex = null, small = null;
             try
             {
-                if (resolution.HasValue)
+                if (expandViewport) cam.rect = fullRect;
+                int w = resolution?.x ?? (previousTarget != null ? previousTarget.width
+                    : Mathf.Max(1, cam.pixelWidth > 0 ? cam.pixelWidth : Screen.width));
+                int h = resolution?.y ?? (previousTarget != null ? previousTarget.height
+                    : Mathf.Max(1, cam.pixelHeight > 0 ? cam.pixelHeight : Screen.height));
+                rt = RenderTexture.GetTemporary(w, h, 24, RenderTextureFormat.ARGB32);
+                if (bindTarget)
                 {
                     // Bind before rebuilding the overlay so screen-space canvases use the capture dimensions.
                     cam.targetTexture = rt;
@@ -146,14 +154,12 @@ namespace MCPForUnity.Runtime.Playtest
             {
                 try
                 {
-                    if (resolution.HasValue)
+                    if (bindTarget) cam.targetTexture = previousTarget;
+                    if (expandViewport) cam.rect = previousRect;
+                    if (setAspect)
                     {
-                        cam.targetTexture = previousTarget;
-                        if (setAspect)
-                        {
-                            cam.ResetAspect();
-                            if (hadCustomAspect || cam.aspect != previousAspect) cam.aspect = previousAspect;
-                        }
+                        cam.ResetAspect();
+                        if (hadCustomAspect || cam.aspect != previousAspect) cam.aspect = previousAspect;
                     }
                 }
                 catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not restore camera sizing: {ex.Message}"); }
@@ -181,7 +187,7 @@ namespace MCPForUnity.Runtime.Playtest
                 catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not restore cullingMask: {ex.Message}"); }
                 try { if (includeOverlay) Canvas.ForceUpdateCanvases(); }
                 catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] ForceUpdateCanvases failed: {ex.Message}"); }
-                try { RenderTexture.ReleaseTemporary(rt); }
+                try { if (rt != null) RenderTexture.ReleaseTemporary(rt); }
                 catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not release the temporary RenderTexture: {ex.Message}"); }
                 try { if (tex != null) UnityEngine.Object.DestroyImmediate(tex); }
                 catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not destroy the capture texture: {ex.Message}"); }
