@@ -112,14 +112,14 @@
 .cs-go { align-self: flex-start; }
 
 .cs-crew { margin: 0; padding: 0 2px 0 0; list-style: none; min-height: 0; overflow-y: auto; }
-.cs-crew button { position: relative; display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr) auto; align-items: baseline; gap: 14px; width: 100%; padding: calc(8px + 5 * var(--u)) 8px calc(8px + 5 * var(--u)) 22px; border: 0; border-top: 1px solid var(--shell-line); background: none; color: var(--shell-text); font: inherit; text-align: left; cursor: pointer; }
+.cs-crew button { position: relative; display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr) 4.2em; align-items: baseline; gap: 14px; width: 100%; padding: calc(8px + 5 * var(--u)) 8px calc(8px + 5 * var(--u)) 22px; border: 0; border-top: 1px solid var(--shell-line); background: none; color: var(--shell-text); font: inherit; text-align: left; cursor: pointer; }
 .cs-crew li:last-child button { border-bottom: 1px solid var(--shell-line); }
 .cs-crew button::before { content: ""; position: absolute; left: 6px; top: 50%; width: 6px; height: 20px; margin-top: -10px; background: var(--c); transform: skewX(-12deg); }
 .cs-crew button:hover { background: var(--shell-bg-2); }
 .cs-crew :is(b, span) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cs-crew b { font-weight: 600; }
 .cs-crew span, .cs-crew time { color: var(--shell-text-dim); }
-.cs-crew time { font-variant-numeric: tabular-nums; }
+.cs-crew time { text-align: right; font-variant-numeric: tabular-nums; }
 .cs-crew li[data-asks] span { color: var(--asks); }
 
 .cs-foot { --h: max(40px, 45 * var(--u)); flex: none; display: flex; align-items: flex-start; gap: 8px; margin-top: auto; }
