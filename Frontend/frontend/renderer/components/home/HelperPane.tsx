@@ -10,6 +10,7 @@ import type { Message } from './types';
 import { NameSeat } from '../robot/Robot';
 import { castOf } from '../../lib/robotPhase';
 import { briefOf } from '../../lib/crewLog';
+import { AddedNote } from './AddedNote';
 import type { Helper } from '../../hooks/home/useHelpers';
 import { HelperLogo, StatusLamp, doingLine, familyOf, shownStatus } from './HelperStrip';
 
@@ -122,7 +123,7 @@ export const HelperPane = ({ API, helper, parentId, onStop, http = axios as unkn
           {messages?.map((msg, i) => msg.role === 'user' ? (
             <article key={msg.id ?? i} className="msg msg-user" data-role="user">
               <div className="msg-who">{t('helper.mainAgent')}{clockOf(msg.timestamp) && <time>{clockOf(msg.timestamp)}</time>}</div>
-              <div className="msg-body"><div className="msg-user-text"><MarkdownRenderer content={briefOf(msg.content)} /></div></div>
+              <div className="msg-body"><div className="msg-user-text"><MarkdownRenderer content={briefOf(msg.content).brief} /><AddedNote text={briefOf(msg.content).added} /></div></div>
             </article>
           ) : msg.role === 'assistant' ? (
             <article key={msg.id ?? i} className="msg msg-ai" data-role="assistant" data-m={fam}>

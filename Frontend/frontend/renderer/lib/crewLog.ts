@@ -60,22 +60,38 @@ export function didOf(steps: { tool: string; target?: string | null; args?: unkn
   return out;
 }
 
-/** What the backend adds under a brief for the helper's own ears (`agentic/subagents.py`). */
-const FOR_THE_HELPER = /\n\s*(?:In the main editor, edit only your assigned|You work in an? (?:Unity lane|editorless)|\[GAMACHINE SUB-AGENT\])[\s\S]*$/;
+/**
+ * The notes the backend puts under a brief for the helper's own ears, word for word (`agentic/subagents.py`:
+ * RESULT_CONTRACT, SHARED_EDITOR_NOTE, LANE_NOTE, EDITORLESS_NOTE; a test holds the two together). Only these,
+ * whole and at the very end, are taken for them: a brief that merely speaks like one hides nothing.
+ */
+export const ADDED = {
+  contract: '[GAMACHINE SUB-AGENT] You are a sub-agent: the AI of another Gamachine chat (the main agent) started you with the brief above; the user may not be watching this chat. Work only on the brief, in the same project folder. You cannot start sub-agents. End your turn with a self-contained report (what you did, what you found, what you did not check): your last message is sent to the main agent as your result.',
+  shared: 'In the main editor, edit only your assigned scenes through scene_visit. Script changes in a lane need the main agent\'s lane_merge first. Play only your own scene with play_session(scene=...) and stop it when finished.',
+  lane: 'You work in a Unity lane: this folder is a git worktree on branch gamachine/{name} with its own Unity editor (batch mode, no window). Change only the scenes and prefabs the brief gives you. Save every scene and prefab you change, then commit your work on this branch before your final report.',
+  editorless: 'You work in an editorless Unity worktree on gamachine/{name}. Only edit files here. Use compile_check() against the main project\'s cached Unity state and report the verdict and diagnostics. Fix errors first and commit your file changes here. Do not open a second Unity editor. ',
+} as const;
+const literal = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace('\\{name\\}', '[a-z][a-z0-9-]{0,31}');
+const AT_THE_END = new RegExp(`\\n\\n(?:${literal(ADDED.shared)}|(?:${literal(ADDED.lane)}|${literal(ADDED.editorless + ADDED.shared)})(?: Your reserved files: [^\\n]*\\.)?)\\n\\n${literal(ADDED.contract)}$`);
+
+/** A brief as the main agent wrote it, and apart from it what the backend put under it. */
+export function briefOf(told: string): { brief: string; added: string } {
+  const at = told.search(AT_THE_END);
+  return at < 0 ? { brief: told, added: '' } : { brief: told.slice(0, at), added: told.slice(at).trim() };
+}
+
 const JOB_CHARS = 180;
 
 const plain = (line: string) => stripBidi(line).replace(/^\s*(?:#{1,6}|[-*+]|\d+[.)])\s+/, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*`]+/g, '').trim();
 
-/** A brief as the main agent wrote it, without what the backend adds. */
-export const briefOf = (told: string): string => told.replace(FOR_THE_HELPER, '').trim();
-
-/** The job in one sentence: the brief's own first one, not a summary. `more`: there is more in the brief than that. */
-export function jobOf(brief: string | null | undefined): { line: string; whole: string; more: boolean } | null {
-  const whole = stripBidi(briefOf(brief ?? ''));
+/** The job in one sentence: the brief's own first one, not a summary. `more`: there is more to read than that. */
+export function jobOf(brief: string | null | undefined): { line: string; whole: string; added: string; more: boolean } | null {
+  const { brief: own, added } = briefOf(brief ?? '');
+  const whole = stripBidi(own).trim();
   const first = whole.split('\n').map(plain).find(Boolean);
   if (!first) return null;
   const end = /[.!?…](?=\s|$)/.exec(first.slice(8));
   let line = end ? first.slice(0, 8 + end.index + 1) : first;
   if (line.length > JOB_CHARS) line = `${line.slice(0, JOB_CHARS).replace(/\s+\S*$/, '')}…`;
-  return { line, whole, more: plain(whole) !== line };
+  return { line, whole, added, more: !!added || plain(whole) !== line };
 }

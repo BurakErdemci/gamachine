@@ -11,6 +11,7 @@ import { useNewestPicture } from '../home/HelperWatch';
 import { StepText } from '../home/NowLine';
 import { PictureRow, useLightbox } from '../home/PlayPictures';
 import { MarkdownRenderer } from '../home/MarkdownRenderer';
+import { AddedNote } from '../home/AddedNote';
 
 type Http = { get: (...a: any[]) => Promise<any> };
 
@@ -26,7 +27,7 @@ export const Job: React.FC<{ from: string; text?: string | null }> = ({ from, te
   return (
     <div className="cs-job" data-open={open || undefined}>
       {job.more ? <button type="button" aria-expanded={open} title={t('crewView.whole')} onClick={() => setOpen(v => !v)}>{words}<Chev /></button> : <p>{words}</p>}
-      {open && <div className="cs-paper cs-brief custom-scrollbar" tabIndex={0}><div className="msg-body"><MarkdownRenderer content={job.whole} /></div></div>}
+      {open && <div className="cs-paper cs-brief custom-scrollbar" tabIndex={0}><div className="msg-body"><MarkdownRenderer content={job.whole} /></div><AddedNote text={job.added} /></div>}
     </div>
   );
 };
