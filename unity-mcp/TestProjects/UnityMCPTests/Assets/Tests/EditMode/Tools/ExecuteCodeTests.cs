@@ -1,7 +1,10 @@
+using System;
 using System.Collections;
+using System.IO;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
+using UnityEngine;
 using UnityEngine.TestTools;
 using MCPForUnity.Editor.Tools;
 using static MCPForUnityTests.Editor.TestUtilities;
@@ -468,6 +471,46 @@ namespace MCPForUnityTests.Editor.Tools
             {
                 var camera = UnityEngine.GameObject.Find("Workshop Test Camera");
                 if (camera) UnityEngine.Object.DestroyImmediate(camera);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator ExecuteCaptureResolutionSetsFullPngDimensions()
+        {
+            const int width = 192, height = 112;
+            var camera = new GameObject("Workshop Resolution Camera " + Guid.NewGuid().ToString("N")).AddComponent<Camera>();
+            var target = new RenderTexture(96, 80, 0);
+            var png = new Texture2D(2, 2);
+            string path = null;
+            try
+            {
+                camera.targetTexture = target;
+                camera.clearFlags = CameraClearFlags.SolidColor;
+                camera.backgroundColor = Color.cyan;
+                var task = ExecuteCode.HandleCommand(new JObject
+                {
+                    ["action"] = "execute",
+                    ["code"] = "return 42;",
+                    ["capture"] = true,
+                    ["capture_camera"] = camera.name,
+                    ["capture_resolution"] = new JArray(width, height),
+                });
+
+                while (!task.IsCompleted) yield return null;
+                var result = ToJObject(task.Result);
+                Assert.That(result.Value<bool>("success"), Is.True, result.ToString());
+                path = result["capture"]?["path"]?.Value<string>();
+                Assert.That(path, Is.Not.Null.And.EndsWith(".png"), result.ToString());
+                Assert.That(png.LoadImage(File.ReadAllBytes(path)), Is.True);
+                Assert.That(png.width, Is.EqualTo(width));
+                Assert.That(png.height, Is.EqualTo(height));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(camera.gameObject);
+                UnityEngine.Object.DestroyImmediate(target);
+                UnityEngine.Object.DestroyImmediate(png);
+                if (path != null) File.Delete(path);
             }
         }
 
