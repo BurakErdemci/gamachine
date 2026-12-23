@@ -1,0 +1,393 @@
+/* The two side panels beside the chat. Both start from the work itself: the list on the left says how every chat
+   stands or ended, the panel on the right lays out what the chat on screen has done (Desk.tsx). Loaded after the
+   shell, the workspace and the polish layer; `:root[data-theme]` in front only ties the weight of the polish rules. */
+
+/* ======================= LEFT ======================= */
+
+/* the open project: its face is the newest picture of its game */
+:root[data-theme] .project { padding: 8px; gap: 10px; }
+.proj-face {
+  flex: none; display: grid; place-items: center; width: 34px; height: 34px; overflow: hidden;
+  border-radius: var(--radius-sm); clip-path: var(--clip-sm); background: var(--shell-bg-active); color: var(--shell-text);
+  font-family: var(--font-title, var(--font-label)); font-size: 16px; font-weight: 600; line-height: 1;
+}
+.proj-face img { width: 100%; height: 100%; object-fit: cover; }
+:root[data-theme] .project > .ic-sm { margin-right: 3px; }
+
+/* the one filled thing in the list is the one thing you come here to do */
+:root[data-theme] .new-chat { flex: none; height: 36px; margin-top: 8px; background: var(--shell-bg-active); clip-path: var(--clip-sm); font-weight: 500; }
+:root[data-theme] .new-chat:hover { background: var(--shell-line); }
+
+.side-scroll { padding-bottom: 20px; margin-top: 4px; mask-image: linear-gradient(to bottom, transparent, #000 14px calc(100% - 22px), transparent); }
+
+/* the heading over the chats, and the same place as a search field */
+.side-glass { order: 3; margin-left: auto; margin-right: -5px; display: grid; place-items: center; width: 24px; height: 24px; margin-block: -4px; color: var(--shell-text-dim); border-radius: var(--radius-sm); }
+.side-glass .ic { width: 15px; height: 15px; }
+.side-glass:hover { color: var(--shell-text); background: var(--shell-bg-2); }
+.side-label:has(> .side-glass)::after { display: none; }
+.side-find > .ic { width: 15px; height: 15px; margin-right: 2px; }
+.side-find input { flex: 1; min-width: 0; height: 24px; margin-block: -4px; padding: 0; background: none; border: 0; outline: none; color: var(--shell-text); font-family: var(--font-body); font-size: 14px; font-weight: 400; letter-spacing: 0; text-transform: none; }
+:root[data-theme] .side-find input:focus-visible { outline: none; }
+.side-find:focus-within::before { background: var(--shell-text-dim); }
+.side-find input::placeholder { color: var(--shell-text-dim); opacity: .8; }
+.side-find::before { content: ""; position: absolute; left: 0; right: 0; bottom: -6px; height: 1px; background: var(--shell-line); }
+.side-find { position: relative; }
+.side-none { margin: 6px 12px; font-size: 13px; line-height: 20px; color: var(--shell-text-dim); text-wrap: pretty; }
+
+/* days: quieter than the heading, or a list of sixty would be all headings */
+.side-day { margin: 14px 12px 4px 33px; font-size: var(--fs-meta); line-height: 16px; color: var(--shell-text-dim); opacity: .82; }
+:root[data-theme="arena"] .side-day { margin-left: 40px; }
+.side-label + .side-day { margin-top: 0; }
+
+/* the sign: what became of it. Colour says one thing, that you have not seen it yet */
+.cs { flex: none; display: grid; place-items: center; width: 13px; height: 14px; color: var(--shell-text-dim); }
+:root[data-theme="arena"] .cs { width: 18px; }
+.cs svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.2; stroke-linejoin: round; stroke-linecap: round; opacity: .72; }
+.cs[data-new] { color: var(--ok-shell); }
+.cs[data-new] svg { opacity: 1; stroke-width: 1.5; }
+.cs[data-new] path { stroke-dasharray: 40; animation: cs-draw 420ms cubic-bezier(.2, .7, .2, 1) both; }
+@keyframes cs-draw { from { stroke-dashoffset: 40; } }
+.chat:has(> .cs[data-new]) .chat-title { color: var(--shell-text); font-weight: 500; }
+.chat:has(> .status-ok) .chat-title { color: var(--shell-text); font-weight: 500; }
+
+/* the number is for typing "@21": the title's hint says so and the head of the chat shows it; here the title has its room back */
+:root[data-theme] .chat > .chat-no { position: absolute; width: 1px; height: 1px; min-width: 0; overflow: hidden; clip: rect(0 0 0 0); }
+/* the count of helpers keeps the end of the row; the buttons come in before it */
+:root[data-theme] .chat:has(> .br-chip) { padding-right: 8px; }
+:root[data-theme] .chat:has(> .br-chip) > .chat-actions { right: 40px; }
+
+/* a working chat says what it does, in the words of its own last line */
+.chat-does { animation: br-words 180ms ease-out; }
+
+/* ======================= RIGHT ======================= */
+
+/* one row for the panel's head: tabs first, its own three controls at the end. The width it already has is not offered
+   again where room is short. Five tabs in a narrow panel give the controls a line of their own above (wrap-reverse). */
+:root[data-theme] .ws-head { flex-wrap: wrap-reverse; justify-content: flex-end; column-gap: 8px; row-gap: 0; height: auto; min-height: 44px; padding: 0 8px 0 20px; border-bottom: var(--line-w) solid var(--paper-line); }
+:root[data-theme] .ws-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+:root[data-theme] .ws-tabs { flex: 1 0 auto; align-self: flex-end; padding: 0; border: 0; gap: clamp(10px, 4.2cqi, 24px); container-type: normal; }
+:root[data-theme] .ws-tab { flex: none; height: 44px; padding-inline: 0; gap: 5px; font-size: var(--ws-tab-fs, 13px); }
+:root[data-theme="arena"] .ws-tab { font-size: 12px; letter-spacing: .04em; }
+:root[data-theme] .ws-tab[aria-selected="true"]::after { left: 0; right: 0; }
+.ws-tab-n { font-family: var(--font-body); font-size: 12px; font-weight: 500; letter-spacing: 0; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+.ws-tab .status { width: 7px; height: 7px; }
+:root[data-theme] .ws-widths { flex: none; height: 44px; align-items: center; border: 0; padding: 0; gap: 0; background: none; }
+:root[data-theme] .ws-w { width: 28px; height: 28px; border: 0; border-radius: var(--radius-sm); }
+:root[data-theme] .ws-head > .icon-btn { width: 28px; height: 28px; align-self: center; }
+:root[data-theme] .ws-head > .icon-btn .ic { width: 17px; height: 17px; }
+@container ws (max-width: 460px) {
+  :root[data-theme] .ws-w[aria-pressed="true"] { display: none; }
+  :root[data-theme] .ws-head { column-gap: 4px; padding-right: 6px; }
+  :root[data-theme] .ws-tabs { gap: 9px; }
+  :root[data-theme] .ws-tab { letter-spacing: .01em; gap: 4px; }
+  :root[data-theme] :is(.ws-w, .ws-head > .icon-btn) { width: 26px; }
+}
+
+/* one left edge and one right edge for everything in the panel */
+:root[data-theme] .workspace .ws-sec { padding: 20px 20px 0; }
+:root[data-theme] .workspace .ftree { padding: 20px 20px 24px; }
+:root[data-theme] .workspace .ws-label { min-height: 20px; margin-bottom: 4px; line-height: 20px; }
+.workspace .ws-label::after { display: none; }
+.workspace .ws-ack { margin-left: auto; }
+.workspace .ws-note { text-wrap: pretty; }
+
+/* a heading that folds: words first, so all headings start on the same line */
+.dk-fold { display: inline-flex; align-items: center; gap: 2px; min-width: 0; color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit; text-align: left; border-radius: var(--radius-sm); }
+.dk-fold > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dk-fold:hover { color: var(--ink); }
+.dk-chev { width: 13px; height: 13px; flex: none; transition: transform 160ms cubic-bezier(.2, .7, .2, 1); }
+[aria-expanded="true"] > .dk-chev { transform: rotate(90deg); }
+.dk-link { color: var(--ink-dim); font-size: 13px; line-height: 20px; border-radius: var(--radius-sm); }
+.dk-link:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+.dk-more { margin: 4px 0 0 24px; }
+
+/* the game as it was seen last */
+.dk-shot { padding: 16px 20px 0; }
+.dk-pic { display: block; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; background: var(--paper-sunk); border-radius: var(--radius-md); clip-path: var(--clip-md); cursor: zoom-in; }
+.dk-pic img { width: 100%; height: 100%; object-fit: cover; }
+/* one slanted stroke for each frame, shown while the pointer or the keys run through them */
+.dk-pic { position: relative; }
+.dk-ticks { position: absolute; left: 12px; right: 18px; bottom: 9px; display: flex; gap: 4px; opacity: 0; transition: opacity 160ms cubic-bezier(.2, .7, .2, 1); }
+.dk-pic:is(:hover, :focus-visible) .dk-ticks { opacity: 1; }
+.dk-ticks i { flex: 1; height: 5px; background: #fff; opacity: .38; transform: skewX(var(--seg-skew)); box-shadow: 0 0 0 1px rgb(0 0 0 / .35); }
+.dk-ticks i[data-on] { opacity: 1; }
+.dk-pic:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; }
+.dk-cap { display: flex; justify-content: space-between; gap: 12px; margin: 6px 0 0; font-size: 13px; line-height: 20px; color: var(--ink-faint); }
+.dk-cap > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dk-cap > .dk-link { flex: none; }
+
+/* at half width the picture would push the files half a screen down: it keeps its size, its words stand beside it */
+@container ws (min-width: 460px) and (max-width: 599.9px) {
+  .dk-shot { display: grid; grid-template-columns: 300px minmax(0, 1fr); column-gap: 16px; align-items: end; }
+  .dk-cap { flex-direction: column; align-items: flex-start; gap: 0; margin: 0 0 4px; }
+}
+/* a wide panel sets the picture beside the files instead of blowing it up over them */
+@container ws (min-width: 600px) {
+  .workspace[data-tab="dosyalar"] .ws-pane[data-pane="dosyalar"] { display: grid; grid-template-columns: minmax(260px, 5fr) 7fr; align-content: start; }
+  .ws-pane[data-pane="dosyalar"] > * { grid-column: 1 / -1; min-width: 0; }
+  .ws-pane[data-pane="dosyalar"] > .dk-shot { grid-column: 1; padding-right: 4px; }
+  .ws-pane[data-pane="dosyalar"] > .dk-shot + .dk-here { grid-column: 2; padding-top: 12px; }
+}
+
+/* files: one line each. Name, where, what came and went; twenty-five of them are read down one edge */
+.dk-row { display: flex; align-items: center; gap: 8px; width: calc(100% + 12px); height: 30px; margin: 0 -6px; padding: 0 6px; text-align: left; font-size: 14px; line-height: 20px; color: var(--ink-dim); border-radius: var(--radius-sm); }
+button.dk-row:hover { background: var(--paper-sunk); }
+.dk-row > .ic { width: 16px; height: 16px; color: var(--ink-faint); }
+.dk-row:focus-visible, .dk-group:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.dk-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+/* looked at: the name steps back, so what is left to read stands out */
+.dk-row[data-seen] .dk-name { color: var(--ink-faint); }
+.dk-row[aria-current] { background: var(--paper-sunk); box-shadow: inset 2px 0 0 var(--tab-mark); }
+.dk-row[aria-current] .dk-name { color: var(--ink); }
+/* the folder gives way first, and from its beginning: the last part says where the file is */
+.dk-dir { flex: 1 1000 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; font-size: 12px; color: var(--ink-faint); }
+.dk-row .rb-still { --rb: 22px; flex: none; }
+.dk-row .diff { flex: none; gap: 6px; font-family: var(--font-body); font-weight: 500; font-size: 12px; font-variant-numeric: tabular-nums; }
+.dk-word { flex: none; font-size: 12px; line-height: 16px; color: var(--ok-text); }
+.dk-word[data-status="deleted"] { color: var(--del-text); }
+.dk-word[data-now] { color: var(--run-text); }
+.dk-row[data-gone] .dk-name { color: var(--ink-faint); text-decoration: line-through; }
+/* the change a card waits on keeps its two lines */
+:root[data-theme] .workspace .file-row { min-height: 44px; padding-block: 4px; }
+/* it is being written: the slanted strokes of the chat's last line, on the file itself */
+.dk-bars { flex: none; width: 16px; display: inline-flex; justify-content: center; gap: 3px; }
+.dk-bars i { width: 3px; height: 12px; background: var(--run-text); transform: skewX(var(--seg-skew)); animation: now-bar 1.5s ease-in-out infinite; }
+.dk-bars i:nth-child(2) { animation-delay: .18s; }
+.dk-bars i:nth-child(3) { animation-delay: .36s; }
+.dk-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* the rest of the project's changes, by folder */
+.dk-group { display: flex; align-items: center; gap: 8px; width: calc(100% + 12px); min-height: 30px; margin: 0 -6px; padding: 0 6px; text-align: left; color: var(--ink-dim); font-size: 14px; line-height: 20px; border-radius: var(--radius-sm); }
+.dk-group:hover { background: var(--paper-sunk); }
+.dk-group .dk-chev { color: var(--ink-faint); }
+.dk-group .dk-dir { flex: 1; font-size: 14px; color: inherit; }
+.dk-in { padding: 0 0 6px 13px; }
+
+/* the project tree */
+:root[data-theme] .workspace .ft-head { gap: 2px; margin: 0 -4px 4px 0; min-height: 24px; }
+:root[data-theme] .ftree .ft-head .ws-label { flex: 1; min-width: 0; margin: 0; overflow: visible; }
+:root[data-theme] .ftree .ft-head .ws-label > .dk-fold { direction: ltr; font: inherit; }
+:root[data-theme] .workspace .ft-tool { flex: none; width: auto; height: 24px; padding: 0 6px; font-size: 13px; font-weight: 400; background: none; border: 0; color: var(--ink-faint); border-radius: var(--radius-sm); }
+:root[data-theme] .workspace .ft-tool:hover { background: var(--paper-sunk); color: var(--ink); }
+.workspace .ft-tools { justify-content: center; }
+.workspace .ft-head .ft-act { width: 24px; height: 24px; }
+.workspace .ft-head .ft-act svg { width: 15px; height: 15px; }
+.ft-own { width: calc(100% + 12px); text-align: left; }
+.ft-own .ft-name { flex: 0 1 auto; }
+/* a thread down each open folder, so a deep file still shows where it hangs */
+.workspace .ftree .ft-row { position: relative; }
+.workspace .ftree .ft-row::before {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 10px; width: calc(var(--lv, 0) * 16px); pointer-events: none;
+  background: repeating-linear-gradient(to right, var(--paper-line) 0 1px, transparent 1px 16px);
+}
+
+/* an empty Kod or Önizleme: one sentence, and the nearest thing to open */
+.dk-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 24px 20px; text-align: center; font-size: 14px; line-height: 22px; color: var(--ink-faint); }
+.dk-empty > p { margin: 0; }
+.dk-empty.has-rows { align-items: stretch; justify-content: flex-start; text-align: left; padding-top: 20px; }
+.dk-empty.has-rows > .ws-label { margin: 14px 0 0; }
+.dk-empty > .dk-link { height: 30px; margin-top: 6px; padding: 0 12px; background: var(--paper-raised); border-radius: var(--radius-md); }
+.dk-empty > .dk-link:hover { background: var(--paper-sunk); text-decoration: none; }
+.ws-code .dk-empty > .dk-link { background: var(--ed-head-bg); }
+.ws-code .dk-empty > .dk-link:hover { background: var(--ed-line); }
+.dk-empty.has-rows > .dk-link:last-child { align-self: flex-start; margin-top: 14px; }
+.ws-code .dk-empty { background: var(--ed-bg); color: var(--ed-dim); }
+.ws-code .dk-empty :is(.ws-label, .dk-dir, .dk-link, .ic, .dk-row[data-seen] .dk-name) { color: var(--ed-dim); }
+.ws-code .dk-empty :is(.dk-name, .dk-link:hover) { color: var(--ed-text); }
+.ws-code .dk-empty .dk-row:hover { background: var(--ed-line); }
+.ws-code .dk-empty .dk-word { color: var(--ed-type); }
+.ws-code .dk-empty .dk-bars i { background: var(--ed-type); }
+
+/* ---------- Önizleme: the picture is the pane ---------- */
+:root[data-theme] .ws-preview { padding: 0; gap: 0; }
+.pv-head { background: none; color: var(--ink); border-bottom-color: var(--paper-line); }
+.pv-head :is(.ed-sub, .ed-btn) { color: var(--ink-faint); }
+.pv-head .ed-btn:hover { color: var(--ink); background: var(--paper-sunk); }
+:root[data-theme] .workspace .pv-view { gap: 0; }
+:root[data-theme] .workspace .pv-stage { border: 0; border-radius: 0; box-shadow: none; }
+.workspace .pv-img > img { padding: 16px; box-sizing: border-box; }
+.workspace .pv-img.is-actual > img { padding: 0; }
+/* the head has the name and the line below the size: neither is said twice */
+.workspace :is(.pv-size, .pv-meta > .pv-name) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); padding: 0; }
+.workspace .pv-meta { min-height: 38px; padding: 0 8px 0 20px; border-top: var(--line-w) solid var(--paper-line); }
+.workspace .pv-bar { padding: 8px 12px 8px 20px; border-top: var(--line-w) solid var(--paper-line); }
+:root[data-theme] .workspace .pv-fit { box-shadow: none; font-weight: 400; font-size: 13px; }
+
+/* every frame of the chat */
+.dk-reel { padding: 20px 20px 24px; flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+.dk-reel ol { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; margin-top: 6px; }
+.dk-reel .dk-pic { clip-path: var(--clip-sm); }
+.dk-reel li:first-child { grid-column: 1 / -1; }
+.dk-reel li:first-child .dk-pic { clip-path: var(--clip-md); }
+
+/* ---------- Kod: one head over the text ---------- */
+/* what file, how much changed, by whom, where it lies; the way back, on, and between its change and its text */
+.ed-head { flex: none; display: flex; align-items: center; gap: 4px; height: 46px; padding: 0 8px 0 6px; background: var(--ed-head-bg); color: var(--ed-text); border-bottom: var(--line-w) solid var(--ed-line); }
+.ed-id { flex: 1; min-width: 0; padding-left: 4px; }
+.ed-name { display: flex; align-items: center; gap: 7px; font-size: 14px; line-height: 20px; font-weight: 600; }
+.ed-name > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ed-sub { display: flex; align-items: center; gap: 8px; height: 17px; font-size: 12px; line-height: 16px; color: var(--ed-dim); white-space: nowrap; }
+.ed-sub > * { flex: none; }
+.ed-sub .diff { gap: 6px; font-family: var(--font-body); font-weight: 500; font-variant-numeric: tabular-nums; }
+.ed-sub .add { color: var(--diff-add-mark); }
+.ed-sub .del { color: var(--diff-del-mark); }
+.ed-by { display: inline-flex; align-items: center; gap: 4px; max-width: 110px; overflow: hidden; text-overflow: ellipsis; }
+.ed-sub > .ed-dir { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
+.ed-acts { flex: none; display: flex; align-items: center; gap: 2px; }
+.ed-btn { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 28px; height: 28px; font-size: 13px; line-height: 20px; color: var(--ed-dim); border-radius: var(--radius-sm); }
+.ed-btn .ic { width: 16px; height: 16px; }
+.ed-btn:hover:not(:disabled) { color: var(--ed-text); background: var(--ed-line); }
+.ed-btn:disabled { opacity: .45; cursor: default; }
+.ed-btn:focus-visible, .ed-head .ed-tab:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.ed-toggle { padding: 0 8px; }
+.ed-toggle[aria-pressed="true"] { color: var(--ed-text); background: var(--ed-line); }
+:root[data-theme] .ed-head .ed-save { margin: 0; height: 28px; padding: 0 8px; font-size: 13px; }
+.ed-step { display: inline-flex; align-items: center; font-size: 12px; color: var(--ed-dim); font-variant-numeric: tabular-nums; }
+.ed-step > .num { min-width: 34px; text-align: center; }
+.ed-step .ed-btn { min-width: 24px; }
+/* two of them: the open file and the change that waits */
+:root[data-theme] .ed-head .ed-tabs { flex: 1; min-width: 0; align-self: stretch; background: none; border: 0; }
+:root[data-theme] .ed-head .ed-tab { flex: 0 1 auto; min-width: 0; height: 100%; padding: 0 12px; gap: 7px; border: 0; background: none; font-family: var(--font-body); font-size: 13px; }
+:root[data-theme] .ed-head .ed-tab > span:first-child { overflow: hidden; text-overflow: ellipsis; }
+:root[data-theme] .ed-head .ed-tab[aria-selected="true"] { background: var(--ed-bg); box-shadow: inset 0 2px 0 var(--ed-tab-mark); }
+@container ws (max-width: 520px) { :root[data-theme] .ed-head .ed-save > span { display: none; } }
+@container ws (max-width: 440px) { .ed-sub > .ed-kind { display: none; } }
+@container ws (max-width: 400px) { .ed-step > .num { display: none; } }
+/* only what changed: the folded rest is one quiet line. Monaco says "145 hidden lines" in English only; the sign is enough */
+.ws-code .diff-hidden-lines .center { background: var(--ed-head-bg) !important; box-shadow: none !important; color: var(--ed-dim) !important; font-size: 0 !important; }
+.ws-code .diff-hidden-lines .center .codicon { font-size: 14px !important; }
+
+/* ---------- the strip at the foot ---------- */
+:root[data-theme] .term-bar { padding-left: 20px; }
+:root[data-theme] .term-tabs { gap: 14px; }
+:root[data-theme] .term-tab { padding: 0; }
+:root[data-theme] .term[data-open="true"] .term-tab[aria-selected="true"] { background: none; box-shadow: inset 0 -2px 0 var(--tab-mark); border-radius: 0; }
+/* the number says it; four letters of the sentence would not */
+@container ws (max-width: 440px) { .term-say { visibility: hidden; } }
+/* narrow and open: the four names and the four buttons share 360 px, nothing is cut */
+@container ws (max-width: 440px) {
+  :root[data-theme] .term-bar { gap: 4px; padding-right: 8px; }
+  :root[data-theme] .term-tabs { gap: clamp(8px, 2.9cqi, 14px); }
+  :root[data-theme] .term[data-open="true"] .term-acts { gap: 0; }
+  :root[data-theme] .term[data-open="true"] :is(.term-acts .icon-btn, .term-toggle) { width: 22px; height: 26px; }
+}
+.term-tab .status { width: 7px; height: 7px; }
+.term-n[data-bad] { background: color-mix(in srgb, var(--del-text) 20%, transparent); color: var(--del-text); }
+:root[data-theme] .term-n { min-width: 17px; height: 17px; line-height: 17px; margin-block: -1px; border-radius: var(--radius-sm); }
+:root[data-theme="arena"] .term-n { border-radius: 0; clip-path: polygon(3px 0, 100% 0, calc(100% - 3px) 100%, 0 100%); }
+.term-last[data-calm] { visibility: hidden; }
+.term-say { color: var(--del-text); text-align: left !important; padding-left: 10px; }
+.term-say:hover { text-decoration: underline; text-underline-offset: 3px; }
+.con-place { display: inline-block; margin-top: 2px; color: var(--term-text); font-size: 12px; line-height: 18px; text-decoration: underline; text-decoration-color: var(--term-dim); text-underline-offset: 3px; border-radius: var(--radius-sm); }
+.con-place:hover { text-decoration-color: currentColor; }
+.con-place:focus-visible, .term-say:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+/* one left edge with the names above */
+:root[data-theme] .term-in { padding-inline: 20px 8px; }
+:root[data-theme] .term-pane:not([data-term="terminal"]) { padding-inline: 0 12px; }
+:root[data-theme] .term-host { padding-left: 0; }
+:root[data-theme] .con-filters { margin-left: -8px; }
+:root[data-theme] .con-filters > span:first-child { margin-left: 8px; }
+/* the console: the sentence, then the trail that led to it */
+.con-row { position: relative; padding: 5px 0 5px 12px; gap: 0; }
+.con-row::before { content: ""; position: absolute; left: 1px; top: 9px; width: 3px; height: 12px; background: var(--term-dim); opacity: .5; transform: skewX(var(--seg-skew)); }
+.con-row:is([data-level="warning"], [data-level="error"])::before { background: currentColor; opacity: 1; }
+.con-row + .con-row { border-top: 1px solid color-mix(in srgb, var(--term-text) 7%, transparent); }
+.con-say { display: block; min-width: 0; }
+.con-trail { display: block; color: var(--term-dim); font-size: 12px; line-height: 18px; }
+
+@media (prefers-reduced-motion: reduce) { .chat-does, .dk-chev, .cs path { animation: none; transition: none; } }
+:root[data-motion="reduced"] :is(.chat-does, .dk-chev, .cs path) { animation: none; transition: none; }
+
+/* ---------- Canlı: the browser ---------- */
+/* The page is what is looked at: it reaches the panel's edges, and what stands over it is two quiet rows at any width
+   (three before in a narrow panel). The tools end the row of tabs there; in a wide panel they end the address. */
+:root[data-theme] .bp-panel { padding: 0; gap: 0; }
+.bp-bars { flex: none; display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px; row-gap: 4px; padding: 4px 8px 6px; }
+.bp-bars:empty { display: none; }
+.bp-panel:not([data-blank]) .bp-bars { border-bottom: var(--line-w) solid var(--paper-line); }
+:root[data-theme] .bp-bars > .bp-head { display: grid; grid-template-columns: auto auto auto minmax(0, 1fr); grid-column: 1; gap: 2px; align-items: center; }
+.bp-tools { display: flex; align-items: center; gap: 2px; }
+:root[data-theme] .bp-bars > .bp-tabs { grid-column: 1 / -1; }
+:root[data-theme] .bp-bars > .bp-head { grid-column: 1 / -1; grid-template-columns: auto auto auto minmax(0, 1fr) auto; }
+@container bp (max-width: 560px) {
+  :root[data-theme] .bp-bars > .bp-tabs { grid-column: 1; grid-row: 1; }
+  :root[data-theme] .bp-bars > .bp-head { display: contents; }
+  :root[data-theme] .bp-bars .bp-tools { grid-column: 2; grid-row: 1; }
+  /* back, on, again and the address: one row of their own under the tabs */
+  .bp-bars { grid-template-columns: minmax(0, 1fr) auto; }
+  :root[data-theme] .bp-bars .bp-nav { grid-row: 2; grid-column: 1; }
+  .bp-bars .bp-nav:nth-of-type(1) { margin-left: 0; }
+  .bp-bars .bp-nav:nth-of-type(2) { margin-left: 26px; }
+  .bp-bars .bp-nav:nth-of-type(3) { margin-left: 52px; }
+  :root[data-theme] .bp-bars .bp-omni { grid-row: 2; grid-column: 1 / -1; margin-left: 82px; }
+}
+/* controls of one family: no boxes at rest */
+:root[data-theme] :is(.bp-nav, .bp-tool, .bp-full, .bp-stop) { height: 28px; border-color: transparent; color: var(--ink-dim); border-radius: var(--radius-sm); }
+:root[data-theme] :is(.bp-nav, .bp-full) { width: 26px; }
+:root[data-theme] :is(.bp-tool, .bp-stop) { font-family: var(--font-body); font-size: 13px; font-weight: 400; letter-spacing: 0; text-transform: none; padding: 0 7px; }
+:root[data-theme] :is(.bp-nav, .bp-tool, .bp-full):hover:not(:disabled) { color: var(--ink); background: var(--paper-sunk); }
+:root[data-theme] :is(.bp-nav, .bp-stop):disabled { opacity: .4; }
+:root[data-theme] .bp-tool[aria-pressed="true"] { color: var(--ink); background: var(--paper-sunk); box-shadow: inset 0 -2px 0 var(--tab-mark); }
+:root[data-theme] .bp-stop:not(:disabled) { color: var(--toast-err); }
+:root[data-theme] .bp-stop:not(:disabled):hover { background: color-mix(in srgb, var(--toast-err) 16%, transparent); color: var(--toast-err); }
+@container bp (max-width: 560px) { :root[data-theme] :is(.bp-tool, .bp-stop) { width: 26px; padding: 0; justify-content: center; } }
+:root[data-theme] .bp-omni { height: 28px; border-color: transparent; background: var(--paper-sunk); }
+:root[data-theme] .bp-omni .bp-address { font-family: var(--font-body); font-size: 13px; }
+:root[data-theme] .bp-omni[data-agent="true"] { border-color: transparent; }
+:root[data-theme] .bp-tabs { height: 28px; }
+:root[data-theme] .bp-tab { border: 0; border-radius: var(--radius-sm); }
+:root[data-theme] .bp-tab[data-active="true"] { background: var(--paper-raised); }
+:root[data-theme] .bp-tab[data-agent="true"][data-active="true"] { border: 0; box-shadow: inset 0 2px 0 var(--run-text); }
+:root[data-theme] .bp-tab-agent { height: 16px; padding: 0 5px; font-size: 11px; font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--run-text); background: color-mix(in srgb, var(--run-text) 16%, transparent); border-radius: var(--radius-sm); }
+:root[data-theme] .bp-view { border: 0; border-radius: 0; box-shadow: none; clip-path: none; outline: 0; }
+/* a tab without a page: its address is the field in the middle, not a second one above it */
+.bp-panel[data-blank] .bp-head > :is(.bp-nav, .bp-omni) { display: none !important; }
+/* one line each; a press unfolds it */
+:root[data-theme] .bp-notice { flex: none; max-height: 28px; padding: 4px 12px; font-size: 12px; line-height: 20px; color: var(--ink-dim); background: var(--paper-raised); border-bottom: var(--line-w) solid var(--paper-line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+:root[data-theme] .bp-notice[data-open] { max-height: 9em; white-space: normal; overflow-y: auto; }
+.bp-notice:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.bp-stop-failed { padding: 4px 12px; }
+
+/* ---------- the page before a page ---------- */
+.bp-panel[data-blank] .bp-view { background: none; display: block; overflow-y: auto; scrollbar-width: thin; }
+.bs { width: min(560px, 100%); margin: 0 auto; padding: clamp(24px, 9vh, 88px) 20px 32px; box-sizing: border-box; }
+:root[data-theme] .bs.bp-idle { padding: clamp(24px, 9vh, 88px) 20px 32px; text-align: left; }
+.bs section { margin-top: 26px; }
+.bs ul { margin: 0; padding: 0; list-style: none; }
+:root[data-theme] .bs .ws-label { margin: 0 0 4px; }
+.bs .bp-open { position: relative; display: flex; align-items: center; gap: 0; min-width: 0; margin: 0; height: 48px; padding: 0 6px 0 15px; background: var(--paper-raised); border-radius: var(--radius-md); }
+:root[data-theme="arena"] .bs .bp-open { border-radius: 0; }
+/* the plate is a sheet of its own, so its cut corner does not cut the list that opens under the field */
+.bs .bp-open::before { content: ""; position: absolute; inset: 0; z-index: 0; pointer-events: none; border-radius: inherit; clip-path: var(--clip-md); background: var(--paper-raised); box-shadow: inset 0 -2px 0 var(--paper-line-strong); }
+:root[data-theme="arena"] .bs .bp-open { background: none; }
+.bs .bp-open:focus-within::before { box-shadow: inset 0 -2px 0 var(--focus); }
+.bs .bp-open > :not(.bp-suggest) { position: relative; z-index: 1; }
+.bs .bp-open > .ic { width: 18px; height: 18px; color: var(--ink-faint); }
+:root[data-theme] .bs .bp-address { flex: 1; height: 100%; padding: 0 12px; border: 0; background: none; outline: none; font-family: var(--font-body); font-size: 16px; color: var(--ink); }
+.bs .bp-address::placeholder { color: var(--ink-faint); opacity: 1; }
+:root[data-theme] .bs .bp-open-go { width: 36px; height: 36px; padding: 0; display: grid; place-items: center; border: 0; color: var(--ink-dim); border-radius: var(--radius-sm); }
+.bs .bp-open-go:hover { color: var(--ink); background: var(--paper-sunk); }
+.bs .bp-open-go .ic { width: 18px; height: 18px; }
+:root[data-theme] .bs .bp-idle-title { padding: 0; margin: 10px 0 0; font-size: 13px; line-height: 20px; font-weight: 400; color: var(--ink-faint); text-wrap: pretty; }
+.bp-idle-tools { position: absolute; right: 8px; top: 6px; z-index: 2; float: none; }
+.bs-row { display: flex; align-items: center; gap: 12px; width: calc(100% + 16px); min-height: 44px; margin: 0 -8px; padding: 4px 8px; text-align: left; border-radius: var(--radius-sm); }
+.bs-row:hover, .bs-site:hover { background: var(--paper-sunk); }
+.bs-row:focus-visible, .bs-site:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.bs-pic { flex: none; width: 88px; height: 52px; object-fit: cover; object-position: top; border-radius: var(--radius-sm); clip-path: var(--clip-sm); background: var(--paper-sunk); }
+.bs-row > .status { margin: 0 4px; }
+.bs-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.bs-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; color: var(--ink); }
+.bs-where { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 16px; color: var(--ink-faint); }
+.bs-live { flex: none; font-size: 12px; color: var(--ok-text); }
+.bs-sites { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 2px 8px; margin: 0 -8px !important; }
+.bs-site { display: flex; align-items: center; gap: 10px; width: 100%; height: 36px; padding: 0 8px; text-align: left; font-size: 14px; line-height: 20px; color: var(--ink); border-radius: var(--radius-sm); }
+.bs-site > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bs-site .ic { width: 16px; height: 16px; color: var(--ink-faint); }
+:is(.bs-row, .bs-site) .bp-ico { width: 18px; height: 18px; font-size: 11px; background: var(--paper-sunk); border-radius: var(--radius-sm); }
+/* Unity's own pages: there from the first day, so an empty browser is not an empty page */
+.bs-docs { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.bs-doc { display: flex; align-items: center; gap: 12px; min-width: 0; height: 60px; padding: 0 14px; text-align: left; background: var(--paper-raised); border-radius: var(--radius-md); clip-path: var(--clip-sm); }
+.bs-doc:hover { background: var(--paper-sunk); }
+.bs-doc:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; }
+.bs-doc > .ic { width: 20px; height: 20px; color: var(--ink-faint); }
+.bs .bp-suggest { z-index: 3; }

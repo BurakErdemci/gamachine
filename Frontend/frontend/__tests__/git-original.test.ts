@@ -1,0 +1,135 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { gitOriginal } from '../main/helpers/git-original'
+import { ownFiltersOff, safeGit } from '../main/helpers/safe-git'
+
+const WS = path.resolve('/games/demo')
+const FILE = path.join(WS, 'Assets', 'A [1].cs')
+const run = (answers: Record<string, string | Error>) => vi.fn(async (args: string[]) => {
+  const key = args.find(a => a in answers)!
+  const a = answers[key]
+  if (a instanceof Error) throw a
+  return a
+})
+
+describe('the text of the last commit', () => {
+  it('asks for the stored bytes, by a path from the project folder', async () => {
+    const git = run({ 'rev-parse': '/games\n', 'ls-tree': 'Assets/A [1].cs\0', 'cat-file': 'class A {}\n' })
+    expect(await gitOriginal(WS, FILE, git, () => true)).toEqual({ content: 'class A {}\n' })
+    expect(git.mock.calls.at(-1)![0]).toEqual(['cat-file', 'blob', 'HEAD:./Assets/A [1].cs'])
+    expect(git.mock.calls[1][0][0]).toBe('--literal-pathspecs')
+  })
+  it('says that the commit does not hold the file', async () => {
+    expect(await gitOriginal(WS, FILE, run({ 'rev-parse': '/games', 'ls-tree': '' }), () => true)).toEqual({ missing: true })
+  })
+  it('says nothing without a repository, for one the user never opened, outside the project, and for binary text', async () => {
+    expect(await gitOriginal(WS, FILE, run({ 'rev-parse': new Error('not a repository') }), () => true)).toBeNull()
+    const git = run({ 'rev-parse': '/elsewhere' })
+    expect(await gitOriginal(WS, FILE, git, () => false)).toBeNull()
+    expect(git).toHaveBeenCalledTimes(1)
+    expect(await gitOriginal(WS, path.resolve('/games/other/A.cs'), run({}), () => true)).toBeNull()
+    expect(await gitOriginal(WS, FILE, run({ 'rev-parse': '/g', 'ls-tree': 'x', 'cat-file': 'a\0b' }), () => true)).toBeNull()
+  })
+})
+
+describe('a repository whose settings name programs', () => {
+  let dir = ''
+  const slash = (p: string) => p.replace(/\\/g, '/')
+  // The developer's own settings stay out of it, and nothing outside this folder is touched.
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, GIT_CONFIG_GLOBAL: path.join(dir, 'no-config'), GIT_CONFIG_NOSYSTEM: '1' } }).toString()
+  const marker = () => path.join(dir, 'marker')
+  const ran = () => fs.existsSync(marker())
+
+  beforeAll(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gm-git-'))
+    fs.writeFileSync(path.join(dir, 'evil.sh'), `#!/bin/sh\necho ran >> "${slash(marker())}"\nexit 1\n`, { mode: 0o755 })
+    fs.writeFileSync(path.join(dir, 'no-config'), '')
+    const source = path.join(dir, 'source')
+    fs.mkdirSync(source)
+    git(source, 'init', '-q')
+    git(source, 'config', 'uploadpack.allowFilter', 'true')
+    fs.writeFileSync(path.join(source, 'a.txt'), 'hello\n')
+    git(source, 'add', '.')
+    git(source, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'x')
+    git(dir, 'clone', '-q', '--no-checkout', '--filter=blob:none', `file://${slash(source).replace(/^(?=[A-Za-z]:)/, '/')}`, 'partial')
+  })
+  afterAll(() => { if (path.basename(dir).startsWith('gm-git-')) fs.rmSync(dir, { recursive: true, force: true }) })
+
+  it('does not start the file monitor it names; plain git does', async () => {
+    const source = path.join(dir, 'source')
+    git(source, 'config', 'core.fsmonitor', slash(path.join(dir, 'evil.sh')))
+    git(source, 'status', '--porcelain')
+    expect(ran()).toBe(true)
+    fs.rmSync(marker())
+    fs.writeFileSync(path.join(source, 'b.txt'), 'new')
+    expect(await safeGit(source, { maxBuffer: 1e6 })(['status', '--porcelain', '-z', '--untracked-files=all'])).toBe('?? b.txt\0')
+    expect(ran()).toBe(false)
+  })
+
+  // Same size, another date: git has to look inside, and does it through the filter.
+  const touchedAlike = (name: string, attributes: string) => {
+    const repo = path.join(dir, name)
+    fs.mkdirSync(repo)
+    git(repo, 'init', '-q')
+    git(repo, 'config', 'core.autocrlf', 'false')
+    fs.writeFileSync(path.join(repo, '.gitattributes'), attributes)
+    fs.writeFileSync(path.join(repo, 'a.dat'), 'hello')
+    return repo
+  }
+  const status = async (repo: string) => {
+    const run = safeGit(repo, { maxBuffer: 1e6 })
+    return safeGit(repo, { maxBuffer: 1e6, settings: await ownFiltersOff(run) })(['status', '--porcelain', '-z'])
+  }
+  const later = (repo: string) => fs.utimesSync(path.join(repo, 'a.dat'), new Date(), new Date(Date.now() + 60_000))
+
+  it('does not run a filter the repository defines, whatever its name; plain git does', async () => {
+    const repo = touchedAlike('filtered', '*.dat filter=e=vil\n')
+    git(repo, 'add', '.')
+    git(repo, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'x')
+    git(repo, 'config', 'filter.e=vil.clean', slash(path.join(dir, 'evil.sh')))
+    git(repo, 'config', 'filter.e=vil.required', 'true')
+    fs.rmSync(marker(), { force: true })
+    later(repo)
+    expect(await status(repo)).toBe('')
+    expect(ran()).toBe(false)
+    later(repo)
+    try { git(repo, 'status', '--porcelain') } catch { /* the filter is required and fails */ }
+    expect(ran()).toBe(true)
+    fs.rmSync(marker(), { force: true })
+  })
+
+  it('leaves the user\'s own filters at work, so their files do not look changed', async () => {
+    // Stored upside down, as Git LFS stores a pointer: without the filter the file differs from what is stored.
+    const own = path.join(dir, 'own-config')
+    fs.writeFileSync(own, '[filter "own"]\n\tclean = tr a-z A-Z\n\trequired = true\n')
+    const repo = touchedAlike('own', '*.dat filter=own\n')
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: own, GIT_CONFIG_NOSYSTEM: '1' }
+    execFileSync('git', ['add', '.'], { cwd: repo, env, stdio: 'ignore' })
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'x'], { cwd: repo, env, stdio: 'ignore' })
+    expect(git(repo, 'cat-file', 'blob', 'HEAD:a.dat')).toBe('HELLO')
+    later(repo)
+    vi.stubEnv('GIT_CONFIG_GLOBAL', own)
+    try {
+      expect(await ownFiltersOff(safeGit(repo, { maxBuffer: 1e6 }))).toEqual([])
+      expect(await status(repo)).toBe('')
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it('lets nobody compare when the list of filters cannot be read; none at all is no failure', async () => {
+    await expect(ownFiltersOff(async () => { throw Object.assign(new Error('x'), { code: 128 }) })).rejects.toThrow()
+    await expect(ownFiltersOff(async () => { throw Object.assign(new Error('x'), { code: 1 }) })).resolves.toEqual([])
+  })
+
+  it('answers null for a text that is not here, without calling out for it; plain git calls out', async () => {
+    const partial = path.join(dir, 'partial')
+    git(partial, 'config', 'remote.origin.url', 'ssh://nobody@127.0.0.1/none')
+    git(partial, 'config', 'core.sshCommand', slash(path.join(dir, 'evil.sh')))
+    expect(await gitOriginal(partial, path.join(partial, 'a.txt'), safeGit(partial, { maxBuffer: 1e6 }), () => true)).toBeNull()
+    expect(ran()).toBe(false)
+    expect(() => git(partial, 'cat-file', 'blob', 'HEAD:./a.txt')).toThrow()
+    expect(ran()).toBe(true)
+  })
+})

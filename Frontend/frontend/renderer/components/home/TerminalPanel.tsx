@@ -8,6 +8,7 @@ import { useAutoScroll } from '../../hooks/home/useAutoScroll';
 import { isLight, onThemeChange, readColorTokens, readToken } from '../../lib/themeTokens';
 import { useAppearance } from '../../lib/appearance';
 import { announceCopied } from '../../lib/copyOnSelect';
+import { isWindowsPlatform } from '../../lib/platformKeys';
 
 interface TerminalPanelProps {
   id: string;
@@ -27,6 +28,8 @@ interface TerminalPanelProps {
   /** Show this tab (the guide's `drawer:<tab>` step). A new object each time, so asking for the
    *  tab the user has since left still switches back to it. */
   tabRequest?: { tab: DrawerTab } | null;
+  /** Changes when a piece of the agent's work is over: the closed strip then looks at Unity's console once. */
+  pulse?: string | number;
   /** Reports the drawer's active tab, so the guide can put it back when a topic ends. */
   onTabChange?: (tab: DrawerTab) => void;
 }
@@ -86,16 +89,31 @@ const levelOf = (entry: any): 'error' | 'warning' | 'log' => {
   return 'log';
 };
 
+/** `Assets/Scripts/Room.cs:88` or `Room.cs(88,12)`: where a line of the console points. */
+export function placeIn(text: string): { file: string; line: number } | null {
+  const m = /((?:Assets|Packages)[\\/][^:*?"<>|\n]*?\.cs)(?::(\d+)|\((\d+)(?:,\d+)?\))/.exec(text);
+  return m ? { file: m[1], line: Number(m[2] ?? m[3]) } : null;
+}
+const textOf = (entry: any) => String(entry?.message || entry?.text || JSON.stringify(entry)).trimEnd();
+
+/** Errors after the entry somebody saw last; all of them when that one is not in the list any more. */
+export function newErrors(entries: any[], seen: string | null): any[] {
+  const from = seen === null ? -1 : entries.map(e => textOf(e)).lastIndexOf(seen);
+  return entries.slice(from + 1).filter(e => levelOf(e) === 'error');
+}
+
 // ── Konsol: the Unity console stream ─────────────────────────────────────────
 const FILTER_KEY: Record<'all' | 'log' | 'warning' | 'error', TKey> = {
   all: 'terminal.filterAll', log: 'terminal.filterLog', warning: 'terminal.filterWarning', error: 'terminal.filterError',
 };
 
-const ConsolePane: React.FC<{ apiUrl?: string; sessionToken?: string; unityConnected?: boolean }> = ({ apiUrl, sessionToken, unityConnected }) => {
+const ConsolePane: React.FC<{ apiUrl?: string; sessionToken?: string; unityConnected?: boolean; onSeen?: (entries: any[]) => void; onPlace?: (place: { file: string; line: number }) => void }> = ({ apiUrl, sessionToken, unityConnected, onSeen, onPlace }) => {
   const { t: ceviri } = useLang();
   const [entries, setEntries] = useState<any[]>([]);
   const [filter, setFilter] = useState<'all' | 'log' | 'warning' | 'error'>('all');
   const autoScroll = useAutoScroll();
+  const seen = useRef(onSeen);
+  seen.current = onSeen;
 
   useEffect(() => {
     if (!apiUrl || !sessionToken || !unityConnected) return;
@@ -105,7 +123,9 @@ const ConsolePane: React.FC<{ apiUrl?: string; sessionToken?: string; unityConne
           headers: { 'X-Session-Token': sessionToken }
         });
         if (res.data.connected && Array.isArray(res.data.logs)) {
-          setEntries(res.data.logs.slice(-200));
+          const rows = res.data.logs.slice(-200);
+          setEntries(rows);
+          seen.current?.(rows);
         }
       } catch { /* Unity bağlı değil */ }
     };
@@ -138,11 +158,21 @@ const ConsolePane: React.FC<{ apiUrl?: string; sessionToken?: string; unityConne
       <div className="con-list" onScroll={autoScroll.onScroll} style={{ overflow: 'auto', flex: 1, minHeight: 0 }}>
         {filtered.length === 0 ? (
           <p className="prob-note">{ceviri('terminal.unityConsoleEmpty')}</p>
-        ) : filtered.map((entry, i) => (
-          <div key={i} className="con-row" data-level={levelOf(entry)}>
-            {entry.message || entry.text || JSON.stringify(entry)}
-          </div>
-        ))}
+        ) : filtered.map((entry, i) => {
+          // Unity puts the stack under the message: the first line is what happened, the rest where it came from.
+          const text = textOf(entry);
+          const cut = text.indexOf('\n');
+          const place = placeIn(text);
+          return (
+            <div key={i} className="con-row" data-level={levelOf(entry)}>
+              <span>
+                <span className="con-say">{cut < 0 ? text : text.slice(0, cut)}</span>
+                {cut >= 0 && <span className="con-trail">{text.slice(cut + 1)}</span>}
+                {place && onPlace && <button type="button" className="con-place" onClick={() => onPlace(place)}>{place.file.split(/[\\/]/).pop()}:{place.line}</button>}
+              </span>
+            </div>
+          );
+        })}
         <div ref={autoScroll.endRef} />
       </div>
     </>
@@ -200,6 +230,8 @@ const ConnectionsPane: React.FC<{ apiUrl?: string }> = ({ apiUrl }) => {
   </>;
 };
 const DEFAULT_HEIGHT = 228;
+/** The shell main starts (terminalShell); on Windows every chip said "zsh" over a PowerShell. */
+const shellName = () => (isWindowsPlatform() ? 'PowerShell' : 'zsh');
 
 /**
  * The terminal drawer at the foot of the workspace (mockup `.term`, KARAKTER 13B): Terminal /
@@ -213,7 +245,7 @@ const DEFAULT_HEIGHT = 228;
  */
 export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   id, isOpen, onClose, onOpen, workspacePath, problems = [], problemsKnown = false, onProblemClick,
-  apiUrl, sessionToken, unityConnected, tabRequest, onTabChange
+  apiUrl, sessionToken, unityConnected, tabRequest, onTabChange, pulse
 }) => {
   const { t: ceviri } = useLang();
   const { appearance } = useAppearance();
@@ -228,6 +260,41 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   const [isResizing, setIsResizing] = useState(false);
   // #5 katla: the body folds open once per opening.
   const [opening, setOpening] = useState(false);
+
+  // What the closed strip has to say. The console is asked once when Unity connects and once after each piece of
+  // work, never on a clock; the terminal says so itself when something is written while nobody looks.
+  const lookingAt = isOpen ? tab : null;
+  const looking = useRef(lookingAt);
+  looking.current = lookingAt;
+  const seenEntry = useRef<string | null>(null);
+  const [fresh, setFresh] = useState<any[]>([]);
+  const onSeen = useCallback((rows: any[]) => { seenEntry.current = rows.length ? textOf(rows[rows.length - 1]) : null; setFresh(was => (was.length ? [] : was)); }, []);
+  const first = useRef(true);
+  useEffect(() => {
+    if (!apiUrl || !sessionToken || !unityConnected || looking.current === 'konsol') return;
+    let alive = true;
+    axios.get(`${apiUrl}/mcp/unity/console`, { headers: { 'X-Session-Token': sessionToken } }).then(res => {
+      if (!alive || !res?.data?.connected || !Array.isArray(res.data.logs)) return;
+      const rows = res.data.logs.slice(-200);
+      // What stood there before the window opened is not news.
+      if (first.current) { first.current = false; onSeen(rows); return; }
+      if (looking.current !== 'konsol') setFresh(newErrors(rows, seenEntry.current));
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [pulse, apiUrl, sessionToken, unityConnected, onSeen]);
+  const [written, setWritten] = useState<'now' | 'since' | null>(null);
+  const quiet = useRef<ReturnType<typeof setTimeout>>();
+  // A shell greets with its prompt when the drawer first opens, on whichever tab: no news before it was ever looked at.
+  const met = useRef(false);
+  if (lookingAt === 'terminal') met.current = true;
+  const onOutput = useCallback(() => {
+    if (looking.current === 'terminal' || !met.current) return;
+    setWritten('now');
+    clearTimeout(quiet.current);
+    quiet.current = setTimeout(() => setWritten(w => (w ? 'since' : w)), 1200);
+  }, []);
+  useEffect(() => () => clearTimeout(quiet.current), []);
+  useEffect(() => { if (lookingAt === 'terminal') setWritten(null); }, [lookingAt]);
 
   // Multi-session Terminal State
   const [sessions, setSessions] = useState<TerminalSession[]>([]);
@@ -267,7 +334,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     if (isOpen && sessions.length === 0) {
       const initialId = id || `term-${Date.now()}`;
       setSessions([
-        { id: initialId, name: 'zsh', cwd: workspacePath }
+        { id: initialId, name: shellName(), cwd: workspacePath }
       ]);
       setActiveSessionId(initialId);
     }
@@ -339,6 +406,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       // IPC listeners
       const unsubscribeData = ipc.on(`terminal-data-${sId}`, (data: string) => {
         term.write(data);
+        onOutput();
       });
 
       term.onData((data) => {
@@ -473,7 +541,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     const newId = `term-${Date.now()}`;
     const newSession = {
       id: newId,
-      name: `zsh (${sessions.length + 1})`,
+      name: `${shellName()} (${sessions.length + 1})`,
       cwd: workspacePath,
     };
     setSessions(prev => [...prev, newSession]);
@@ -561,12 +629,17 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
             >
               {tid === 'terminal' && <Ic className="ic ic-sm"><path d="M4 6l4 4-4 4M10 14.5h6" /></Ic>}
               {ceviri(label)}
-              {tid === 'sorunlar' && problems.length > 0 && <span className="term-n num">{problems.length}</span>}
+              {tid === 'sorunlar' && problems.length > 0 && <span className="term-n num" data-bad={errors > 0 || undefined}>{problems.length}</span>}
+              {tid === 'konsol' && fresh.length > 0 && <span className="term-n num" data-bad="" aria-label={ceviri(fresh.length === 1 ? 'terminal.errorOne' : 'terminal.errors', { sayi: fresh.length })}>{fresh.length}</span>}
+              {tid === 'terminal' && written && <span className={`status ${written === 'now' ? 'status-running' : 'status-ok'}`} role="img" aria-label={ceviri(written === 'now' ? 'terminal.writing' : 'terminal.wrote')} title={ceviri(written === 'now' ? 'terminal.writing' : 'terminal.wrote')} />}
             </button>
           ))}
         </div>
-        {problemsKnown && (
-          <span className="term-last">
+        {/* Silent while there is nothing: then only the counts beside the names speak. */}
+        {!isOpen && fresh.length > 0 ? (
+          <button type="button" className="term-last term-say" title={textOf(fresh[fresh.length - 1])} onClick={() => pickTab('konsol')}>{textOf(fresh[fresh.length - 1]).split('\n')[0]}</button>
+        ) : problemsKnown && (
+          <span className="term-last" data-calm={problems.length === 0 || undefined}>
             <span className="tl-full">{ceviri('terminal.statusFull', { durum: counts })}</span>
             <span className="tl-short">{counts}</span>
           </span>
@@ -641,7 +714,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
           <div className="term-pane" data-term="konsol">
             {/* Polls only while it is on screen, as the old Debug Console tab did. */}
             {isOpen && tab === 'konsol' && (
-              <ConsolePane apiUrl={apiUrl} sessionToken={sessionToken} unityConnected={unityConnected} />
+              <ConsolePane apiUrl={apiUrl} sessionToken={sessionToken} unityConnected={unityConnected} onSeen={onSeen} onPlace={onProblemClick} />
             )}
           </div>
 

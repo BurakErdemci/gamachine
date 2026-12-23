@@ -2,6 +2,7 @@ import React from 'react';
 import { FileEntry } from './types';
 import { useLang } from '../../lib/i18n';
 import { routeForFile } from '../model-viewer/extensions';
+import { FoldLabel, useFold } from './Fold';
 
 interface FileTreeProps {
   entries: FileEntry[];
@@ -44,6 +45,7 @@ const Glyph = ({ d, className = 'ic' }: { d: React.ReactNode; className?: string
 );
 export const FT_ICON = {
   file: <><path d="M5.5 2.8h6l3 3v11.4h-9z" /><path d="M11.5 2.8v3h3" /></>,
+  code: <path d="M7.2 6L3.5 10l3.7 4M12.8 6l3.7 4-3.7 4" />,
   scene: <><path d="M3 15.5l4.5-6 3 4 2-2.5 4.5 4.5z" /><circle cx="13.5" cy="6" r="1.6" /></>,
   cube: <><path d="M10 3l6 3.3v7.4L10 17l-6-3.3V6.3z" /><path d="M4 6.3l6 3.3 6-3.3M10 9.6V17" /></>,
   film: <><rect x="3" y="4" width="14" height="12" rx="1" /><path d="M6.5 4v12M13.5 4v12M3 8h3.5M3 12h3.5M13.5 8H17M13.5 12H17" /></>,
@@ -56,8 +58,9 @@ export const FT_ICON = {
   trash: <><path d="M4.5 6h11M8 6V4.5h4V6M6 6l.7 10h6.6L14 6" /></>,
 };
 
-const fileGlyph = (ext: string) => {
+export const fileGlyph = (ext: string) => {
   const e = ext.toLowerCase();
+  if (['.cs', '.shader', '.hlsl', '.compute', '.cginc', '.js', '.ts', '.py', '.uss', '.uxml', '.json'].includes(e)) return FT_ICON.code;
   if (e === '.unity' || e === '.prefab') return FT_ICON.scene;
   if (['.fbx', '.obj', '.blend', '.dae', '.3ds', '.gltf', '.glb', '.stl'].includes(e)) return FT_ICON.cube;
   if (['.anim', '.controller', '.overridecontroller', '.playable', '.mask'].includes(e)) return FT_ICON.film;
@@ -218,12 +221,13 @@ export type ProjectFilesProps = Omit<FileTreeProps, 'entries'> & {
   showMenu: boolean;
 };
 
-const baseName = (p: string | null | undefined) => (p ? p.split(/[\/]/).filter(Boolean).pop() : undefined);
+const UNITY_DIRS = new Set(['library', 'logs', 'temp', 'obj', 'usersettings']);
+/** What Unity writes for itself at the top of a project: nobody comes to the panel for it. */
+const unityOwn = (e: FileEntry) => (e.isDirectory ? UNITY_DIRS.has(e.name.toLowerCase()) : /\.(?:csproj|slnx?)$/i.test(e.name));
 
 /**
- * The Files block: open folder / open file, the project root with its create buttons, the tree
- * and its menu. The sidebar's Files tab and the workspace's Dosyalar tab both draw this, so the
- * two cannot drift apart.
+ * The project tree with its tools. Assets comes first and Unity's own folders wait behind one row: a
+ * project opened with eleven folders in alphabetical order, and the game was the second of them.
  */
 export const ProjectFiles: React.FC<ProjectFilesProps> = (props) => {
   const { t } = useLang();
@@ -231,31 +235,51 @@ export const ProjectFiles: React.FC<ProjectFilesProps> = (props) => {
     rootFolderPath, fileTree, openFolder, openFilePicker, treeContextMenu, setTreeContextMenu, showMenu,
     treeCreating, treeCreateValue, setTreeCreateValue, submitTreeCreate, setTreeCreating, startTreeCreate,
   } = props;
+  const [open, toggle] = useFold('project', true);
+  const [ownOpen, toggleOwn] = useFold('unityOwn', false);
+  const assets = fileTree.filter(e => e.isDirectory && e.name === 'Assets');
+  const own = assets.length ? fileTree.filter(unityOwn) : [];
+  const rest = assets.length ? [...assets, ...fileTree.filter(e => !assets.includes(e) && !own.includes(e))] : fileTree;
+  const tools = (
+    <>
+      <button type="button" onClick={openFolder} className="ft-tool">{t('sidebar.openFolder')}</button>
+      <button type="button" onClick={openFilePicker} className="ft-tool">{t('sidebar.openFile')}</button>
+    </>
+  );
   return (
     <div className="ftree" onClick={() => treeContextMenu && setTreeContextMenu(null)}>
-      <div className="ft-tools">
-        <button type="button" onClick={openFolder} className="ft-tool"><Glyph d={FT_ICON.folder} className="ic ic-sm" /> {t('sidebar.openFolder')}</button>
-        <button type="button" onClick={openFilePicker} className="ft-tool"><Glyph d={FT_ICON.file} className="ic ic-sm" /> {t('sidebar.openFile')}</button>
-      </div>
       {rootFolderPath ? (
         <div>
           <div className="ft-head">
-            <h3 className="ws-label"><span>{baseName(rootFolderPath)}</span></h3>
+            <h3 className="ws-label"><FoldLabel open={open} onToggle={toggle} title={rootFolderPath}>{t('desk.project')}</FoldLabel></h3>
+            {tools}
             <button type="button" className="ft-act" aria-label={t('sidebar.newFile')} title={t('sidebar.newFile')}
-              onClick={(e) => { e.stopPropagation(); startTreeCreate(rootFolderPath, 'file'); }}><Glyph d={FT_ICON.plus} /></button>
+              onClick={(e) => { e.stopPropagation(); if (!open) toggle(); startTreeCreate(rootFolderPath, 'file'); }}><Glyph d={FT_ICON.plus} /></button>
             <button type="button" className="ft-act" aria-label={t('sidebar.newFolder')} title={t('sidebar.newFolder')}
-              onClick={(e) => { e.stopPropagation(); startTreeCreate(rootFolderPath, 'folder'); }}><Glyph d={FT_ICON.folderPlus} /></button>
+              onClick={(e) => { e.stopPropagation(); if (!open) toggle(); startTreeCreate(rootFolderPath, 'folder'); }}><Glyph d={FT_ICON.folderPlus} /></button>
           </div>
-          {treeCreating?.parentPath === rootFolderPath && (
+          {open && treeCreating?.parentPath === rootFolderPath && (
             <div className="ft-row">
               <Glyph d={treeCreating.type === 'file' ? FT_ICON.file : FT_ICON.folder} />
               <input autoFocus value={treeCreateValue} onChange={e => setTreeCreateValue(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') submitTreeCreate(); if (e.key === 'Escape') { e.preventDefault(); setTreeCreating(null); } }} onBlur={() => setTreeCreating(null)} className="ft-input" />
             </div>
           )}
-          <FileTree {...props} entries={fileTree} />
+          {open && <FileTree {...props} entries={rest} />}
+          {open && own.length > 0 && (
+            <>
+              <button type="button" className="ft-row ft-dir ft-own" aria-expanded={ownOpen} onClick={toggleOwn}>
+                <Glyph d={FT_ICON.chev} className="ic ft-chev" />
+                <span className="ft-name">{t('desk.unityOwn')}</span><span className="ws-count">{own.length}</span>
+              </button>
+              {ownOpen && <div className="ft-ownlist"><FileTree {...props} entries={own} depth={1} /></div>}
+            </>
+          )}
         </div>
       ) : (
-        <p className="ft-empty">{t('sidebar.emptyFolder')}</p>
+        <>
+          <p className="ft-empty">{t('sidebar.emptyFolder')}</p>
+          <div className="ft-tools">{tools}</div>
+        </>
       )}
       {showMenu && (
         <TreeContextMenu menu={treeContextMenu} startTreeCreate={startTreeCreate} startRename={props.startRename} handleTreeDelete={props.handleTreeDelete} />

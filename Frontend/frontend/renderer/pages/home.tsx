@@ -32,6 +32,11 @@ import { InspectorPane } from '../components/home/InspectorPane';
 import { useSceneEditorSetting } from '../lib/sceneEditor';
 import { useSceneEditor } from '../hooks/home/useSceneEditor';
 import { ProjectFiles } from '../components/home/FileTree';
+import { DeskEmpty, DeskFiles, DeskNews, DeskShot, DeskShots } from '../components/home/Desk';
+import { useDesk } from '../hooks/home/useDesk';
+import { chatWork, fileKey } from '../lib/chatWork';
+import { useUnityVersion } from '../components/home/ChatRowParts';
+import { useReview } from '../hooks/home/useReview';
 import { ControlPanel, ThinkingLevel, EffortCaps } from '../components/home/ControlPanel';
 import { SessionReportPanel } from '../components/home/SessionReportPanel';
 import { UnityMcpToggle } from '../components/home/UnityMcpToggle';
@@ -137,6 +142,7 @@ const ModelPreviewPanel = dynamic(() => import('../components/model-viewer/Model
 const ImagePreviewPanel = dynamic(() => import('../components/image-viewer/ImagePreviewPanel'), { ssr: false });
 
 const ipc = typeof window !== 'undefined' ? (window as any).ipc : null;
+const NO_STEPS: never[] = [];
 const globalStyles = `
   .custom-scrollbar::-webkit-scrollbar { width: 6px; height: 6px; }
   .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
@@ -767,7 +773,11 @@ export default function Home() {
   // already open must still bring a closed panel back, which an effect on the opened path cannot
   // do because the path did not change (P2 audit). Text goes to Kod, images and models to
   // Önizleme; from the narrow width both open at half (mockup HOOKS round 7).
+  // The Kod tab shows a file's change when it was reached as one, and its text otherwise (useReview).
+  const [reviewOn, setReviewOn] = useState(false);
+  const [goTo, setGoTo] = useState<{ path: string; line: number } | null>(null);
   const openInPanel = useCallback((path: string) => {
+    setReviewOn(false);
     wsReveal(tabForPath(path));
     void fs.openFile(path);
   }, [wsReveal, fs.openFile]);
@@ -803,6 +813,24 @@ export default function Home() {
     setSeen(null);
   }, [fs.workspacePath]);
 
+  // What the chat on screen did: the right panel starts from it (components/home/Desk.tsx).
+  const desk = useDesk({ chat: chat.activeConvId, messages: chat.messages, loading: chat.loading, helpers: helpers.helpers, project: fs.workspacePath });
+  // A step that is over may have left an error in Unity: a new number for each one that ended, and for the turn itself.
+  const drawerPulse = `${chat.activeConvId} ${chat.loading} ${(chat.loading && chat.messages[chat.messages.length - 1]?.tool_calls?.filter(s => s.success !== undefined && /unity|script|play/i.test(s.tool)).length) || 0}`;
+  const unityVersion = useUnityVersion(fs.workspacePath);
+  const openForReview = useCallback((path: string, quiet?: boolean) => { if (!quiet) wsReveal(tabForPath(path)); void fs.openFile(path); }, [wsReveal, fs.openFile]);
+  const lastAnswer = chat.loading ? chat.messages[chat.messages.length - 1] : null;
+  const review = useReview({
+    chat: chat.activeConvId, desk, path: fs.openedFilePath, code: fs.code, dirty: fs.isDirty, project: fs.workspacePath, git: !!fs.gitStatus?.isRepo,
+    on: reviewOn, setOn: setReviewOn, open: openForReview, steps: (lastAnswer?.role === 'assistant' && lastAnswer.tool_calls) || NO_STEPS,
+  });
+  // A file named in the chat was most often just changed there: then the change is what is asked for.
+  const deskFiles = useRef(desk.files);
+  deskFiles.current = desk.files;
+  const { look: lookAtFile } = review;
+  const openFromChat = useCallback((path: string) => (deskFiles.current.some(f => fileKey(f.path) === fileKey(path)) ? lookAtFile(path) : openInPanel(path)), [lookAtFile, openInPanel]);
+  useEffect(() => { if (conversationsReady && chat.conversations.length) chatWork.keep(chat.conversations.map(c => c.id)); }, [conversationsReady, chat.conversations]);
+
   // Sahne's "Changed files" uses the file tree's git status. Lowercase keys
   // match the workspace and seen record. Original paths supply the row and its open action.
   const changedFiles = useMemo(() => {
@@ -829,7 +857,8 @@ export default function Home() {
       out.push({ path: original ?? `${root.replace(/[\\/]+$/, '')}/${rel}`, rel, status });
     }
     out.sort((a, b) => a.rel.localeCompare(b.rel));
-    return { shown: out.slice(0, 200), total: out.length, seenHidden };
+    // All of them: the list folds by folder (lib/changeGroups.ts) and draws only what is open.
+    return { shown: out, total: out.length, seenHidden };
   }, [fs.gitStatus, fs.workspacePath, fs.fileTree, fs.dirContents, seen]);
 
   // --- Desktop notifications (background chats) ---
@@ -887,7 +916,9 @@ export default function Home() {
     // which names nothing on this side of the mount. Same rule as a definition
     // result, in one shared place, so the two return legs cannot drift.
     const hedef = await hostOpenTarget(problem.file);
-    if (hedef) openInPanel(hedef);
+    if (!hedef) return;
+    if (problem.line > 0) setGoTo({ path: hedef, line: problem.line });
+    openInPanel(hedef);
   };
 
   const handleSendMessage = async (msg?: string, images?: string[], videos?: any[], files?: UserFileAttachment[], source?: 'crew') => {
@@ -1295,7 +1326,7 @@ export default function Home() {
     apiBase: API, sessionToken: auth.user?.sessionToken ?? '', showToast: showToast as any, refreshFileTree: fs.refreshFileTree,
     pendingGenFiles: fs.pendingGenFiles, setPendingGenFiles: fs.setPendingGenFiles, pendingDelete: fs.pendingDelete, setPendingDelete: fs.setPendingDelete,
     pendingCommand: chat.pendingCommand, setPendingCommand: chat.setPendingCommand, pendingFix: chat.pendingFix, setPendingFix: chat.setPendingFix,
-    setDiffFile, onOpenFile: openInPanel, setCode: fs.setCode, phonePaired,
+    setDiffFile, onOpenFile: openFromChat, setCode: fs.setCode, phonePaired,
     target: roomAnswer && { id: roomAnswer.id },
     onDecided: (key, verdict, what, more) => {
       if (!roomAnswer) return false;
@@ -1568,7 +1599,7 @@ export default function Home() {
         isSidebarOpen={isSidebarOpen}
         conversations={chat.conversations} activeConvId={chat.activeConvId} convStatus={chat.convStatus}
         crew={crew} crewWorking={crewWorking} crewAsking={helperAsking} openHelperId={roomHelper?.agent_id ?? null} onOpenBranch={openBranch}
-        pausedChat={fuseShown ? chat.activeConvId : null}
+        pausedChat={fuseShown ? chat.activeConvId : null} chatNow={chat.chatNow} unityVersion={unityVersion}
         // Picking a chat (even the one already open) or starting one leaves the profile.
         selectConversation={(...a: Parameters<typeof chat.selectConversation>) => { setProfileOpen(false); closeGuide(); setRoom(null); return chat.selectConversation(...a); }}
         createNewConversation={(...a: Parameters<typeof chat.createNewConversation>) => { setProfileOpen(false); closeGuide(); return chat.createNewConversation(...a); }}
@@ -1777,14 +1808,22 @@ export default function Home() {
           width={ws.width}
           onWidth={ws.setWidth}
           onClose={() => setWsOpen(false)}
-          tabLabels={openHelper ? { yardimci: <HelperTabLabel helper={openHelper} /> } : undefined}
+          tabLabels={{
+            ...(desk.files.length ? { dosyalar: <>{t('ws.tabFiles')}<span className="ws-tab-n" aria-label={t('done.files', { n: desk.files.length })}>{desk.files.length}</span></> } : {}),
+            ...(live.running.bilgisayar || live.running.tarayici ? { canli: <>{t('ws.tabLive')}<span className="status status-running" role="img" aria-label={t('ws.liveRunning')} /></> } : {}),
+            ...(openHelper ? { yardimci: <HelperTabLabel helper={openHelper} /> } : {}),
+          }}
           tabClose={openHelper ? { yardimci: { label: t('ws.closeHelper'), onClose: closeHelperTab } } : undefined}
           panes={{
             ...(editorOn ? { sahne: <InspectorPane inspection={sceneEditor.inspection} loading={sceneEditor.inspectLoading}
               error={sceneEditor.inspectError} stale={sceneEditor.stale} actions={sceneEditor} /> } : {}),
             dosyalar: (
               <>
+              <DeskNews key={`shot-${chat.activeConvId ?? 0}`}>
+                <DeskShot shots={desk.shots} visible={ws.open && ws.tab === 'dosyalar'} workspacePath={fs.workspacePath} onAll={() => { fs.closePreview(); setWsTab('onizleme'); }} />
+              </DeskNews>
               <ChangedFiles
+                desk={desk} chat={chat.activeConvId} review={review} openPath={ws.width === 'dar' || ws.tab === 'dosyalar' ? fs.openedFilePath : null}
                 change={pendingChange} changed={changedFiles.shown} changedTotal={changedFiles.total}
                 seenHidden={changedFiles.seenHidden} onAck={onAckChanges} onShowAll={onShowAllChanges}
                 isRepo={!!fs.gitStatus?.isRepo} workspacePath={fs.workspacePath}
@@ -1809,10 +1848,27 @@ export default function Home() {
                 diff={kodDiff}
                 change={pendingChange}
                 hint={<CsharpProjectHint inProject={csInProject} />}
+                empty={(
+                  <DeskEmpty text={t('desk.codeEmpty')} label={t('desk.codeHere')} action={t('desk.toFiles')} onAction={() => setWsTab('dosyalar')}>
+                    {desk.files.length > 0 && ws.tab === 'kod' && <DeskNews key={chat.activeConvId ?? 0}><DeskFiles desk={desk} root={fs.workspacePath} onOpen={review.look} unseen={review.unseen} /></DeskNews>}
+                  </DeskEmpty>
+                )}
+                review={review}
+                onBack={() => setWsTab('dosyalar')}
+                reviewEditor={review.change && (
+                  <EditorPanel
+                    // A new editor for each text: Monaco 0.55 throws when both texts are swapped under folded regions
+                    // ("startLineNumber 273 cannot be after endLineNumberExclusive 44", 23 Dec 2026).
+                    key={`${fs.openedFilePath} ${review.change.before.length} ${review.change.after.length}`}
+                    code={fs.code} setCode={fs.setCode} openedFilePath={fs.openedFilePath} isEditorFocused={isEditorFocused} setIsEditorFocused={setIsEditorFocused}
+                    workspacePath={fs.workspacePath} problems={[]} reading
+                    diffFile={{ name: fs.openedFilePath ?? '', code: review.change.after, originalCode: review.change.before, suggestedPath: fs.openedFilePath ?? '' }}
+                  />
+                )}
                 fileEditor={(
                   <EditorPanel
                     code={fs.code} setCode={fs.setCode} openedFilePath={fs.openedFilePath} isEditorFocused={isEditorFocused} setIsEditorFocused={setIsEditorFocused}
-                    workspacePath={fs.workspacePath} problems={flattenedProblems} diffFile={null}
+                    workspacePath={fs.workspacePath} problems={flattenedProblems} diffFile={null} goTo={goTo}
                     apiUrl={API} sessionToken={auth.user?.sessionToken} openFile={openInPanel}
                   />
                 )}
@@ -1827,9 +1883,13 @@ export default function Home() {
             ),
             onizleme: (
               <PreviewPane
+                workspacePath={fs.workspacePath} onBack={() => setWsTab('dosyalar')}
                 file={fs.previewFile}
                 kind={previewRoute == null ? null : previewRoute === 'image' || previewRoute === 'blocked-image' ? 'image' : 'model'}
                 onClose={fs.closePreview}
+                empty={desk.shots.length > 0
+                  ? <DeskShots shots={desk.shots} visible={ws.open && ws.tab === 'onizleme'} workspacePath={fs.workspacePath} />
+                  : <DeskEmpty text={t('desk.previewEmpty')} action={t('desk.toFiles')} onAction={() => setWsTab('dosyalar')} />}
                 viewer={fs.previewFile && (previewRoute === 'image' || previewRoute === 'blocked-image'
                   ? <ImagePreviewPanel file={fs.previewFile} workspacePath={fs.workspacePath} />
                   : (
@@ -1853,7 +1913,7 @@ export default function Home() {
                 running={live.running}
                 shown={liveShown}
                 computer={<ComputerLivePanel visible={ws.open && ws.tab === 'canli' && liveView === 'bilgisayar'} />}
-                browser={<><WorkPane api={liveWork} /><BrowserPanel visible={ws.open && ws.tab === 'canli' && liveView === 'tarayici' && !liveWork.watching} conversationId={chat.activeConvId} running={chat.loading} onStop={chat.stopMessage} onNeedChat={() => chat.createNewConversation()} full={browserFull.full} onToggleFull={browserFull.toggle} chatOpen={browserFull.chatOpen} onToggleChat={browserFull.toggleChat} /></>}
+                browser={<><WorkPane api={liveWork} /><BrowserPanel visible={ws.open && ws.tab === 'canli' && liveView === 'tarayici' && !liveWork.watching} conversationId={chat.activeConvId} running={chat.loading} onStop={chat.stopMessage} onNeedChat={() => chat.createNewConversation()} full={browserFull.full} onToggleFull={browserFull.toggle} chatOpen={browserFull.chatOpen} onToggleChat={browserFull.toggleChat} unityVersion={unityVersion} /></>}
               />
             ) } : {}),
             ...(openHelper ? { yardimci: (
@@ -1881,6 +1941,7 @@ export default function Home() {
               sessionToken={auth.user?.sessionToken}
               unityConnected={ai.unityMcpStatus === 'connected'}
               tabRequest={drawerTabRequest}
+              pulse={drawerPulse}
               onTabChange={tab => { drawerTabRef.current = tab; }}
             />
           )}

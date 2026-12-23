@@ -163,8 +163,8 @@ export const ImagePreviewPanel: React.FC<ImagePreviewPanelProps> = ({ file, work
       </div>
       {natural && !errorKey && (
         <p className="pv-meta">
-          <span className="pv-name">{file.name}</span>
-          <span>· {t('preview.imageDimensions', { width: natural.w, height: natural.h })}{byteLength > 0 && ` · ${humanSize(byteLength)}`}</span>
+          <span className="pv-name">{file.name} ·</span>
+          <span>{t('preview.imageDimensions', { width: natural.w, height: natural.h })}{byteLength > 0 && ` · ${humanSize(byteLength)}`}</span>
           <button type="button" onClick={() => setActualSize(v => !v)} className="pv-fit">
             {t(magnified ? 'preview.fitToView' : 'preview.actualSize')}
           </button>

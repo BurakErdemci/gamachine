@@ -1,9 +1,17 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLang, type TKey } from '../../lib/i18n';
 import { WS_TABS, WS_WIDTHS, type WsTab, type WsWidth } from '../../lib/workspacePanel';
 import { lineDelta, type PendingChange } from '../../lib/pendingChange';
 import { CheckIcon } from './ApprovalCard';
-import { FT_ICON } from './FileTree';
+import { FT_ICON, fileGlyph } from './FileTree';
+import { withoutTwins } from '../../lib/changeGroups';
+import { fileKey, sizeOf } from '../../lib/chatWork';
+import type { Desk } from '../../hooks/home/useDesk';
+import { DeskFiles, DeskNews, GitChanges } from './Desk';
+import { FoldLabel, useFold } from './Fold';
+import { StillRobot } from '../robot/Robot';
+import { stripBidi } from '../../lib/modelText';
+import type { Review } from '../../hooks/home/useReview';
 
 /** Mockup line icons (maket index.html symbols), drawn in the current ink. */
 const Ic = ({ children, className = 'ic' }: { children: React.ReactNode; className?: string }) => (
@@ -85,7 +93,35 @@ export function Workspace<T extends WsTab = WsTab>({ open, tab, onTab, width, on
       data-guide="workspace"
     >
       <div className="tex tex-panel" aria-hidden="true" />
+      {/* One row: the tabs are what is read, the panel's own controls stand at its end. Where five tabs do not
+          leave them room they take a line of their own above (panels.css). */}
       <header className="ws-head">
+        <div className="ws-tabs" data-guide="ws-tabs" role="tablist" aria-label={t('ws.tabs')} onKeyDown={onTabKey}>
+          {tabs.map(id => (
+            <React.Fragment key={id}>
+            <button
+              id={`ws-tab-${id}`}
+              type="button"
+              role="tab"
+              className="ws-tab"
+              data-tab={id}
+              aria-selected={tab === id}
+              aria-controls={`ws-pane-${id}`}
+              tabIndex={tab === id ? 0 : -1}
+              onClick={() => onTab(id)}
+            >
+              {tabLabels?.[id] ?? t(TAB_KEY[id])}
+              {id === 'kod' && <span className="ws-tab-mark" role="img" aria-label={t('ws.pendingMark')} />}
+            </button>
+            {tabClose?.[id] && (
+              <button type="button" className="ws-tab-x" aria-label={tabClose[id]!.label} title={tabClose[id]!.label}
+                onClick={tabClose[id]!.onClose}>
+                <Ic>{X_ICON}</Ic>
+              </button>
+            )}
+            </React.Fragment>
+          ))}
+        </div>
         <span className="ws-title">{t('ws.title')}</span>
         <div className="ws-widths" data-guide="ws-widths" role="group" aria-label={t('ws.widths')}>
           {WS_WIDTHS.map(w => (
@@ -107,32 +143,6 @@ export function Workspace<T extends WsTab = WsTab>({ open, tab, onTab, width, on
           <Ic>{X_ICON}</Ic>
         </button>
       </header>
-      <div className="ws-tabs" data-guide="ws-tabs" role="tablist" aria-label={t('ws.tabs')} onKeyDown={onTabKey}>
-        {tabs.map(id => (
-          <React.Fragment key={id}>
-          <button
-            id={`ws-tab-${id}`}
-            type="button"
-            role="tab"
-            className="ws-tab"
-            data-tab={id}
-            aria-selected={tab === id}
-            aria-controls={`ws-pane-${id}`}
-            tabIndex={tab === id ? 0 : -1}
-            onClick={() => onTab(id)}
-          >
-            {tabLabels?.[id] ?? t(TAB_KEY[id])}
-            {id === 'kod' && <span className="ws-tab-mark" role="img" aria-label={t('ws.pendingMark')} />}
-          </button>
-          {tabClose?.[id] && (
-            <button type="button" className="ws-tab-x" aria-label={tabClose[id]!.label} title={tabClose[id]!.label}
-              onClick={tabClose[id]!.onClose}>
-              <Ic>{X_ICON}</Ic>
-            </button>
-          )}
-          </React.Fragment>
-        ))}
-      </div>
       <div className="ws-body">
         {tabs.map(id => (
           <div
@@ -192,6 +202,14 @@ interface KodPaneProps {
   diffEditor: React.ReactNode;
   /** A line over the editor (the C# project hint), or null. */
   hint?: React.ReactNode;
+  /** What stands here while nothing is open. */
+  empty?: React.ReactNode;
+  /** How the open file was before, and its place among this chat's files (useReview). */
+  review?: Review;
+  /** The editor of that change. */
+  reviewEditor?: React.ReactNode;
+  /** Back to where the files are listed. */
+  onBack?: () => void;
 }
 
 /**
@@ -200,7 +218,7 @@ interface KodPaneProps {
  * the card's own handlers (lib/pendingChange.ts), so the card and the strip are one decision.
  */
 export const KodPane: React.FC<KodPaneProps> = ({
-  workspacePath, openedFilePath, isDirty, onSave, onCloseFile, diff, change, fileEditor, diffEditor, hint,
+  workspacePath, openedFilePath, isDirty, onSave, onCloseFile, diff, change: waiting, fileEditor, diffEditor, hint, empty, review, reviewEditor, onBack,
 }) => {
   const { t } = useLang();
   const [view, setView] = useState<'file' | 'diff'>(diff ? 'diff' : 'file');
@@ -215,56 +233,85 @@ export const KodPane: React.FC<KodPaneProps> = ({
   const delta = diff ? lineDelta(diff.original, diff.modified) : null;
   const fresh = !!diff && !diff.original;
 
+  // A file that did not exist has nothing to compare with: its text is the change.
+  const change = review?.change ?? null;
+  const reviewing = shown === 'file' && !!review?.on && !!change && change.source !== 'new';
+  const about = shown === 'diff' && dPath ? dPath : file;
+  const size = shown === 'diff' ? delta : change && (reviewing || change.source === 'new') ? sizeOf(change.before, change.after) : review?.file?.size ?? null;
+  const by = shown === 'file' ? review?.file?.by : undefined;
+
   return (
     <>
-      {(file || diff) && (
-        <div className="ed-tabs" data-guide="ws-code-tabs" role="tablist" aria-label={t('ws.openFiles')}>
-          {file && (
-            <div className="ed-tab" role="tab" aria-selected={shown === 'file'} data-file="file">
-              <button type="button" className="ed-tab-pick" onClick={() => setView('file')}>
-                <Ic className="ic ic-sm">{FT_ICON.file}</Ic>{file.name}
-                {isDirty && <span className="ed-dirty" role="img" aria-label={t('ws.unsaved')} />}
+      {about && (
+        <div className="ed-head" data-guide="ws-code-tabs">
+          {onBack && (
+            <button type="button" className="ed-btn" aria-label={t('review.back')} title={t('review.back')} onClick={onBack}>
+              <Ic><path d="M12 5l-5 5 5 5" /></Ic>
+            </button>
+          )}
+          {/* A change that waits beside an open file: the two are tabs, as ever. */}
+          {file && diff && dPath ? (
+            <div className="ed-tabs" role="tablist" aria-label={t('ws.openFiles')}>
+              <button type="button" role="tab" className="ed-tab" aria-selected={shown === 'file'} data-file="file" onClick={() => setView('file')}>
+                <span>{file.name}</span>{isDirty && <span className="ed-dirty" role="img" aria-label={t('ws.unsaved')} />}
               </button>
-              <button type="button" className="ed-tab-x" aria-label={t('ws.closeFile', { ad: file.name })} title={t('ws.closeFile', { ad: file.name })} onClick={onCloseFile}>
-                <Ic>{X_ICON}</Ic>
+              <button type="button" role="tab" className="ed-tab" aria-selected={shown === 'diff'} data-file="diff" onClick={() => setView('diff')}>
+                <span>{dPath.name}</span><span className="ws-tab-mark" aria-hidden="true" />
               </button>
             </div>
-          )}
-          {diff && dPath && (
-            <div className="ed-tab" role="tab" aria-selected={shown === 'diff'} data-file="diff">
-              <button type="button" className="ed-tab-pick" onClick={() => setView('diff')}>
-                <Ic className="ic ic-sm">{FT_ICON.file}</Ic>{dPath.name}
-                <span className="ws-tab-mark" aria-hidden="true" />
-              </button>
+          ) : (
+            <div className="ed-id" title={shown === 'file' ? openedFilePath ?? undefined : diff?.path}>
+              <span className="ed-name"><span>{about.name}</span>{shown === 'file' && isDirty && <span className="ed-dirty" role="img" aria-label={t('ws.unsaved')} />}</span>
+              <span className="ed-sub">
+                {size && (size.add > 0 || size.del > 0) && (
+                  <span className="diff">{size.add > 0 && <span className="add">+{size.add}</span>}{size.del > 0 && <span className="del">−{size.del}</span>}</span>
+                )}
+                {shown === 'diff' && <span className="ed-kind">{t(fresh ? 'ws.kindNew' : 'ws.kindChange')}</span>}
+                {shown === 'file' && change && (reviewing || change.source === 'new') && <span className="ed-kind">{t(`review.${change.source}`)}</span>}
+                {shown === 'file' && !change && KIND_KEY[extOf(about.name)] && <span className="ed-kind">{t(KIND_KEY[extOf(about.name)])}</span>}
+                {by && <span className="ed-by"><StillRobot cast={by.cast} />{stripBidi(by.name)}</span>}
+                <span className="ed-dir"><bdi>{about.dir.replace(/\/$/, '') || workspacePath?.split(/[\\/]/).filter(Boolean).pop()}</bdi></span>
+              </span>
             </div>
           )}
+          <span className="ed-acts">
+            {shown === 'file' && review && change && change.source !== 'new' && (
+              <button type="button" className="ed-btn ed-toggle" aria-pressed={reviewing} title={t('review.toggle')} onClick={() => review.setOn(!review.on)}>{t('review.change')}</button>
+            )}
+            {shown === 'file' && !reviewing && (
+              <button type="button" className="ed-btn ed-save" onClick={onSave} disabled={!isDirty} title={t('ws.save')} aria-label={t('ws.save')}>
+                <Ic className="ic"><path d="M4 3.5h9.5l2.5 2.5v10.5H4z" /><path d="M7 3.5v4h6v-4M7 16.5v-5h6v5" /></Ic><span>{t('ws.save')}</span>
+              </button>
+            )}
+            {shown === 'file' && review && review.at > 0 && review.of > 1 && (
+              <span className="ed-step" role="group" aria-label={t('review.among')}>
+                <button type="button" className="ed-btn" aria-label={t('review.prev')} title={t('review.prev')} onClick={() => review.step(-1)}><Ic><path d="M12 6l-4 4 4 4" /></Ic></button>
+                <span className="num">{review.at}/{review.of}</span>
+                <button type="button" className="ed-btn" aria-label={t('review.next')} title={t('review.next')} onClick={() => review.step(1)}><Ic><path d="M8 6l4 4-4 4" /></Ic></button>
+              </span>
+            )}
+            {file && (
+              <button type="button" className="ed-btn ed-tab-x" aria-label={t('ws.closeFile', { ad: file.name })} title={t('ws.closeFile', { ad: file.name })} onClick={onCloseFile}><Ic>{X_ICON}</Ic></button>
+            )}
+          </span>
         </div>
       )}
 
-      {/* The file editor: mounted while a file is open, hidden behind the diff tab. */}
-      <div className="ed-file" data-file="file" hidden={shown !== 'file'} style={shown !== 'file' ? { display: 'none' } : undefined}>
-        {file && (
-          <div className="ed-crumb">
-            <span className="ed-path">{file.dir}<b>{file.name}</b></span>
-            {KIND_KEY[extOf(file.name)] && <span className="ed-kind">{t(KIND_KEY[extOf(file.name)])}</span>}
-            <button type="button" className="ed-save" onClick={onSave} disabled={!isDirty} title={t('ws.save')}>
-              <Ic className="ic"><path d="M4 3.5h9.5l2.5 2.5v10.5H4z" /><path d="M7 3.5v4h6v-4M7 16.5v-5h6v5" /></Ic>
-              {t('ws.save')}
-            </button>
-          </div>
-        )}
+      {/* The file editor: mounted while a file is open, hidden behind the diff tab and behind its own change. */}
+      <div className="ed-file" data-file="file" hidden={shown !== 'file' || reviewing} style={shown !== 'file' || reviewing ? { display: 'none' } : undefined}>
         {hint}
         <div className="ed-host">{fileEditor}</div>
       </div>
+      {reviewing && <div className="ed-file" data-file="change" data-testid="kod-change"><div className="ed-host">{reviewEditor}</div></div>}
 
       {diff && dPath && delta && (
         <div
           className="ed-file ws-change"
           data-file="diff"
-          data-state={change ? 'pending' : 'shown'}
+          data-state={waiting ? 'pending' : 'shown'}
           style={shown !== 'diff' ? { display: 'none' } : undefined}
         >
-          {change && (
+          {waiting && (
             <div className="ws-pending" role="group" aria-label={t('ws.pendingGroup')} data-testid="ws-pending">
               <span className="ws-pending-mark" aria-hidden="true" />
               <span className="ws-pending-text">
@@ -276,29 +323,21 @@ export const KodPane: React.FC<KodPaneProps> = ({
                 </span>
               </span>
               <span className="ws-pending-act">
-                <button type="button" className="btn btn-primary" disabled={change.busy} onClick={change.accept}>
+                <button type="button" className="btn btn-primary" disabled={waiting.busy} onClick={waiting.accept}>
                   <CheckIcon /><span>{t('ws.accept')}</span>
                 </button>
-                <button type="button" className="btn btn-ghost" disabled={change.busy} onClick={change.reject}>
+                <button type="button" className="btn btn-ghost" disabled={waiting.busy} onClick={waiting.reject}>
                   {t('ws.reject')}
                 </button>
               </span>
             </div>
           )}
-          <div className="ed-crumb">
-            <span className="ed-path">{dPath.dir}<b>{dPath.name}</b></span>
-            <span className="ed-kind">{t(fresh ? 'ws.kindNew' : 'ws.kindChange')}</span>
-            <span className="diff">
-              {delta.add > 0 && <span className="add">+{delta.add}</span>}
-              {delta.del > 0 && <span className="del">−{delta.del}</span>}
-            </span>
-          </div>
           <div className="ed-host">{diffEditor}</div>
         </div>
       )}
 
       {shown === 'none' && (
-        <div className="ws-empty"><p>{t('ws.codeEmpty')}</p></div>
+        empty ?? <div className="ws-empty"><p>{t('ws.codeEmpty')}</p></div>
       )}
     </>
   );
@@ -310,26 +349,34 @@ interface PreviewPaneProps {
   onClose: () => void;
   /** The viewer for `file` (the lazily loaded image or 3D panel). */
   viewer: React.ReactNode;
+  /** What stands here while nothing is open. */
+  empty?: React.ReactNode;
+  workspacePath?: string | null;
+  /** Back to where the files are listed. */
+  onBack?: () => void;
 }
 
 /** Önizleme (mockup `.ws-preview`): what kind of preview, then the app's real viewer. */
-export const PreviewPane: React.FC<PreviewPaneProps> = ({ file, kind, onClose, viewer }) => {
+export const PreviewPane: React.FC<PreviewPaneProps> = ({ file, kind, onClose, viewer, empty, workspacePath = null, onBack }) => {
   const { t } = useLang();
-  if (!file || !kind) return <div className="ws-empty"><p>{t('ws.previewEmpty')}</p></div>;
+  if (!file || !kind) return empty ? <>{empty}</> : <div className="ws-empty"><p>{t('ws.previewEmpty')}</p></div>;
   return (
     <>
-      <div className="pv-switch" role="tablist" aria-label={t('ws.previewKind')}>
-        <span className="pv-pick" role="tab" aria-selected="true">
-          <Ic className="ic ic-sm">{kind === 'image' ? FT_ICON.image : FT_ICON.cube}</Ic>
-          {t(kind === 'image' ? 'ws.previewImage' : 'ws.previewModel')}
-        </span>
-        <button type="button" className="icon-btn" aria-label={t('ws.previewClose')} title={t('ws.previewClose')} onClick={onClose}>
-          <Ic>{X_ICON}</Ic>
-        </button>
+      {/* The same head as the Kod tab: what it is, where it lies, the way back and out. */}
+      <div className="ed-head pv-head">
+        {onBack && (
+          <button type="button" className="ed-btn" aria-label={t('review.back')} title={t('review.back')} onClick={onBack}><Ic><path d="M12 5l-5 5 5 5" /></Ic></button>
+        )}
+        <div className="ed-id" title={file.path}>
+          <span className="ed-name"><span>{file.name}</span></span>
+          <span className="ed-sub">
+            <span className="ed-kind">{t(kind === 'image' ? 'ws.previewImage' : 'ws.previewModel')}</span>
+            <span className="ed-dir"><bdi>{splitPath(file.path, workspacePath).dir.replace(/\/$/, '')}</bdi></span>
+          </span>
+        </div>
+        <button type="button" className="ed-btn" aria-label={t('ws.previewClose')} title={t('ws.previewClose')} onClick={onClose}><Ic>{X_ICON}</Ic></button>
       </div>
       {viewer}
-      {/* The image panel writes its own meta line (size, bytes, fit); a model gets its name here. */}
-      {kind === 'model' && <p className="pv-meta"><span className="pv-name">{file.name}</span></p>}
     </>
   );
 };
@@ -348,87 +395,90 @@ interface ChangedFilesProps {
   workspacePath: string | null;
   onShowChange: () => void;
   onOpen: (path: string) => void;
+  /** What this chat did (useDesk); its files stand first and are not said again below. */
+  desk?: Desk;
+  /** The chat on screen: another one lays its own table, nothing slides from one to the other. */
+  chat?: number | null;
+  /** Which files were looked at, and the way through them. */
+  review?: Pick<Review, 'unseen' | 'look' | 'begin'>;
+  openPath?: string | null;
 }
 
-const STATUS_KEY: Record<string, TKey> = {
-  modified: 'ws.statusModified', untracked: 'ws.statusNew', added: 'ws.statusNew', deleted: 'ws.statusDeleted',
-};
-const STATUS_TAG: Record<string, string> = { modified: 'tag-mod', untracked: 'tag-new', added: 'tag-new', deleted: 'tag-del' };
-
-export const ChangedFiles: React.FC<ChangedFilesProps> = ({ change, changed, changedTotal, seenHidden = 0, onAck, onShowAll, isRepo, workspacePath, onShowChange, onOpen }) => {
+export const ChangedFiles: React.FC<ChangedFilesProps> = ({ change, changed, changedTotal, seenHidden = 0, onAck, onShowAll, isRepo, workspacePath, onShowChange, onOpen, desk, chat, review, openPath }) => {
   const { t } = useLang();
-  const count = changedTotal + (change ? 1 : 0);
+  const [open, toggle] = useFold('changed', true);
+  const mine = desk?.files.length ?? 0;
+  const { others, fresh } = useMemo(() => {
+    const here = new Set(desk?.files.map(f => fileKey(f.path)));
+    return {
+      others: withoutTwins(changed).filter(f => !here.has(fileKey(f.path))),
+      fresh: new Set(changed.filter(f => f.status === 'untracked' || f.status === 'added').map(f => fileKey(f.path))),
+    };
+  }, [changed, desk]);
+  const isNew = useCallback((path: string) => fresh.has(fileKey(path)), [fresh]);
+  const here = mine + (change && !desk?.files.some(f => fileKey(f.path) === fileKey(change.path || change.name)) ? 1 : 0);
+  const pending = change && (() => {
+    const p = splitPath(change.path || change.name, workspacePath);
+    const d = lineDelta(change.original, change.modified);
+    return (
+      <li key="pending">
+        <button type="button" className="file-row" data-state="pending" onClick={onShowChange}>
+          <Ic>{fileGlyph(extOf(p.name))}</Ic>
+          <span className="file-text">
+            <span className="file-name">{p.name}</span>
+            <span className="file-dir">{p.dir || './'}</span>
+          </span>
+          <span className="diff">
+            {d.add > 0 && <span className="add">+{d.add}</span>}
+            {d.del > 0 && <span className="del">−{d.del}</span>}
+          </span>
+          <span className="tag tag-wait">{t('ws.statusWaiting')}</span>
+        </button>
+      </li>
+    );
+  })();
+  // Two lists only when this chat has something of its own; otherwise it is the project's list, as ever.
+  const list = here > 0;
+  const rest = changedTotal > 0 || (isRepo && !list) || seenHidden > 0;
   return (
     <>
-      <section className="ws-sec" data-guide="changed-files">
-        <h3 className="ws-label">
-          <span>{t('ws.changed')}</span> {isRepo && <span className="ws-count">{count}</span>}
-          {changedTotal > 0 && onAck && (
-            <button type="button" className="ws-ack" title={t('ws.ackTitle')} aria-label={t('ws.ackTitle')} onClick={onAck}>{t('ws.ack')}</button>
-          )}
-        </h3>
-        {count === 0 ? (
-          seenHidden > 0 ? (
+      {list && (
+        <section className="ws-sec dk-here" data-guide="changed-files">
+          <h3 className="ws-label">
+            <span>{t('desk.here')}</span> <span className="ws-count">{here}</span>
+            {review && mine > 1 && <button type="button" className="ws-ack" onClick={review.begin}>{t(review.unseen.size && review.unseen.size < mine ? 'review.rest' : 'review.all', { n: review.unseen.size })}</button>}
+          </h3>
+          <DeskNews key={chat ?? 0}>
+            {desk ? <DeskFiles desk={desk} root={workspacePath} isNew={isNew} onOpen={review?.look ?? onOpen} before={pending} unseen={review?.unseen} openPath={openPath} /> : <ul className="files">{pending}</ul>}
+          </DeskNews>
+        </section>
+      )}
+      {(rest || !list) && (
+        <section className="ws-sec dk-rest" data-guide={list ? undefined : 'changed-files'}>
+          <h3 className="ws-label">
+            {others.length > 0 ? <FoldLabel open={open} onToggle={toggle}>{t(list ? 'desk.other' : 'ws.changed')}</FoldLabel> : <span>{t(list ? 'desk.other' : 'ws.changed')}</span>}
+            {' '}{isRepo && <span className="ws-count">{others.length}</span>}
+            {changedTotal > 0 && onAck && (
+              <button type="button" className="ws-ack" title={t('ws.ackTitle')} aria-label={t('ws.ackTitle')} onClick={onAck}>{t('ws.ack')}</button>
+            )}
+          </h3>
+          {others.length > 0 ? open && <GitChanges files={others} onOpen={review?.look ?? onOpen} openPath={openPath} /> : seenHidden > 0 && !list ? (
             <p className="ws-note">
               <span>{t('ws.changedSeenNote', { sayi: seenHidden })}</span>{' '}
               <button type="button" className="ws-ack" onClick={onShowAll}>{t('ws.showAll')}</button>
             </p>
-          ) : <p className="ws-note">{t(isRepo ? 'ws.changedEmpty' : 'ws.changedNoRepo')}</p>
-        ) : (
-          <ul className="files">
-            {change && (() => {
-              const p = splitPath(change.path || change.name, workspacePath);
-              const d = lineDelta(change.original, change.modified);
-              return (
-                <li>
-                  <button type="button" className="file-row" data-state="pending" onClick={onShowChange}>
-                    <Ic>{FT_ICON.file}</Ic>
-                    <span className="file-text">
-                      <span className="file-name">{p.name}</span>
-                      <span className="file-dir">{p.dir || './'}</span>
-                    </span>
-                    <span className="diff">
-                      {d.add > 0 && <span className="add">+{d.add}</span>}
-                      {d.del > 0 && <span className="del">−{d.del}</span>}
-                    </span>
-                    <span className="tag tag-wait">{t('ws.statusWaiting')}</span>
-                  </button>
-                </li>
-              );
-            })()}
-            {changed.map(f => {
-              const p = splitPath(f.rel, null);
-              const body = (
-                <>
-                  <Ic>{FT_ICON.file}</Ic>
-                  <span className="file-text">
-                    <span className="file-name">{p.name}</span>
-                    <span className="file-dir">{p.dir || './'}</span>
-                  </span>
-                  <span className={`tag ${STATUS_TAG[f.status] ?? 'tag-mod'}`}>{t(STATUS_KEY[f.status] ?? 'ws.statusModified')}</span>
-                </>
-              );
-              return (
-                <li key={f.path}>
-                  {/* A deleted file has nothing to open. */}
-                  {f.status === 'deleted'
-                    ? <div className="file-row">{body}</div>
-                    : <button type="button" className="file-row" onClick={() => onOpen(f.path)}>{body}</button>}
-                </li>
-              );
-            })}
-          </ul>
-        )}
-        {changedTotal > changed.length && (
-          <p className="ws-note">{t('ws.changedMore', { sayi: changedTotal - changed.length })}</p>
-        )}
-        {count > 0 && seenHidden > 0 && (
-          <p className="ws-note">
-            <span>{t('ws.changedSeenMore', { sayi: seenHidden })}</span>{' '}
-            <button type="button" className="ws-ack" onClick={onShowAll}>{t('ws.showAll')}</button>
-          </p>
-        )}
-      </section>
+          ) : !(seenHidden > 0) && <p className="ws-note">{t(isRepo ? 'ws.changedEmpty' : 'ws.changedNoRepo')}</p>}
+          {open && changedTotal > changed.length && (
+            <p className="ws-note">{t('ws.changedMore', { sayi: changedTotal - changed.length })}</p>
+          )}
+          {(others.length > 0 ? open : list) && seenHidden > 0 && (
+            <p className="ws-note">
+              <span>{t('ws.changedSeenMore', { sayi: seenHidden })}</span>{' '}
+              <button type="button" className="ws-ack" onClick={onShowAll}>{t('ws.showAll')}</button>
+            </p>
+          )}
+        </section>
+      )}
     </>
   );
 };

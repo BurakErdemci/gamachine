@@ -229,6 +229,10 @@ interface EditorPanelProps {
   openFile?: (path: string) => void;
   // Diff Mode Props
   diffFile: { name: string; code: string; originalCode?: string; suggestedPath: string } | null;
+  /** The diff is read, not decided on: only the changed parts, and from the first of them. */
+  reading?: boolean;
+  /** Bring this line of the open file into view; a new object each time it is asked for. */
+  goTo?: { path: string; line: number } | null;
 }
 
 export const EditorPanel: React.FC<EditorPanelProps> = ({
@@ -242,7 +246,9 @@ export const EditorPanel: React.FC<EditorPanelProps> = ({
   apiUrl,
   sessionToken,
   openFile,
-  diffFile
+  diffFile,
+  reading = false,
+  goTo = null,
 }) => {
   const monacoRef = React.useRef<any>(null);
   const editorRef = React.useRef<any>(null);
@@ -258,6 +264,33 @@ export const EditorPanel: React.FC<EditorPanelProps> = ({
   }, [apiUrl, sessionToken, openedFilePath, workspacePath, openFile]);
 
   const lspBridgeRef = React.useRef(createLspBridge(() => lspCtxRef.current));
+
+  // One editor shows every file, so its place in a file went with the text. Saved before the next text goes in
+  // (a layout effect here runs before the editor's own effect), put back after it.
+  const places = React.useRef(new Map<string, any>());
+  const shownPath = React.useRef(openedFilePath);
+  React.useLayoutEffect(() => {
+    const was = shownPath.current;
+    shownPath.current = openedFilePath;
+    if (was && was !== openedFilePath) places.current.set(was, editorRef.current?.saveViewState?.());
+  }, [openedFilePath]);
+  React.useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor || !openedFilePath) return;
+    const place = places.current.get(openedFilePath);
+    if (place) editor.restoreViewState?.(place);
+    else { editor.setScrollTop?.(0); editor.setPosition?.({ lineNumber: 1, column: 1 }); }
+  }, [openedFilePath]);
+  const gone = React.useRef<typeof goTo>(null);
+  React.useEffect(() => {
+    const editor = editorRef.current;
+    if (!goTo || gone.current === goTo || !editor || !openedFilePath || !openedFilePath.replace(/\\/g, '/').toLowerCase().endsWith(goTo.path.replace(/\\/g, '/').toLowerCase())) return;
+    gone.current = goTo;
+    const lineNumber = Math.min(Math.max(1, goTo.line), editor.getModel?.()?.getLineCount?.() ?? 1);
+    editor.setPosition?.({ lineNumber, column: 1 });
+    // The pane may have been hidden until this moment: it is measured first.
+    requestAnimationFrame(() => { editor.layout?.(); editor.revealLineInCenter?.(lineNumber); editor.focus?.(); });
+  }, [goTo, openedFilePath, code, modelChangedTrigger]);
 
   // Dosya değişince stale marker'ları temizle
   React.useEffect(() => {
@@ -342,8 +375,22 @@ export const EditorPanel: React.FC<EditorPanelProps> = ({
         disposeDiffModelsAfterEditor(editor);
         stopFontWatch.current?.();
         stopFontWatch.current = watchEditorFont(editor);
+        if (reading) {
+          // Each file starts at its first change, once; after that the scroll is the reader's.
+          let at: string | undefined;
+          editor.onDidUpdateDiff?.(() => {
+            const key = editor.getModel()?.modified.getValue();
+            if (key === at) return;
+            at = key;
+            editor.revealFirstDiff?.();
+          });
+        }
       }}
       options={{
+        ...(reading ? {
+          hideUnchangedRegions: { enabled: true, contextLineCount: 3, minimumLineCount: 4, revealLineCount: 20 },
+          renderSideBySideInlineBreakpoint: 760, diffWordWrap: 'on', lineNumbersMinChars: 4, renderIndicators: true, folding: false, glyphMargin: false, renderGutterMenu: false,
+        } : {}),
         readOnly: true,
         renderSideBySide: true,
         minimap: { enabled: false },

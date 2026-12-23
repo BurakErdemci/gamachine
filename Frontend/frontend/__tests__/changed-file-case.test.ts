@@ -32,11 +32,8 @@ it.each([
     fs: { existsSync: () => true, promises: { stat } },
     untrustedWorkspace: () => false,
     isTrustedRoot: () => true,
-    require: () => ({
-      execFile: (_bin: string, args: string[], _opts: object, done: (err: null, stdout: string) => void) => {
-        done(null, args.includes('rev-parse') ? root + '\n' : ' M ' + rel + '\0')
-      },
-    }),
+    ownFiltersOff: async () => [],
+    safeGit: () => async (args: string[]) => (args.includes('rev-parse') ? root + '\n' : ' M ' + rel + '\0'),
     path: paths,
     collectMtimes,
   })

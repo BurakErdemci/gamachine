@@ -4,14 +4,16 @@ import { useLang } from '../../lib/i18n';
 import { Edit3, Trash2 } from 'lucide-react';
 import { Conversation, UserData } from './types';
 import { platformKeys } from '../../lib/platformKeys';
-import type { ConvStatus } from '../../hooks/home/useChat';
+import type { ChatNow, ConvStatus } from '../../hooks/home/useChat';
 import type { UnityMCPStatus } from '../../hooks/home/useAIConfig';
 import { STATUS_DOT, familyRootId, familyStatusesOf, rootIdOf, rootsOf } from '../../lib/convFamily';
 import { withCrew, type CrewStore } from '../../lib/crewTree';
 import { treeKeys, useSmoothOrder } from '../../lib/chatTree';
 import type { Helper } from '../../hooks/home/useHelpers';
 import { CrewBranches, useCrewGroup, useLineText } from './CrewBranches';
-import { AwaitingChip, ChatStatusLamp } from '../phone/ChatRow';
+import { AwaitingChip } from '../phone/ChatRow';
+import { ChatSign, ProjectFace, RowNow, useChatWork, useEndText } from './ChatRowParts';
+import { chatDays, findChats, FIND_FROM } from '../../lib/chatDays';
 import { BrandLogo } from './BrandLogo';
 import { useShownUnityStatus, useUnityLinkPulse } from './UnityMcpToggle';
 import { confirmDialog } from '../ui/ConfirmDialog';
@@ -71,6 +73,10 @@ interface SidebarProps {
   /** The helper whose conversation is in the middle, by its `agent_id`. */
   openHelperId?: string | null;
   onOpenBranch?: (helper: Helper) => void;
+  /** What each working chat does at this moment. */
+  chatNow?: Record<number, ChatNow>;
+  /** The Unity version the open project was made with; its line falls back to "Unity project". */
+  unityVersion?: string | null;
 }
 
 const NONE: ReadonlySet<number> = new Set();
@@ -88,7 +94,7 @@ type RowActions = Pick<SidebarProps,
  * times a second while an answer streams, and hundreds of unchanged rows were redrawn with it.
  */
 const ConversationRow = React.memo(({
-  conv, quest, isActive, status, paused, waits, editing, draft, actions, chats, crew, asking, helperId, tabStop,
+  conv, quest, isActive, status, paused, waits, editing, draft, actions, chats, crew, asking, helperId, tabStop, now,
 }: {
   conv: Conversation; quest: boolean; isActive: boolean; status: ConvStatus | undefined;
   paused: boolean; editing: boolean;
@@ -100,10 +106,13 @@ const ConversationRow = React.memo(({
   /** Its own id and those of its branches, joined: whose helpers hang here. */
   chats: string;
   crew?: CrewStore; asking?: ReadonlySet<number>; helperId: string | null; tabStop: boolean;
+  now?: ChatNow;
 }) => {
   const { t } = useLang();
   const group = useCrewGroup({ store: crew, chats, root: conv.id, here: isActive, held: helperId !== null, asking });
   const lineText = useLineText();
+  const work = useChatWork(chats);
+  const endText = useEndText();
   const treeId = `crew-${conv.id}`;
   const has = group.helpers.length > 0 || (group.older ?? 0) > 0;
   const open = group.shape === 'open';
@@ -111,6 +120,7 @@ const ConversationRow = React.memo(({
   const isParent = isActive && helperId !== null;
   const cls = ['chat', quest ? 'chat-quest' : '', isParent ? 'is-parent' : isActive ? 'is-active' : ''].filter(Boolean).join(' ');
   const state = paused ? t('sidebar.paused') : waits ? t('now.crew') : status ? t(STATUS_DOT[status].label) : '';
+  const ended = status === 'running' || status === 'awaiting' ? '' : endText(work);
   const title = editing ? (
     <input
       autoFocus
@@ -122,7 +132,7 @@ const ConversationRow = React.memo(({
       onClick={e => e.stopPropagation()}
     />
   ) : (
-    <span className="chat-title">{conv.title}</span>
+    <span className="chat-title" title={[conv.title, ended, t('mention.chatNumber', { no: conv.id })].filter(Boolean).join('\n')}>{conv.title}</span>
   );
   const onOpen = useCallback((h: Helper) => actions.current.onOpenBranch?.(h), [actions]);
   return (
@@ -130,7 +140,7 @@ const ConversationRow = React.memo(({
       <div
         role="treeitem" aria-level={1} tabIndex={tabStop ? 0 : -1}
         aria-expanded={has ? open : undefined} aria-owns={open ? treeId : undefined}
-        aria-label={[conv.title, state, has && !open ? lineText(group.line) : ''].filter(Boolean).join(', ')}
+        aria-label={[conv.title, state, ended, has && !open ? lineText(group.line) : ''].filter(Boolean).join(', ')}
         data-testid={`conv-row-${conv.id}`}
         data-active={isActive || undefined}
         aria-current={isActive && !isParent ? 'page' : undefined}
@@ -138,13 +148,13 @@ const ConversationRow = React.memo(({
         className={cls}
         data-guide={status === 'running' ? 'chat-running' : undefined}
       >
-        <ChatStatusLamp convId={conv.id} status={status} />
+        <ChatSign convId={conv.id} status={status} work={work} />
         {quest && !editing ? (
           <span className="chat-text">
             {title}
             {status && (
               <span className="chat-sub" data-testid={`conv-sub-${conv.id}`}>
-                {state}
+                {now && status === 'running' && !paused && !waits ? <RowNow now={now} /> : state}
               </span>
             )}
           </span>
@@ -189,6 +199,35 @@ const ConversationRow = React.memo(({
 });
 ConversationRow.displayName = 'ConversationRow';
 
+/** The heading over the chats. In a long list its glass turns the heading itself into the place to write in. */
+const ChatsHead: React.FC<{ count: number; find: string | null; onFind?: (text: string | null) => void }> = ({ count, find, onFind }) => {
+  const { t } = useLang();
+  const glass = useRef<HTMLButtonElement>(null);
+  const close = () => { onFind?.(null); requestAnimationFrame(() => glass.current?.focus()); };
+  if (find !== null && onFind) {
+    return (
+      <div className="side-label side-find" data-place="chats">
+        <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5" /><path d="M13 13l3.5 3.5" /></svg>
+        <input autoFocus value={find} placeholder={t('sidebar.find')} aria-label={t('sidebar.find')} spellCheck={false} autoComplete="off"
+          onChange={e => onFind(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } }} />
+        <button type="button" className="side-glass" aria-label={t('sidebar.findClose')} title={t('sidebar.findClose')} onClick={close}>
+          <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 5.5l9 9M14.5 5.5l-9 9" /></svg>
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="side-label" data-place="chats">
+      <span>{t('sidebar.chats')}</span><span className="side-count">{count}</span>
+      {onFind && (
+        <button ref={glass} type="button" className="side-glass" aria-label={t('sidebar.find')} title={t('sidebar.find')} onClick={() => onFind('')}>
+          <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5" /><path d="M13 13l3.5 3.5" /></svg>
+        </button>
+      )}
+    </div>
+  );
+};
+
 export const Sidebar: React.FC<SidebarProps> = (props) => {
   const {
     isSidebarOpen, conversations, activeConvId,
@@ -196,7 +235,7 @@ export const Sidebar: React.FC<SidebarProps> = (props) => {
     closeWorkspace, user, userName, setShowSettings,
     convStatus, unityStatus, isDirty, remoteStatus, onOpenRemote,
     profileLevel, profileOpen, onOpenProfile, guideOpen, onOpenGuide, pausedChat,
-    crew, crewWorking = NONE, crewAsking, openHelperId = null,
+    crew, crewWorking = NONE, crewAsking, openHelperId = null, chatNow, unityVersion,
   } = props;
 
   const { t, lang } = useLang();
@@ -250,12 +289,20 @@ export const Sidebar: React.FC<SidebarProps> = (props) => {
     if (renameListRef.current?.id !== c.id) renameListRef.current = { id: c.id, task: isTask(statusOf(c.id)) };
     return renameListRef.current.task;
   };
-  const tasks = roots.filter(inTasks);
-  const chats = roots.filter(c => !inTasks(c));
+  const [find, setFind] = useState<string | null>(null);
+  const canFind = roots.length >= FIND_FROM;
+  const wanted = canFind && find ? findChats(roots, find, lang) : roots;
+  // The one being renamed stays in the list whatever is looked for.
+  const listed = editingId == null || wanted === roots ? wanted : roots.filter(c => c.id === editingId || wanted.includes(c));
+  const tasks = listed.filter(inTasks);
+  const chats = listed.filter(c => !inTasks(c));
+  const days = chatDays(chats, lang);
+  const nowOf = (id: number) => (families.get(id) ?? String(id)).split(',').map(one => chatNow?.[Number(one)]).find(Boolean);
+  const projectName = baseName(workspacePath) || 'Workspace';
 
-  useSmoothOrder(list, `${tasks.map(c => c.id)}|${chats.map(c => c.id)}`);
+  useSmoothOrder(list, `${tasks.map(c => c.id)}|${days.map(d => `${d.key}:${d.chats.map(c => c.id)}`)}`);
   if (!user) return null;
-  const tabStop = roots.some(c => c.id === activeRootId) ? activeRootId : (tasks[0] ?? chats[0])?.id;
+  const tabStop = listed.some(c => c.id === activeRootId) ? activeRootId : (tasks[0] ?? chats[0])?.id;
 
   const row = (conv: Conversation, quest: boolean) => (
     <ConversationRow
@@ -270,6 +317,7 @@ export const Sidebar: React.FC<SidebarProps> = (props) => {
       crew={crew}
       asking={crewAsking}
       helperId={activeRootId === conv.id ? openHelperId : null}
+      now={nowOf(conv.id)}
       tabStop={conv.id === tabStop}
       editing={editingId === conv.id}
       draft={editingId === conv.id ? tempTitle : ''}
@@ -290,10 +338,10 @@ export const Sidebar: React.FC<SidebarProps> = (props) => {
         {/* The project switcher: closing the workspace returns to the project picker, which is
             how a different project is opened today. */}
         <button type="button" className="project" onClick={() => { void switchProject(); }} title={t('sidebar.switchProject')}>
-          <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5.5h4.5l1.5 1.8h8v8.2H3z" /></svg>
+          <ProjectFace name={projectName} path={workspacePath} />
           <span className="project-text">
-            <span className="project-name">{baseName(workspacePath) || 'Workspace'}</span>
-            <span className="project-meta">{t('sidebar.projectMeta')}</span>
+            <span className="project-name">{projectName}</span>
+            <span className="project-meta">{unityVersion ? `Unity ${unityVersion}` : t('sidebar.projectMeta')}</span>
           </span>
           <svg className="ic ic-sm" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 8l4 4 4-4" /></svg>
         </button>
@@ -313,15 +361,17 @@ export const Sidebar: React.FC<SidebarProps> = (props) => {
           </button>)}
         </div>}
         {editorOn && <div className="side-hierarchy" id="side-panel-hierarchy" role="tabpanel" hidden={sideTab !== 'hierarchy'} aria-labelledby="side-tab-hierarchy">{props.hierarchy}</div>}
-        <div className="side-scroll custom-scrollbar" id={editorOn ? 'side-panel-chats' : undefined}
-          role={editorOn ? 'tabpanel' : undefined} aria-labelledby={editorOn ? 'side-tab-chats' : undefined}
-          hidden={editorOn && sideTab === 'hierarchy'}>
+        {/* Outside the scroll: far down a list of sixty it used to be gone. */}
+        {!(editorOn && sideTab === 'hierarchy') && (
           <button type="button" className="new-chat" data-guide="new-chat" onClick={() => createNewConversation()}>
             <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12" /></svg>
             <span>{t('sidebar.newChat')}</span>
             <kbd>{platformKeys(t('sidebar.newChatKey'))}</kbd>
           </button>
-
+        )}
+        <div className="side-scroll custom-scrollbar" id={editorOn ? 'side-panel-chats' : undefined}
+          role={editorOn ? 'tabpanel' : undefined} aria-labelledby={editorOn ? 'side-tab-chats' : undefined}
+          hidden={editorOn && sideTab === 'hierarchy'}>
           <div ref={list} role="tree" aria-label={t('sidebar.chats')} onKeyDown={treeKeys}>
           {tasks.length > 0 && (
             <>
@@ -336,8 +386,19 @@ export const Sidebar: React.FC<SidebarProps> = (props) => {
             </>
           )}
 
-          <div className="side-label" data-place="chats"><span>{t('sidebar.chats')}</span><span className="side-count">{chats.length}</span></div>
-          <ul role="group" aria-label={t('sidebar.chats')} className="chat-list" data-guide={tasks.length ? undefined : 'chat-list-active'}>{chats.map(c => row(c, false))}</ul>
+          <ChatsHead count={chats.length} find={canFind ? find : null} onFind={canFind ? setFind : undefined} />
+          {!roots.length && <p className="side-none">{t('sidebar.none')}</p>}
+          {find && roots.length > 0 && !listed.length && <p className="side-none" role="status">{t('sidebar.findNone')}</p>}
+          {days.map((d, i) => {
+            const label = d.word ? t(`sidebar.day.${d.word}`) : d.month ?? t('sidebar.chats');
+            return (
+              <React.Fragment key={d.key}>
+                {days.length > 1 && <div className="side-day" data-place={`day-${d.key}`} aria-hidden="true">{label}</div>}
+                <ul role="group" aria-label={label} className="chat-list" data-guide={i || tasks.length ? undefined : 'chat-list-active'}>{d.chats.map(c => row(c, false))}</ul>
+              </React.Fragment>
+            );
+          })}
+          {!days.length && <ul role="group" aria-label={t('sidebar.chats')} className="chat-list" data-guide={tasks.length ? undefined : 'chat-list-active'} />}
           </div>
         </div>
 

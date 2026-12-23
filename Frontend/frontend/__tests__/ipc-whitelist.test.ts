@@ -105,9 +105,10 @@ describe('IPC Whitelist — Set doğruluğu', () => {
   // 47 -> 48: 'connectors' reaches the backend's /connectors routes (Settings > Bağlayıcılar) and keeps the UI secret in main.
   // 48 -> 49: 'team-link' sends the team link's setup and security calls from main with the UI secret.
   // 49 -> 51: the desktop sign-in panel starts and stops its dedicated PTY.
-  // 51 -> 52: the user's own words to a helper, sent with the UI secret the renderer never sees.
-  it('contains exactly 52 channels', () => {
-    expect(ALLOWED_INVOKE_CHANNELS.size).toBe(52)
+  // 51 -> 52: git-original, a file's text in the last commit for the change view.
+  // 52 -> 53: the user's own words to a helper, sent with the UI secret the renderer never sees.
+  it('contains exactly 53 channels', () => {
+    expect(ALLOWED_INVOKE_CHANNELS.size).toBe(53)
     expect(ALLOWED_INVOKE_CHANNELS.has('ui-language-set')).toBe(true)
     expect(() => assertAllowedInvokeChannel('ui-language-set')).not.toThrow()
     expect(ALLOWED_INVOKE_CHANNELS.has('computer-use')).toBe(true)
