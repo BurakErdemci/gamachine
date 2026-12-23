@@ -303,67 +303,20 @@ def _build_instructions(project_scoped_tools: bool) -> str:
         )
 
     return f"""
-This server provides tools to interact with the Unity Game Engine Editor.
-
+Tools for the Unity Editor. Paths are relative to Assets/ unless a tool says otherwise.
 {custom_tools_note}
 
-Tool lists (HTTP transport):
-- The tools you see are fixed by the URL this client connected to: /mcp (the groups enabled in the Unity Editor, core + playtest by default, plus server meta-tools), /mcp/gamachine (core + playtest + scripting_ext only), /mcp/full (every group).
-- manage_tools(action="list_groups") shows which profile you are on and which groups it includes. To use a group that is not listed, reconnect with another URL; manage_tools activate/deactivate do not change the list.
+Tool list: fixed by the URL. /mcp has the groups enabled in the Editor, /mcp/gamachine core, playtest and scripting_ext, /mcp/full every group. manage_tools(action="list_groups") shows yours; it cannot change them.
 
-Targeting Unity instances:
-- Use the resource mcpforunity://instances to list active Unity sessions (Name@hash).
-- With exactly one instance connected, every call goes to it automatically.
-- With several connected, route each call by passing unity_instance on it (e.g. unity_instance="MyGame@abc123", unity_instance="abc" for a hash prefix, or unity_instance="6401" for a port number in stdio mode). A client can also fix the instance for its whole connection with ?instance=MyGame@abc123 on the MCP URL or an X-Unity-Instance header. The server errors if several are connected and neither is given.
-- There is no per-session pin: set_active_instance only checks an identifier and reports how to route to it.
+Several editors: mcpforunity://instances lists them (Name@hash). With one connected, calls go to it. With more, pass unity_instance on each call (name, hash prefix, or port in stdio), or fix it for the connection with ?instance=Name@hash or an X-Unity-Instance header; otherwise the call is refused.
 
-Important Workflows:
+Compile: after writing .cs files with your own file tools call refresh_unity; the script tools here wait by themselves. New types work only after a "clean" verdict. An empty read_console is not one: compile_status gives the live verdict.
 
-Resources vs Tools:
-- Use RESOURCES to read editor state (editor_state, project_info, project_tags, tests, etc)
-- Use TOOLS to perform actions and mutations (manage_editor for play mode control, tag/layer management, etc)
-- Always check related resources before modifying the engine state with tools
+Reading: resources read state (mcpforunity://editor/state, mcpforunity://editor/selection for what the user has selected, mcpforunity://scene/gameobject/{{instance_id}}/components). Large lists are paged: use page_size and follow next_cursor.
 
-Script Management:
-- The MCP script tools (create_script, script_apply_edits, apply_text_edits, manage_script create) wait for the compile and return its verdict
-- After writing .cs files with your OWN file tools, call `refresh_unity` (compile="request"): Unity does not see them until then, and the result carries the compile verdict
-- `compile_status` gives the live verdict without refreshing: errors / clean / compiling / pending / stale / timeout / unknown. Only "clean" means the code compiled; an empty `read_console` list is not a clean compile
-- Only after a clean verdict can new components/types be used
+Prefabs: manage_prefabs(action="create_from_gameobject"), not manage_asset.
 
-Scene Setup:
-- Always include a Camera and main Light (Directional Light) in new scenes
-- Create prefabs with `manage_prefabs(action="create_from_gameobject")`
-- Use `manage_scene` to load, save, and query scene information
-
-Path Conventions:
-- Unless specified otherwise, all paths are relative to the project's `Assets/` folder
-- Use forward slashes (/) in paths for cross-platform compatibility
-
-Console Monitoring:
-- Check `read_console` regularly to catch runtime errors and warnings; when it adds a `compile_state` field, the list is not final
-- Filter by log type (Error, Warning, Log) to focus on specific issues
-
-Menu Items:
-- Use `execute_menu_item` when you have read the menu items resource
-- This lets you interact with Unity's menu system and third-party tools
-
-Unity API Verification (requires 'docs' tool group):
-- When the 'docs' tool group is active, use `unity_reflect` and `unity_docs` to verify Unity API details before answering questions or writing C# code. LLM training data frequently contains incorrect, outdated, or hallucinated Unity APIs.
-- BEFORE answering Unity API questions: search the project's assets (`manage_asset`) and reflect the API (`unity_reflect`) to verify. Do NOT rely on training data alone.
-- Common hallucination areas: shaders and materials (always search assets for actual shader names), package-specific APIs (Input System, Cinemachine, ProBuilder, NavMesh, URP/HDRP), and APIs that changed between Unity versions.
-- Workflow: `unity_reflect search` → `unity_reflect get_type` → `unity_reflect get_member` → `unity_docs get_doc` (if you need examples/caveats).
-- For shader/material questions: use `manage_asset(action="search", filter_type="Shader")` to find actual shaders in the project before recommending one.
-
-Payload sizing & paging (important):
-- Many Unity queries can return very large JSON. Prefer **paged + summary-first** calls.
-- `manage_scene(action="get_hierarchy")`:
-  - Use `page_size` + `cursor` and follow `next_cursor` until null.
-  - `page_size` is **items per page**; recommended starting point: **50**.
-- Read `mcpforunity://scene/gameobject/{{instance_id}}/components` for up to 25 components with properties.
-  - For one type, read `mcpforunity://scene/gameobject/{{instance_id}}/component/{{component_name}}`.
-- `manage_asset(action="search")`:
-  - Use paging (`page_size`, `page_number`) and keep `page_size` modest (e.g. **25-50**) to avoid token-heavy responses.
-  - Keep `generate_preview=false` unless you explicitly need thumbnails (previews may include large base64 payloads).
+Unity API doubts: with the docs group, check unity_reflect, then unity_docs. Find real shader names with manage_asset(action="search", filter_type="Shader").
 """
 
 
