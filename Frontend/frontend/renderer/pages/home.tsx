@@ -67,6 +67,8 @@ import { addDecision } from '../lib/decisions';
 import { useTurnQueue } from '../hooks/home/useTurnQueue';
 import { HelperStrip } from '../components/home/HelperStrip';
 import { CrewPill, type RobotsAre } from '../components/crew/CrewPill';
+import { LEAD } from '../components/crew/places';
+import { helperRef } from '../lib/helperRef';
 import { HelperPane, HelperTabLabel } from '../components/home/HelperPane';
 import { useChatNotifications } from '../hooks/home/useChatNotifications';
 import { useAutoScroll } from '../hooks/home/useAutoScroll';
@@ -251,15 +253,16 @@ export default function Home() {
     local: chat.queue, removeLocal: chat.deleteQueued,
   });
   // The crew, full screen, opened from outside the chat; and whether the chat's robots can be seen.
-  const [crewOpen, setCrewOpen] = useState(false);
+  const [crewOpen, setCrewOpen] = useState<{ first: string; fromTalk?: boolean } | null>(null);
+  const closeCrew = useCallback(() => setCrewOpen(null), []);
   const [robots, setRobots] = useState<RobotsAre>('none');
-  useEffect(() => { setCrewOpen(false); }, [chat.activeConvId]);
+  useEffect(() => { setCrewOpen(null); }, [chat.activeConvId]);
   // One helper conversation at a time in the workspace (D2): a new one takes the tab's place.
   const [openHelperId, setOpenHelperId] = useState<string | null>(null);
   useEffect(() => { setOpenHelperId(null); }, [chat.activeConvId]);
   const openHelper = helpers.helpers.find(h => h.agent_id === openHelperId) ?? null;
   // A branch of the chat list opens its helper's conversation in the middle, in place of the main chat's.
-  const [room, setRoom] = useState<{ chat: number; agent: string } | null>(null);
+  const [room, setRoom] = useState<{ chat: number; agent: string; /** It was opened from the crew's screen: the way back leads there. */ fromCrew?: boolean } | null>(null);
   useEffect(() => { setRoom(r => (r && r.chat === chat.activeConvId ? r : null)); }, [chat.activeConvId]);
   const roomHelper = room && room.chat === chat.activeConvId
     ? helpers.helpers.find(h => h.agent_id === room.agent) ?? crew.get(room.chat).find(h => h.agent_id === room.agent) ?? null : null;
@@ -1257,9 +1260,10 @@ export default function Home() {
     queuePaused: chat.queuePaused, onResumeQueue: chat.resumeQueue,
     helpers: helpers.helpers, askingHelpers: helperAsking, pick: { provider: ai.aiConfig.provider_type, model: ai.aiConfig.model_name }, onOpenHelper: showHelper,
     crew: phone ? null : {
-      fetchedAt: helpers.fetchedAt, opened: crewOpen, onOpened: setCrewOpen, onRobots: setRobots,
+      fetchedAt: helpers.fetchedAt, opened: crewOpen, onClosed: closeCrew, onRobots: setRobots,
       onStop: id => { void helpers.stop(id); }, onStopAll: () => { void helpers.stopAll(); }, onClear: () => { void helpers.dismissFinished(); },
       onBringCard: id => { void mcp.poll(id); },
+      onTalk: agent => { if (chat.activeConvId != null) { readAt.current = chatScroll.isPinned ? null : readingPlace(threadRef.current); setRoom({ chat: chat.activeConvId, agent, fromCrew: true }); } },
     },
     fuse: fuseShown ? { onContinue: helpers.continueTurns, tripped: !!helpers.fuse?.tripped, held: helpers.fuse?.held ?? 0 } : null,
   };
@@ -1286,7 +1290,7 @@ export default function Home() {
   // Above the scroller, in the thread wrap. On the desktop only the way to the robots, when they are out of sight;
   // the phone has no crew screen and keeps the strip with its list.
   const helperStrip = !phone ? (
-    <CrewPill helpers={helpers.helpers} asking={helperAsking} robots={robots} onOpen={() => setCrewOpen(true)}
+    <CrewPill helpers={helpers.helpers} asking={helperAsking} robots={robots} onOpen={() => setCrewOpen({ first: LEAD })}
       onFind={() => { chatScroll.scrollToBottom(); setHasUnreadBelow(false); }} />
   ) : (
     <HelperStrip
@@ -1691,9 +1695,10 @@ export default function Home() {
             ) : undefined}
             onAskApproval={() => { void mcp.poll(roomHelper.chat_id); }}
             onBack={() => setRoom(null)}
+            onCrew={room?.fromCrew ? () => { setCrewOpen({ first: roomHelper.agent_id, fromTalk: true }); setRoom(null); } : undefined}
             onWrite={() => {
               setRoom(null);
-              const start = t('tree.draft', { name: stripBidi(roomHelper.name) });
+              const start = t('tree.draft', { ref: helperRef(roomHelper, t) });
               requestAnimationFrame(() => composerPickers.current?.editDraft(now => (now.trim() ? now : start)));
             }}
             onStop={id => { void helpers.stop(id); }}

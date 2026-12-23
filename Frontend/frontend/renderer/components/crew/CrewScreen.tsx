@@ -5,13 +5,13 @@ import { useLang } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { calm } from '../../lib/motion';
 import { followCrew } from '../../lib/crewLog';
+import { helperRef } from '../../lib/helperRef';
 import { castOf, helperDoing, numbersOf, type Cast, type Doing, type RobotPhase } from '../../lib/robotPhase';
 import type { Helper } from '../../hooks/home/useHelpers';
 import type { ToolCallEntry } from '../home/types';
 import { CLI_GROUPS } from '../home/providerGroups';
 import { messageAgent, type MessageModelCatalog } from '../home/messageAgent';
 import { CLI_NAME } from '../home/HelperWatch';
-import { HelperPane } from '../home/HelperPane';
 import { StepText } from '../home/NowLine';
 import { Robot } from '../robot/Robot';
 import { COLOURS } from '../robot/robotArt';
@@ -60,8 +60,10 @@ export interface CrewScreenProps {
   onClear: () => void;
   onSend: (text: string) => unknown;
   onOpenFile?: (path: string) => void;
-  /** Shows a helper's conversation in the side panel; the screen closes first. */
-  onBeside: (agentId: string) => void;
+  /** Shows a helper's whole conversation in the middle of the window, in place of the chat and of this screen. */
+  onTalk: (agentId: string) => void;
+  /** Opened from such a conversation: there is no chat behind it that it could grow out of. */
+  fromTalk?: boolean;
   onClose: () => void;
   http?: { get: (...a: any[]) => Promise<any> };
 }
@@ -114,11 +116,11 @@ const StopIc = () => <svg className="ic ic-sm" viewBox="0 0 20 20" aria-hidden="
 const SendIc = () => <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 10h12M10.5 4.5L16 10l-5.500 5.500" /></svg>;
 
 /** Words for the main agent. About a helper they name it: the main agent is the one who tells it. */
-const Write: React.FC<{ to: string | null; draft: { current: Map<string | null, string> }; busy: boolean; onSend: (text: string) => unknown; onSent: (from: HTMLElement) => void }> = ({ to, draft, busy, onSend, onSent }) => {
+const Write: React.FC<{ to: Helper | null; draft: { current: Map<string | null, string> }; busy: boolean; onSend: (text: string) => unknown; onSent: (from: HTMLElement) => void }> = ({ to, draft, busy, onSend, onSent }) => {
   const { t } = useLang();
   // Half a sentence waits here while somebody else is looked at.
-  const [text, setText] = useState(() => draft.current.get(to) ?? '');
-  useEffect(() => { draft.current.set(to, text); }, [draft, to, text]);
+  const [text, setText] = useState(() => draft.current.get(to?.agent_id ?? null) ?? '');
+  useEffect(() => { draft.current.set(to?.agent_id ?? null, text); }, [draft, to?.agent_id, text]);
   const [note, setNote] = useState<string | null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
   useEffect(() => { if (!note) return; const id = setTimeout(() => setNote(null), 6000); return () => clearTimeout(id); }, [note]);
@@ -128,10 +130,10 @@ const Write: React.FC<{ to: string | null; draft: { current: Map<string | null, 
     setText('');
     setNote(t(busy ? 'crewView.queued' : 'crewView.sent'));
     onSent(field.current!);
-    void Promise.resolve(onSend(to ? t('crewView.relay', { ad: to, text: words }) : words))
+    void Promise.resolve(onSend(to ? t('crewView.relay', { ref: helperRef(to, t), text: words }) : words))
       .then(ok => { if (ok === false) { setNote(null); setText(was => was || words); } });
   };
-  const label = to ? t('crewView.write', { ad: to }) : t('crewView.writeLead');
+  const label = to ? t('crewView.write', { ad: stripBidi(to.name) }) : t('crewView.writeLead');
   return (
     <form className="cs-write" onSubmit={e => { e.preventDefault(); send(); }}>
       <textarea ref={field} rows={1} value={text} placeholder={label} aria-label={label} onChange={e => { setText(e.target.value); setNote(null); }}
@@ -162,13 +164,12 @@ const Slope: React.FC<{ of: string; cast: Cast }> = ({ of, cast }) => {
  * chat's robots are drawn from. Desktop only.
  */
 export const CrewScreen: React.FC<CrewScreenProps> = props => {
-  const { API, chat, lead, helpers, asking, fetchedAt, modelCatalog, workspacePath, opener, card, cardInChat, onClose, http = axios } = props;
+  const { API, chat, lead, helpers, asking, fetchedAt, modelCatalog, workspacePath, opener, card, cardInChat, fromTalk, onClose, http = axios } = props;
   const { t, lang } = useLang();
   const host = useMemo(() => document.querySelector<HTMLElement>('.app') ?? document.body, []);
   const root = useRef<HTMLDivElement>(null);
   const big = useRef<HTMLDivElement>(null);
   const [picked, setPicked] = useState(props.first);
-  const [talk, setTalk] = useState(false);
   const [stopping, setStopping] = useState<ReadonlySet<string>>(new Set());
   const [doings, setDoings] = useState<ReadonlyMap<string, Doing>>(new Map());
   /** Somebody else was called to the front since the screen opened. */
@@ -234,7 +235,6 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
     for (const one of [id, front]) { const rig = now.get(one); if (rig?.flying) air.current.set(one, rig.seenAt()); }
     setPicked(id);
     setMoved(true);
-    setTalk(false);
   }, [front]);
 
   /** Something passes from hand to hand: a sheet of paper in the colour of whose it is. */
@@ -307,7 +307,8 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
     stage.scene(el, big.current);
     el.focus({ preventScroll: true });
     const found = homes();
-    const faces = new Map([...found].map(([id, home]) => [id, faceOf(home)]));
+    const faces = new Map([...found].map(([id, home]) => [id, fromTalk ? null : faceOf(home)]));
+    if (fromTalk) el.dataset.dark = '';
     empty(found);
     slit(faces.get(front) ?? opener?.getBoundingClientRect() ?? null);
     if (!calm()) {
@@ -321,7 +322,7 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
       });
     }
     el.dataset.open = '';
-    timer.current = window.setTimeout(() => { life.current = 'here'; el.dataset.here = ''; host.dataset.crew = 'here'; }, calm() ? 0 : COME_MS + 160);
+    timer.current = window.setTimeout(() => { life.current = 'here'; el.dataset.here = ''; delete el.dataset.dark; host.dataset.crew = 'here'; }, calm() ? 0 : COME_MS + 160);
     return () => {
       clearTimeout(timer.current);
       beside.forEach(c => { c.inert = false; });
@@ -331,17 +332,32 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const leave = useCallback((then?: () => void) => {
+  const leave = useCallback((then?: () => void, toTalk = false) => {
     if (life.current === 'leaving') return;
     life.current = 'leaving';
     const back = () => {
       then?.();
-      const to = opener?.isConnected ? opener : document.querySelector<HTMLElement>('.composer textarea');
+      const to = toTalk ? document.querySelector<HTMLElement>('.hroom button') : opener?.isConnected ? opener : document.querySelector<HTMLElement>('.composer textarea');
       requestAnimationFrame(() => { if (document.activeElement === document.body || !document.activeElement) to?.focus({ preventScroll: true }); });
     };
     const el = root.current;
     if (!el || calm()) { finish(back); return; }
     clearTimeout(timer.current);
+    if (toTalk) {
+      // The stage goes dark where it is, and the conversation comes out of the dark.
+      el.dataset.dark = '';
+      delete el.dataset.here;
+      delete el.dataset.open;
+      rigs().forEach(rig => rig.el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 170, easing: 'ease-in', fill: 'forwards' }));
+      timer.current = window.setTimeout(() => {
+        const curtain = document.createElement('div');
+        curtain.className = 'cs-curtain';
+        host.append(curtain);
+        finish(back);
+        curtain.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 260, delay: 40, easing: 'ease-out', fill: 'backwards' }).finished.then(() => curtain.remove(), () => curtain.remove());
+      }, 260);
+      return;
+    }
     // The chat has gone on meanwhile: everybody goes to where their place is now.
     delete host.dataset.crew;
     const found = homes();
@@ -424,10 +440,7 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
       </header>
 
       <section className="cs-sheet" aria-label={name} data-card={cardHere || undefined}>
-        <div className="cs-in" key={`${front}${talk ? 't' : ''}`} data-talk={talk || undefined} data-fresh={moved || undefined}>
-          {helper && talk ? (
-            <div className="cs-paper cs-talk"><HelperPane API={API} helper={helper} parentId={chat} onStop={props.onStop} asking={asking} fetchedAt={fetchedAt} workspacePath={workspacePath} http={http} /></div>
-          ) : <>
+        <div className="cs-in" key={front} data-fresh={moved || undefined}>
             <Job from={t(helper ? 'crewView.leadAsked' : 'crewView.youAsked')} text={helper ? stored.brief : lead.asked} />
             <Now text={helper ? doing ? t(doing.key, doing.values) : '' : leadNow.text} asks={asks}>
               {helper ? !!seconds && <Clock seconds={seconds} since={helper.status === 'running' && helper.progress ? fetchedAt ?? null : null} />
@@ -455,12 +468,10 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
                   </ul>
                 ) : <Steps steps={lead.steps.filter(s => s.success !== undefined).map(s => ({ tool: s.tool, args: s.args, target: s.summary, ok: s.success }))} most={lead.pictures.length ? 2 : 9} />}
               </>)}
-          </>}
         </div>
         <footer className="cs-foot">
-          <Write key={front} to={helper ? name : null} draft={drafts} busy={busyLead} onSend={props.onSend} onSent={from => hand(from.getBoundingClientRect(), LEAD, '#F1EEE6')} />
-          {helper && <button type="button" className="cs-act" aria-pressed={talk} onClick={() => { setMoved(true); setTalk(v => !v); }}>{t(talk ? 'crewView.work' : 'crewView.talk')}</button>}
-          {helper && talk && <button type="button" className="cs-act" onClick={() => leave(() => props.onBeside(helper.agent_id))}>{t('crewView.beside')}</button>}
+          <Write key={front} to={helper} draft={drafts} busy={busyLead} onSend={props.onSend} onSent={from => hand(from.getBoundingClientRect(), LEAD, '#F1EEE6')} />
+          {helper && <button type="button" className="cs-act" onClick={() => leave(() => props.onTalk(helper.agent_id), true)}>{t('crewView.talk')}</button>}
           {helper?.status === 'running' && (
             <button type="button" className="cs-act" data-testid="crew-stop" disabled={stopping.has(helper.agent_id)} onClick={() => { setStopping(new Set(stopping).add(helper.agent_id)); props.onStop(helper.agent_id); }}>
               <StopIc />{t(stopping.has(helper.agent_id) ? 'crewView.stopping' : 'helper.stop')}

@@ -6,9 +6,11 @@ import { CrewScreen, inOrder, type CrewScreenProps } from '../renderer/component
 import { CrewPill } from '../renderer/components/crew/CrewPill'
 import { fitName } from '../renderer/components/crew/PosterName'
 import { LEAD, bodyAround } from '../renderer/components/crew/places'
+import { HelperRoom } from '../renderer/components/home/HelperRoom'
 import { HelperWatch } from '../renderer/components/home/HelperWatch'
 import { liveWork } from '../renderer/lib/liveWork'
-import { resetCrewLogsForTests } from '../renderer/lib/crewLog'
+import { helperRef } from '../renderer/lib/helperRef'
+import { ADDED, resetCrewLogsForTests } from '../renderer/lib/crewLog'
 import type { Helper } from '../renderer/hooks/home/useHelpers'
 import { cevir } from '../renderer/lib/i18n'
 
@@ -16,11 +18,11 @@ const helper = (n: number, over: Partial<Helper> = {}): Helper => ({
   agent_id: String(n), chat_id: 40 + n, name: `h${n}`, model_name: 'gpt-6-luna', provider_type: 'subscription', effort: 'high', status: 'running',
   progress: { phase: 'running_tool', step: { tool: 'Edit', target: 'Assets/Bell.cs' }, steps_done: 1, elapsed_s: 30, last_said: 'Çana bakıyorum.', last_steps: [{ tool: 'Read', target: 'Assets/Old.cs', ok: true }] }, pictures: [], ...over,
 })
-const http = { get: vi.fn(async (_url: string) => ({ data: [{ id: 1, role: 'user', content: 'Çanı parlat. Yavaş sönsün.\n\n[GAMACHINE SUB-AGENT] x' }] })) }
+const http = { get: vi.fn(async (_url: string) => ({ data: [{ id: 1, role: 'user', content: `Çanı parlat. Yavaş sönsün.\n\n${ADDED.shared}\n\n${ADDED.contract}` }] })) }
 const props = (over: Partial<CrewScreenProps> = {}): CrewScreenProps => ({
   API: 'http://x', chat: 7, helpers: [helper(1), helper(2, { model_name: 'claude-opus-5-6' })], fetchedAt: Date.now(), workspacePath: 'C:\\Game',
   lead: { cast: 'claude', name: 'Claude Code', model: 'Opus 5.6', phase: 'wait', text: 'Yardımcıları bekliyor', asked: 'Çanı düzelt.', steps: [], pictures: [], since: null },
-  first: '1', opener: null, onStop: vi.fn(), onStopAll: vi.fn(), onClear: vi.fn(), onSend: vi.fn(), onBeside: vi.fn(), onClose: vi.fn(), http, ...over,
+  first: '1', opener: null, onStop: vi.fn(), onStopAll: vi.fn(), onClear: vi.fn(), onSend: vi.fn(), onTalk: vi.fn(), onClose: vi.fn(), http, ...over,
 })
 let app: HTMLElement
 beforeEach(() => { app = document.createElement('div'); app.className = 'app'; app.innerHTML = '<main><button id="was">x</button></main><div class="gm-toasts"></div>'; document.body.append(app); http.get.mockClear(); resetCrewLogsForTests() })
@@ -67,6 +69,8 @@ describe('its work', () => {
     expect(screen.getByTestId('crew-steps').textContent).toBe('Old.cs okudu')
     fireEvent.click(screen.getByText('Çanı parlat.'))
     expect(screen.getByText(/Yavaş sönsün/)).toBeTruthy()
+    // What the app added is folded, not gone.
+    expect(screen.getByTestId('brief-added').textContent).toContain('GAMACHINE SUB-AGENT')
   })
   it('stops it, all of them, and clears the finished', () => {
     const p = props({ helpers: [helper(1), helper(2), helper(3, { status: 'done', last_result: 'Bitti.' })] })
@@ -86,14 +90,23 @@ describe('its work', () => {
     expect(screen.getByTestId('crew-result').textContent).toBe('Kota doldu.')
     expect(screen.getByRole('heading', { level: 2 }).textContent).toContain(cevir('crew.failed'))
   })
-  it('its whole conversation is one press away, here or beside the chat', async () => {
+  it('its whole conversation is one press away, and leads back here only when it was opened from here', () => {
     const p = props()
     render(<CrewScreen {...p} />)
     fireEvent.click(screen.getByText(cevir('crewView.talk')))
-    expect(await screen.findByTestId('helper-pane')).toBeTruthy()
-    fireEvent.click(screen.getByText(cevir('crewView.beside')))
     expect(p.onClose).toHaveBeenCalled()
-    expect(p.onBeside).toHaveBeenCalledWith('1')
+    expect(p.onTalk).toHaveBeenCalledWith('1')
+    cleanup()
+    const calls = { onBack: vi.fn(), onCrew: vi.fn() }
+    const room = (onCrew?: () => void) => <HelperRoom helper={helper(1)} parentId={7} parentTitle="Oda" parentWaits={false} onAskApproval={() => {}} onBack={calls.onBack} onCrew={onCrew} onWrite={() => {}} onStop={() => {}} />
+    const view = render(room(calls.onCrew))
+    fireEvent.click(screen.getByTestId('helper-room-crew'))
+    fireEvent.keyDown(screen.getByTestId('helper-room'), { key: 'Escape' })
+    expect([calls.onCrew.mock.calls.length, calls.onBack.mock.calls.length]).toEqual([2, 0])
+    view.rerender(room())
+    expect(screen.queryByTestId('helper-room-crew')).toBeNull()
+    fireEvent.keyDown(screen.getByTestId('helper-room'), { key: 'Escape' })
+    expect(calls.onBack).toHaveBeenCalledTimes(1)
   })
   it('words for a helper go to the main agent and name the helper; a refused message comes back', async () => {
     const onSend = vi.fn(async () => false)
@@ -101,7 +114,7 @@ describe('its work', () => {
     const field = screen.getByLabelText(cevir('crewView.write', { ad: 'h1' })) as HTMLTextAreaElement
     fireEvent.change(field, { target: { value: ' Daha yavaş. ' } })
     fireEvent.keyDown(field, { key: 'Enter' })
-    expect(onSend).toHaveBeenCalledWith(cevir('crewView.relay', { ad: 'h1', text: 'Daha yavaş.' }))
+    expect(onSend).toHaveBeenCalledWith(cevir('crewView.relay', { ref: helperRef(helper(1), cevir), text: 'Daha yavaş.' }))
     await waitFor(() => expect(field.value).toBe('Daha yavaş.'))
     fireEvent.click(place(LEAD).querySelector('button')!)
     const own = screen.getByLabelText(cevir('crewView.writeLead'))

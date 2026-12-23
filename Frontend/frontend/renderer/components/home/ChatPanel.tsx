@@ -272,9 +272,10 @@ interface ChatPanelProps {
     onClear: () => void;
     /** Brings the waiting card of this helper's chat to the front of the queue. */
     onBringCard: (chatId: number) => void;
-    /** Opened from outside the chat: the pill, when no robot is left on the page. */
-    opened: boolean;
-    onOpened: (open: boolean) => void;
+    /** Opened from outside the chat, on somebody (`LEAD` or a helper's id): the pill, or a helper's conversation. */
+    opened: { first: string; fromTalk?: boolean } | null;
+    onClosed: () => void;
+    onTalk: (agentId: string) => void;
     onRobots: (are: RobotsAre) => void;
   } | null;
   /** The fuse held this chat after too many automatic turns in a row. */
@@ -471,8 +472,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   // Who was pressed; the chat it was pressed in: another chat takes its own crew's screen away with it.
   const [crewAt, setCrewAt] = useState<{ chat: number | null; first: string; opener: HTMLElement | null } | null>(null);
   const openCrew = useCallback((first: string, opener: HTMLElement | null) => setCrewAt({ chat: activeConvId, first, opener }), [activeConvId]);
-  const crewShown = crew && (crewAt?.chat === activeConvId ? crewAt : crew.opened ? { chat: activeConvId, first: LEAD, opener: null } : null);
-  const closeCrew = useCallback(() => { setCrewAt(null); crew?.onOpened(false); }, [crew?.onOpened]); // eslint-disable-line react-hooks/exhaustive-deps
+  const crewShown = crew && (crewAt?.chat === activeConvId ? crewAt : crew.opened ? { chat: activeConvId, opener: null, ...crew.opened } : null);
+  const closeCrew = useCallback(() => { setCrewAt(null); crew?.onClosed(); }, [crew?.onClosed]); // eslint-disable-line react-hooks/exhaustive-deps
   if (crewAt && crewAt.chat !== activeConvId) setCrewAt(null);
   // Written down also while the screen is closed: the backend keeps only the newest few steps.
   followCrew(helpers ?? []);
@@ -1010,7 +1011,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             first={crewShown.first} opener={crewShown.opener}
             card={mcpGate && { of: mcpGate.helper ? mcpGate.helper.chatId ?? LEAD : LEAD, node: React.cloneElement(gateCard, { onOpenHelper: undefined }) }} cardInChat={cardWaits && !mcpGate}
             onBringCard={crew.onBringCard} onStop={crew.onStop} onStopAll={crew.onStopAll} onClear={crew.onClear}
-            onSend={sendMessage} onOpenFile={openFile} onBeside={agentId => onOpenHelper?.({ agentId })} onClose={closeCrew}
+            onSend={sendMessage} onOpenFile={openFile} onTalk={crew.onTalk} fromTalk={'fromTalk' in crewShown && !!crewShown.fromTalk} onClose={closeCrew}
           />
         )}
 

@@ -16,6 +16,8 @@
 [data-away].rb, [data-away].rb-still { visibility: hidden; }
 .cs-veil { position: absolute; inset: 0; background: var(--shell-bg); opacity: 0; transition: opacity 240ms linear 170ms; }
 .crew-screen[data-open] .cs-veil { opacity: 1; transition: opacity 260ms linear; }
+.crew-screen[data-dark] .cs-veil { opacity: 1; transition: none; }
+.cs-curtain { position: absolute; inset: 0; z-index: 150; background: var(--shell-bg); pointer-events: none; }
 .cs-floor { position: absolute; inset: var(--floor) 0 0; overflow: hidden; background: var(--shell-bg-2); border-top: 2px solid var(--shell-line); transform: translateY(100%); transition: transform 300ms cubic-bezier(.5, 0, .8, .4); }
 .cs-floor i { position: absolute; inset: 0 -20%; opacity: .55; transform: skewX(-32deg); background: repeating-linear-gradient(90deg, transparent 0 calc(150 * var(--u) - 2px), var(--shell-line) 0 calc(150 * var(--u))); }
 .crew-screen[data-open] .cs-floor { transform: none; transition: transform 460ms var(--out) 60ms; }
@@ -107,10 +109,6 @@
 .cs-result .looks-row { margin-top: 14px; }
 .cs-card { flex: 0 1 auto; min-height: 0; overflow-y: auto; background: none; padding: 0 4px 6px 0; }
 .cs-card .approval-who { display: none; }
-.cs-talk { flex: 1; min-height: 0; display: flex; overflow: hidden; }
-.cs-talk .helper-pane { flex: 1; min-width: 0; }
-.crew-screen .cs-talk .helper-thread .thread-col { width: 100%; margin-inline: 0; padding: 16px 20px 24px; gap: 18px; }
-.cs-talk .ro-bar { display: none; }
 .cs-go { align-self: flex-start; }
 
 .cs-crew { margin: 0; padding: 0 2px 0 0; list-style: none; min-height: 0; overflow-y: auto; }
