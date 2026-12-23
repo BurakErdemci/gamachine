@@ -6,24 +6,17 @@ from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 
 from services.registry import mcp_for_unity_tool
-from services.tools._playtest_common import GROUP, MAX_SIZE, MIN_SIZE, error, is_int, send, shape_image_result, validate_views
+from services.tools._playtest_common import (
+    GROUP, MAX_SIZE, MIN_SIZE, VIEW_FORMS, CaptureResolution, error, is_int, send,
+    shape_image_result, validate_resolution, validate_views,
+)
 
 FORMATS = ("jpeg", "png")
 
 
 @mcp_for_unity_tool(
     group=GROUP,
-    description=(
-        "Render the open scene through a game camera in edit mode or play mode. Returns one downscaled preview "
-        "image (longest side <= max_size, default 640, up to 1280; small UI text may be unreadable) plus data {frame, path (full-resolution PNG under "
-        "Library/GamachineCaptures/; open it to read small UI text), width, height, full_width, full_height, camera, paused, "
-        "play_mode, render_ms, mime}. Flat images include blank and blank_reason. "
-        "no_effect lists settings ignored in the picture. "
-        "Failures: {success: false, error}. "
-        "Use views instead of camera for a numbered sheet (default 1280 px). Ask for a camera name, {camera}, {eye, look, fov?}, "
-        "{eye, yaw, pitch}, or {random, seed?} for reachable places. Up to 12 pictures, counting each random pick. "
-        "Each view has a full-resolution PNG path or an error."
-    ),
+    description="Render cameras or views after shaders compile, returning full-resolution PNGs at path sized by resolution and diagnostics in blank_reason and no_effect.",
     annotations=ToolAnnotations(title="Play Capture", destructiveHint=False),
 )
 async def play_capture(
@@ -31,7 +24,8 @@ async def play_capture(
     max_size: Annotated[int | None, "longest side of the returned image, px, 16..1280"] = None,
     format: Literal["jpeg", "png"] = "jpeg",
     camera: Annotated[str | None, "camera name; default main camera"] = None,
-    views: Annotated[list[str | dict[str, Any]] | None, "1 to 12 views; a random entry counts as its requested number"] = None,
+    views: Annotated[list[str | dict[str, Any]] | None, f"Up to 12 pictures from {VIEW_FORMS}."] = None,
+    resolution: CaptureResolution = None,
 ) -> dict[str, Any] | ToolResult:
     if max_size is None:
         max_size = MAX_SIZE if views is not None else 640
@@ -52,6 +46,12 @@ async def play_capture(
         if issue:
             return error(issue)
         params["views"] = views
+
+    if resolution is not None:
+        issue = validate_resolution(resolution, "resolution")
+        if issue:
+            return error(issue)
+        params["resolution"] = resolution
 
     response = await send(ctx, "play_capture", params)
     if views is not None and response.get("success"):

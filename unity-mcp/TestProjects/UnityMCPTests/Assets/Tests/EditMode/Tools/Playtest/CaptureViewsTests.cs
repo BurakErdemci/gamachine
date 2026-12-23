@@ -125,6 +125,182 @@ namespace MCPForUnityTests.EditMode.Tools.Playtest
         }
 
         [Test]
+        public void NamedCaptureSizeIsIndependentOfThePreviewAndDefaultsToTheCameraSize()
+        {
+            var resized = Handle("{'camera':'Views Camera', 'resolution':[96,192], 'max_size':72}");
+            Assert.That(resized.Value<int>("width"), Is.EqualTo(36));
+            Assert.That(resized.Value<int>("height"), Is.EqualTo(72));
+            AssertFullSize(resized, 96, 192);
+
+            var native = Handle("{'camera':'Views Camera'}");
+            AssertFullSize(native, 320, 180);
+        }
+
+        [Test]
+        public void NamedFreeAndRandomViewsUseTheRequestedSizeAndShareItsFields()
+        {
+            GameHooks.State("level.spots", () => new[] { camera.transform.position });
+            var reply = Handle(@"{
+                'resolution': [128, 192],
+                'views': ['Views Camera', {'eye':[0,1.6,-3], 'yaw':0, 'pitch':0}, {'random':1}]
+            }");
+            Assert.That(reply.Value<int>("full_width"), Is.EqualTo(128));
+            Assert.That(reply.Value<int>("full_height"), Is.EqualTo(192));
+            foreach (var row in (JArray)reply["views"])
+            {
+                Assert.That(row["error"], Is.Null, row.ToString());
+                Assert.That(row["full_width"], Is.Null);
+                Assert.That(row["full_height"], Is.Null);
+                var image = ReadPng(row.Value<string>("path"));
+                try { Assert.That(new Vector2Int(image.width, image.height), Is.EqualTo(new Vector2Int(128, 192))); }
+                finally { Object.DestroyImmediate(image); }
+            }
+        }
+
+        [Test]
+        public void FreeViewWithoutATargetKeepsItsResolutionAcrossGameViewViewportSizes()
+        {
+            const string views = "{'views':[{'eye':[0,1.6,-3], 'yaw':0, 'pitch':0}]}";
+            var withTarget = Handle(views);
+            Assert.That(withTarget.Value<int>("full_width"), Is.EqualTo(target.width));
+            Assert.That(withTarget.Value<int>("full_height"), Is.EqualTo(target.height));
+
+            camera.targetTexture = null;
+            // Use a smaller viewport of the actual Game view without changing the editor's Game view settings.
+            camera.rect = new Rect(0, 0, 0.5f, 0.5f);
+            int firstViewportWidth = camera.pixelWidth;
+            var first = Handle(views);
+            camera.rect = new Rect(0, 0, 0.25f, 0.25f);
+            Assert.That(camera.pixelWidth, Is.Not.EqualTo(firstViewportWidth));
+            var second = Handle(views);
+            foreach (var reply in new[] { first, second })
+            {
+                Assert.That(reply.Value<int>("full_width"), Is.EqualTo(1600));
+                Assert.That(reply.Value<int>("full_height"), Is.EqualTo(900));
+                var row = reply["views"][0];
+                Assert.That(row["error"], Is.Null, row.ToString());
+                var image = ReadPng(row.Value<string>("path"));
+                try
+                {
+                    Assert.That(new Vector2Int(image.width, image.height), Is.EqualTo(new Vector2Int(1600, 900)));
+                    Assert.That(image.GetPixel(1590, 890).maxColorComponent, Is.GreaterThan(0.02f), "The view must fill its picture.");
+                }
+                finally { Object.DestroyImmediate(image); }
+            }
+        }
+
+        [TestCase(false, false)]
+        [TestCase(true, false)]
+        [TestCase(false, true)]
+        [TestCase(true, true)]
+        public void ResizedCaptureRestoresAspectProjectionAndTarget(bool custom, bool throwWhileRendering)
+        {
+            if (custom)
+            {
+                // An explicit aspect equal to the original target's ratio must also be restored.
+                camera.aspect = (float)target.width / target.height;
+                var projection = camera.projectionMatrix;
+                projection.m02 = 0.17f;
+                camera.projectionMatrix = projection;
+            }
+            float oldAspect = camera.aspect;
+            var oldProjection = camera.projectionMatrix;
+            var seam = typeof(PlaytestCapture).Assembly.GetType("MCPForUnity.Runtime.Helpers.ProvenRender")
+                .GetField("RenderFrame", BindingFlags.Static | BindingFlags.NonPublic);
+            var previous = (Action<Camera, RenderTexture>)seam.GetValue(null);
+            float observedAspect = 0;
+            Matrix4x4 observedProjection = default;
+            seam.SetValue(null, (Action<Camera, RenderTexture>)((cam, destination) =>
+            {
+                observedAspect = cam.aspect;
+                observedProjection = cam.projectionMatrix;
+                if (throwWhileRendering) throw new InvalidOperationException("Forced render failure.");
+                previous(cam, destination);
+            }));
+            try
+            {
+                if (throwWhileRendering)
+                {
+                    var failure = PlayCaptureTool.HandleCommand(JObject.Parse("{'resolution':[96,192]}"));
+                    Assert.That(failure, Is.TypeOf<ErrorResponse>());
+                    Assert.That(((ErrorResponse)failure).Error, Does.Contain("Forced render failure"));
+                }
+                else
+                {
+                    AssertFullSize(Handle("{'resolution':[96,192]}"), 96, 192);
+                }
+
+                Assert.That(observedAspect, Is.EqualTo(0.5f));
+                if (custom) Assert.That(observedProjection, Is.EqualTo(oldProjection));
+                else Assert.That(observedProjection.m00, Is.Not.EqualTo(oldProjection.m00));
+                Assert.That(camera.targetTexture, Is.SameAs(target));
+                Assert.That(camera.aspect, Is.EqualTo(oldAspect));
+                Assert.That(camera.projectionMatrix, Is.EqualTo(oldProjection));
+
+                // An implicit projection must still update after restoration.
+                camera.fieldOfView += 5;
+                if (custom) Assert.That(camera.projectionMatrix, Is.EqualTo(oldProjection));
+                else Assert.That(camera.projectionMatrix.m11, Is.Not.EqualTo(oldProjection.m11));
+            }
+            finally { seam.SetValue(null, previous); }
+        }
+
+        [Test]
+        public void ResizedCaptureRendersAndRestoresTheOverlayCanvas()
+        {
+            var canvas = new GameObject("Portrait overlay", typeof(RectTransform), typeof(Canvas)).GetComponent<Canvas>();
+            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            var graphic = new GameObject("Upper right swatch", typeof(RectTransform));
+            var rect = (RectTransform)graphic.transform;
+            rect.SetParent(canvas.transform, false);
+            rect.anchorMin = rect.anchorMax = new Vector2(0.75f, 0.75f);
+            rect.anchoredPosition = Vector2.zero;
+            rect.sizeDelta = new Vector2(24, 24);
+            graphic.AddComponent(Type.GetType("UnityEngine.UI.Image, UnityEngine.UI", throwOnError: true));
+
+            var reply = Handle("{'resolution':[96,192], 'format':'png'}");
+            Assert.That(reply.Value<int>("hud_canvases"), Is.EqualTo(1));
+            Assert.That(canvas.renderMode, Is.EqualTo(RenderMode.ScreenSpaceOverlay));
+            var image = ReadPng(reply.Value<string>("path"));
+            try
+            {
+                Assert.That(image.GetPixel(72, 144).r, Is.GreaterThan(0.9f));
+                Assert.That(image.GetPixel(48, 96).r, Is.LessThan(0.1f));
+            }
+            finally { Object.DestroyImmediate(image); }
+        }
+
+        [TestCase("[63,64]")]
+        [TestCase("[64,3841]")]
+        [TestCase("[true,64]")]
+        [TestCase("[64.0,64]")]
+        [TestCase("[64]")]
+        public void RejectsInvalidResolutionInUnity(string value)
+        {
+            var reply = PlayCaptureTool.HandleCommand(JObject.Parse("{'resolution':" + value + "}"));
+            Assert.That(reply, Is.TypeOf<ErrorResponse>());
+            Assert.That(((ErrorResponse)reply).Error,
+                Is.EqualTo("resolution must be [width, height] with two integers in 64..3840."));
+        }
+
+        private static void AssertFullSize(JObject reply, int width, int height)
+        {
+            Assert.That(reply.Value<int>("full_width"), Is.EqualTo(width));
+            Assert.That(reply.Value<int>("full_height"), Is.EqualTo(height));
+            var image = ReadPng(reply.Value<string>("path"));
+            try { Assert.That(new Vector2Int(image.width, image.height), Is.EqualTo(new Vector2Int(width, height))); }
+            finally { Object.DestroyImmediate(image); }
+        }
+
+        private static Texture2D ReadPng(string path)
+        {
+            var image = new Texture2D(2, 2);
+            if (image.LoadImage(File.ReadAllBytes(path))) return image;
+            Object.DestroyImmediate(image);
+            throw new InvalidDataException($"Could not load capture at '{path}'.");
+        }
+
+        [Test]
         public void FreeEyesRenderAtTheirReportedPoseAndShareUniformDiagnosis()
         {
             var seam = typeof(PlaytestCapture).Assembly.GetType("MCPForUnity.Runtime.Helpers.ProvenRender")

@@ -61,6 +61,41 @@ def test_invalid_capture_parameters_do_not_execute(unity, options, parameter):
     unity.assert_not_awaited()
 
 
+@pytest.mark.parametrize(("action", "options"), [
+    ("execute", {"code": "return 42;", "capture": True}),
+    ("replay", {"index": 0, "views": ["Main"]}),
+])
+def test_forwards_capture_resolution_for_execute_and_replay(unity, action, options):
+    unity.return_value = {**EXECUTION, "capture": {"views": []}}
+    result = asyncio.run(execute_code(CTX, action=action, capture_resolution=[64, 3840], **options))
+    assert result["success"] is True
+    params = unity.await_args.args[3]
+    assert params["capture_resolution"] == [64, 3840]
+    assert params["capture_max_size"] == (1280 if "views" in options else 640)
+
+
+@pytest.mark.parametrize("resolution", [[64], [64, 3841], [False, 64], ["64", 64], [64, 64.0]])
+def test_rejects_invalid_capture_resolution_before_executing(unity, resolution):
+    reply = asyncio.run(execute_code(CTX, code="return 42;", capture=True, capture_resolution=resolution))
+    assert reply == {
+        "success": False,
+        "message": "capture_resolution must be [width, height] with two integers in 64..3840.",
+    }
+    unity.assert_not_awaited()
+
+
+@pytest.mark.parametrize("options", [
+    {"code": "return 42;"},
+    {"action": "replay", "index": 0},
+    {"action": "get_history", "capture": True},
+    {"action": "clear_history", "views": ["Main"]},
+])
+def test_capture_resolution_requires_a_picture(unity, options):
+    reply = asyncio.run(execute_code(CTX, capture_resolution=[640, 360], **options))
+    assert reply == {"success": False, "message": "capture_resolution requires a picture from execute or replay."}
+    unity.assert_not_awaited()
+
+
 def test_capture_flag_requires_boolean(unity):
     reply = asyncio.run(execute_code(CTX, action="execute", code="return 42;", capture="yes"))
     assert reply == {"success": False, "message": "capture must be a boolean."}

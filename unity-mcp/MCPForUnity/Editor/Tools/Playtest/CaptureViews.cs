@@ -18,6 +18,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
     internal static class CaptureViews
     {
         private const int MaxViews = 12;
+        private static readonly Vector2Int DefaultFreeResolution = new Vector2Int(1600, 900);
         private const string Forms = "a camera name, {camera}, {eye, look, fov?}, {eye, yaw, pitch}, or {random, seed?}";
 
         private sealed class View
@@ -33,7 +34,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
             internal bool Random;
         }
 
-        internal static object Capture(JToken token, string directory, int maxSize, bool jpeg)
+        internal static object Capture(JToken token, string directory, int maxSize, bool jpeg,
+            Vector2Int? resolution = null)
         {
             if (!ReadViews(token, out var views, out var issue)) return new ErrorResponse(issue);
 
@@ -53,7 +55,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 {
                     if (!view.Random)
                     {
-                        AddView(view, gameCamera, directory, null, rows, tiles, labels, response, diagnosis, diagnosedCameras, renderers);
+                        AddView(view, gameCamera, directory, null, rows, tiles, labels, response, diagnosis,
+                            diagnosedCameras, renderers, resolution);
                         continue;
                     }
 
@@ -74,11 +77,13 @@ namespace MCPForUnity.Editor.Tools.Playtest
                         {
                             error ??= spots?.Error ?? "Too few separated reachable places were found. Ask for fewer random views or provide level.spots.";
                         }
-                        AddView(view, gameCamera, directory, error, rows, tiles, labels, response, diagnosis, diagnosedCameras, renderers);
+                        AddView(view, gameCamera, directory, error, rows, tiles, labels, response, diagnosis,
+                            diagnosedCameras, renderers, resolution);
                     }
                 }
 
                 MoveSharedDiagnosis(rows, response);
+                MoveSharedResolution(rows, response);
                 var notes = diagnosis.ToArray();
                 if (notes.Count != 0 && response["diagnosis_error"] == null) response["no_effect"] = notes;
                 int columns = tiles.Count <= 4 ? 2 : Mathf.CeilToInt(Mathf.Sqrt(tiles.Count));
@@ -102,7 +107,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
 
         private static void AddView(View view, Camera gameCamera, string directory, string issue,
             JArray rows, List<Texture2D> tiles, List<string> labels, JObject response,
-            CaptureDiagnosis.NoEffectNotes diagnosis, HashSet<Camera> diagnosedCameras, Renderer[] renderers)
+            CaptureDiagnosis.NoEffectNotes diagnosis, HashSet<Camera> diagnosedCameras, Renderer[] renderers,
+            Vector2Int? resolution)
         {
             var row = new JObject { ["number"] = rows.Count + 1 };
             if (view.Random) row["random"] = true;
@@ -132,7 +138,11 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     camera = temporary.GetComponent<Camera>();
                     camera.CopyFrom(gameCamera);
                     camera.enabled = false;
+                    // A split-screen game camera draws only part of its target.
+                    camera.rect = new Rect(0, 0, 1, 1);
                     camera.targetTexture = gameCamera.targetTexture;
+                    var target = camera.targetTexture;
+                    resolution ??= target != null ? new Vector2Int(target.width, target.height) : DefaultFreeResolution;
                     // Capture the reported pose so it can be used in another free-eye request.
                     temporary.transform.SetPositionAndRotation(
                         new Vector3(eye[0].Value<float>(), eye[1].Value<float>(), eye[2].Value<float>()),
@@ -155,8 +165,10 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     row["pitch"] = RoundedPitch(pose.eulerAngles.x);
                 }
                 var capture = CaptureDiagnosis.Capture(camera, directory, $"view_{rows.Count + 1}",
-                    0, false, row, named, includeNoEffect: false);
+                    0, false, row, named, includeNoEffect: false, resolution: resolution);
                 row["path"] = capture.Path;
+                row["full_width"] = capture.Width;
+                row["full_height"] = capture.Height;
                 var center = FindCenter(camera);
                 if (center != null) row["center"] = center;
 
@@ -249,6 +261,24 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 if (blocked.Count == 5) break;
                 if (!blocked.Any(item => JToken.DeepEquals(item["path"], blocker["path"])))
                     blocked.Add(blocker.DeepClone());
+            }
+        }
+
+        private static void MoveSharedResolution(JArray rows, JObject response)
+        {
+            var drawn = rows.OfType<JObject>().Where(row => row["path"] != null).ToList();
+            if (drawn.Count == 0) return;
+            int width = drawn[0].Value<int>("full_width");
+            int height = drawn[0].Value<int>("full_height");
+            if (!drawn.All(row => row.Value<int>("full_width") == width && row.Value<int>("full_height") == height))
+                return;
+
+            response["full_width"] = width;
+            response["full_height"] = height;
+            foreach (var row in drawn)
+            {
+                row.Remove("full_width");
+                row.Remove("full_height");
             }
         }
 

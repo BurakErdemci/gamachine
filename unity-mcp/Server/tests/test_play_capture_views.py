@@ -81,6 +81,25 @@ def test_single_capture_without_views_keeps_legacy_reply(send):
     send.assert_awaited_once_with(CTX, "play_capture", {"format": "jpeg", "max_size": 640})
 
 
+@pytest.mark.parametrize("resolution", [[], [64], [64, 64, 64], [63, 64], [64, 3841],
+                                         [True, 64], [64.0, 64], ["64", 64], (64, 64), "64x64"])
+def test_resolution_requires_two_in_range_integers(send, resolution):
+    result = asyncio.run(tool.play_capture(CTX, resolution=resolution))
+    assert result["success"] is False
+    assert result["error"] == "resolution must be [width, height] with two integers in 64..3840."
+    send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("view_params", "max_size"), [({"camera": "Main"}, 640), ({"views": ["Main"]}, 1280)])
+def test_forwards_resolution_independently_of_preview_size(send, view_params, max_size):
+    resolution = [3840, 64]
+    result = asyncio.run(tool.play_capture(CTX, resolution=resolution, **view_params))
+    assert result["success"] is True
+    send.assert_awaited_once_with(
+        CTX, "play_capture", {**view_params, "format": "jpeg", "max_size": max_size, "resolution": resolution},
+    )
+
+
 def test_views_on_older_package_refuses_single_image(send):
     send.return_value = {"success": True, "data": {"path": "full.png", "image_base64": "iVBORold"}}
     result = asyncio.run(tool.play_capture(CTX, views=[{"random": 1}], max_size=640))

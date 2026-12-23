@@ -67,11 +67,15 @@ namespace MCPForUnity.Runtime.Playtest
             Capture(cam, directory, label, inlineMaxSize, jpeg, null);
 
         public static Result Capture(Camera cam, string directory, string label, int inlineMaxSize, bool jpeg,
-            Action<Texture2D> inspectImage, bool includeOverlay = true)
+            Action<Texture2D> inspectImage, bool includeOverlay = true, Vector2Int? resolution = null)
         {
             if (cam == null) throw new ArgumentNullException(nameof(cam));
-            int w = Mathf.Max(1, cam.pixelWidth > 0 ? cam.pixelWidth : Screen.width);
-            int h = Mathf.Max(1, cam.pixelHeight > 0 ? cam.pixelHeight : Screen.height);
+            int w = resolution?.x ?? Mathf.Max(1, cam.pixelWidth > 0 ? cam.pixelWidth : Screen.width);
+            int h = resolution?.y ?? Mathf.Max(1, cam.pixelHeight > 0 ? cam.pixelHeight : Screen.height);
+            var previousTarget = cam.targetTexture;
+            float previousAspect = cam.aspect;
+            bool setAspect = false;
+            bool hadCustomAspect = false;
             var sw = Stopwatch.StartNew();
             var rt = RenderTexture.GetTemporary(w, h, 24, RenderTextureFormat.ARGB32);
             var prevActive = RenderTexture.active;
@@ -80,6 +84,22 @@ namespace MCPForUnity.Runtime.Playtest
             Texture2D tex = null, small = null;
             try
             {
+                if (resolution.HasValue)
+                {
+                    // Bind before rebuilding the overlay so screen-space canvases use the capture dimensions.
+                    cam.targetTexture = rt;
+                    float captureAspect = (float)w / h;
+                    float boundAspect = cam.aspect;
+                    if (boundAspect != captureAspect)
+                    {
+                        setAspect = true;
+                        cam.ResetAspect();
+                        hadCustomAspect = cam.aspect != boundAspect;
+                        // The aspect setter leaves a user-supplied projection matrix in place.
+                        cam.aspect = captureAspect;
+                    }
+                }
+
                 // Overlay UI is composited after cameras and never reaches their target textures, so retarget it while paused.
                 if (includeOverlay)
                 {
@@ -124,6 +144,19 @@ namespace MCPForUnity.Runtime.Playtest
             }
             finally
             {
+                try
+                {
+                    if (resolution.HasValue)
+                    {
+                        cam.targetTexture = previousTarget;
+                        if (setAspect)
+                        {
+                            cam.ResetAspect();
+                            if (hadCustomAspect || cam.aspect != previousAspect) cam.aspect = previousAspect;
+                        }
+                    }
+                }
+                catch (Exception ex) { UnityEngine.Debug.LogWarning($"[PlaytestCapture] Could not restore camera sizing: {ex.Message}"); }
                 for (int i = canvasStates.Count - 1; i >= 0; i--)
                 {
                     var state = canvasStates[i];

@@ -107,7 +107,12 @@ namespace MCPForUnity.Editor.Tools
             if (capture != null && capture.Type != JTokenType.Boolean) return "capture must be a boolean.";
             var views = p.GetRaw("views");
             if (views?.Type == JTokenType.Null) views = null;
-            if (!executesCode || (capture?.Value<bool>() != true && views == null)) return null;
+            var resolution = p.GetRaw("capture_resolution");
+            if (resolution?.Type == JTokenType.Null) resolution = null;
+            if (!executesCode || (capture?.Value<bool>() != true && views == null))
+                return resolution == null ? null : "capture_resolution requires a picture from execute or replay.";
+            var resolutionError = PlayCaptureTool.ReadResolution(resolution, "capture_resolution", out _);
+            if (resolutionError != null) return resolutionError;
 
             var camera = p.GetRaw("capture_camera");
             if (views != null)
@@ -130,6 +135,7 @@ namespace MCPForUnity.Editor.Tools
             options = new JObject { ["max_size"] = maxSize };
             if (camera?.Type == JTokenType.String) options["camera"] = camera.Value<string>().Trim();
             if (views != null) options["views"] = views.DeepClone();
+            if (resolution != null) options["resolution"] = resolution.DeepClone();
             return null;
         }
 

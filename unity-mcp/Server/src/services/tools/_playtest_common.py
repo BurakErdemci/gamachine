@@ -10,9 +10,10 @@ import functools
 import json
 import math
 import time
-from typing import Any, Callable
+from typing import Annotated, Any, Callable
 
 from fastmcp import Context
+from pydantic import SkipValidation
 
 from services.registry.tool_actions import READ, classify, sole_value
 from services.tools import get_unity_instance_from_context
@@ -24,6 +25,13 @@ GROUP = "playtest"
 # Longest side of an inline picture, px.
 MIN_SIZE = 16
 MAX_SIZE = 1280
+MIN_RESOLUTION = 64
+MAX_RESOLUTION = 3840
+# Keep the array schema but let the shared validator reject coercion with one message.
+CaptureResolution = Annotated[
+    SkipValidation[list[int] | None],
+    f"Full PNG size [width, height] in px, each {MIN_RESOLUTION}..{MAX_RESOLUTION}.",
+]
 
 # Same poll key the fork's RequiresPolling tools use (McpForUnityToolAttribute.PollAction
 # default, custom_tool_service._poll_until_complete).
@@ -230,6 +238,14 @@ def parse_object(value: Any, name: str) -> tuple[dict | None, str | None]:
 
 def is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_resolution(value: Any, name: str) -> str | None:
+    if not isinstance(value, list) or len(value) != 2 or not all(
+        is_int(side) and MIN_RESOLUTION <= side <= MAX_RESOLUTION for side in value
+    ):
+        return f"{name} must be [width, height] with two integers in {MIN_RESOLUTION}..{MAX_RESOLUTION}."
+    return None
 
 
 def is_number(value: Any) -> bool:

@@ -19,7 +19,9 @@ from mcp.types import ToolAnnotations
 from services.registry import mcp_for_unity_tool
 from services.tools import get_unity_instance_from_context
 # Not from play_capture: importing a tool here would register it early and change the tool order.
-from services.tools._playtest_common import MAX_SIZE, MIN_SIZE, is_int, shape_image_result, validate_views
+from services.tools._playtest_common import (
+    MAX_SIZE, MIN_SIZE, CaptureResolution, is_int, shape_image_result, validate_resolution, validate_views,
+)
 from transport.unity_transport import send_with_unity_instance
 from models.models import MCPResponse
 from transport.plugin_hub import SNIPPET_CALL_BUDGET, snippet_reply_unknown, snippet_timed_out
@@ -32,18 +34,7 @@ _CALL_BUDGET_SECONDS = SNIPPET_CALL_BUDGET
 
 
 @mcp_for_unity_tool(
-    description=(
-        "Execute arbitrary C# code inside the Unity Editor. "
-        "The code runs as a method body with access to UnityEngine and UnityEditor namespaces. "
-        "Use 'return' to send data back. Compiled by Unity's own compiler — "
-        "same C# language version as the project, full access to project types. "
-        "Actions: execute (run code), get_history (list past executions), "
-        "replay (re-run a history entry), clear_history. "
-        "Set capture to return a game camera image with a successful execution or replay, "
-        "including blank_reason if the image is flat. "
-        "Use refresh=true to compile the project before execute or replay. "
-        "Use views for a numbered sheet of named, free or random views."
-    ),
+    description="Execute or replay C# in Unity and optionally wait for shaders to save a PNG at path sized by capture_resolution.",
     # Buradan "NOTE: safety_checks ... is not a full sandbox" cümlesi KALDIRILDI.
     # Canlı testte ölçüldü (31 Tem 2026): engellenen bir desenle karşılaşan model
     # doğrudan `safety_checks: false` önerdi. Sebep hata mesajı değildi — o zaten
@@ -91,6 +82,7 @@ async def execute_code(
     capture_max_size: Annotated[int | None, "Longest side in px, 16..1280; defaults to 640 or 1280 with views."] = None,
     refresh: Annotated[bool, "Compile the project and require a clean verdict before execute or replay."] = False,
     views: Annotated[list[str | dict[str, Any]] | None, "Same views as play_capture. Implies capture."] = None,
+    capture_resolution: CaptureResolution = None,
 ) -> dict[str, Any] | ToolResult:
     started = monotonic()
     unity_instance = await get_unity_instance_from_context(ctx)
@@ -135,6 +127,13 @@ async def execute_code(
         params_dict["views"] = views
 
     want_capture = (capture or want_views) and runs_code
+    if capture_resolution is not None:
+        if not want_capture:
+            return {"success": False, "message": "capture_resolution requires a picture from execute or replay."}
+        issue = validate_resolution(capture_resolution, "capture_resolution")
+        if issue:
+            return {"success": False, "message": issue}
+        params_dict["capture_resolution"] = capture_resolution
     if want_capture:
         if capture_max_size is None:
             capture_max_size = MAX_SIZE if want_views else 640

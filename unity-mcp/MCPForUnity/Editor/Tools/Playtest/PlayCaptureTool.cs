@@ -1,8 +1,11 @@
 using System;
+using System.Globalization;
 using MCPForUnity.Editor.Helpers;
 using MCPForUnity.Runtime.Playtest;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
+using UnityEngine;
 
 namespace MCPForUnity.Editor.Tools.Playtest
 {
@@ -13,6 +16,25 @@ namespace MCPForUnity.Editor.Tools.Playtest
     [McpForUnityTool("play_capture", AutoRegister = false, Group = "playtest")]
     public static class PlayCaptureTool
     {
+        internal static string ReadResolution(JToken value, string name, out Vector2Int? resolution)
+        {
+            resolution = null;
+            if (value == null || value.Type == JTokenType.Null) return null;
+            if (!(value is JArray sides) || sides.Count != 2
+                || !ReadSide(sides[0], out int width) || !ReadSide(sides[1], out int height))
+                return $"{name} must be [width, height] with two integers in 64..3840.";
+            resolution = new Vector2Int(width, height);
+            return null;
+
+            static bool ReadSide(JToken side, out int size)
+            {
+                size = 0;
+                return side.Type == JTokenType.Integer
+                    && int.TryParse(side.ToString(Formatting.None), NumberStyles.Integer, CultureInfo.InvariantCulture, out size)
+                    && size >= 64 && size <= 3840;
+            }
+        }
+
         public static object HandleCommand(JObject @params)
         {
             @params ??= new JObject();
@@ -27,10 +49,13 @@ namespace MCPForUnity.Editor.Tools.Playtest
             if (format == "jpg") format = "jpeg";
             if (format != "jpeg" && format != "png") return new ErrorResponse("format must be jpeg or png.");
 
+            var resolutionError = ReadResolution(p.GetRaw("resolution"), "resolution", out var resolution);
+            if (resolutionError != null) return new ErrorResponse(resolutionError);
+
             if (views != null)
             {
                 if (p.Get("camera") != null) return new ErrorResponse("Use either camera or views.");
-                return CaptureViews.Capture(views, PlaytestStepper.CaptureDir, maxSize, format == "jpeg");
+                return CaptureViews.Capture(views, PlaytestStepper.CaptureDir, maxSize, format == "jpeg", resolution);
             }
 
             var cam = PlaytestCapture.FindCamera(p.Get("camera"), out var err);
@@ -38,7 +63,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
             try
             {
                 var o = new JObject();
-                var c = CaptureDiagnosis.Capture(cam, PlaytestStepper.CaptureDir, "capture", maxSize, format == "jpeg", o);
+                var c = CaptureDiagnosis.Capture(cam, PlaytestStepper.CaptureDir, "capture", maxSize, format == "jpeg", o,
+                    resolution: resolution);
                 o["frame"] = c.Frame;
                 o["path"] = c.Path;
                 o["width"] = c.ImageWidth;
