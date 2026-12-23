@@ -148,7 +148,7 @@ describe('computer-use-live: active', () => {
     expect(f.indicators).toHaveLength(1)
     expect(f.indicators[0].options).toMatchObject({
       frame: false, transparent: true, alwaysOnTop: true, skipTaskbar: true, show: false, type: 'panel',
-      x: (1440 - 620) / 2, y: 25 + 10, width: 620, height: 64, webPreferences: { preload: '/app/preload.js' },
+      x: (1440 - 664) / 2, y: 25 + 10, width: 664, height: 64, webPreferences: { preload: '/app/preload.js' },
     })
     expect(f.indicators[0].setVisibleOnAllWorkspaces).toHaveBeenCalledWith(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
     f.indicators[0].emit('ready-to-show')
@@ -533,7 +533,7 @@ describe('computer-use-live: where the plate stands', () => {
       const f = fixture({ saved, platform: 'win32' })
       f.state.activity = activeBody()
       await f.live.tick()
-      expect(f.indicators[0].options).toMatchObject({ x: 410, y: 35, width: 620, height: 64, type: 'toolbar', focusable: false })
+      expect(f.indicators[0].options).toMatchObject({ x: 388, y: 35, width: 664, height: 64, type: 'toolbar', focusable: false })
       f.live.shutdown()
     }
   })
@@ -542,10 +542,10 @@ describe('computer-use-live: where the plate stands', () => {
     const f = fixture({ saved: JSON.stringify({ dx: -200, dy: 90 }) })
     f.state.activity = activeBody()
     await f.live.tick()
-    expect(f.indicators[0].options).toMatchObject({ x: 210, y: 115 })
+    expect(f.indicators[0].options).toMatchObject({ x: 188, y: 115 })
     f.indicators[0].emit('moved')
     expect(f.fs.writeFileSync).toHaveBeenCalledWith(path.join('/user', 'computer-live-plate.json'),
-      JSON.stringify({ dx: -10, dy: 275, preview: false, frame: true }), { mode: 0o600 })
+      JSON.stringify({ dx: 12, dy: 275, preview: false, frame: true }), { mode: 0o600 })
     // Put there by us, not by a hand: nothing to save.
     f.fs.writeFileSync.mockClear()
     f.indicators[0].emit('moved')
@@ -554,7 +554,7 @@ describe('computer-use-live: where the plate stands', () => {
     const g = fixture({ saved: JSON.stringify({ dx: 9000, dy: 9000 }) })
     g.state.activity = activeBody()
     await g.live.tick()
-    expect(g.indicators[0].options).toMatchObject({ x: 820, y: 836 })
+    expect(g.indicators[0].options).toMatchObject({ x: 776, y: 836 })
     g.live.shutdown()
   })
 
@@ -593,7 +593,7 @@ describe('frame capture follows the Computer tab and indicator', () => {
     // Folded, as it comes: no pictures are taken at all.
     expect(f.frames()).toHaveLength(0)
     expect(await f.live.invoke({ op: 'plate-preview', visible: true })).toEqual({ preview: true })
-    expect(f.indicators[0].setBounds).toHaveBeenLastCalledWith({ x: 410, y: 35, width: 620, height: 384 })
+    expect(f.indicators[0].setBounds).toHaveBeenLastCalledWith({ x: 388, y: 35, width: 664, height: 384 })
     const before = f.frames().length
     await vi.advanceTimersByTimeAsync(1000)
     const indicatorRate = f.frames().length - before
@@ -977,12 +977,12 @@ describe('computer-use-live: the light frame', () => {
     f.act()
     f.live.beginPolling()
     await f.pass(1000)
-    expect(f.indicators[0].setBounds).toHaveBeenLastCalledWith({ x: -1270, y: 10, width: 620, height: 64 })
+    expect(f.indicators[0].setBounds).toHaveBeenLastCalledWith({ x: -1292, y: 10, width: 664, height: 64 })
     const game = { window_id: 1, pid: 6, z_index: 9, is_on_screen: true, app_name: 'game.exe', bounds: LEFT.bounds }
     f.state.windows = listing([game, app({ bounds: { x: -1500, y: 100, width: 500, height: 500 } })])
     await f.pass(3500)
     expect(f.frame.place).toBeNull()
-    expect(f.indicators[0].setBounds).toHaveBeenLastCalledWith({ x: 970, y: 10, width: 620, height: 64 })
+    expect(f.indicators[0].setBounds).toHaveBeenLastCalledWith({ x: 948, y: 10, width: 664, height: 64 })
     f.live.shutdown()
   })
 

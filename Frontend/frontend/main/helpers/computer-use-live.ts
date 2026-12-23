@@ -134,7 +134,7 @@ export const MAX_DIMENSION = 480
 const REQUEST_MS = 3000
 const WINDOW_LOOKUP_MS = 5000
 /** The plate's window in each of its forms; the picture folds out below the full one. */
-export const PLATE_SIZE: Record<PlateForm, { width: number; height: number }> = { full: { width: 620, height: 64 }, small: { width: 92, height: 44 } }
+export const PLATE_SIZE: Record<PlateForm, { width: number; height: number }> = { full: { width: 664, height: 64 }, small: { width: 92, height: 44 } }
 export const PREVIEW_HEIGHT = 320
 export const PLATE_TOP = 10
 /** The page fades within this before its window closes. */
