@@ -25,8 +25,8 @@ const topic = (over: Partial<GuideTopic> = {}): GuideTopic => ({
 })
 
 describe('registry · what this build lists', () => {
-  it('ports the mockup registry whole: 43 topics in 7 groups, a 6-step core tour', () => {
-    expect(GUIDE).toHaveLength(43)
+  it('ports the mockup registry whole, and the crew of 4.3: 44 topics in 7 groups, a 6-step core tour', () => {
+    expect(GUIDE).toHaveLength(44)
     expect(GROUPS.map(g => g.id)).toEqual(['basics', 'unity', 'workspace', 'phone', 'integrations', 'lesser', 'you'])
     expect(stepsOf(CORE_TOUR, CTX)).toHaveLength(6)
     expect(new Set(GUIDE.map(t => t.id)).size).toBe(GUIDE.length)
@@ -64,7 +64,7 @@ describe('registry · what this build lists', () => {
       expect(listed).not.toContain(hidden)
     }
     for (const shown of ['ask', 'branches', 'side-chat', 'code-export', 'changed-files', 'preview', 'themes', 'blender']) expect(listed).toContain(shown)
-    expect(listed).toHaveLength(36)
+    expect(listed).toHaveLength(37)
     // Blender is the only listed topic of the "Diğer araçlar" group
     expect(listedTopics(CTX).filter(t => t.group === 'integrations').map(t => t.id)).toEqual(['blender'])
   })
@@ -82,8 +82,11 @@ describe('registry · what this build lists', () => {
     expect(w).toEqual([])
   })
 
-  it('every existing topic is baseline: a fresh app shows no "new" noise', () => {
-    for (const t of GUIDE) expect(['baseline', 'next']).toContain(t.since_version)
+  it('only the crew is news, and only to somebody who comes from an earlier version', () => {
+    expect(GUIDE.filter(t => !['baseline', 'next'].includes(t.since_version)).map(t => t.id)).toEqual(['crew'])
+    const news = (from: string) => ids(GUIDE.filter(t => isNew(t, {}, from, '4.3.0')))
+    expect(news('4.3.0')).toEqual([])
+    expect(news('4.2.1')).toEqual(['crew'])
   })
 })
 

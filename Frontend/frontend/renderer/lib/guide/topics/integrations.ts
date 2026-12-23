@@ -13,8 +13,7 @@ export const INTEGRATIONS: GuideTopic[] = [
     steps: [
       { anchor: "ws-tabs", side: "below", align: "end",
         title: T("Ekranında çalışırken", "While I work on your screen"),
-        text: T("Çalışırken ekranın köşesinde küçük bir etiket süreyi gösterir; sürdüğüm pencereyi Bilgisayar sekmesinde canlı izlersin. Durdur ya da ⌘⇧Esc beni bu tur için durdurur.",
-          "While I work, a small tag in a corner of the screen shows the time; you watch the window I drive, live, in the Computer tab. Stop or ⌘⇧Esc halts me for this turn."),
+        text: T("Kullandığım pencerenin çevresinde bir ışık yanar; fareyi ya da klavyeyi alınca bütün ekranı sarar. Üstteki levha ne yaptığımı ve farenin kimde olduğunu söyler. Oradaki Durdur beni bu tur için durdurur.", "A light runs around the window I use, and around the whole screen while I have the mouse or keyboard. The plate at the top says what I am doing and who has the mouse. Stop on it halts me for this turn."),
       },
     ],
   },

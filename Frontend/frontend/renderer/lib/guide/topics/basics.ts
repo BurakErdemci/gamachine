@@ -127,4 +127,20 @@ export const BASICS: GuideTopic[] = [
       },
     ],
   },
+  {
+    id: "crew", group: "basics", since_version: "4.3.0", available_when: "always",
+    title: T("Alt ajanlar", "Helpers"),
+    summary: T("İşin bir kısmını yaptırdıklarım: izle, yaz, durdur.", "The ones I hand part of the work to: watch, write, stop."),
+    keywords: T("alt ajan yardımcı ekip robot dal", "helper sub-agent crew robot branch"),
+    steps: [
+      { anchor: "chat-list-active", side: "right", align: "start", prepare: ["screen:chat"],
+        title: T("Sohbetin dalları", "Branches of the chat"),
+        text: T("İşi bölünce alt ajanlar çağırırım; her biri sohbetinin altında bir dal olur. Birine tıkla: bütün konuşmasını okur, ona doğrudan yazarsın.", "When I split the work I call helpers, and each becomes a branch under its chat. Click one to read its whole conversation and write to it directly."),
+      },
+      { anchor: "composer", side: "above", align: "center",
+        title: T("Ekip", "The crew"),
+        text: T("Çalışırken robotları sohbetin sonunda durur. Birine basınca Ekip bütün ekranda açılır: kim ne yapıyor, ne gördü, senden ne bekliyor. Durdur da orada, Esc geri döner.", "While they work their robots stand at the end of the chat. Press one and the whole crew opens full screen: who does what, what it saw, what it waits for. Stop is there too; Esc leads back."),
+      },
+    ],
+  },
 ];
