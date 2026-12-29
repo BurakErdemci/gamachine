@@ -238,6 +238,10 @@ PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"⚠️ CLI yanıt üretmedi: (?P<error>.*)", re.DOTALL), "⚠️ CLI did not produce a response: {error}"),
     (re.compile(r"❌ CLI Bridge Hatası: (?P<error>.*)", re.DOTALL), "❌ CLI Bridge error: {error}"),
     (re.compile(r"Codex turu başlatılamadı: (?P<error>.*)", re.DOTALL), "Could not start the Codex turn: {error}"),
+    (re.compile(r"Codex oturumu başlatılırken \((?P<step>.*?)\) 30 saniye içinde yanıt alınamadı\. "
+                r"Codex girişini ve bağlantını kontrol edip tekrar dene\."),
+     "Codex did not answer within 30 seconds while the session was starting ({step}). "
+     "Check your Codex sign-in and connection, then try again."),
     (re.compile(r"Codex MCP yapılandırması güncellenemedi: (?P<error>.*)", re.DOTALL), "Could not update the Codex MCP configuration: {error}"),
     (re.compile(r"AI hatası: (?P<error>.*)", re.DOTALL), "AI error: {error}"),
     (re.compile(r"Claude hatası: (?P<error>.*)", re.DOTALL), "Claude error: {error}"),
