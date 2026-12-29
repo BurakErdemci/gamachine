@@ -3567,8 +3567,10 @@ Max 300 kelime. Türkçe yaz.
         codex = _CODEX_SESSIONS.get(conversation_id)
         if codex and (not sess or codex.turn_live):
             sess = codex
-        if sess is not None and (codex.turn_live if sess is codex else getattr(sess, "_turn_active", True)):
-            turn_events.note_stop(conversation_id)
+        if sess is not None:
+            # An idle session has no turn to mark, but may still hold open gates.
+            if getattr(sess, "turn_live", False) if sess is codex else getattr(sess, "_turn_active", True):
+                turn_events.note_stop(conversation_id)
             await sess.cancel_turn()
             stopped = True
         if await close_conversation_sessions(conversation_id):
