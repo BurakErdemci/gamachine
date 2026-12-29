@@ -1,6 +1,6 @@
 import React from 'react'
 import axios from 'axios'
-import { cleanup, configure, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, configure, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterAll, afterEach, expect, it, vi } from 'vitest'
 
 // The whole Home tree is loaded and drawn here: on a busy machine that takes longer than the usual second.
@@ -77,16 +77,26 @@ afterEach(() => { cleanup(); vi.clearAllMocks(); vi.unstubAllGlobals() })
 it('T1 sends the Stop POST from the crew view of the open chat', async () => {
   await openHome()
   // The robot itself: the pill leads to the robots, not to the crew's screen, once they stand in the chat.
-  await waitFor(() => expect(document.querySelector('.crew-bot')).not.toBeNull())
-  fireEvent.click(document.querySelector('.crew-bot')!)
+  const cell = await screen.findByTestId(`crew-cell-${builder.id}`)
+  const bot = await waitFor(() => {
+    const button = cell.querySelector<HTMLButtonElement>('.crew-bot')
+    expect(button).not.toBeNull()
+    return button!
+  })
+  fireEvent.click(bot)
   const crew = await screen.findByTestId('crew-screen')
-  fireEvent.click(crew.querySelector<HTMLButtonElement>('.cs-place[data-id="1"] button')!)
-  fireEvent.click(screen.getByTestId('crew-stop'))
-  expect(axios.post).toHaveBeenCalledWith(
+  const place = await waitFor(() => {
+    const button = crew.querySelector<HTMLButtonElement>(`.cs-place[data-id="${builder.id}"] button`)
+    expect(button).not.toBeNull()
+    return button!
+  })
+  fireEvent.click(place)
+  fireEvent.click(await within(crew).findByTestId('crew-stop'))
+  await waitFor(() => expect(axios.post).toHaveBeenCalledWith(
     'http://test/subagents/stop', { conversation_id: chat, agent_id: builder.id },
     { headers: { 'X-Session-Token': 'token' } },
-  )
-}, 30_000)
+  ))
+})
 
 it('T2 keeps Reviewer’s pending approval out of Builder’s conversation', async () => {
   await openHome({ pending: {

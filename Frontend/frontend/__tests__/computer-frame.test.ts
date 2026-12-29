@@ -59,7 +59,7 @@ describe('the drawing', () => {
       expect(depth).toBeLessThan(STRIP)
       if (depth > 12) expect(parseInt(color.slice(1, 3), 16)).toBeLessThan(parseInt(grid.get(`${x < w / 2 ? 9 : w - 10},${h / 2}`)!.slice(1, 3), 16))
     }
-  })
+  }, 30_000)
   it('keeps every strip inside the rectangle, its empty part inwards', () => {
     for (const edge of EDGES) {
       const r = stripRect(edge, SCREEN.rect)

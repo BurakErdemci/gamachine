@@ -40,6 +40,7 @@ def test_no_workspace_keeps_the_old_shape(client, monkeypatch):
         raise AssertionError("must not probe the process table without a workspace")
 
     monkeypatch.setattr(upp, "editor_pid", boom)
+    monkeypatch.setattr(mr.unity_mcp_manager, "generation", 0)
     answer = client.get("/mcp/unity/status").json()
     assert answer.pop("generation") == 0
     assert answer == {"status": "off"}

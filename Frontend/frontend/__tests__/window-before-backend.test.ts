@@ -69,6 +69,14 @@ beforeEach(() => {
   vi.stubEnv('USE_DOCKER_BACKEND', 'false')
   vi.stubEnv('NODE_ENV', 'test')
   vi.useFakeTimers()
+  const backend = path.resolve(__dirname, '../../../Backend')
+  const script = path.join(backend, 'app', 'main.py')
+  const python = process.platform === 'win32'
+    ? path.join(backend, 'venv', 'Scripts', 'python.exe')
+    : path.join(backend, 'venv', 'bin', 'python3')
+  const exists = fs.existsSync
+  // The child is mocked. Its startup must also work on CI without a backend venv.
+  vi.spyOn(fs, 'existsSync').mockImplementation(file => file === script || file === python || exists(file))
   vi.spyOn(fs, 'appendFileSync').mockImplementation(() => {})
   // The menu is the one eager Electron require() on the startup path.
   const loader = Module as typeof Module & { _load: (id: string, ...args: unknown[]) => unknown }
@@ -98,6 +106,8 @@ async function launch() {
   })
   spawn.mockReturnValue(child)
   let answer = () => {}
+  let healthRequested = () => {}
+  const firstHealthRequest = new Promise<void>(resolve => { healthRequested = resolve })
   get.mockImplementation((_url, { signal }: { signal?: AbortSignal }) => new Promise((resolve, reject) => {
     const abort = () => reject(new Error('Health request aborted'))
     signal?.addEventListener('abort', abort, { once: true })
@@ -105,9 +115,10 @@ async function launch() {
       signal?.removeEventListener('abort', abort)
       resolve({ data: { status: 'ok', service: 'gamachine' } })
     }
+    healthRequested()
   }))
   await import('../main/background')
-  await vi.advanceTimersByTimeAsync(0)
+  await firstHealthRequest
   expect(createWindow).toHaveBeenCalledTimes(1)
   expect(loadURL).toHaveBeenCalledTimes(1)
   expect(get).toHaveBeenCalledWith(`http://127.0.0.1:${port}/health`, expect.objectContaining({ timeout: 500 }))
