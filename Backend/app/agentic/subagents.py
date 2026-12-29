@@ -50,7 +50,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 
 import httpx
 
-from agentic import turn_input, turn_runner
+from agentic import turn_input, turn_runner, wake_queue
 from database import HELPER_USER_ORIGIN
 import unity_lanes
 from agentic import scene_ownership
@@ -971,6 +971,7 @@ def _mark_running(row: dict) -> None:
         if current and current.get("compacted_at") is not None:
             raise _compacted_error(current)
         raise SubagentError(404, "This sub-agent no longer exists.", "unknown_agent")
+    wake_queue.reset_chain(row["child_conv"])
 
 
 def message(parent: int, agent_id: Any, text: Any, *, from_user: bool = False) -> dict:
@@ -2232,10 +2233,24 @@ def max_message_id(conv_id: int) -> int:
 
 
 def _background_pending(child: int) -> bool:
-    from agentic import wake_queue
     from providers.claude_sdk_session import peek_session
     session = peek_session(child)
     return getattr(session, "background_pending", False) is True or wake_queue.task_pending(child)
+
+
+def background_failed(child: int, reason: str) -> None:
+    """End the wait once, without ending a newer assignment or undoing Stop."""
+    with _LOCK:
+        record = _PROGRESS.get(child)
+        if not record or record["phase"] != WAITING_BACKGROUND:
+            return
+    row = _DB.get_subagent_by_child(child)
+    if not row or row["status"] != RUNNING or _DB.count_turn_inputs(child):
+        return
+    wake_queue.drain(child)
+    current = note_turn_start(child)
+    note_turn_end(child)
+    _report_turn(row, child, ERROR, f"error: {reason}", current, None, terminal=True)
 
 
 def unheard_turn_ended(child: int, reply: str, error: Optional[str], cancelled: bool,
@@ -2306,6 +2321,8 @@ def _child_turn_ended(child: int, reply: str, error: Optional[str], cancelled: b
         body = f"{kind}: {error.strip()}" + (f"\n\n{text}" if text else "")
     elif text:
         status, body = DONE, text
+        if text != row.get("last_result"):
+            wake_queue.reset_chain(child)
     else:
         status, body = IDLE, "(the sub-agent ended its turn without a reply)"
     if following or _background_pending(child):
@@ -2314,9 +2331,14 @@ def _child_turn_ended(child: int, reply: str, error: Optional[str], cancelled: b
             turn_rec["phase"] = WAITING_BACKGROUND
     elif _DB.count_turn_inputs(child) > 0:
         status = RUNNING  # a queued message starts its next turn now
-    previous = _TURN_END_TASKS.get(child)
     # An unheard turn has no runner to compare its workspace at stream end.
     check_commit = turn_rec.get("check_commit") if floor is None and turn_rec else None
+    _report_turn(row, child, status, body, turn_rec, check_commit)
+
+
+def _report_turn(row: dict, child: int, status: str, body: str, turn_rec: Optional[dict],
+                 check_commit: Optional[Callable[[], Awaitable[None]]], *, terminal: bool = False) -> None:
+    previous = _TURN_END_TASKS.get(child)
     if previous or check_commit or (status != RUNNING and _lane_record(child) is not None):
         try:
             loop = asyncio.get_running_loop()
@@ -2324,7 +2346,7 @@ def _child_turn_ended(child: int, reply: str, error: Optional[str], cancelled: b
             loop = None
         if loop is not None:
             task = loop.create_task(_finish_after_git(
-                row, child, status, body, turn_rec, previous, check_commit))
+                row, child, status, body, turn_rec, previous, check_commit, terminal))
             _TURN_END_TASKS[child] = task
             return
         _finish_turn(row, child, status, body, _pending_lane_note(child))
@@ -2338,7 +2360,8 @@ _TURN_END_TASKS: Dict[int, asyncio.Task] = {}
 
 async def _finish_after_git(row: dict, child: int, status: str, body: str,
                             turn_rec: Optional[dict], previous: Optional[asyncio.Task],
-                            check_commit: Optional[Callable[[], Awaitable[None]]]) -> None:
+                            check_commit: Optional[Callable[[], Awaitable[None]]],
+                            terminal: bool = False) -> None:
     try:
         if previous:
             await previous
@@ -2360,7 +2383,7 @@ async def _finish_after_git(row: dict, child: int, status: str, body: str,
             # status, last_result and the editor now.
             _deliver({**cur, "status": RUNNING}, body)
             return
-        if _background_pending(child):
+        if not terminal and _background_pending(child):
             if turn_rec:
                 turn_rec["phase"] = WAITING_BACKGROUND
             status, note = RUNNING, ""
@@ -2518,8 +2541,6 @@ async def watch_commits(conv: int, workspace: str, *, can_continue: bool = False
     # the baseline for work that can continue after its first report.
     if not (owner and can_continue) and not fuse_count(owner or conv):
         return None
-    if not _is_git_worktree(workspace):
-        return None
     with _LOCK:
         record = _PROGRESS.get(conv)
         if record and record.get("check_commit"):
@@ -2540,6 +2561,8 @@ async def watch_commits(conv: int, workspace: str, *, can_continue: bool = False
             old, before = before, after
             if await asyncio.to_thread(unity_lanes._git_out, workspace,
                                        "rev-list", "-1", after, "^" + old):
+                if owner:
+                    wake_queue.reset_chain(conv)
                 on_progress(owner or conv)
 
     if record:

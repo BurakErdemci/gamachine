@@ -1376,12 +1376,18 @@ class ClaudeSDKSession:
             self._queue_wake("tasks_done")
         if not self._active_tasks:
             return
+        lost = any(self._can_wake(tid) for tid in self._active_tasks)
         _RESET_KILLED.setdefault(self.conversation_id, []).extend(self._active_tasks.values())
         _RESET_REASONS[self.conversation_id] = self.close_reason or _DEFAULT_CLOSE_REASON
         self._tasks_at_close = True
         self._active_tasks.clear()
         self._task_meta.clear()
         self._tasks_changed()
+        if lost and _UNHEARD_TURN_END_CB is not None:
+            try:
+                _UNHEARD_TURN_END_CB(self.conversation_id, background_lost=True)
+            except Exception:
+                logger.exception("[ClaudeSDKSession] background loss not reported")
 
     def _retire(self) -> None:
         """Leaving the cache: record and clear its tasks now, synchronously,
@@ -1666,6 +1672,9 @@ class ClaudeSDKSession:
         try:
             async for msg in self._client.receive_messages():
                 await self._on_message(msg)
+            if self._active_tasks and not self._retired:
+                # A dead CLI can also close the stream without raising.
+                raise EOFError("Claude session ended with unfinished tasks")
         except asyncio.CancelledError:
             raise
         except Exception as e:

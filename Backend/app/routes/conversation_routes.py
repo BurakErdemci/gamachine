@@ -1585,7 +1585,13 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         if released:
             turn_runner.kick(cid)
 
-    def _unheard_turn_end(cid, reply="", error=None, cancelled=False, unprompted=False):
+    def _unheard_turn_end(cid, reply="", error=None, cancelled=False, unprompted=False,
+                          *, background_lost=False):
+        if background_lost:
+            # Retirement is not itself a turn. Leave any new turn's gate alone.
+            if subagents.is_child(cid):
+                subagents.background_failed(cid, "background work was lost when the session closed")
+            return
         try:
             if subagents.is_child(cid):
                 subagents.unheard_turn_ended(cid, reply, error, cancelled, unprompted)
@@ -1614,6 +1620,15 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
             return "mcp_pending"
         return None
 
+    def _wake_limit_reached(conv_id: int) -> bool:
+        from agentic import wake_queue
+        if not wake_queue.chain_exhausted(conv_id):
+            return False
+        if subagents.is_child(conv_id):
+            subagents.background_failed(
+                conv_id, f"stopped after {wake_queue.chain(conv_id)} self-started turns without progress")
+        return True
+
     def _wake_blocked(conv_id: int) -> Optional[str]:
         """Would waking up RIGHT NOW be wrong? Returns the reason if so, else None.
 
@@ -1628,11 +1643,6 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         pending = _pending_gate(conv_id)
         if pending:
             return pending
-        # The consecutive-wake limit would refuse the claim anyway; hold the
-        # offer so the notice waits until a real user message resets the chain.
-        from agentic import wake_queue
-        if wake_queue.chain_exhausted(conv_id):
-            return "chain_exhausted"
         # Every provider's turn is counted in AgentRunner.run; the Claude
         # checks below only saw the Claude session, so mail to a busy Codex or
         # OpenCode chat would have started a second turn on top of the first.
@@ -1657,6 +1667,8 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
             # If we can't measure it, don't wake: a silent false trigger would
             # mean starting a turn the user never sees.
             return "unknown"
+        if _wake_limit_reached(conv_id):
+            return "chain_exhausted"
         return None
 
     @router.get("/conversations/{conv_id}/wake-stream")
@@ -2808,14 +2820,15 @@ Max 300 kelime. Türkçe yaz.
             # finishes. Without a limit this loop spends the user's quota while
             # nobody is there. Once the limit is exceeded the turn does NOT
             # start at all; the client learns this from a single `done` frame.
-            if wake_queue.chain_exhausted(turn.conversation_id):
+            if _wake_limit_reached(turn.conversation_id):
                 logger.info("[wake] conv=%s consecutive-wake limit reached -> turn not started",
                             turn.conversation_id)
                 # The ticket took the notices out of the queue: put them back so
                 # the next wake after a user message still delivers them. Mail
                 # notes are DB rows and stay queued on their own.
-                for _n in wake_notices:
-                    wake_queue.enqueue(turn.conversation_id, _n)
+                if not subagents.is_child(turn.conversation_id):
+                    for _n in wake_notices:
+                        wake_queue.enqueue(turn.conversation_id, _n)
                 return _Accepted(early=_single_frame(f"data: {json.dumps({'type': 'done', 'stop_reason': 'wake_chain_exhausted'})}\n\n"))
             include_team = team_inbox.auto_wake_enabled(db)
             mail_rows = _claim_mail(turn.conversation_id, include_team=include_team)

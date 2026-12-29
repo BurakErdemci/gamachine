@@ -397,6 +397,30 @@ async def test_model_and_effort_are_checked_against_the_catalog_and_registry(env
 
 
 # ── the fuse ─────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("rewind", [False, True])
+async def test_helper_commit_in_subfolder_but_not_rewind_resets_fuse(env, tmp_path, monkeypatch, rewind):
+    parent = _main(env)
+    subagents._FUSE[parent] = 9
+    (tmp_path / ".git").mkdir()
+    project = tmp_path / "Game"
+    project.mkdir()
+    before, after = ("new", "old") if rewind else ("old", "new")
+    heads = iter([before, after])
+
+    def git_out(directory, *args):
+        assert directory == str(project)
+        if args == ("rev-parse", "--verify", "HEAD"):
+            return next(heads)
+        assert args == ("rev-list", "-1", after, "^" + before)
+        return "" if rewind else after
+
+    monkeypatch.setattr(subagents.unity_lanes, "_git_out", git_out)
+    check = await subagents.watch_commits(parent, str(project))
+    assert check is not None
+    await check()
+    assert subagents.fuse_count(parent) == (9 if rewind else 0)
+
+
 async def _repeat_reports(env, parent, held_text):
     """One assignment, no further progress after the first completion."""
     helper = await _start(env, parent)

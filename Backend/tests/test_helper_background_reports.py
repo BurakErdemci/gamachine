@@ -1,4 +1,6 @@
 """Helper reports from real SDK events with the local fake runner and database."""
+import asyncio
+
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -37,6 +39,106 @@ async def _working(env, monkeypatch):
     await session._on_message(_result("Build started"))
     await _idle()
     return parent, child, session
+
+
+@pytest.fixture
+async def waiting_helper(env, monkeypatch):
+    monkeypatch.setattr("agentic.chat_titles.after_reply", lambda *args, **kwargs: None)
+    return await _working(env, monkeypatch)
+
+
+@pytest.mark.parametrize("end", ["retire", "close", "crash", "eof", "stop", "mixed"])
+async def test_helper_lost_background_report_once(env, monkeypatch, waiting_helper, end):
+    parent, child, session = waiting_helper
+    if end == "stop":
+        await subagents.stop(parent, env.db.get_subagent_by_child(child)["id"])
+    if end == "mixed":
+        await session._on_message(_started("other", "Other", "local_bash"))
+        await session._on_message(_notified("other"))
+    if end in ("crash", "eof"):
+        async def broken():
+            if end == "crash":
+                raise OSError("disconnected")
+            if False:  # Empty async stream on EOF.
+                yield
+
+        monkeypatch.setattr(session._client, "receive_messages", broken, raising=False)
+        await session._reader_loop()
+        assert not session.background_pending
+    elif end == "close":
+        await session.close()
+    else:
+        session._retire()
+    await session.close()
+    await _idle()
+    reports = _results(env.db, parent)
+    status = env.db.get_subagent_by_child(child)["status"]
+    assert not wake_queue.task_pending(child)
+    if end == "stop":
+        assert status == "stopped" and len(reports) == 1
+    else:
+        assert status == "error" and len(reports) == 2
+        assert "background work was lost" in reports[-1]
+        assert subagents.progress(child)["phase"] != "waiting_background"
+
+
+async def _claim_wake(env, child):
+    response = await _ep(env.router, "/chat-stream")(
+        ChatRequest(conversation_id=child, message="continue", origin="wake", user_id=1),
+        x_session_token="", x_ui_lang=None)
+    return [frame async for frame in response.body_iterator]
+
+
+async def test_helper_progress_allows_more_than_three_wakes(env, monkeypatch, waiting_helper):
+    monkeypatch.setattr(sdk, "_TASKS_DONE_GRACE_S", 0)
+    parent, child, session = waiting_helper
+    task = "build"
+    for i in range(wake_queue.MAX_CHAIN + 2):
+        await session._on_message(_notified(task))
+        await _until(lambda: wake_queue.pending(child))
+        wake_queue.issue_ticket(child, wake_queue.drain(child))
+        task = f"task-{i}"
+        session._active_tasks[task] = "Build"
+        _Runner.replies[child] = f"Finished step {i}"
+        await _claim_wake(env, child)
+        await _idle()
+        assert _results(env.db, parent)[-1].endswith(f"Finished step {i}")
+
+
+@pytest.mark.parametrize("ticketed", [True, False])
+async def test_helper_stalled_wakes_report_once_and_new_assignment_resets(env, waiting_helper, ticketed):
+    parent, child, session = waiting_helper
+    _Runner.replies[child] = "Build started"
+    for _ in range(wake_queue.MAX_CHAIN):
+        wake_queue.issue_ticket(child, ["tasks_done|build"])
+        await _claim_wake(env, child)
+        await _idle()
+    assert wake_queue.chain_exhausted(child)
+    await session._on_message(_notified("build"))
+    session._cancel_grace()
+    await session._grace_fire(0)
+    if ticketed:
+        wake_queue.issue_ticket(child, wake_queue.drain(child))
+        await _claim_wake(env, child)
+        await _claim_wake(env, child)
+    else:
+        response = await _ep(env.router, "/conversations/{conv_id}/wake-stream")(
+            conv_id=child, x_session_token="", x_ui_lang=None)
+        stream = asyncio.create_task(anext(response.body_iterator))
+        try:
+            await _until(lambda: not wake_queue.pending(child), timeout=1)
+        finally:
+            stream.cancel()
+            await asyncio.gather(stream, return_exceptions=True)
+    await _idle()
+    row = env.db.get_subagent_by_child(child)
+    assert row["status"] == "error"
+    reason = f"stopped after {wake_queue.MAX_CHAIN} self-started turns without progress"
+    assert sum(reason in msg for msg in _results(env.db, parent)) == 1
+    assert not wake_queue.task_pending(child)
+    subagents.message(parent, row["id"], "New assignment")
+    assert wake_queue.chain(child) == 0
+    await _idle()
 
 
 async def test_helper_waits_then_cli_reports_once(env, monkeypatch):
