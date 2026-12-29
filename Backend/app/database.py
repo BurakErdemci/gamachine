@@ -588,7 +588,7 @@ class DatabaseManager:
             if res:
                 provider_type, model_name = normalize_model(res[0], res[1])
                 return (provider_type, model_name, res[2], bool(res[3]))
-            return ("subscription", "claude-sonnet-4-6", "", False)
+            return ("subscription", "claude-opus-5-6", "", False)
 
     # ===================== API KEY KASASI =====================
     def save_api_key(self, user_id: int, provider_type: str, api_key: str) -> None:

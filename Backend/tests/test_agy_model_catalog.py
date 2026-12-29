@@ -91,7 +91,7 @@ def test_default_config_preserves_current_and_non_subscription_models(saved_conf
 
 def test_missing_default_config_is_preserved(saved_config_db):
     db, _ = saved_config_db
-    assert db.get_ai_config(1) == ("subscription", "claude-sonnet-4-6", "", False)
+    assert db.get_ai_config(1) == ("subscription", "claude-opus-5-6", "", False)
 
 
 def test_picker_and_map_match_the_measured_catalog(monkeypatch):

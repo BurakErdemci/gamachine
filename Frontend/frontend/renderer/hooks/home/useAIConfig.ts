@@ -136,7 +136,7 @@ export const UNITY_DONE_MS = 2600;
 export const useAIConfig = (API: string, user: UserData | null, showToast: (msg: string, type: any) => void, workspacePath?: string,
   unityLauncherRef?: MutableRefObject<UnityLauncher | null>, savedWorkspacePath?: string | null) => {
   const [aiConfig, setAiConfigState] = useState<AIConfig>({
-    provider_type: 'subscription', api_key: '', model_name: 'claude-sonnet-4-6', thinking_level: 'medium'
+    provider_type: 'subscription', api_key: '', model_name: 'claude-opus-5-6', thinking_level: 'medium'
   });
   const aiConfigRef = useRef(aiConfig);
   aiConfigRef.current = aiConfig;
