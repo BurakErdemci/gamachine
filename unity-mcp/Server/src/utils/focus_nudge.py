@@ -376,6 +376,18 @@ def _get_frontmost_app_windows() -> _FrontmostAppInfo | None:
     return None
 
 
+def _window_pid_windows(hwnd: int) -> int | None:
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        pid = wintypes.DWORD()
+        ctypes.windll.user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+        return pid.value or None
+    except (AttributeError, OSError):
+        return None
+
+
 def _windows_user_active() -> bool:
     """Treat unknown input state as active. Both tick counters wrap at 32 bits."""
     import ctypes
@@ -577,7 +589,8 @@ async def nudge_unity_focus(
         return False
 
     # Scheduled nudges may run much later than the poll that requested them.
-    if platform.system() == "Windows" and _windows_user_active():
+    windows = platform.system() == "Windows"
+    if windows and _windows_user_active():
         return False
 
     # Get current frontmost app
@@ -587,7 +600,7 @@ async def nudge_unity_focus(
         return False
 
     # Check if Unity is already focused (no nudge needed)
-    if "Unity" in original_app.name:
+    if not windows and "Unity" in original_app.name:
         logger.debug("Unity already focused, no nudge needed")
         return False
 
@@ -595,17 +608,20 @@ async def nudge_unity_focus(
     logger.info(f"Nudging Unity focus{project_info} (interval: {current_interval:.1f}s, consecutive: {_consecutive_nudges}, duration: {focus_duration_s:.1f}s, will return to {original_app})")
 
     unity = _FrontmostAppInfo(name="Unity")
-    if platform.system() == "Windows":
+    if windows:
         unity.hwnd = _find_unity_window_windows(unity_project_path)
+        if not unity.hwnd or unity.hwnd == original_app.hwnd:
+            return False
+        unity_pid = _window_pid_windows(unity.hwnd)
         # Input can arrive during lookup. Only raising Unity requires an idle user.
-        if not unity.hwnd or unity.hwnd == original_app.hwnd or _windows_user_active():
+        if not unity_pid or _windows_user_active():
             return False
 
     if not _focus_app(unity, unity_project_path):
         logger.warning(f"Failed to focus Unity{project_info}")
         return False
 
-    if platform.system() == "Windows":
+    if windows:
         _last_nudge_time = now
         _consecutive_nudges += 1
         try:
@@ -615,10 +631,11 @@ async def nudge_unity_focus(
                 await asyncio.sleep(interval)
                 remaining -= interval
         finally:
-            # A switch to any other window, even another Unity editor, wins.
+            # Unity may show a dialog. Leave other processes, including other editors, alone.
             current = _get_frontmost_app()
-            if current and current.hwnd == unity.hwnd and not _focus_app(original_app):
-                logger.warning(f"Failed to return focus to {original_app}")
+            if current and current.hwnd and _window_pid_windows(current.hwnd) == unity_pid:
+                if not _focus_app(original_app):
+                    logger.warning(f"Failed to return focus to {original_app}")
         return True
 
     # Wait for window switch animation to complete before starting timer

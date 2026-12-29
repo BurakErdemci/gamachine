@@ -58,6 +58,12 @@ class TestShouldNudge:
         assert should_nudge(status="cancelled", editor_is_focused=False, last_update_unix_ms=0, current_time_ms=99999) is False
 
 
+def _window_owner(handle, pid):
+    # The editor's main window and progress dialog belong to the same process.
+    pid._obj.value = 10 if handle.value in (101, 404) else handle.value
+    return 1
+
+
 class TestWindowsInput:
     @pytest.mark.parametrize(
         ("success", "last", "now", "active"),
@@ -99,6 +105,7 @@ class TestWindowsInput:
              patch("subprocess.run") as run, patch("ctypes.windll", create=True) as api:
             api.user32.GetForegroundWindow.return_value = 202
             api.user32.IsIconic.return_value = False
+            api.user32.GetWindowThreadProcessId.side_effect = _window_owner
             run.return_value.returncode = 0
             run.return_value.stdout = "101"
 
@@ -121,6 +128,7 @@ class TestWindowsInput:
             api.user32.GetForegroundWindow.return_value = 202
             run.return_value.returncode = 0
             run.return_value.stdout = "101"
+            api.user32.GetWindowThreadProcessId.side_effect = _window_owner
             assert not await nudge_unity_focus(force=True)
             run.assert_called_once()
             api.user32.ShowWindow.assert_not_called()
@@ -136,6 +144,7 @@ class TestWindowsInput:
             user = api.user32
             user.GetForegroundWindow.return_value = 202
             user.IsIconic.return_value = False
+            user.GetWindowThreadProcessId.side_effect = _window_owner
             run.return_value.returncode = 0
             run.return_value.stdout = "101"
 
@@ -145,6 +154,32 @@ class TestWindowsInput:
 
             user.SetForegroundWindow.side_effect = activate
             yield user, run
+
+    @pytest.mark.asyncio
+    async def test_unity_dialog_still_returns_focus(self, windows):
+        user, _ = windows
+
+        async def show_dialog(_duration):
+            user.GetForegroundWindow.return_value = 404
+
+        with patch("utils.focus_nudge.asyncio.sleep", side_effect=show_dialog):
+            assert await nudge_unity_focus(focus_duration_s=0.1, force=True)
+        assert [c.args[0].value for c in user.SetForegroundWindow.call_args_list] == [101, 202]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("front", "title"), [
+        (202, "Unity-Architect-AI-main - Visual Studio Code"),
+        (101, "Game - Unity"),
+    ])
+    async def test_only_project_window_skips_activation(self, windows, front, title):
+        user, run = windows
+        user.GetForegroundWindow.return_value = front
+        user.GetWindowTextW.side_effect = lambda hwnd, buffer, size: setattr(buffer, "value", title)
+        run.return_value.stdout = '101\tUnity.exe -projectPath "C:/Work/Game"'
+        raised = await nudge_unity_focus(focus_duration_s=0.01, force=True, unity_project_path="C:/Work/Game")
+        run.assert_called_once()
+        assert raised == (front != 101)
+        assert [c.args[0].value for c in user.SetForegroundWindow.call_args_list] == ([] if front == 101 else [101, 202])
 
     @pytest.mark.asyncio
     async def test_third_window_keeps_focus(self, windows):
@@ -230,9 +265,11 @@ class TestNudgeUnityFocus:
             assert result is False
 
     @pytest.mark.asyncio
-    async def test_skips_when_unity_already_focused(self):
+    @pytest.mark.parametrize("system", ["Darwin", "Linux"])
+    async def test_skips_when_unity_already_focused(self, system):
         from utils.focus_nudge import _FrontmostAppInfo
-        with patch("utils.focus_nudge._is_available", return_value=True), \
+        with patch("utils.focus_nudge.platform.system", return_value=system), \
+             patch("utils.focus_nudge._is_available", return_value=True), \
              patch("utils.focus_nudge._get_frontmost_app", return_value=_FrontmostAppInfo(name="Unity")):
             result = await nudge_unity_focus(force=True)
             assert result is False
