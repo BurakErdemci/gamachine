@@ -3,7 +3,10 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using NUnit.Framework;
+using MCPForUnity.Editor.Helpers;
 using MCPForUnity.Editor.Services;
+using UnityEditor;
+using UnityEngine;
 
 namespace MCPForUnityTests.Editor.Services
 {
@@ -65,6 +68,52 @@ namespace MCPForUnityTests.Editor.Services
             ((IDictionary)_jobsField.GetValue(null))[JobId] = job;
             _currentJobIdField.SetValue(null, JobId);
             return job;
+        }
+
+        [TestCase(false, false)]
+        [TestCase(false, true)]
+        [TestCase(true, false)]
+        [TestCase(true, true)]
+        public void ReleasingSlot_PreservesRunnerAndOnlyKeepsGuardDuringPlay(bool orphan, bool playing)
+        {
+            var originalPlaying = TestJobManager.PlayingOrEnteringPlayMode;
+            var jobs = (Dictionary<string, TestJob>)_jobsField.GetValue(null);
+            var savedJobs = new Dictionary<string, TestJob>(jobs);
+            var finished = TestRunStatus.FinishedUnixMs;
+            bool background = Application.runInBackground;
+            try
+            {
+                // Restore clears the dictionary and discards results of unrelated jobs.
+                jobs.Clear();
+                InsertRunningJob(quietMs: 6 * 60_000, totalTests: 3).Mode = "PlayMode";
+                TestJobManager.PlayingOrEnteringPlayMode = () => playing;
+                PlayModeFocusGuard.SetTestRun(true);
+                if (orphan)
+                {
+                    _persistMethod.Invoke(null, new object[] { true });
+                    typeof(TestJobManager).GetMethod("TryRestoreFromSessionState", BindingFlags.NonPublic | BindingFlags.Static)
+                        .Invoke(null, null);
+                }
+                else
+                {
+                    Assert.AreEqual(TestJobManager.ClearStuckOutcome.Cleared, TestJobManager.ClearStuckJob(out _, out _));
+                }
+
+                Assert.IsNull(TestJobManager.CurrentJobId);
+                Assert.AreEqual(TestJobStatus.Failed, jobs[JobId].Status);
+                Application.runInBackground = false;
+                PlayModeFocusGuard.OnStateChanged(PlayModeStateChange.EnteredPlayMode, active: true);
+                Assert.AreEqual(playing, Application.runInBackground);
+                Assert.AreEqual(finished, TestRunStatus.FinishedUnixMs);
+            }
+            finally
+            {
+                TestJobManager.PlayingOrEnteringPlayMode = originalPlaying;
+                PlayModeFocusGuard.SetTestRun(false);
+                Application.runInBackground = background;
+                jobs.Clear();
+                foreach (var entry in savedJobs) jobs.Add(entry.Key, entry.Value);
+            }
         }
 
         [Test]

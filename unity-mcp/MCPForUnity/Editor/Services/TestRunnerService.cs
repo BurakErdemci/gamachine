@@ -255,6 +255,7 @@ namespace MCPForUnity.Editor.Services
             {
                 // Ensure the status is cleared if we failed to start the run.
                 TestRunStatus.MarkFinished();
+                PlayModeFocusGuard.SetTestRun(false);
                 if (adjustedPlayModeOptions)
                 {
                     RestoreEnterPlayModeOptions(originalEnterPlayModeOptionsEnabled, originalEnterPlayModeOptions);
@@ -325,11 +326,12 @@ namespace MCPForUnity.Editor.Services
             // This handles domain reload scenarios (e.g., PlayMode tests) where the TestRunnerService
             // is recreated and _runCompletionSource is lost, but TestJobManager state persists via
             // SessionState and the Test Runner still delivers the RunFinished callback.
-            TestRunStatus.MarkFinished();
+            PlayModeFocusGuard.SetTestRun(false);
             var payload = TestRunResult.Create(result, _leafResults);
 
             // Clean up state regardless of _runCompletionSource - these methods safely handle
             // the case where no MCP job exists (e.g., manual test runs via Unity UI).
+            TestRunStatus.MarkFinished();
             TestJobManager.OnRunFinished();
             TestJobManager.FinalizeCurrentJobFromRunFinished(payload);
 

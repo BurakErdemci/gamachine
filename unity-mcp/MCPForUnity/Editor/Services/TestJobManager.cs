@@ -67,6 +67,7 @@ namespace MCPForUnity.Editor.Services
 
         /// <summary>Whether this domain's Test Runner reports a run in progress. Replaced by tests.</summary>
         internal static Func<bool> RunIsAlive = () => TestRunStatus.IsRunning;
+        internal static Func<bool> PlayingOrEnteringPlayMode = () => EditorApplication.isPlayingOrWillChangePlaymode;
 
         private static readonly object LockObj = new();
         private static readonly Dictionary<string, TestJob> Jobs = new();
@@ -549,6 +550,8 @@ namespace MCPForUnity.Editor.Services
                         if (_currentJobId == jobId)
                         {
                             ReleaseCurrentJob();
+                            // Initialization timed out before the runner could deliver RunFinished.
+                            TestRunStatus.MarkFinished();
                         }
                         shouldPersist = true;
                     }
@@ -694,7 +697,8 @@ namespace MCPForUnity.Editor.Services
         private static void ReleaseCurrentJob()
         {
             _currentJobId = null;
-            TestRunStatus.MarkFinished();
+            // A released job can still be playing. Play mode exit owns cleanup then.
+            if (!PlayingOrEnteringPlayMode()) PlayModeFocusGuard.SetTestRun(false);
         }
 
         private static void FinalizeFromTask(string jobId, Task<TestRunResult> task)
