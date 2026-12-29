@@ -1,6 +1,8 @@
 """Windows launch, frame-host identity and canvas delivery with no desktop input."""
 import asyncio
+from contextlib import asynccontextmanager
 from copy import deepcopy
+import json
 import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -329,9 +331,100 @@ def test_batch_background_overrides_drag_default(win, proxy, monkeypatch):
 def test_default_foreground_requires_window_before_dispatch(win, proxy):
     handler, driver, approvals = proxy
     result = asyncio.run(handler.call("computer_drag", {"pid": 41, **DRAG}))
-    assert result.is_error and "needs window_id" in result.content[0].text
-    assert approvals.request.await_args.args[1]["foreground"] is True
+    assert result.is_error and "coordinates need the window_id" in result.content[0].text
+    approvals.request.assert_not_awaited()
     driver.call.assert_not_awaited()
+
+
+@pytest.mark.parametrize("new_snapshot", ["markdown", "observed-markdown", "image-only", "no-elements"])
+def test_frameless_windows_snapshot_clears_coordinate_hits(win, proxy, new_snapshot):
+    handler, driver, approvals = proxy
+    key = {"pid": 41, "window_id": 10}
+    click = {**key, "x": 15, "y": 15}
+    framed = {"snapshot_id": "s1", "elements": [{
+        "element_token": "s1:1", "label": "Delete", "screenshot_frame": {"x": 10, "y": 10, "w": 20, "h": 20},
+    }]}
+    markdown = {"snapshot_id": "s2", "tree_markdown": '- [1] Button "Save"'}
+
+    async def run():
+        driver.call.return_value = CallToolResult(content=[], structured_content=framed)
+        assert not (await handler.call("computer_window_state", key)).is_error
+        assert handler._element_at(click) == (True, "Delete")
+        if new_snapshot == "observed-markdown":
+            driver.call.return_value = CallToolResult(content=[], structured_content={"observation": markdown})
+            assert not (await handler.call("computer_run_steps", {
+                **key, "steps": [{"press_key": {"key": "escape"}}], "observe": True,
+            })).is_error
+        else:
+            update = {"markdown": markdown, "image-only": None, "no-elements": {"snapshot_id": "s2"}}
+            driver.call.return_value = CallToolResult(content=[], structured_content=update[new_snapshot])
+            assert not (await handler.call("computer_window_state", key)).is_error
+        assert handler._element_at(click) == (False, None)
+        assert handler._element_name({**key, "element_token": "s1:1"}) is None
+        if new_snapshot in {"markdown", "observed-markdown"}:
+            assert handler._element_name({**key, "element_token": "s2:1"}) == "Save"
+        assert not (await handler.call("computer_click", click)).is_error
+
+    asyncio.run(run())
+    assert not approvals.request.await_args.args[1]["named_critical"]
+
+
+@pytest.mark.parametrize("shape", ["click", "single-step", "split-first", "split-later", "foreground"])
+def test_window_owner_is_rechecked_at_input_dispatch(win, proxy, shape):
+    handler, driver, approvals = proxy
+    key = {"pid": 41, "window_id": 10}
+    click = {"x": 15, "y": 15}
+    win.win32.paths[45] = win.win32.paths[41]
+
+    def change_owner():
+        win.win32.pids[10] = 45
+
+    async def check_stop(_params):
+        if shape in {"click", "single-step", "split-first"} or (
+                shape == "split-later" and driver.call.await_count):
+            change_owner()
+
+    @asynccontextmanager
+    async def foreground_input(*args):
+        change_owner()
+        yield None
+
+    async def run():
+        driver.call.return_value = CallToolResult(content=[], structured_content={"snapshot_id": "s1"})
+        assert not (await handler.call("computer_window_state", key)).is_error
+        driver.call.reset_mock()
+        approvals.dispatch_refusal.side_effect = check_stop
+        if shape == "split-first":
+            approvals.batch_stop.side_effect = check_stop
+        if shape == "foreground":
+            approvals.foreground_input = foreground_input
+            win.win32.foreground_window = lambda: 10
+            driver.call.return_value = CallToolResult(content=[], structured_content={
+                "landed_on_target": True, "now_fg_hwnd": "a", "target_hwnd": "a",
+            })
+            return await handler.call("computer_click", {**key, **click, "delivery_mode": "foreground"})
+        if shape == "click":
+            return await handler.call("computer_click", {**key, **click})
+        driver.call.return_value = CallToolResult(content=[], structured_content={
+            "ok": True, "steps": [{"ok": True}],
+        })
+        step = {"click": click}
+        count = 1 if shape == "single-step" else 2
+        return await handler.call("computer_run_steps", {**key, "steps": [step] * count})
+
+    result = asyncio.run(run())
+    assert result.is_error
+    assert "no longer belongs to pid 41" in result.content[0].text
+    if shape.startswith("split"):
+        report = json.loads(result.content[0].text)
+        expected = 1 if shape == "split-later" else 0
+        assert report["failed_step"] == report["executed"] == expected
+        assert report["steps"][-1]["code"] == "target_changed"
+        assert driver.call.await_count == expected
+    elif shape == "foreground":
+        driver.call.assert_awaited_once_with("bring_to_front", key)
+    else:
+        driver.call.assert_not_awaited()
 
 
 def test_mac_launch_args_drag_and_identity_unchanged(proxy, monkeypatch):

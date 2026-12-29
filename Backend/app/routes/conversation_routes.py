@@ -1018,24 +1018,10 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
             # A claimed id is honoured even unverified: it can only deny more.
             decision = computer_gate.Decision("deny", computer_gate.HALTED_REASON)
         else:
-            reason = None
-            if (computer_platform.current().is_unity_editor(bundle_id)
-                    and type(params.get("pid")) is int):
-                try:
-                    user_id = db.get_conversation_owner(owner) if owner is not _UNKNOWN_OWNER else 1
-                except Exception:
-                    user_id = 1
-                if user_id is None:
-                    user_id = 1
-                workspace = db.get_last_workspace(user_id)
-                reason = unity_project_presence.project_mismatch_reason(workspace or "", params["pid"])
-            if reason is not None:
-                decision = computer_gate.Decision("deny", reason)
-            else:
-                decision = computer_gate.decide(
-                    tool, params, enabled=computer_settings.enabled(db),
-                    granted=computer_settings.is_granted(db, bundle_id)
-                    or (session_key is not None and session_key in _computer_session_grants))
+            decision = computer_gate.decide(
+                tool, params, enabled=computer_settings.enabled(db),
+                granted=computer_settings.is_granted(db, bundle_id)
+                or (session_key is not None and session_key in _computer_session_grants))
         log_path = os.path.join(os.path.dirname(db.db_path), "computer_use_actions.jsonl")
 
         def log(outcome, reason):

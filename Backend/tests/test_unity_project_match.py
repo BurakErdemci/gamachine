@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -12,7 +11,8 @@ from fastapi.testclient import TestClient
 
 import agent_guide
 from agentic import agent_runner, approval_policy, cards
-from computer_use import gate, settings
+from computer_use import gate, platform, settings
+from computer_use.platform.windows import WindowsPlatform
 from routes import conversation_routes, mcp_routes
 from unity_ai_mcp import unity_project_presence as presence
 from tests.unity_boundary import unity_os  # noqa: F401
@@ -20,7 +20,7 @@ from unity_ai_mcp.unity_mcp_manager import unity_mcp_manager
 
 
 SCENE = "Assets/M1c/M1c_Test.unity"
-UNITY_BUNDLE = "com.unity3d.UnityEditor5.x"
+UNITY_BUNDLE = "win:c:\\unity\\unity.exe"
 
 
 @pytest.fixture(autouse=True)
@@ -144,9 +144,12 @@ def computer(tmp_path, monkeypatch):
     db.get_conversation_parent.return_value = None
     db.get_side_of.return_value = None
     db.get_last_workspace.return_value = "Our Game"
+    native = SimpleNamespace(set_dpi_awareness=lambda: None, parent_pids=lambda: {})
+    windows = WindowsPlatform(native)
+    monkeypatch.setattr(platform, "current", lambda: windows)
     settings.set_enabled(db, True)
     settings.add_grant(db, UNITY_BUNDLE, "Unity")
-    settings.add_grant(db, "com.apple.TextEdit", "TextEdit")
+    settings.add_grant(db, "win:c:\\apps\\editor.exe", "Editor")
     cards.reset()
     app = FastAPI()
     app.include_router(conversation_routes.create_conversation_router(db, {}))
@@ -155,100 +158,48 @@ def computer(tmp_path, monkeypatch):
     cards.reset()
 
 
-def request(computer, bundle=UNITY_BUNDLE, pid=456, conversation_id=7):
+def request(computer, bundle=UNITY_BUNDLE, pid=456, conversation_id=7, tool="computer_click"):
     response = computer.client.post("/mcp-approval-request", json={
-        "gate_id": "project-match", "tool": "computer_click", "conversation_id": conversation_id,
+        "gate_id": "project-match", "tool": tool, "conversation_id": conversation_id,
         "params": {"bundle_id": bundle, "pid": pid, "app_name": "Unity", "risky": False},
     })
     assert response.status_code == 200
     return response.json()
 
 
-def test_computer_use_mismatching_unity_pid_is_denied_and_logged(computer, monkeypatch):
-    monkeypatch.setattr(presence, "editor_pid", lambda workspace: 123)
-    decide = Mock(side_effect=AssertionError("mismatch must bypass normal decision"))
-    monkeypatch.setattr(gate, "decide", decide)
-    response = request(computer, bundle=UNITY_BUNDLE.upper())
-    assert response == {
-        "status": "resolved", "approved": False, "gate_id": "project-match",
-        "error": presence.project_mismatch_reason("Our Game", 456),
-    }
-    computer.db.get_last_workspace.assert_called_once_with(3)
-    row = json.loads(computer.log.read_text(encoding="utf-8"))
-    assert row["decision"] == "deny"
-    assert row["reason"] == response["error"]
-    assert computer.client.get("/mcp-pending").json()["pending"] == {}
-    decide.assert_not_called()
-
-
-def test_computer_use_matching_unity_pid_uses_normal_decision(computer, monkeypatch):
-    monkeypatch.setattr(presence, "editor_pid", lambda workspace: 123)
+@pytest.mark.parametrize("workspace, expected_pid, conversation_id", [
+    ("Our Game", 123, 7),
+    (None, None, 7),
+    ("Missing Game", None, 7),
+    ("Our Game", 456, 7),
+    ("Our Game", 123, None),
+], ids=["other-project", "no-workspace", "missing-project", "same-project", "unowned"])
+@pytest.mark.parametrize("tool", [
+    "computer_click", "computer_list_windows", "computer_window_state", "computer_bring_to_front",
+])
+def test_computer_use_unity_windows_use_the_normal_gate(
+        computer, monkeypatch, workspace, expected_pid, conversation_id, tool):
+    computer.db.get_last_workspace.return_value = workspace
+    presence_check = Mock(return_value=expected_pid)
+    monkeypatch.setattr(presence, "editor_pid", presence_check)
     decide = Mock(wraps=gate.decide)
     monkeypatch.setattr(gate, "decide", decide)
-    assert request(computer, pid=123)["approved"] is True
+
+    response = request(computer, conversation_id=conversation_id, tool=tool)
+
+    assert response == {"status": "resolved", "approved": True, "gate_id": "project-match"}
     decide.assert_called_once()
-
-
-def test_computer_use_nonexistent_project_path_value_is_denied(computer, tmp_path, monkeypatch):
-    project = tmp_path / "Our Game"
-    (project / "Library").mkdir(parents=True)
-    (project / "Library" / "EditorInstance.json").write_text('{"process_id": 123}', encoding="utf-8")
-    binary = "/".join(("", "Applications", "Unity.app", "Contents", "MacOS", "Unity"))
-    computer.db.get_last_workspace.return_value = str(project)
-    monkeypatch.setattr(presence.sys, "platform", "darwin")
-    calls = []
-
-    def run(args, **kwargs):
-        calls.append(args)
-        assert kwargs == {"capture_output": True, "text": True, "timeout": 2}
-        if args == ["ps", "-o", "comm=", "-p", "123"]:
-            output = binary
-        elif args == ["ps", "-o", "command=", "-p", "123"]:
-            output = f"{binary} -projectPath {tmp_path / 'Missing Game'}"
-        else:
-            raise AssertionError(f"Unexpected process query: {args}")
-        return subprocess.CompletedProcess(args, 0, output, "")
-
-    monkeypatch.setattr(presence.subprocess, "run", run)
-    decide = Mock(side_effect=AssertionError("unverified project must bypass normal decision"))
-    monkeypatch.setattr(gate, "decide", decide)
-    response = request(computer, pid=123)
-    assert response["approved"] is False
-    assert response["error"] == (
-        "Unity'de Gamachine'deki proje (Our Game) açık değil; Unity'ye girdi gönderilmedi. "
-        "Unity'de ve Gamachine'de aynı projeyi aç.")
-    assert len(calls) == 2
-    decide.assert_not_called()
-
-
-def test_computer_use_empty_workspace_is_denied(computer, monkeypatch):
-    computer.db.get_last_workspace.return_value = None
-    decide = Mock(side_effect=AssertionError("empty workspace must bypass normal decision"))
-    monkeypatch.setattr(gate, "decide", decide)
-    response = request(computer)
-    assert response == {
-        "status": "resolved", "approved": False, "gate_id": "project-match",
-        "error": "Gamachine'de açık bir Unity projesi yok; Unity'ye girdi gönderilmedi.",
-    }
-    computer.db.get_last_workspace.assert_called_once_with(3)
-    decide.assert_not_called()
-    row = json.loads(computer.log.read_text(encoding="utf-8"))
-    assert row["decision"] == "deny"
-    assert row["reason"] == response["error"]
-
-
-@pytest.mark.parametrize("bundle,pid", [("com.apple.TextEdit", 456), (UNITY_BUNDLE, None), (UNITY_BUNDLE, True)])
-def test_non_unity_or_missing_integer_pid_bypasses_presence(computer, monkeypatch, bundle, pid):
-    mismatch = Mock(side_effect=AssertionError("presence must not be checked"))
-    monkeypatch.setattr(presence, "project_mismatch_reason", mismatch)
-    assert request(computer, bundle=bundle, pid=pid)["approved"] is True
-    mismatch.assert_not_called()
+    presence_check.assert_not_called()
     computer.db.get_last_workspace.assert_not_called()
+    row = json.loads(computer.log.read_text(encoding="utf-8"))
+    assert (row["decision"], row["tool"], row["pid"]) == ("allow", tool, 456)
+    assert computer.client.get("/mcp-pending").json()["pending"] == {}
 
 
-def test_unowned_request_uses_local_user_workspace(computer, monkeypatch):
-    mismatch = Mock(return_value="project mismatch")
-    monkeypatch.setattr(presence, "project_mismatch_reason", mismatch)
-    assert request(computer, conversation_id=None)["error"] == "project mismatch"
-    computer.db.get_last_workspace.assert_called_once_with(1)
-    mismatch.assert_called_once_with("Our Game", 456)
+@pytest.mark.parametrize("bundle,pid", [(r"win:c:\apps\editor.exe", 456), (UNITY_BUNDLE, None), (UNITY_BUNDLE, True)])
+def test_non_unity_or_missing_integer_pid_uses_normal_gate(computer, monkeypatch, bundle, pid):
+    decide = Mock(wraps=gate.decide)
+    monkeypatch.setattr(gate, "decide", decide)
+    assert request(computer, bundle=bundle, pid=pid)["approved"] is True
+    decide.assert_called_once()
+    computer.db.get_last_workspace.assert_not_called()

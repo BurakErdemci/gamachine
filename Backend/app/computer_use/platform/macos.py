@@ -464,9 +464,6 @@ class MacPlatform:
     def is_hard_denied(self, app_id: str, pid: int | None) -> bool:
         return is_hard_denied(app_id)
 
-    def is_unity_editor(self, app_id: str) -> bool:
-        return isinstance(app_id, str) and app_id.casefold().startswith("com.unity3d.unityeditor")
-
     def normalize_keys(self, tool: str, args: dict) -> dict:
         return args
 

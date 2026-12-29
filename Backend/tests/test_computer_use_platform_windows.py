@@ -117,12 +117,12 @@ def test_ancestor_walk_is_bounded(win):
     assert not win.is_hard_denied(None, chain[-1])
 
 
-@pytest.mark.parametrize("value, expected", [
-    (r"win:c:\unity\Unity.EXE", True), (r"win:c:\apps\unityhub.exe", False),
-    (None, False), (r"win:c:\unity.exe\editor.exe", False),
+@pytest.mark.parametrize("name", [
+    "Tabby.exe", "ConEmu64.exe", "PuTTY.exe", "Kali.exe", "Keeper.exe", "Gemini.exe",
 ])
-def test_unity_editor(win, value, expected):
-    assert win.is_unity_editor(value) is expected
+def test_plugin_off_limits_apps_use_the_same_deny_policy(win, name):
+    assert win.is_hard_denied("win:c:\\apps\\" + name.lower(), 41)
+    assert not win.is_hard_denied(r"win:c:\unity\unity.exe", 41)
 
 
 @pytest.mark.parametrize("pid", [None, 0, -1, True, "41", 999, 42])

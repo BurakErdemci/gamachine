@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from . import platform
 from .platform.macos import HARD_DENY_BUNDLE_IDS
+from .platform.windows import _CHORD_ALIASES
 
 
 CLIPBOARD_BUNDLE_ID = "com.gamachine.clipboard"
@@ -273,6 +274,21 @@ def _normalized_keyboard_args(tool, args):
     return platform.current().normalize_keys(tool, _keyboard_syntax(tool, args))
 
 
+def _key_names(name, args):
+    """Casefolded, stripped key names of an already normalised hotkey/press_key call; None if malformed."""
+    if name == "hotkey":
+        keys = args.get("keys", [])
+    else:
+        modifiers = args.get("modifiers", [])
+        if not isinstance(modifiers, list):
+            return None
+        keys = [args.get("key", ""), *modifiers]
+    if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+        return None
+    # A lone line-break key strips to nothing; keep it as given so it still matches.
+    return frozenset(k.strip().casefold() or k for k in keys)
+
+
 def _keyboard_targets(tool, args):
     if tool in ("computer_hotkey", "computer_press_key"):
         yield tool[len("computer_"):], args
@@ -315,6 +331,24 @@ def _normalize_args(tool, args):
     return args
 
 
+_POINT_KEYS = ("x", "y", "from_x", "from_y", "to_x", "to_y")
+
+
+def _has_point(tool, args) -> bool:
+    if tool != "computer_run_steps":
+        return any(key in args for key in _POINT_KEYS)
+    steps = args.get("steps")
+    if not isinstance(steps, list):
+        return False
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        bodies = [step.get("args")] if "tool" in step else list(step.values())
+        if any(isinstance(body, dict) and any(key in body for key in _POINT_KEYS) for body in bodies):
+            return True
+    return False
+
+
 def validate_call(tool, args) -> Validated | Refusal:
     if not isinstance(tool, str) or tool not in TOOLS:
         return Refusal("Unknown tool")
@@ -327,6 +361,9 @@ def validate_call(tool, args) -> Validated | Refusal:
     refusal = _keys(args, spec.allowed, spec.required, batch=tool == "computer_run_steps")
     if refusal:
         return refusal
+    if platform.current().name == "win32" and "window_id" not in args and _has_point(tool, args):
+        return Refusal("x,y coordinates need the window_id of the window they were read from. "
+                       "For computer_run_steps, pass it at the batch level.")
     if tool == "computer_launch_app":
         if not valid_bundle_id(args["bundle_id"]):
             return Refusal(_bad_bundle_id_reason(args["bundle_id"]))
@@ -455,6 +492,32 @@ def _name_hint(display: str, keyword: str) -> str:
     return display if critical_name(display) else f"{display} (eşleşen: {keyword})"
 
 
+_ENTER_KEYS = frozenset({"enter", "numpadenter", "kp_enter", "\n", "\r", "lf", "cr"})
+_SEND_CHORDS = (frozenset({"ctrl", "m"}), frozenset({"ctrl", "j"}), frozenset({"alt", "s"}))
+_LINE_BREAKS = ("\n", "\r", "\u2028", "\u2029", "\u0085")
+
+
+def _enter_reason(tool, args) -> str:
+    if tool in ("computer_type_text", "computer_set_value"):
+        text = args.get("text" if tool == "computer_type_text" else "value")
+        if isinstance(text, str) and any(char in text for char in _LINE_BREAKS):
+            return "Enter bu uygulamada mesaj gönderebilir."
+        return ""
+    if tool not in ("computer_hotkey", "computer_press_key"):
+        return ""
+    name = tool[len("computer_"):]
+    keys = _key_names(name, _normalized_keyboard_args(name, args))
+    if keys is None:
+        return ""
+    # Match the driver's spellings too ("control", "option", ...), not only the canonical names.
+    keys = frozenset(_CHORD_ALIASES.get(key, key) for key in keys)
+    if keys & _ENTER_KEYS:
+        return "Enter bu uygulamada mesaj gönderebilir."
+    if any(chord <= keys for chord in _SEND_CHORDS):
+        return "Bu kısayol bu uygulamada mesaj gönderebilir."
+    return ""
+
+
 def critical_reason(tool, args, *, app_id, resolve, strict: bool = True) -> str:
     risk = risky_reason(tool, args)
     if risk and (strict or tool != "computer_run_steps"):
@@ -488,7 +551,12 @@ def critical_reason(tool, args, *, app_id, resolve, strict: bool = True) -> str:
                 shown = shown[:2] + ["…"] + shown[-3:]
             return "Kritik işlem menüsü: " + _name_hint(" > ".join(shown), keyword)
         return ""
-    if strict and tool in _INPUT_TOOLS and platform.current().read_only_app(app_id):
+    current = platform.current()
+    if current.name == "win32" and current.sends_on_enter(app_id):
+        send_reason = _enter_reason(tool, args)
+        if send_reason:
+            return send_reason
+    if strict and tool in _INPUT_TOOLS and current.read_only_app(app_id):
         return "Tarayıcı, posta veya sohbet uygulamasına girdi gönderilecek."
     nested = args.get("target") if isinstance(args.get("target"), dict) else {}
     if tool in _ELEMENT_TOOLS:

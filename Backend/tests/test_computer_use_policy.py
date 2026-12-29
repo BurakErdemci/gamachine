@@ -1,7 +1,27 @@
 """Permission-boundary validation, independent of driver availability."""
+from types import SimpleNamespace
+
 import pytest
 
-from computer_use import policy as p
+from computer_use import platform, policy as p
+from computer_use.platform.windows import WindowsPlatform
+
+
+@pytest.mark.parametrize("tool, target", [
+    ("computer_click", {"x": 5, "y": 8}),
+    ("computer_type_text", {"x": 5, "y": 8, "text": "note"}),
+    ("computer_drag", {"from_x": 5, "from_y": 8, "to_x": 12, "to_y": 19}),
+    ("computer_run_steps", {"steps": [{"click": {"x": 5, "y": 8}}]}),
+    ("computer_run_steps", {"steps": [{"tool": "click", "args": {"x": 5, "y": 8, "window_id": 7}}]}),
+])
+def test_windows_coordinates_require_window_id_on_the_call(monkeypatch, tool, target):
+    win = WindowsPlatform(SimpleNamespace(set_dpi_awareness=lambda: None))
+    monkeypatch.setattr(platform, "current", lambda: win)
+    args = {"pid": 4, **target}
+    result = p.validate_call(tool, args)
+    assert isinstance(result, p.Refusal)
+    assert "coordinates need the window_id" in result.reason
+    assert isinstance(p.validate_call(tool, {**args, "window_id": 7}), p.Validated)
 
 
 def refused(tool, args, key=None):

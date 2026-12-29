@@ -24,6 +24,11 @@ DENY = frozenset({
     "claude.exe", "codex.exe",
     "exodus.exe", "ledger live.exe", "trezor suite.exe", "electrum.exe",
     "atomic wallet.exe", "binance.exe", "tws.exe", "terminal64.exe",
+    "hyper.exe", "tabby.exe", "kitty.exe", "warp.exe", "conemu.exe", "conemu64.exe",
+    "cmder.exe", "fluentterminal.app.exe",
+    "putty.exe", "wezterm.exe", "mobaxterm.exe", "securecrt.exe", "xshell.exe",
+    "ubuntu.exe", "kali.exe", "gemini.exe", "opencode.exe", "enpass.exe",
+    "protonpass.exe", "roboform.exe", "keeper.exe",
 })
 READ_ONLY = frozenset({
     "msedge.exe", "chrome.exe", "firefox.exe", "opera.exe", "brave.exe", "vivaldi.exe",
@@ -31,6 +36,17 @@ READ_ONLY = frozenset({
     "whatsapp.root.exe", "telegram.exe", "discord.exe", "slack.exe", "ms-teams.exe",
     "teams.exe", "signal.exe", "messenger.exe",
     "iexplore.exe", "arc.exe", "zoom.exe", "skype.exe", "wechat.exe", "mailspring.exe",
+})
+SEND_ON_ENTER = frozenset({
+    "outlook.exe", "olk.exe", "hxoutlook.exe", "thunderbird.exe", "whatsapp.exe",
+    "whatsapp.root.exe", "telegram.exe", "discord.exe", "slack.exe", "ms-teams.exe",
+    "teams.exe", "signal.exe", "messenger.exe", "zoom.exe", "skype.exe", "wechat.exe",
+    "mailspring.exe", "viber.exe", "line.exe", "element.exe", "mailbird.exe", "mattermost.exe",
+    "webex.exe", "ciscowebexstart.exe", "rocket.chat.exe", "emclient.exe", "postbox.exe",
+    "spark.exe", "ferdium.exe", "rambox.exe", "franz.exe", "beeper.exe", "wire.exe",
+    "threema.exe", "session.exe",
+    "weixin.exe", "kakaotalk.exe", "zalo.exe", "dingtalk.exe", "lark.exe", "feishu.exe",
+    "qq.exe", "pidgin.exe", "hexchat.exe", "guilded.exe", "msteams.exe",
 })
 ALIASES = {
     "cmd": "ctrl", "command": "ctrl", "meta": "ctrl", "super": "ctrl",
@@ -229,8 +245,8 @@ class WindowsPlatform:
                 current = parents.get(current)
         return False
 
-    def is_unity_editor(self, app_id: str) -> bool:
-        return _basename(app_id) == "unity.exe"
+    def sends_on_enter(self, app_id: str) -> bool:
+        return self.valid_app_id(app_id) and _basename(app_id) in SEND_ON_ENTER
 
     def read_only_app(self, app_id: str) -> bool:
         return self.valid_app_id(app_id) and _basename(app_id) in READ_ONLY
@@ -238,6 +254,14 @@ class WindowsPlatform:
     def _owned_by(self, hwnd, pid) -> bool:
         owner = self.win32.window_pid(hwnd)
         return owner == pid or self.real_pid(hwnd, owner) == pid
+
+    def window_owned_by(self, window_id, pid) -> bool:
+        if type(window_id) is not int or window_id <= 0 or type(pid) is not int or pid <= 0:
+            return False
+        try:
+            return self._owned_by(window_id, pid)
+        except Exception:
+            return False
 
     def front_verified(self, report, pid, window_id) -> bool:
         try:

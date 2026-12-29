@@ -74,6 +74,8 @@ def _tool_guidance(name):
     spec = policy.TOOLS[name]
     current = platform.current()
     text = ""
+    if name == "computer_list_apps":
+        text += " Find eligible apps, including Unity editors for any project."
     if name == "computer_launch_app":
         text += (" Launches an installed app. bundle_id must be " + current.launch_format
                  + ", taken from computer_list_apps (running apps show it).")
@@ -81,6 +83,8 @@ def _tool_guidance(name):
         if hasattr(current, "installed_app_ids"):
             text += " A plain name like Blender is refused with a did-you-mean id; pass that id."
     if spec.allowed & {"x", "from_x", "x1"}:
+        if current.name == "win32":
+            text += " Pass the window_id you read these coordinates from."
         text += " x,y are pixels in the latest computer_window_state screenshot of that window"
         text += " (coordinates read from a computer_zoom image need from_zoom)." if "from_zoom" in spec.allowed else "."
     if "element_token" in spec.allowed:
@@ -128,6 +132,16 @@ async def _add_launch_ids(result):
 
 def _text(value, error=False):
     return CallToolResult(content=[TextContent(type="text", text=value)], is_error=error)
+
+
+def _foreign_window(args) -> str | None:
+    current = platform.current()
+    if current.name != "win32" or "window_id" not in args:
+        return None
+    window_id, pid = args["window_id"], args["pid"]
+    if not current.window_owned_by(window_id, pid):
+        return f"window {window_id} no longer belongs to pid {pid}; nothing was sent. Refresh with computer_list_windows."
+    return None
 
 
 def window_state_driver_args(args) -> dict:
@@ -346,7 +360,11 @@ async def _front_guard(driver, pid, window_id, recheck=None) -> str | None:
             refusal = await recheck()
             if refusal is not None:
                 return refusal
-        result = await driver.call("bring_to_front", {"pid": pid, "window_id": window_id})
+        target = {"pid": pid, "window_id": window_id}
+        refusal = _foreign_window(target)
+        if refusal is not None:
+            return refusal
+        result = await driver.call("bring_to_front", target)
         if result.is_error is not True:
             report = result.structured_content
             try:
@@ -369,6 +387,9 @@ async def _front_guard(driver, pid, window_id, recheck=None) -> str | None:
             refusal = await recheck()
             if refusal is not None:
                 return refusal
+        refusal = _foreign_window({"pid": pid, "window_id": window_id})
+        if refusal is not None:
+            return refusal
         try:
             await driver.call("bring_to_front", {"pid": pid})
             for attempt in range(2):
@@ -486,15 +507,20 @@ class ComputerServer:
         self._front_lock = asyncio.Lock()
         self._snapshots = OrderedDict()
 
-    def _cache_snapshot(self, result, args):
+    def _cache_snapshot(self, result, args, *, window_state=False):
+        if result.is_error:
+            return
+        windows = platform.current().name == "win32"
+        key = (args["pid"], args.get("window_id"))
         report = result.structured_content
-        if result.is_error or not isinstance(report, dict):
+        observation = report.get("observation") if isinstance(report, dict) else None
+        if isinstance(observation, dict):
+            report = observation
+        if not isinstance(report, dict) or not isinstance(report.get("snapshot_id"), str):
+            if windows and (window_state or isinstance(observation, dict)):
+                self._snapshots.pop(key, None)
             return
-        if isinstance(report.get("observation"), dict):
-            report = report["observation"]
-        snapshot_id, tree = report.get("snapshot_id"), report.get("tree_markdown")
-        if not isinstance(snapshot_id, str):
-            return
+        snapshot_id, tree = report["snapshot_id"], report.get("tree_markdown")
         rows = {}
         frames = []
         complete = False
@@ -529,12 +555,10 @@ class ComputerServer:
                 if match:
                     rows.setdefault(f"{snapshot_id}:{int(match.group(1))}",
                                     match.group(2) if match.re is _NAMED_ROW else "")
-        else:
+        elif not windows:
             return
-        key = (args["pid"], args.get("window_id"))
-        if not (isinstance(elements, list) and elements):
-            # A snapshot without structured elements must not erase the frames of the last one;
-            # a structured one always replaces them, so stale labels never classify a new click.
+        if not windows and not (isinstance(elements, list) and elements):
+            # Retain the existing macOS behavior for markdown-only updates.
             _, _, frames, complete = self._snapshots.get(key, (None, None, [], False))
         self._snapshots.pop(key, None)
         self._snapshots[key] = (snapshot_id, rows, frames, complete)
@@ -556,13 +580,17 @@ class ComputerServer:
 
     def _element_at(self, args):
         x, y = args.get("x"), args.get("y")
-        if type(x) not in (int, float) or type(y) not in (int, float) or args.get("from_zoom"):
+        windows = platform.current().name == "win32"
+        zoomed = "from_zoom" in args if windows else args.get("from_zoom")
+        if type(x) not in (int, float) or type(y) not in (int, float) or zoomed:
             # Non-numeric points and zoom-image coordinates cannot be hit-tested in screenshot space.
             return False, None
         if "window_id" in args:
             window_id = args["window_id"]
             snapshot = (self._snapshots.get((args.get("pid"), window_id))
                         if type(window_id) is int else None)
+        elif windows:
+            snapshot = None
         else:
             snapshot = next((value for (pid, _), value in reversed(self._snapshots.items())
                              if pid == args.get("pid") and value[2]), None)
@@ -723,13 +751,17 @@ class ComputerServer:
                 refusal = await self._dispatch_refusal(params)
                 if refusal is not None:
                     return _text(refusal, True)
+                if tool in policy._INPUT_TOOLS or tool == "computer_run_steps":
+                    refusal = _foreign_window(forward_args)
+                    if refusal is not None:
+                        return _text(refusal, True)
                 result = await driver.call(validated.driver_tool, forward_args)
             if tool in _CAPTURE_TOOLS and _capture_failed(tool, args, result) and macos.screen_recording_missing():
                 # Never replace the driver's result: its own error and any tree it returned stay.
                 result = result.model_copy(update={
                     "content": [*result.content, TextContent(type="text", text=SCREEN_RECORDING_MISSING)]})
             if tool in {"computer_window_state", "computer_run_steps"}:
-                self._cache_snapshot(result, args)
+                self._cache_snapshot(result, args, window_state=tool == "computer_window_state")
             if tool == "computer_window_state":
                 result = _strip_snapshot_result(result, args)
             if tool == "computer_list_windows":
@@ -754,9 +786,15 @@ class ComputerServer:
             return await self._foreground_dispatch(driver, f"computer_{tool}", tool, args, params or {})
 
     async def _foreground_dispatch(self, driver, tool, driver_tool, args, params):
+        async def send():
+            refusal = _foreign_window(args)
+            if refusal is not None:
+                return refusal, None
+            return None, await driver.call(driver_tool, args)
+
         lifecycle = getattr(self.approvals, "foreground_input", None)
         if lifecycle is None:
-            return None, await driver.call(driver_tool, args)
+            return await send()
         step_tool = tool
         if tool == "computer_run_steps":
             step = args["steps"][0]
@@ -764,7 +802,7 @@ class ComputerServer:
         async with lifecycle(tool, step_tool, params) as stop:
             if stop is not None:
                 return {"halted": HALTED_REASON, "disabled": INACTIVE_REASON}.get(stop, UNVERIFIED_REASON), None
-            return None, await driver.call(driver_tool, args)
+            return await send()
 
     async def _run_steps_split(self, driver, forward_args, params):
         steps = forward_args["steps"]
@@ -840,11 +878,17 @@ class ComputerServer:
                     dispatch_params = {**asked, "window_id": window_id}
                     refusal, result = await self._foreground_dispatch(
                         driver, "computer_run_steps", "run_steps", call_args, dispatch_params)
-                    if refusal is not None:
+                    if refusal in (HALTED_REASON, INACTIVE_REASON, UNVERIFIED_REASON):
                         stop_reason = _refusal_code(refusal)
                         break
                 else:
-                    result = await driver.call("run_steps", call_args)
+                    refusal = _foreign_window(call_args)
+                    if refusal is None:
+                        result = await driver.call("run_steps", call_args)
+                if refusal is not None:
+                    entries.append({"index": i, "ok": False, "code": "target_changed", "message": refusal})
+                    failed_step = i
+                    break
                 report = result.structured_content
                 try:
                     if not (isinstance(report, dict) and isinstance(report.get("steps"), list)):
@@ -926,6 +970,8 @@ def create_server(driver=None, *, approvals=None, runtime=None, name="gamachineC
             description += _ELEMENT_TOKEN_HINT
         description += _tool_guidance(name)
         if name == "computer_run_steps":
+            if platform.current().name == "win32":
+                description += " Pass the window_id at the batch level if any step uses coordinates."
             description += (
                 '\n\nEach step is {"tool": NAME, "args": {...}} or the shorthand {NAME: {...}}, '
                 "where NAME is one of: " + ", ".join(sorted(policy.STEP_TOOLS))

@@ -174,20 +174,6 @@ def active_scene(workspace_path) -> str | None:
     return None
 
 
-def project_mismatch_reason(workspace_path, target_pid) -> str | None:
-    if not workspace_path:
-        return "Gamachine'de açık bir Unity projesi yok; Unity'ye girdi gönderilmedi."
-    expected = editor_pid(workspace_path)
-    name = os.path.basename(os.path.normpath(workspace_path))
-    if expected is None:
-        return (f"Unity'de Gamachine'deki proje ({name}) açık değil; Unity'ye girdi gönderilmedi. "
-                "Unity'de ve Gamachine'de aynı projeyi aç.")
-    if target_pid != expected:
-        return (f"Bu Unity penceresi Gamachine'deki proje ({name}) değil, başka bir projeye ait; "
-                "girdi gönderilmedi. Unity'de ve Gamachine'de aynı projeyi aç.")
-    return None
-
-
 def mcp_mismatch_detail(workspace_path) -> str | None:
     if editor_pid(workspace_path) is not None:
         return None

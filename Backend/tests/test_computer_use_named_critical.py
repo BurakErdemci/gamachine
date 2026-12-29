@@ -129,6 +129,52 @@ def test_real_handler_sends_only_named_critical_risk_to_bridge(
     assert decision.grant is False
 
 
+@pytest.mark.parametrize("exe, tool, target, asks", [
+    ("discord.exe", "press_key", {"key": "Enter"}, True),
+    ("outlook.exe", "press_key", {"key": "RETURN"}, True),
+    ("mattermost.exe", "hotkey", {"keys": ["shift", "numpadenter"]}, True),
+    ("slack.exe", "press_key", {"key": "kp_enter"}, True),
+    ("slack.exe", "hotkey", {"keys": "control+m"}, True),
+    ("slack.exe", "press_key", {"key": "ctrl+j"}, True),
+    ("outlook.exe", "hotkey", {"key": "option+s"}, True),
+    ("discord.exe", "type_text", {"text": "line 1\nline 2"}, True),
+    ("thunderbird.exe", "set_value", {"value": "line 1\u2028line 2"}, True),
+    ("thunderbird.exe", "type_text", {"text": "draft"}, False),
+    ("unity.exe", "press_key", {"key": "Enter"}, False),
+    ("editor.exe", "press_key", {"key": "Enter"}, False),
+    ("chrome.exe", "press_key", {"key": "Enter"}, False),
+])
+@pytest.mark.parametrize("batch", [False, True])
+def test_send_actions_use_the_app_approval_card(handler, win, monkeypatch, exe, tool, target, asks, batch):
+    win.identify.return_value = (APP.replace("editor.exe", exe), exe, None)
+    handler.approvals = server.BackendApprovals()
+
+    async def approve(gate_tool, *, params, workspace_path):
+        decision = gate.decide(gate_tool, params, enabled=True, granted=True)
+        assert decision.kind == ("card" if asks else "allow")
+        return {"approved": decision.kind == "allow", "error": decision.reason}
+
+    bridge = AsyncMock(side_effect=approve)
+    monkeypatch.setattr(server.approval_bridge, "request_approval", bridge)
+    args = {"pid": 77, "window_id": 31}
+    if batch:
+        args["steps"] = [{"tool": tool, "args": target}]
+        tool = "run_steps"
+    else:
+        args.update(target)
+    result = asyncio.run(handler.call("computer_" + tool, args))
+
+    assert bool(result.is_error) is asks
+    bridge.assert_awaited_once()
+    params = bridge.await_args.kwargs["params"]
+    assert params["risky"] is asks
+    if asks:
+        assert "mesaj gönderebilir" in params["risk_reason"]
+        handler.driver.call.assert_not_awaited()
+    else:
+        handler.driver.call.assert_awaited_once()
+
+
 def test_named_critical_denial_blocks_driver_input(handler, monkeypatch):
     handler.approvals = server.BackendApprovals()
     bridge = AsyncMock(return_value={"approved": True})
@@ -279,18 +325,21 @@ def test_named_batch_collects_names_alongside_risky_chords(win):
         "Kritik işlem düğmesi: Delete · " + risk + " · Kritik işlem düğmesi: Purchase")
 
 
-@pytest.mark.parametrize("from_zoom", [False, True])
+@pytest.mark.parametrize("from_zoom", [None, False, True])
 def test_zoom_coordinates_do_not_borrow_unzoomed_element_names(handler, monkeypatch, from_zoom):
     handler._cache_snapshot(CallToolResult(content=[], structured_content={
         "snapshot_id": "s1", "elements": [{"element_token": "s1:1", "label": "Delete",
             "depth": 1, "screenshot_frame": {"x": 10, "y": 10, "w": 20, "h": 20}}]}),
         {"pid": 77, "window_id": 31})
-    args = {"pid": 77, "window_id": 31, "x": 15, "y": 15, "from_zoom": from_zoom}
-    assert handler._resolve_target(args) == ((False, None) if from_zoom else (True, "Delete"))
+    args = {"pid": 77, "window_id": 31, "x": 15, "y": 15}
+    zoomed = from_zoom is not None
+    if zoomed:
+        args["from_zoom"] = from_zoom
+    assert handler._resolve_target(args) == ((False, None) if zoomed else (True, "Delete"))
     options = {"app_id": APP, "resolve": handler._resolve_target}
-    named = "" if from_zoom else "Kritik işlem düğmesi: Delete"
+    named = "" if zoomed else "Kritik işlem düğmesi: Delete"
     assert policy.critical_reason("computer_click", args, **options) == (
-        UNKNOWN_REASON if from_zoom else named)
+        UNKNOWN_REASON if zoomed else named)
     assert policy.critical_reason("computer_click", args, strict=False, **options) == named
 
     bridge = AsyncMock(return_value={"approved": True})
@@ -299,10 +348,10 @@ def test_zoom_coordinates_do_not_borrow_unzoomed_element_names(handler, monkeypa
     result = asyncio.run(handler.call("computer_click", args))
     assert not result.is_error
     params = bridge.call_args.kwargs["params"]
-    assert params["risky"] is (not from_zoom)
+    assert params["risky"] is (not zoomed)
     assert params["risk_reason"] == named
     assert gate.decide("computer_click", params, enabled=True, granted=True).kind == (
-        "allow" if from_zoom else "card")
+        "allow" if zoomed else "card")
 
 
 @pytest.mark.parametrize("strict", [True, False])

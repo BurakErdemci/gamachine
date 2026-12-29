@@ -381,18 +381,9 @@ def test_active_scene_requires_live_editor_and_bounded_file(workspace, fake_proc
     assert presence.active_scene(str(workspace)) is None
 
 
-def test_refusal_texts_and_matching_project(workspace, fake_processes):
-    assert presence.project_mismatch_reason("", 123) == (
-        "Gamachine'de açık bir Unity projesi yok; Unity'ye girdi gönderilmedi.")
-    assert presence.project_mismatch_reason(str(workspace), 123) is None
-    assert presence.project_mismatch_reason(str(workspace), 456) == (
-        "Bu Unity penceresi Gamachine'deki proje (Our Game) değil, başka bir projeye ait; "
-        "girdi gönderilmedi. Unity'de ve Gamachine'de aynı projeyi aç.")
+def test_mcp_refusal_texts_and_matching_project(workspace, fake_processes):
     assert presence.mcp_mismatch_detail(str(workspace)) is None
     fake_processes[0].clear()
-    assert presence.project_mismatch_reason(str(workspace), 123) == (
-        "Unity'de Gamachine'deki proje (Our Game) açık değil; Unity'ye girdi gönderilmedi. "
-        "Unity'de ve Gamachine'de aynı projeyi aç.")
     ending = " Unity'de ve Gamachine'de aynı projeyi açıp tekrar dene."
     assert presence.mcp_mismatch_detail(str(workspace)) == "Unity'de bu proje açık değil: Our Game." + ending
     other = workspace.parent / "Another Game" / "Library"
