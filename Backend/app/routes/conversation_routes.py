@@ -878,6 +878,17 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
     # call they make is denied until the user's next message starts a turn.
     # In memory on purpose: a restart ends every turn anyway.
     _computer_halted: set[int] = set()
+    # chat -> its newest message when Stop or the halt was pressed. Only a message written after
+    # that lifts it, and only once the agent reads it: until then the stopped turn may still be ending.
+    _stop_marks: dict[int, int] = {}
+
+    def _lift_stop(conv_id: int, row_ids) -> int:
+        """The user's own rows reached the agent. Returns the helper results this released."""
+        if max(row_ids) <= _stop_marks.get(conv_id, 0):
+            return 0
+        _stop_marks.pop(conv_id, None)
+        _computer_halted.discard(conv_id)
+        return subagents.on_user_message(conv_id)
     # Where Electron's agent-browser host listens; reported by the app, never persisted.
     _browser_runtime = {"running": False, "port": None, "token": None}
     # One-time approvals of critical browser steps: (chat, op, url, fingerprint, value_hash) -> expiry.
@@ -1567,9 +1578,12 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
             turn_events.RING.agent_reply_saved(cid, row_id)
         if not row_ids:
             db.add_message(cid, "user", text)
-            # A row of the list was counted when the user wrote it.
-            if subagents.on_user_message(cid):
-                turn_runner.kick(cid)
+            released = subagents.on_user_message(cid)
+        else:
+            # A helper also gets messages from its parent agent, which must not count as the user's.
+            released = 0 if subagents.is_child(cid) else _lift_stop(cid, row_ids)
+        if released:
+            turn_runner.kick(cid)
 
     def _unheard_turn_end(cid, reply="", error=None, cancelled=False, unprompted=False):
         try:
@@ -1918,10 +1932,6 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         mid, fresh = db.enqueue_request(conv_id, request, lambda: _check_chat_rate_limit(owner))
         state = "waiting"
         if fresh:
-            # Writing lifts an earlier Stop. A message that already waited when Stop was pressed
-            # starts its turn too, but must not lift it, so this is not done where a row is opened.
-            _computer_halted.discard(conv_id)
-            subagents.on_user_message(conv_id)
             turn_input.changed(conv_id)
             from providers.claude_sdk_session import peek_session
             session = peek_session(conv_id)
@@ -1936,6 +1946,9 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
                 else:
                     # Only this turn gives way: helpers, held results and computer control stay as they are.
                     await _cut_turn(conv_id)
+                    # A card of the turn that is gone must not be approved into the next one.
+                    _abort_pending_mcp_approvals(conv_id)
+                    _release_chat_gates(conv_id)
         elif mid not in db.pending_turn_input_ids(conv_id):
             state = "started"
         return {"id": mid, "client_id": body.client_id, "state": state}
@@ -2142,6 +2155,7 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         continuation_store.pop(conv_id, None)
         # A deleted halted chat otherwise stops every unowned batch.
         _computer_halted.discard(conv_id)
+        _stop_marks.pop(conv_id, None)
         # Deny, never leave: an open card of a deleted chat was approved by a
         # later switch to auto (Codex branchaudit, 26 Sep 2026). MCP cards go
         # the way Stop sends them; in-process gates are woken with no result,
@@ -2865,6 +2879,7 @@ Max 300 kelime. Türkçe yaz.
             # The user's next message ends a computer-use Stop; a wake that lost its ticket is not one.
             if turn.origin != "wake":
                 _computer_halted.discard(turn.conversation_id)
+                _stop_marks.pop(turn.conversation_id, None)
             _begin_turn_reply(turn.conversation_id, _turn_user_row)
             try:
                 turn_message = _with_mentions(turn.conversation_id, user_id, turn.message)
@@ -2952,6 +2967,7 @@ Max 300 kelime. Türkçe yaz.
                 _remember_turn_settings(turn)
                 wake_queue.drop_mail_notices(conv)
                 wake_queue.reset_chain(conv)
+                _lift_stop(conv, [carried[0]["message_id"]])
                 turn_message = _with_mentions(conv, user_id, turn_message)
                 if body.get("browser_context"):
                     turn_message += "\n\n" + json.dumps(body["browser_context"], ensure_ascii=False)
@@ -3433,6 +3449,11 @@ Max 300 kelime. Türkçe yaz.
         except Exception:
             return None
 
+    def _release_chat_gates(conv_id: int) -> None:
+        """Reject what the chat's stream still asks the user."""
+        for gate_id in [g for g in (*_APPROVAL_GATES, *_QUESTION_GATES) if _GATE_OWNERS.get(g) == conv_id]:
+            _release_gate(gate_id, wake=True)
+
     async def _cut_turn(conversation_id: int) -> bool:
         """End the chat's running provider turn, nothing else."""
         from providers.claude_sdk_session import _SESSIONS as _CLAUDE_SESSIONS
@@ -3460,6 +3481,7 @@ Max 300 kelime. Türkçe yaz.
     async def stop_chat(conversation_id: int) -> dict:
         """The desktop Stop, shared with the phone's `stop` (remote bridge)."""
         turn_events.note_stop(conversation_id)
+        _stop_marks[conversation_id] = db.last_message_id(conversation_id)
         scene_ownership.release_play(conversation_id)
         # Sub-agent results queued for this chat must not start a turn after
         # a Stop: they wait for the user's next message.
@@ -3505,9 +3527,7 @@ Max 300 kelime. Türkçe yaz.
         """Stop a sub-agent chat: its provider turn and cards as a Stop does,
         the in-stream gates it waits on (a rejection), and its background turn."""
         await stop_chat(child_id)
-        for gate_id in [g for g in (*_APPROVAL_GATES, *_QUESTION_GATES)
-                        if _GATE_OWNERS.get(g) == child_id]:
-            _release_gate(gate_id, wake=True)
+        _release_chat_gates(child_id)
         turn_runner.cancel_background_turns(child_id)
 
     def _resume_subagent_chat(child_id: int) -> None:
@@ -4359,6 +4379,7 @@ Max 300 kelime. Türkçe yaz.
         # Only a definitely non-ordinary id (side, deleted, unknown) is skipped: it could never be un-halted by a
         # user message. A failed lookup fails closed.
         if _is_ordinary_chat(conversation_id) is not False:
+            _stop_marks[conversation_id] = db.last_message_id(conversation_id)
             _computer_halted.add(conversation_id)
         computer_activity.end(conversation_id)
         _reject_computer_use_pending(conversation_id, computer_gate.HALTED_REASON, "computer_halt")

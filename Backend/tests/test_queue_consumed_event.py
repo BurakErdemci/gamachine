@@ -554,3 +554,51 @@ async def test_a_message_on_its_way_cannot_restart_a_stopped_helper(env):
     await subagents._stop_row(env.db.get_subagent_by_child(child))
     turn_input.restore(child, [r["message_id"] for r in claimed])
     assert env.db.count_turn_inputs(child) == 0
+
+
+async def test_a_message_after_the_stop_lifts_it_only_when_the_old_turn_is_gone(env):
+    cid = _main(env)
+    task = await hold(env, cid)
+    await env.router.stop_chat(cid)
+    await post(env, cid, "late", "written while the old turn still ends")
+    assert cid in await _halted_chats(env)
+    await release(cid, task)
+    assert _Runner.of(cid)[-1] == "written while the old turn still ends"
+    assert cid not in await _halted_chats(env)
+
+
+async def test_a_parents_message_to_its_helper_does_not_count_as_the_users(env, monkeypatch):
+    from agentic import subagents
+    parent = _main(env)
+    child = (await _start(env, parent))["chat_id"]
+    await _idle(child)
+    seen = []
+    monkeypatch.setattr(subagents, "on_user_message", lambda conv: seen.append(conv) or 0)
+    env.db.add_turn_input(child, "user", "from the parent agent", "user")
+
+    async def send(texts, event):
+        claude._INJECT_SAVE_CB(child, "", event["text"], None, row_ids=event["row_ids"])
+        return True
+
+    assert await turn_input.hand_over(child, send)
+    assert seen == []
+
+
+async def test_send_now_closes_the_cards_of_the_turn_it_cuts(env):
+    import inspect
+    cid = _main(env)
+    task = await hold(env, cid)
+    cells = dict(zip(env.router.stop_chat.__code__.co_freevars, env.router.stop_chat.__closure__))
+    abort = cells["_abort_pending_mcp_approvals"].cell_contents
+    names = dict(zip(abort.__code__.co_freevars, abort.__closure__))
+    assert inspect.isfunction(abort)
+    names["_mcp_pending"].cell_contents["card"] = {"gate_id": "card"}
+    routes._GATE_OWNERS["card"] = cid
+    try:
+        await post(env, cid, "now", "stop that", when="now")
+        assert "card" not in names["_mcp_pending"].cell_contents
+        assert names["_mcp_results"].cell_contents["card"]["approved"] is False
+    finally:
+        routes._GATE_OWNERS.pop("card", None)
+        names["_mcp_pending"].cell_contents.pop("card", None)
+    await release(cid, task)

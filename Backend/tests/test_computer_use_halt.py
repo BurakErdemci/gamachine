@@ -151,10 +151,10 @@ def test_halt_leaves_the_setting_on(env):
 
 
 def _send(env, path, conversation_id=1):
-    # add_message raising stops the turn right after the halt was cleared,
-    # so no provider runs; the route then answers 500.
-    env.db.add_message.side_effect = RuntimeError("stop here")
-    with patch("routes.conversation_routes._check_chat_rate_limit"):
+    # The turn runner raising stops the turn right after the message was
+    # accepted, so no provider runs; the route then answers 500.
+    with (patch("routes.conversation_routes._check_chat_rate_limit"),
+          patch("routes.conversation_routes.turn_runner.run_turn", side_effect=RuntimeError("stop here"))):
         return env.client.post(path, json={"conversation_id": conversation_id, "message": "hi",
                                            "user_id": 1}, headers={"X-Session-Token": ""})
 
@@ -169,6 +169,13 @@ def test_next_user_message_lifts_the_halt(env, path):
     assert halted(env) == [2]
     assert request(env, "after")["status"] == "ok"
     assert request(env, "still", conversation_id=2)["error"] == gate.HALTED_REASON
+
+
+def test_a_message_that_could_not_be_stored_does_not_lift_the_halt(env):
+    halt(env, 1)
+    env.db.add_message.side_effect = RuntimeError("disk full")
+    _send(env, "/chat-stream", 1)
+    assert halted(env) == [1]
 
 
 def test_halt_survives_without_a_new_message(env):

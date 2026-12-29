@@ -1079,6 +1079,11 @@ class DatabaseManager:
                 conn.executemany("DELETE FROM turn_inputs WHERE id=?", [(r["mark_id"],) for r in rows])
             return rows
 
+    def last_message_id(self, conv_id):
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages WHERE conversation_id=?",
+                                (conv_id,)).fetchone()[0]
+
     def drop_turn_inputs(self, conv_id):
         """Forget every input of the chat, whatever its state. The messages stay in the history."""
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
