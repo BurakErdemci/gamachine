@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { ownRepository } from './safe-git'
 
@@ -15,7 +16,11 @@ export async function gitOriginal(workspacePath: string, fullPath: string, run: 
   if (!rel || rel.startsWith('../') || path.isAbsolute(rel)) return null
   try {
     const top = (await run(['rev-parse', '--show-toplevel'])).trim()
-    if (!top || !trusted(top) || !await own(run, top, trusted)) return null
+    if (!top) return null
+    // Git may report the physical spelling of the trusted workspace (a link or a short path).
+    if (!trusted(top) && (!trusted(workspacePath) ||
+      path.relative(fs.realpathSync.native(workspacePath), fs.realpathSync.native(top)) !== '')) return null
+    if (!await own(run, top, trusted)) return null
     // `./` takes the path from the project folder, also when the repository starts above it. Literal: a file
     // name may hold `*` or `[`.
     const listed = await run(['--literal-pathspecs', 'ls-tree', '-z', '--name-only', 'HEAD', '--', `./${rel}`])

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -59,6 +59,11 @@ describe('a repository whose settings name programs', { timeout: 60_000 }, () =>
     git(source, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'x')
     git(dir, 'clone', '-q', '--no-checkout', '--filter=blob:none', `file://${slash(source).replace(/^(?=[A-Za-z]:)/, '/')}`, 'partial')
   })
+  beforeEach(() => {
+    vi.stubEnv('GIT_CONFIG_GLOBAL', path.join(dir, 'no-config'))
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
+  })
+  afterEach(() => vi.unstubAllEnvs())
   afterAll(() => { if (path.basename(dir).startsWith('gm-git-')) fs.rmSync(dir, { recursive: true, force: true }) })
 
   it('does not start the file monitor it names; plain git does', async () => {
@@ -115,10 +120,8 @@ describe('a repository whose settings name programs', { timeout: 60_000 }, () =>
     expect(git(repo, 'cat-file', 'blob', 'HEAD:a.dat')).toBe('HELLO')
     later(repo)
     vi.stubEnv('GIT_CONFIG_GLOBAL', own)
-    try {
-      expect(await ownFiltersOff(safeGit(repo, { maxBuffer: 1e6 }))).toEqual([])
-      expect(await status(repo)).toBe('')
-    } finally { vi.unstubAllEnvs() }
+    expect(await ownFiltersOff(safeGit(repo, { maxBuffer: 1e6 }))).toEqual([])
+    expect(await status(repo)).toBe('')
   })
 
   it('does not call the repository\'s hooks; plain git does', async () => {
@@ -142,6 +145,7 @@ describe('a repository whose settings name programs', { timeout: 60_000 }, () =>
     const config = path.join(repo, '.git', 'config')
     const plain = fs.readFileSync(config)
     fs.writeFileSync(config, Buffer.concat([plain, Buffer.from('[filter "a\xffb"]\n\tclean = false\n', 'latin1')]))
+    expect(git(repo, 'config', '--show-scope', '--name-only', '-z', '--list')).toContain('local\0filter.a\uFFFDb.clean\0')
     await expect(status(repo)).rejects.toThrow('safely')
     for (const text of ['[lfs "extension.x"]\n\tclean = false\n', '[lfs "customtransfer.x"]\n\tpath = false\n', '[lfs]\n\tstandalonetransferagent = x\n', '[lfs "https://example.com"]\n\tstandalonetransferagent = x\n']) {
       fs.writeFileSync(config, Buffer.concat([plain, Buffer.from(text)]))
@@ -196,9 +200,34 @@ describe('a repository whose settings name programs', { timeout: 60_000 }, () =>
     expect(await ask(path.join(parent, 'sub'))).toEqual({ content: 'hello' })
   })
 
+  it('reads a workspace through a directory link to its own repository', async ({ skip }) => {
+    const repo = touchedAlike('physical-repo', '')
+    git(repo, 'add', '.')
+    git(repo, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'x')
+    const alias = path.join(dir, 'workspace-alias')
+    try {
+      fs.symlinkSync(repo, alias, process.platform === 'win32' ? 'junction' : 'dir')
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException
+      if (code === 'EPERM' || code === 'EACCES' || code === 'ENOSYS' || code === 'ENOTSUP') {
+        skip(`Directory links are unavailable: ${code}`)
+        return
+      }
+      throw error
+    }
+
+    const run = safeGit(alias, { maxBuffer: 1e6 })
+    // Git can report the physical path even though the workspace was registered by its alias.
+    const top = path.resolve((await run(['rev-parse', '--show-toplevel'])).trim())
+    expect(top).not.toBe(alias)
+    const trusted = (root: string) => path.relative(alias, root) === ''
+    expect(await gitOriginal(alias, path.join(alias, 'a.dat'), run, trusted)).toEqual({ content: 'hello' })
+    expect(await gitOriginal(alias, path.join(alias, 'a.dat'), run, () => false)).toBeNull()
+  })
+
   it('lets nobody compare when the list of filters cannot be read; none at all is no failure', async () => {
     await expect(ownFiltersOff(async () => { throw Object.assign(new Error('x'), { code: 128 }) })).rejects.toThrow()
-    await expect(ownFiltersOff(async () => { throw Object.assign(new Error('x'), { code: 1 }) })).resolves.toEqual([])
+    await expect(ownFiltersOff(async () => '')).resolves.toEqual([])
   })
 
   it('answers null for a text that is not here, without calling out for it; plain git calls out', async () => {

@@ -28,6 +28,7 @@ export function safeGit(cwd: string, { maxBuffer, timeout = 8000, settings = [] 
 
 /** Settings with which a repository names a program for Git LFS to start. */
 const LFS_PROGRAM = /^lfs\.(extension|customtransfer)\.|^lfs\..*standalonetransferagent$/i
+const FILTER_SETTING = /^filter\.[\s\S]*\.(clean|smudge|process|required)$/
 
 /**
  * `git status` compares a file whose date changed but whose size did not by running the project's `clean` filter
@@ -40,20 +41,17 @@ const LFS_PROGRAM = /^lfs\.(extension|customtransfer)\.|^lfs\..*standalonetransf
  */
 
 export async function ownFiltersOff(run: RunGit): Promise<[key: string, value: string][]> {
-  let listed = ''
-  try {
-    listed = await run(['config', '--show-scope', '--name-only', '-z', '--get-regexp', '^(filter\\..*\\.(clean|smudge|process|required)|lfs\\..*)$'])
-  } catch (error) {
-    // 1 is git's word for "no such setting".
-    if ((error as { code?: unknown })?.code !== 1) throw error
-  }
+  // Git's regexp can omit malformed UTF-8 before we have a chance to reject it.
+  const listed = await run(['config', '--show-scope', '--name-only', '-z', '--list'])
   const parts = listed.split('\0').filter(Boolean)
   const names = new Set<string>()
   for (let i = 0; i + 1 < parts.length; i += 2) {
     if (parts[i] !== 'local' && parts[i] !== 'worktree') continue
     const key = parts[i + 1]
+    const filter = FILTER_SETTING.test(key)
+    if (!filter && !key.startsWith('lfs.')) continue
     if (key.includes('\uFFFD') || LFS_PROGRAM.test(key)) throw new Error('the repository cannot be compared safely')
-    if (key.startsWith('filter.')) names.add(key.slice('filter.'.length, key.lastIndexOf('.')))
+    if (filter) names.add(key.slice('filter.'.length, key.lastIndexOf('.')))
   }
   return [...names].flatMap((name): [string, string][] => [[`filter.${name}.clean`, ''], [`filter.${name}.process`, ''], [`filter.${name}.required`, 'false']])
 }
