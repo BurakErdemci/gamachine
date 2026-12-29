@@ -30,8 +30,9 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
         public void Step_FramesRange()
         {
             StringAssert.Contains("required", Parse(new JObject()));
-            StringAssert.Contains("1..3600", Parse(new JObject { ["frames"] = 0 }));
-            StringAssert.Contains("1..3600", Parse(new JObject { ["frames"] = 3601 }));
+            StringAssert.Contains("0..3600", Parse(new JObject { ["frames"] = -1 }));
+            StringAssert.Contains("0..3600", Parse(new JObject { ["frames"] = 3601 }));
+            Assert.IsNull(Parse(new JObject { ["frames"] = 0 }), "zero frames reads the paused state");
             Assert.IsNull(Parse(new JObject { ["frames"] = 3600 }));
         }
 
@@ -81,7 +82,7 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
         {
             var step = JObject.FromObject(PlayStepTool.HandleCommand(new JObject { ["frames"] = 1 }).Result);
             Assert.IsFalse((bool)step["success"]);
-            StringAssert.Contains("play_session start", (string)step["error"]);
+            StringAssert.Contains("play_session start", (string)step["message"]);
 
             var cap = JObject.FromObject(PlayCaptureTool.HandleCommand(new JObject()));
             Assert.IsFalse((bool)cap["success"]);

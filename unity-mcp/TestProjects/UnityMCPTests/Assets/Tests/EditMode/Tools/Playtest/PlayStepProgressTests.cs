@@ -9,7 +9,6 @@ using NUnit.Framework;
 
 namespace MCPForUnityTests.EditMode.Tools.Playtest
 {
-    [NonParallelizable]
     public sealed class PlayStepProgressTests
     {
         private static JObject StepData(int frames, double elapsed, string stop)
