@@ -1257,6 +1257,10 @@ class CodexSession:
         await self._send({"id": rid, "method": method, "params": params})
         try:
             return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            if method in ("initialize", "thread/resume", "thread/start"):
+                exc.startup_step = method
+            raise
         finally:
             self._pending.pop(rid, None)
 
@@ -1625,6 +1629,9 @@ class CodexSession:
             self._retired_turn_ids.append(self._current_turn_id)
         if event["type"] == "error" and self._final_text:
             await q.put({"type": "response", "content": self._final_text})
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            event = {"type": "done", "session_id": self.thread_id, "stop_reason": "cancelled",
+                     "stop_message": "⏹ Tur durduruldu."}
         await q.put(event)
         if self._autonomous:
             self._autonomous = False
@@ -1677,6 +1684,7 @@ class CodexSession:
             turn_id = _notification_turn_id(params)
             if turn_id and turn_id not in self._retired_turn_ids:
                 self._autonomous = True
+                self._cancel_event = asyncio.Event()
                 self._current_turn_id = turn_id
                 self._terminal_sent = False
                 self._final_text = ""
@@ -1874,7 +1882,7 @@ class CodexSession:
             key = frame["client_ids"][0] or str(uuid.uuid4())
             return await self.steer(texts[0], key, frame)
 
-        await turn_input.hand_over(self.conversation_id, send)
+        await turn_input.hand_over(self.conversation_id, send, codex=True)
 
     async def _emit_user_injected(self, client_id):
         if isinstance(client_id, str):

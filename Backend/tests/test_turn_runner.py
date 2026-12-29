@@ -349,8 +349,9 @@ async def test_a_background_turn_between_an_opened_request_and_its_stream(db, ro
     await _frames(r1)
     await _idle(cid)
     rows = _rows(db, cid)
-    assert rows.index(("user", "kullanıcı")) < rows.index(("system", "bgjob"))
-    assert _Runner.max_running == 1 and sorted(_Runner.messages) == ["bgjob", "kullanıcı"]
+    assert rows == [("system", "bgjob"), ("assistant", "R"),
+                    ("user", "kullanıcı"), ("assistant", "R")]
+    assert _Runner.max_running == 1 and _Runner.messages == ["bgjob", "kullanıcı"]
 
 
 async def test_two_http_turns_on_one_chat_run_one_after_the_other(db, router):

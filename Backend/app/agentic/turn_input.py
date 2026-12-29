@@ -51,12 +51,12 @@ def _wire(row):
     return True
 
 
-def _attachments(cid, row):
+def _attachments(cid, row, *, codex=False):
     body = row["request"] or {}
     images, files = body.get("images"), body.get("files")
     if not images and not files:
         return True
-    from providers._attachments import format_cli_files_suffix, materialize_files, materialize_images
+    from providers._attachments import materialize_files, materialize_images, prepare_cli_attachments
 
     workspace = _db.get_conversation_workspace(cid) or _db.get_last_workspace(body["user_id"])
     paths, folder = materialize_images(images, workspace, "message")
@@ -65,7 +65,8 @@ def _attachments(cid, row):
                                                    language=body.get("language", "tr"))
         if len(paths) != len(images or []) or errors:
             return False
-        row["wire"] = "\n".join([row["wire"], *paths]) + format_cli_files_suffix(entries)
+        suffix = prepare_cli_attachments(folder, paths, entries, codex=codex)
+        row["wire"] = "\n".join([row["wire"], *paths]) + suffix
         return True
     finally:
         if folder:
@@ -89,7 +90,7 @@ def restore(cid, ids):
         changed(cid)
 
 
-async def hand_over(cid, send, *, batch=False):
+async def hand_over(cid, send, *, batch=False, codex=False):
     """Commit each successful write separately. Only the unsent suffix rolls back."""
     if not _db:
         return False
@@ -102,7 +103,7 @@ async def hand_over(cid, send, *, batch=False):
             while rows:
                 group = rows[:] if batch else rows[:1]
                 for row in group:
-                    if not _attachments(cid, row):
+                    if not _attachments(cid, row, codex=codex):
                         return False
                 event = frame(group)
                 if not await send([r["wire"] for r in group], event):
@@ -160,7 +161,7 @@ async def attach(cid):
         target["offer"] = result["offer"], event
         return True
 
-    await hand_over(cid, append, batch=True)
+    await hand_over(cid, append, batch=True, codex=codex is not None)
     return result
 
 
@@ -239,7 +240,7 @@ async def follow_codex(cid, model, queue):
                 text = event.data.get("content") or text
             if event.type in ("done", "error"):
                 row = _db.add_message(cid, "assistant", text, provider="codex", model=model) if text else None
-                tap.end(event.type, final_message_id=row)
+                tap.end(event.type, stop_reason=event.data.get("stop_reason"), final_message_id=row)
             else:
                 tap.feed(event)
     finally:

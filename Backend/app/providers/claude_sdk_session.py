@@ -1964,9 +1964,8 @@ class ClaudeSDKSession:
                                 row_ids=frame["row_ids"])
             except Exception:
                 logger.exception("[ClaudeSDKSession] injected message not stored")
-        if before and self._agent_tap is not None:
-            self._end_agent_tap("done")
-            self._start_agent_tap()
+        if self._agent_tap is not None:
+            self._agent_tap.feed(_TapEvent("user_injected", frame))
         self._notify_inject(frame)
 
     def _start_agent_tap(self) -> None:
@@ -2220,7 +2219,10 @@ class ClaudeSDKSession:
                 await q.put({"type": "response", "content": final})
                 if self.session_id:
                     self._resumable = True
-                await q.put({"type": "done", "session_id": self.session_id})
+                done = {"type": "done", "session_id": self.session_id}
+                if self._cancel_requested:
+                    done["stop_reason"] = "cancelled"
+                await q.put(done)
             await q.put(None)  # sentinel → stream() biter
             # The consumer still owns its local queue until it reads None.
             # No later event can be consumed from that queue.

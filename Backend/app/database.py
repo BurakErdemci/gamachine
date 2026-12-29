@@ -303,7 +303,8 @@ class DatabaseManager:
             # `api-<name>` for API loops), `model` the id the turn ran with.
             # Rows written before this stay NULL and show no model at all.
             # A direct helper message is 1 until reported to the parent, then 2.
-            for col_def in ("provider TEXT", "model TEXT", "helper_user INTEGER NOT NULL DEFAULT 0"):
+            for col_def in ("provider TEXT", "model TEXT", "helper_user INTEGER NOT NULL DEFAULT 0",
+                            "history_after INTEGER", "history_rank INTEGER NOT NULL DEFAULT 0"):
                 try:
                     cursor.execute(f"ALTER TABLE messages ADD COLUMN {col_def}")
                 except sqlite3.OperationalError:
@@ -707,7 +708,8 @@ class DatabaseManager:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             row = conn.execute(
                 'SELECT provider, model FROM messages WHERE conversation_id = ? '
-                'AND provider IS NOT NULL AND model IS NOT NULL ORDER BY id DESC LIMIT 1',
+                'AND provider IS NOT NULL AND model IS NOT NULL '
+                'ORDER BY COALESCE(history_after,id) DESC, history_rank DESC LIMIT 1',
                 (conv_id,)
             ).fetchone()
         return (row[0], row[1]) if row else None
@@ -781,7 +783,7 @@ class DatabaseManager:
                     'INSERT INTO messages (conversation_id, role, content, smells_json, timestamp, '
                     'provider, model) '
                     'SELECT ?, role, content, smells_json, timestamp, provider, model FROM messages '
-                    'WHERE conversation_id = ? AND id <= ? ORDER BY id',
+                    'WHERE conversation_id = ? AND id <= ? ORDER BY COALESCE(history_after,id), history_rank',
                     (new_id, source_id, fork_at)
                 )
                 conn.execute(
@@ -1049,6 +1051,33 @@ class DatabaseManager:
                      request=json.loads(body) if body else None, state=state, created_at=created, text=text)
                 for mid, role, text, origin, mark, body, state, created in rows]
 
+    @staticmethod
+    def _place_inputs(conn, conv_id, ids):
+        """Keep the acceptance id for clients and Stop. Order by delivery in history.
+
+        A later insert always has a higher id than the anchor. Several inputs
+        can open at the same anchor, including when a turn wrote no answer.
+        """
+        if not ids:
+            return
+        anchor, rank = conn.execute(
+            "SELECT COALESCE(history_after,id), history_rank FROM messages WHERE conversation_id=? "
+            "ORDER BY COALESCE(history_after,id) DESC, history_rank DESC LIMIT 1", (conv_id,)
+        ).fetchone()
+        if ids == [anchor] and not rank:
+            return
+        conn.executemany(
+            "UPDATE messages SET history_after=?, history_rank=? WHERE conversation_id=? AND id=?",
+            [(anchor, rank + i, conv_id, mid) for i, mid in enumerate(ids, 1)])
+
+    def open_http_input(self, conv_id, message_id):
+        """HTTP inputs wait at the chat gate without a turn_inputs marker."""
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM messages WHERE conversation_id=? AND id>? AND role='assistant'",
+                            (conv_id, message_id)).fetchone():
+                self._place_inputs(conn, conv_id, [message_id])
+
     def claim_turn_inputs(self, conv_id, *, boundary=None, opening=False, http=False):
         """Reserve a prefix atomically. A command or full request opens its own turn."""
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
@@ -1076,6 +1105,8 @@ class DatabaseManager:
                             if row["request"]:
                                 break
                             rows.append(row)
+                if opening:
+                    self._place_inputs(conn, conv_id, [r["message_id"] for r in rows])
                 conn.executemany("DELETE FROM turn_inputs WHERE id=?", [(r["mark_id"],) for r in rows])
             return rows
 
@@ -1106,12 +1137,8 @@ class DatabaseManager:
                 return None
             prefix = (self.insert_message_in(conn, conv_id, "assistant", before,
                                              provider=provider, model=model)[0] if before.strip() else None)
-            for r in rows:
-                conn.execute("DELETE FROM turn_inputs WHERE id=?", (r["mark_id"],))
-                conn.execute("DELETE FROM messages WHERE id=?", (r["message_id"],))
-                mid = self.insert_message_in(conn, conv_id, "user", r["text"])[0]
-                if r["origin"] == HELPER_USER_ORIGIN:
-                    conn.execute("UPDATE messages SET helper_user=1 WHERE id=?", (mid,))
+            self._place_inputs(conn, conv_id, [r["message_id"] for r in rows])
+            conn.executemany("DELETE FROM turn_inputs WHERE id=?", [(r["mark_id"],) for r in rows])
             return prefix
 
 
@@ -1961,7 +1988,8 @@ class DatabaseManager:
                 'SELECT m.id, m.role, m.content, m.smells_json, m.timestamp, m.provider, m.model, '
                 'm.helper_user, CASE WHEN m.helper_user > 0 THEN EXISTS ('
                 'SELECT 1 FROM turn_inputs t WHERE t.conversation_id = m.conversation_id AND t.message_id = m.id'
-                ') ELSE 0 END FROM messages m WHERE m.conversation_id = ? ORDER BY m.id ASC',
+                ') ELSE 0 END FROM messages m WHERE m.conversation_id = ? '
+                'ORDER BY COALESCE(m.history_after,m.id), m.history_rank',
                 (conversation_id,)
             ).fetchall()
             return [
@@ -2078,19 +2106,25 @@ class DatabaseManager:
             pending = ('id NOT IN (SELECT message_id FROM turn_inputs '
                        'WHERE conversation_id = ?) '
                        'AND id NOT IN (SELECT message_id FROM subagent_held)' + keep)
-            if through_id is None:
-                boundary = conn.execute(
-                    f'SELECT MAX(id) FROM messages WHERE conversation_id = ? AND {pending}',
-                    (conv_id, conv_id)
-                ).fetchone()[0]
-            else:
-                boundary = conn.execute(
-                    f'SELECT MAX(id) FROM messages WHERE conversation_id = ? AND id <= ? AND {pending}',
-                    (conv_id, through_id, conv_id)
-                ).fetchone()[0]
-                if boundary is None:
-                    logger.info(f"[Compact] Stale compaction skipped for conversation {conv_id} through {through_id}")
-                    return False
+            position = "COALESCE(history_after,id), history_rank"
+            limit = ""
+            args = [conv_id, conv_id]
+            if through_id is not None:
+                # If the snapshot end disappeared, keep the old fallback to
+                # the last surviving row before its original position.
+                end = conn.execute(
+                    f"SELECT {position} FROM messages WHERE id=? AND conversation_id=?",
+                    (through_id, conv_id),
+                ).fetchone()
+                limit = f" AND ({position}) <= (?, ?)"
+                args.extend(end or (through_id, 0))
+            boundary = conn.execute(
+                f"SELECT id, {position} FROM messages WHERE conversation_id=? AND {pending}{limit} "
+                "ORDER BY COALESCE(history_after,id) DESC, history_rank DESC LIMIT 1", args
+            ).fetchone()
+            if through_id is not None and boundary is None:
+                logger.info(f"[Compact] Stale compaction skipped for conversation {conv_id} through {through_id}")
+                return False
             conn.execute(
                 'UPDATE conversations SET memory_summary = ? WHERE id = ?',
                 (summary, conv_id)
@@ -2099,13 +2133,13 @@ class DatabaseManager:
             content = f'📝 **Sohbet özetlendi.**\n\n{summary}'
             if boundary is not None:
                 conn.execute(
-                    f'DELETE FROM messages WHERE conversation_id = ? AND id < ? AND {pending}',
-                    (conv_id, boundary, conv_id)
+                    f'DELETE FROM messages WHERE conversation_id = ? AND ({position}) < (?, ?) AND {pending}',
+                    (conv_id, boundary[1], boundary[2], conv_id)
                 )
                 conn.execute(
                     "UPDATE messages SET role='assistant', content=?, smells_json='[]', "
                     'timestamp=?, provider=NULL, model=NULL WHERE id = ?',
-                    (content, now, boundary)
+                    (content, now, boundary[0])
                 )
             else:
                 conn.execute(

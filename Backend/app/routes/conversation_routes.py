@@ -26,7 +26,7 @@ from auth_utils import require_conversation_owner, require_user, get_current_use
 from error_i18n import localize_sse, translate_detail
 from schemas import ChatRequest, HiddenRequest, NewConversationRequest, RenameRequest, SideChatRequest
 
-from agentic.agent_runner import AgentRunner, _is_slash_command
+from agentic.agent_runner import AgentEvent, AgentRunner, _is_slash_command
 from agentic import api_compaction
 from agentic import approval_mode
 from agentic import cards as _cards
@@ -166,8 +166,7 @@ def _build_handoff_context(memory: str, history_messages: list,
                    "aşağıda YOK. Gerekirse kullanıcıya sor, hatırlıyormuş gibi yapma.]\n")
         # `history_header`: a side question must not be told to continue.
         parts.append(
-            (history_header or "[SOHBET GEÇMİŞİ — bu konuşma başka bir AI CLI ile sürdürülmüş olabilir; "
-             "aşağıdaki geçmişi dikkate alıp kaldığın yerden devam et]") + "\n" + bas + "\n".join(lines)
+            (history_header or "[SOHBET GEÇMİŞİ]") + "\n" + bas + "\n".join(lines)
         )
     return "\n\n".join(parts)
 
@@ -1960,6 +1959,7 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
                     await session.deliver_waiting("now")
                 else:
                     # Only this turn gives way: helpers, held results and computer control stay as they are.
+                    turn_events.note_stop(conv_id)
                     await _cut_turn(conv_id)
                     # A card of the turn that is gone must not be approved into the next one.
                     _abort_pending_mcp_approvals(conv_id)
@@ -2930,6 +2930,8 @@ Max 300 kelime. Türkçe yaz.
             mail_depth = accepted.mail_depth
             mail_rows = accepted.mail_rows
             _turn_user_row = accepted.user_row
+            if _turn_user_row is not None:
+                db.open_http_input(conv, _turn_user_row)
         else:
             if _side_main_of(conv) is not None:
                 raise HTTPException(status_code=400, detail=_SIDE_REFUSED)
@@ -3150,6 +3152,10 @@ Max 300 kelime. Türkçe yaz.
                 mcp = _turn_agent != "claude" and not _turn_agent.startswith("api-")
                 runner_events = turn_input.with_boundaries(conv, runner_events, mcp=mcp)
                 async for event in runner_events:
+                    if event.type in ("done", "error") and tap.stop_requested():
+                        if event.type == "error":
+                            event = AgentEvent("done", {"iterations": 1})
+                        event.data.update(stop_reason="cancelled", max_reached=True)
                     if event.type == "user_injected":
                         # A message sent into this turn reached the agent:
                         # the text so far, then that message, then the rest.

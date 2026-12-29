@@ -367,10 +367,14 @@ def test_codex_only_first_turn_of_each_thread_includes_guide(monkeypatch, contex
     asyncio.run(scenario())
     assert [message.count(MARKER) for message in messages] == [1, 0, 1]
     assert messages[0].startswith(guide.with_script_tool(GUIDE)) and messages[0].index(MARKER) < messages[0].index("first")
-    assert messages[0].endswith(context or "first")
+    assert messages[0].endswith("first")
     assert messages[1] == "second"
     assert messages[2].startswith(guide.with_script_tool(GUIDE)) and messages[2].index(MARKER) < messages[2].index("new thread")
-    assert messages[2].endswith(context or "new thread")
+    assert messages[2].endswith("new thread")
+    if context:
+        assert [message.count(context) for message in messages] == [1, 0, 1]
+        for message, request in ((messages[0], "first"), (messages[2], "new thread")):
+            assert message.index(MARKER) < message.index(context) < message.rindex(request)
 
 
 @pytest.mark.parametrize("provider_type,method", [

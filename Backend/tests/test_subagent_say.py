@@ -61,7 +61,8 @@ async def test_say_queues_literal_words_and_reports_once_with_no_parent_wake_on_
     assert len(_Runner.of(child)) == 2
     assert _Runner.of(child)[1].startswith("[GAMACHINE USER MESSAGE]")
     assert _Runner.of(child)[1].endswith(words)
-    assert not env.db.get_conversation_messages(child)[1]["helper_user_pending"]
+    delivered, = [m for m in env.db.get_conversation_messages(child) if m["id"] == receipt["message_id"]]
+    assert not delivered["helper_user_pending"]
     notes = [line for result in _results(env.db, parent) for line in result.splitlines()
              if "The user wrote to this helper directly" in line]
     assert len(notes) == 1

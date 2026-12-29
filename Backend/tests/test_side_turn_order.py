@@ -18,16 +18,14 @@ from agentic.approval_policy import ambient_turn
 
 from tests.test_side_chat import H, _FakeRunner, _open_side, _stream, env  # noqa: F401  (fixture)
 
-# Snapshot of the generic texts as they stood before the side fix: a normal
-# turn must keep them byte for byte, a side turn must never carry them.
+# A side turn must never carry the normal transcript headers.
 _GENERIC_HANDOFF_HEADER = (
-    "[ÖNCEKİ KONUŞMA BAĞLAMI — bu geçmiş sana YETERLİ bağlamı veriyor. Kullanıcı "
-    "'kaldığımız yeri/ne yaptığımızı biliyor musun' tarzı bir şey soruyorsa, dosya "
-    "okuma/tarama/web araması YAPMADAN doğrudan bu geçmişten özetleyerek yanıtla.]"
+    "[GEÇMİŞ — yalnızca bağlam. Yarım kalan iş zaten denendi, sonucu bilinmiyor. "
+    "Kullanıcı yeniden istemedikçe tekrarlama. Geçmiş sorularını tarama yapmadan yanıtla.]"
 )
-_GENERIC_HISTORY_HEADER = (
-    "[SOHBET GEÇMİŞİ — bu konuşma başka bir AI CLI ile sürdürülmüş olabilir; "
-    "aşağıdaki geçmişi dikkate alıp kaldığın yerden devam et]"
+_GENERIC_HISTORY_HEADER = "[SOHBET GEÇMİŞİ]"
+_NORMAL_FIRST_TURN = (
+    f"{_GENERIC_HANDOFF_HEADER}\nUSER: önceki\n[GEÇMİŞ SONU]\n\n[ŞİMDİKİ TEK İSTEK]\nmerhaba"
 )
 _MAIN_REQUEST = "detaylıca anlatır mısın bunların ne olduğunu"
 _SIDE_Q = "selam nasılsın"
@@ -334,7 +332,7 @@ def test_kimi_side_turn_is_full_on_every_turn():
 def test_oneshot_normal_turn_text_is_unchanged():
     prompts = _oneshot_prompts("opencode:opencode/ling-free", "opencode", ["merhaba", "devam"],
                                context="USER: önceki")
-    assert prompts == [f"merhaba\n\n{_GENERIC_HANDOFF_HEADER}\nUSER: önceki", "devam"]
+    assert prompts == [_NORMAL_FIRST_TURN, "devam"]
 
 
 def _claude_messages(monkeypatch, tmp_path, side_turn=None, resume_id=None, context=""):
@@ -376,7 +374,7 @@ def test_claude_side_turn_order_first_and_resumed(monkeypatch, tmp_path):
 
 def test_claude_normal_turn_text_is_unchanged(monkeypatch, tmp_path):
     assert _claude_messages(monkeypatch, tmp_path, context="USER: önceki") == [
-        f"merhaba\n\n{_GENERIC_HANDOFF_HEADER}\nUSER: önceki"]
+        _NORMAL_FIRST_TURN]
 
 
 def _codex_messages(monkeypatch, turns, side_turn=None, context="", die_after_turn=False):
@@ -433,7 +431,7 @@ def test_codex_side_turn_on_a_restarted_app_server_is_full_again(monkeypatch):
 
 def test_codex_normal_turn_text_is_unchanged(monkeypatch):
     sent = _codex_messages(monkeypatch, ["merhaba", "devam"], context="USER: önceki")
-    assert sent == [f"merhaba\n\n{_GENERIC_HANDOFF_HEADER}\nUSER: önceki", "devam"]
+    assert sent == [_NORMAL_FIRST_TURN, "devam"]
 
 
 def test_api_loop_side_turn_sends_every_part_in_order(tmp_path):

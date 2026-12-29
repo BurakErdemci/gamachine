@@ -916,6 +916,7 @@ class AgyStreamSession(SaglayiciSahipligi):
         self.conversation_id = conversation_id
         self.cwd = os.path.abspath(cwd)
         self._profile_home = chat_profile_home(self.cwd)
+        self._pending_history = set()
         self.session_id = None
         if conversation_id >= 0:
             self.session_id = (_RESUME_IDS.get(self._resume_key)
@@ -1396,7 +1397,8 @@ class AgyStreamSession(SaglayiciSahipligi):
                      cwd: Optional[str] = None, side: bool = False,
                      language: str = "tr", thinking_level: str = "auto",
                      agent_guide: str = "",
-                     resumed_message: Optional[str] = None) -> AsyncGenerator[dict, None]:
+                     resumed_message: Optional[str] = None,
+                     defer_history: bool = False) -> AsyncGenerator[dict, None]:
         """One turn. `side`: a read-only side question (Burak, 27 Sep 2026):
         refused while a main agy turn runs or waits in any chat, run with the
         state file on SIDE_MODE, stopped after SIDE_TURN_TIMEOUT_S or when
@@ -1517,8 +1519,13 @@ class AgyStreamSession(SaglayiciSahipligi):
                     replay_record = take_quota_replay(replay_key)
                     if replay_record is not None:
                         replay = _ReplayFilter(replay_record["texts"])
-                if self.session_id and resumed_message is not None:
+                # A command may have opened this store before its history was sent.
+                needs_history = not side and resumed_message is not None and (
+                    not self.session_id or self._resume_key in self._pending_history)
+                if self.session_id and resumed_message is not None and not needs_history:
                     message = resumed_message
+                if needs_history and defer_history:
+                    self._pending_history.add(self._resume_key)
                 if snapshot is not None:
                     # Taken before the prompt, so nothing in it is this turn's.
                     # A slow git only costs the file list, never the turn.
@@ -1537,6 +1544,8 @@ class AgyStreamSession(SaglayiciSahipligi):
                 # A child that stops reading its stdin is as silent as one
                 # that stops writing: the same idle limit covers both.
                 await _within_idle(process.stdin.drain(), idle_limit)
+                if needs_history and not defer_history:
+                    self._pending_history.discard(self._resume_key)
                 while True:
                     # A turn is cut for silence, not for length: the two
                     # measured 1800 s cuts were turns streaming steps the

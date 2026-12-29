@@ -1261,7 +1261,8 @@ def test_a_mail_wake_names_the_receivers_tool_and_does_not_say_continue(env, aut
     r = env.client.post("/chat-stream", headers=H, json={
         "conversation_id": b, "message": "şimdi ne durumda?", "user_id": 1})
     assert r.status_code == 200
-    assert "kaldığın yerden devam et" in _FakeRunner.last_kw["context"]
+    assert "[SOHBET GEÇMİŞİ]" in _FakeRunner.last_kw["context"]
+    assert "kaldığın yerden devam et" not in _FakeRunner.last_kw["context"]
     assert mailbox.MAIL_WAKE_HISTORY_HEADER not in _FakeRunner.last_kw["context"]
 
 

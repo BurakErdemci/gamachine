@@ -108,7 +108,7 @@ def test_the_mail_wake_history_header_does_not_say_continue():
     assert "kaldığın yerden devam et" not in woke
     assert "yalnız bağlam için" in woke
     # A normal turn keeps its header.
-    assert "kaldığın yerden devam et" in _build_handoff_context("", history)
+    assert _build_handoff_context("", history) == "[SOHBET GEÇMİŞİ]\nUSER: önce\nASSISTANT: tamam"
 
 
 # ── a mail tool asked through the Unity MCP gate ─────────────────────────────

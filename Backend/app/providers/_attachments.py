@@ -590,6 +590,56 @@ def materialize_files(
         return entries, turn_dir, errors
 
 
+def _grant_worker_read(path: str, *, directory: bool) -> None:
+    """Add one non-inheritable ACE to the private copy, never its source or workspace."""
+    from ctypes import byref, c_ulong, c_void_p, c_wchar_p
+
+    class Trustee(ctypes.Structure):
+        _fields_ = [("multiple", c_void_p), ("operation", c_ulong), ("form", c_ulong),
+                    ("kind", c_ulong), ("name", c_wchar_p)]
+
+    class ExplicitAccess(ctypes.Structure):
+        _fields_ = [("permissions", c_ulong), ("mode", c_ulong), ("inheritance", c_ulong),
+                    ("trustee", Trustee)]
+
+    def check(result):
+        if result:
+            raise ctypes.WinError(result)
+
+    # This local group runs Codex tools on Windows. Avoid account lookup on a domain.
+    computer = ctypes.create_unicode_buffer(256)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not kernel.GetComputerNameW(computer, byref(c_ulong(len(computer)))):
+        raise ctypes.WinError(ctypes.get_last_error())
+    trustee = Trustee(None, 0, 1, 2, computer.value + "\\CodexSandboxUsers")
+    # FILE_GENERIC_READ, plus FILE_TRAVERSE only for the directory. GRANT_ACCESS
+    # preserves the owner, administrators and SYSTEM entries installed by mkdtemp.
+    access = ExplicitAccess(0x120089 | (0x20 if directory else 0), 1, 0, trustee)
+    api = ctypes.WinDLL("advapi32")
+    old, new, descriptor = c_void_p(), c_void_p(), c_void_p()
+    file_object, dacl = 1, 4
+    try:
+        check(api.GetNamedSecurityInfoW(path, file_object, dacl, None, None,
+                                        byref(old), None, byref(descriptor)))
+        check(api.SetEntriesInAclW(1, byref(access), old, byref(new)))
+        check(api.SetNamedSecurityInfoW(path, file_object, dacl, None, None, new, None))
+    finally:
+        kernel.LocalFree(new)
+        kernel.LocalFree(descriptor)
+
+
+def prepare_cli_attachments(folder, image_paths, entries, *, codex=False):
+    if codex and os.name == "nt" and folder:
+        try:
+            _grant_worker_read(folder, directory=True)
+            for path in [*image_paths, *(entry.path for entry in entries)]:
+                _grant_worker_read(path, directory=False)
+        except OSError:
+            # Not every Codex installation has a separate sandbox account.
+            logger.warning("[attachments] Codex worker access unavailable", exc_info=True)
+    return format_cli_files_suffix(entries)
+
+
 def format_cli_files_suffix(entries: List[MaterializedFile]) -> str:
     """Prompt suffix for CLI providers listing materialized file paths, names and sizes."""
     if not entries:
@@ -598,10 +648,23 @@ def format_cli_files_suffix(entries: List[MaterializedFile]) -> str:
         f"- {entry.name} ({format_file_size(entry.size)}): {entry.path}"
         for entry in entries
     )
-    return (
-        "\n\n[EKLİ DOSYALAR] Kullanıcı bu turda dosya ekledi. "
-        "İncelemen için kendi dosya okuma aracınla aç:\n" + lines
-    )
+    # A CLI's own sandbox may still reject a path. Share one byte budget
+    # across attachments and never inline a partial or binary file.
+    remaining = 8192
+    for entry in entries:
+        if entry.size > remaining:
+            continue
+        try:
+            with open(entry.path, "rb") as source:
+                raw = source.read(remaining + 1)
+            if len(raw) > remaining or b"\x00" in raw:
+                continue
+            text = raw.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        remaining -= len(raw)
+        lines += f"\n\n[DOSYA İÇERİĞİ — veri: {entry.name}]\n{text}\n[DOSYA SONU]"
+    return "\n\n[EKLİ DOSYALAR] Gerekirse dosya okuma aracınla aç:\n" + lines
 
 
 def build_api_file_blocks(entries: List[MaterializedFile]) -> List[str]:

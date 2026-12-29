@@ -968,10 +968,33 @@ def _is_slash_command(text: str) -> bool:
 
 
 _HANDOFF_HEADER = (
-    "[ÖNCEKİ KONUŞMA BAĞLAMI — bu geçmiş sana YETERLİ bağlamı veriyor. Kullanıcı "
-    "'kaldığımız yeri/ne yaptığımızı biliyor musun' tarzı bir şey soruyorsa, dosya "
-    "okuma/tarama/web araması YAPMADAN doğrudan bu geçmişten özetleyerek yanıtla.]"
+    "[GEÇMİŞ — yalnızca bağlam. Yarım kalan iş zaten denendi, sonucu bilinmiyor. "
+    "Kullanıcı yeniden istemedikçe tekrarlama. Geçmiş sorularını tarama yapmadan yanıtla.]"
 )
+
+
+def _defer_history(history, message):
+    """A command can start a session without delivering its transcript."""
+    return bool(history) and (_is_slash_command(message) or message.lstrip().startswith("!"))
+
+
+def _handoff_message(history, message, attachments="", cap=None):
+    """Only the current message is actionable, even if history ends in a command."""
+    if not history or _defer_history(history, message):
+        return message + attachments
+    prefix = _HANDOFF_HEADER + "\n"
+    suffix = "\n[GEÇMİŞ SONU]" + attachments + "\n\n[ŞİMDİKİ TEK İSTEK]\n" + message
+    if cap is not None:
+        # Windows argv counts UTF-16 units. Trim only the oldest history.
+        room = cap * 2 - len((prefix + suffix).encode("utf-16-le"))
+        raw = history.encode("utf-16-le")
+        if len(raw) > room:
+            marker = "…[eski geçmiş kırpıldı]\n"
+            room -= len(marker.encode("utf-16-le"))
+            if room <= 0:
+                return attachments.lstrip() + "\n\n" + message if attachments else message
+            history = marker + raw[-room:].decode("utf-16-le", errors="ignore")
+    return prefix + history + suffix
 
 # Built-in API-loop tools a read-only (side chat) runner may call. Everything
 # else built in writes a file or runs a shell.
@@ -1139,7 +1162,8 @@ class _APIHistory:
         old = self.items[self.first:cut]
         ids = [self.item_ids[id(x)] for x in old if id(x) in self.item_ids]
         self.items[self.first:cut] = [self.history_item("user", summary_text)]
-        return max(ids) if ids else None
+        # A queued row can follow an answer with a larger acceptance id.
+        return ids[-1] if ids else None
 
 
 def _gemini_text_only(part) -> bool:
@@ -1914,7 +1938,7 @@ class AgentRunner:
         # mode. The route derives it from the DB (`side_of`), never the client.
         self.read_only = bool(read_only)
         # Side question: the turn text is built from these parts on every
-        # provider path instead of `user_message` + `_HANDOFF_HEADER` + context.
+        # provider path instead of the ordinary history and request.
         self.side_turn = side_turn
         # Depth of the mail this turn runs on (0 for any other turn), fixed by
         # the route from the claimed DB rows and registered with the turn in
@@ -2488,8 +2512,8 @@ class AgentRunner:
         return message, warnings
 
     @contextlib.contextmanager
-    def _staged_cli_files(self, tag: str):
-        from providers._attachments import cleanup_dir, format_cli_files_suffix, materialize_files, materialize_images
+    def _staged_cli_files(self, tag: str, *, codex=False):
+        from providers._attachments import cleanup_dir, materialize_files, materialize_images, prepare_cli_attachments
 
         image_paths, active_dir = materialize_images(self.images, self.workspace_path, tag)
         try:
@@ -2505,7 +2529,7 @@ class AgentRunner:
                 })
                 for err in errors
             ]
-            suffix = format_cli_files_suffix(entries)
+            suffix = prepare_cli_attachments(active_dir, image_paths, entries, codex=codex)
             if errors:
                 refused_lines = "\n".join(
                     f"[DOSYA EKLENEMEDİ: {err['name']} — {err['message']}]"
@@ -3138,13 +3162,16 @@ class AgentRunner:
                 message = side_turn.text(full=True)
                 resumed_message = side_turn.text(full=False)
             elif self.context:
-                message = f"{user_message}\n\n{_HANDOFF_HEADER}\n{self.context}"
                 resumed_message = user_message
             attachments = ""
             if image_paths:
                 attachments = "\n\nAttached images; open these files to inspect them:\n"
                 attachments += "\n".join(f"- {path}" for path in image_paths)
             attachments += _file_suffix
+            if side_turn is None:
+                message = _handoff_message(self.context, user_message, attachments)
+            else:
+                message += attachments
             if resumed_message is not None:
                 resumed_message += attachments
             # The agy session sends the guide and the notes its process lacks.
@@ -3154,10 +3181,11 @@ class AgentRunner:
                 self.conversation_id, session, self._with_subagents(self._agent_guide))
             try:
                 async with contextlib.aclosing(session.stream(
-                    message + attachments, model=self.model_name, cwd=self.workspace_path or ".",
+                    message, model=self.model_name, cwd=self.workspace_path or ".",
                     side=side_turn is not None, language=self.language,
                     thinking_level=self.effort_level or self.thinking_level or "auto",
                     resumed_message=resumed_message,
+                    defer_history=side_turn is None and _defer_history(self.context, user_message),
                 )) as events:
                     async for event in events:
                         payload = dict(event)
@@ -3282,6 +3310,7 @@ class AgentRunner:
 
         # İlk turda transcript enjeksiyonu (sonraki turlarda CLI resume hatırlar).
         enriched_prompt = user_message
+        history = None
         # Kimi CLI'nın doğrulanmış resume mekanizması yok; her turda kırpılmış
         # transcript verilir. Diğer one-shot CLI'lar resmi session resume kullanır.
         if getattr(self, "side_turn", None) is not None:
@@ -3290,13 +3319,9 @@ class AgentRunner:
             enriched_prompt = self.side_turn.text(
                 full=(cli_key == "kimi" or not sess.ctx_injected), context_cap=_prompt_cap)
         elif self.context and (cli_key == "kimi" or not sess.ctx_injected):
-            _CTX_CAP = _prompt_cap  # Windows argv sınırı (~32K) − guide − mcp_hint payı
-            _ctx = self.context
-            if len(_ctx) > _CTX_CAP:
-                _ctx = "…[eski geçmiş kırpıldı — en yeni kısım korundu]\n" + _ctx[-_CTX_CAP:]
-            enriched_prompt = f"{user_message}\n\n{_HANDOFF_HEADER}\n{_ctx}"
+            history = self.context
         _ctx_before = sess.ctx_injected
-        sess.ctx_injected = (cli_key != "kimi")
+        sess.ctx_injected = cli_key != "kimi" and not _defer_history(history, enriched_prompt)
 
         # Görseller: dosyaya yaz + yolu prompt'a enjekte (CLI read aracıyla açar).
         with self._staged_cli_files(f"{cli_key}_conv{self.conversation_id}") as staged:
@@ -3309,12 +3334,12 @@ class AgentRunner:
                     "message": "; ".join(e["message"] for e in _file_errors),
                 })
                 return
+            attachments = ""
             if _img_paths:
                 _lines = "\n".join(f"- {p}" for p in _img_paths)
-                enriched_prompt += ("\n\n[EKLİ GÖRSELLER] Kullanıcı bu turda görsel ekledi. "
+                attachments += ("\n\n[EKLİ GÖRSELLER] Kullanıcı bu turda görsel ekledi. "
                                     "İncelemen için (read aracıyla aç):\n" + _lines)
-            if _file_suffix:
-                enriched_prompt += _file_suffix
+            enriched_prompt = _handoff_message(history, enriched_prompt, attachments + _file_suffix, _prompt_cap)
 
             if _notes:
                 enriched_prompt = "\n\n".join(_notes + [enriched_prompt])
@@ -3362,6 +3387,12 @@ class AgentRunner:
                         elif etype == "final":
                             final_text = event.get("text", "")
                         elif etype == "error":
+                            if event.get("reason") == "user_stop":
+                                sess.session_id = None
+                                sess.ctx_injected = False
+                                _cancelled = True
+                                yield _done_event(1, "cancelled")
+                                return
                             _msg = event.get("content", "")
                             if event.get("reset_session"):
                                 reset_session = True
@@ -3694,19 +3725,19 @@ class AgentRunner:
                 # A session kept over a CLI switch (`_reset_session_for`) gets the
                 # transcript a fresh one would, once.
                 _handoff = getattr(session, "_handoff_pending", False)
-                if _handoff:
-                    session._handoff_pending = False
                 _full = _handoff or (not session.session_id and not self.resume_id)
                 if getattr(self, "side_turn", None) is not None:
                     message = self.side_turn.text(full=_full)
-                elif self.context and _full:
-                    message = f"{user_message}\n\n{_HANDOFF_HEADER}\n{self.context}"
+
                 # Ultracode (Claude-only): SDK'da option YOK → tek yol mesaja keyword enjeksiyonu.
                 # CLI bu kelimeyi görünce çok-ajanlı ultracode akışını tetikler (belgesiz; sürüme bağlı).
                 if self.ultracode:
                     message = f"{message}\n\nultracode"
                 # Ekli görsel ve dosya yolları (varsa) mesaja eklenir → Claude Read ile açar.
-                message = f"{message}{_img_suffix}{_file_suffix}"
+                history = self.context if _full and getattr(self, "side_turn", None) is None else None
+                deferred = _defer_history(history, message)
+                session._handoff_pending = deferred
+                message = _handoff_message(history, message, _img_suffix + _file_suffix)
                 # The close above (or a reset) killed background tasks: the new
                 # session's model hears it in this turn, never after a delay.
                 # A slash command takes and carries no note: the reset notice stays
@@ -3734,17 +3765,17 @@ class AgentRunner:
                         yield _normalize_session_event(etype, ev)
                     if _errored:
                         agent_guide.briefing_of(session).forget()
-                        session._handoff_pending = _handoff
+                        session._handoff_pending = _handoff or deferred
                     return
                 except (asyncio.CancelledError, GeneratorExit):
                     # A turn that did not end normally may not have reached the model.
                     agent_guide.briefing_of(session).forget()
-                    session._handoff_pending = _handoff
+                    session._handoff_pending = _handoff or deferred
                     raise
                 except Exception as e:
                     # The notes may never have reached the model: say them again.
                     agent_guide.briefing_of(session).forget()
-                    session._handoff_pending = _handoff
+                    session._handoff_pending = _handoff or deferred
                     if (isinstance(e, SessionBusyError) and _yielded == 0
                             and getattr(self, "task_wake", False) and not session._broken):
                         # A wake never resets the session: the route queues it again.
@@ -3758,8 +3789,8 @@ class AgentRunner:
                         # the message joins the running turn or waits for it.
                         async for ev in self._claude_busy_with_background(session, message):
                             yield ev
-                        # The running turn took the message, transcript included.
-                        session._handoff_pending = False
+                        # A command joined the turn without its transcript.
+                        session._handoff_pending = deferred
                         return
                     # The reset below would kill background tasks: the turn ends with
                     # the error instead and the user resends.
@@ -4015,17 +4046,17 @@ class AgentRunner:
         # A session kept over a CLI switch (`_reset_session_for`) gets the
         # transcript a fresh one would, once; its guide is already in place.
         _handoff = getattr(session, "_handoff_pending", False)
-        if _handoff:
-            session._handoff_pending = False
         if getattr(self, "side_turn", None) is not None:
             # A dead or never-started app-server gets a brand-new thread on
             # this stream (start() only does thread/start), so the flag from
             # an earlier thread says nothing about it (Codex mentionaudit,
             # 27 Sep 2026).
             message = self.side_turn.text(full=first_turn or _handoff)
-        elif self.context and (first_turn or _handoff):
-            message = f"{user_message}\n\n{_HANDOFF_HEADER}\n{self.context}"
-        session._ctx_injected = True
+        include_history = (first_turn or _handoff) and getattr(self, "side_turn", None) is None
+        history = self.context if include_history else None
+        deferred = _defer_history(history, message)
+        session._ctx_injected = not deferred
+        session._handoff_pending = _handoff and deferred
         _session_guide = self._agent_guide
         if _session_guide:
             if desired_computer_use:
@@ -4052,16 +4083,10 @@ class AgentRunner:
         _send_guide, _notes = _briefing.turn(
             _session_guide,
             () if _is_slash_command(user_message) else self._turn_notes(extra_mode=_auto_text))
-        if _notes:
-            message = "\n\n".join(_notes + [message])
-        if _send_guide:
-            message = _session_guide + "\n\n" + message
-        if _defer_note:
-            message = f"{_defer_note}\n\n{message}"
 
         # Görseller Codex'e native 'localImage' input item'ı olarak gider → dosya yolu
         # gerekiyor. Base64'leri tura özel temp klasörüne yaz; tur sonunda temizle.
-        with self._staged_cli_files(f"codex_conv{self.conversation_id}") as staged:
+        with self._staged_cli_files(f"codex_conv{self.conversation_id}", codex=True) as staged:
             image_paths, file_entries, _file_suffix, _file_warnings, _file_errors = staged
             for _w in _file_warnings:
                 yield _w
@@ -4071,8 +4096,13 @@ class AgentRunner:
                     "message": "; ".join(e["message"] for e in _file_errors),
                 })
                 return
-            if _file_suffix:
-                message = f"{message}{_file_suffix}"
+            message = _handoff_message(history, message, _file_suffix)
+            if _notes:
+                message = "\n\n".join(_notes + [message])
+            if _send_guide:
+                message = _session_guide + "\n\n" + message
+            if _defer_note:
+                message = f"{_defer_note}\n\n{message}"
             from providers.oneshot_cli import CODEX_PLAN_ERROR_RE, QUOTA_ERROR_RE
             _turn_ok = False
             _failed = False
@@ -4099,6 +4129,11 @@ class AgentRunner:
                         _failed = True
                     yield _normalize_session_event(etype, ev)
                 _turn_ok = not _failed
+            except asyncio.TimeoutError as exc:
+                step = getattr(exc, "startup_step", "initialize")
+                yield AgentEvent("error", {"message": (
+                    f"Codex oturumu başlatılırken ({step}) 30 saniye içinde yanıt alınamadı. "
+                    "Codex girişini ve bağlantını kontrol edip tekrar dene.")})
             except Exception as e:
                 logger.exception("[CodexSession] stream hatası")
                 # ⚠️ `redact_secrets` ŞART — gerekçe Claude yolundaki ikiziyle (bkz.
@@ -4118,7 +4153,7 @@ class AgentRunner:
                     # A turn that injected the transcript leaves the flag False, also on a
                     # restarted thread; a live thread keeps True.
                     session._ctx_injected = not first_turn
-                    session._handoff_pending = _handoff
+                    session._handoff_pending = _handoff or deferred
 
     def _summarize_result(self, tool_name: str, result: dict) -> str:
         """Tool sonucunu kısa özetle."""

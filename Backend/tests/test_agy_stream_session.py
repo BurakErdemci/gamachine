@@ -769,9 +769,24 @@ class TestAgyStreamSession(unittest.IsolatedAsyncioTestCase):
         first = [e async for e in runner._run_agy_session("new user turn")]
         second = [e async for e in runner._run_agy_session("second turn")]
         self.assertEqual([first[-1].type, second[-1].type], ["done", "done"])
-        self.assertEqual(self.sent(0), f"new user turn\n\n{_HANDOFF_HEADER}\n{runner.context}")
+        self.assertEqual(self.sent(0), (
+            f"{_HANDOFF_HEADER}\n{runner.context}\n[GEÇMİŞ SONU]\n\n[ŞİMDİKİ TEK İSTEK]\nnew user turn"))
         self.assertEqual(self.sent(0).count("new user turn"), 1)
         self.assertEqual(self.sent(1), "second turn")
+
+    async def test_command_defers_history_until_one_ordinary_message(self):
+        replies = [copy.deepcopy(TURNS[0]) for _ in range(4)]
+        for number, reply in enumerate(replies, 1):
+            reply[-1]["result"]["num_turns"] = number
+        self.plans = [{"turns": replies}]
+        runner = self.runner()
+        turns = ["/context", "!echo ok", "ordinary", "later"]
+        for text in turns:
+            events = [e async for e in runner._run_agy_session(text)]
+            self.assertEqual(events[-1].type, "done")
+        sent = [self.sent(i) for i in range(len(turns))]
+        self.assertEqual([p.count(runner.context) for p in sent], [0, 0, 1, 0])
+        self.assertTrue(all(p.endswith(text) for p, text in zip(sent, turns)))
 
     async def test_resumed_session_does_not_get_context_again(self):
         runner = self.runner(resume_id=SESSION_ID)
@@ -852,7 +867,8 @@ class TestAgyStreamSession(unittest.IsolatedAsyncioTestCase):
         runner = self.runner(workspace_path=other)
         events = [e async for e in runner._run_agy_session("moved turn")]
         self.assertEqual(events[-1].type, "done")
-        self.assertEqual(self.sent(0, process=1), f"moved turn\n\n{_HANDOFF_HEADER}\n{runner.context}")
+        self.assertEqual(self.sent(0, process=1), (
+            f"{_HANDOFF_HEADER}\n{runner.context}\n[GEÇMİŞ SONU]\n\n[ŞİMDİKİ TEK İSTEK]\nmoved turn"))
 
     async def test_empty_success_response_is_not_replaced_with_fallback(self):
         result = copy.deepcopy(TURNS[0][-1])

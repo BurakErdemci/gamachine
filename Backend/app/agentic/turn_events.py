@@ -273,7 +273,8 @@ class TurnEventRing:
                 while ring.active_bytes > self.max_bytes and len(ring.active_text) > 1:
                     ring.active_bytes -= len(_utf8(ring.active_text.popleft()))
             elif kind == "user_injected":
-                # The text so far is stored as its own row; the snapshot is the part after the message.
+                # The prefix's saved id does not identify the answer after the split.
+                ring.saved_id = None
                 ring.active_text.clear()
                 ring.active_bytes = 0
             elif kind == "turn_end":
@@ -399,6 +400,10 @@ class TurnEventRing:
             ring = self._rings.get(conv_id)
             if ring and ring.active and ring.active.get("origin") == "agent":
                 ring.saved_id = row_id
+
+    def stop_requested(self, conv_id: int) -> bool:
+        with self._lock:
+            return conv_id in self._stops
 
     def _take_stop(self, conv_id: int) -> bool:
         with self._lock:
@@ -528,6 +533,9 @@ class TurnTap:
         self._ring.append(self.conv_id, "turn_start", turn_id=self.turn_id, provider=self.provider,
                           model=self.model, origin=self.origin)
 
+    def stop_requested(self) -> bool:
+        return self._ring.stop_requested(self.conv_id)
+
     @_swallow()
     def feed(self, event: Any) -> None:
         etype = getattr(event, "type", None)
@@ -579,8 +587,8 @@ class TurnTap:
         if self._ended:
             return
         self._ended = True
-        if self._ring._take_stop(self.conv_id) and status == "done":
-            status = "stopped"
+        if self._ring._take_stop(self.conv_id) or stop_reason == "cancelled":
+            status, stop_reason = "stopped", "cancelled"
         data = {"status": status, "turn_id": self.turn_id}
         if final_message_id is not None:
             data["final_message_id"] = final_message_id

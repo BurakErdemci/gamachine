@@ -1025,7 +1025,10 @@ async def test_our_interrupt_can_complete_before_the_rpc_response(ws):
     await session.cancel_turn()
 
     assert _turn_events(session) == [
-        {"type": "response", "content": ""}, {"type": "done", "session_id": "thread"}, None,
+        {"type": "response", "content": ""},
+        {"type": "done", "session_id": "thread", "stop_reason": "cancelled",
+         "stop_message": "⏹ Tur durduruldu."},
+        None,
     ]
 
 
