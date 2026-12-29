@@ -58,6 +58,7 @@ namespace MCPForUnity.Editor.Tools
                     {
                         if (!EditorApplication.isPlaying)
                         {
+                            PlayModeFocusGuard.BeforePlay();
                             EditorApplication.isPlaying = true;
                             return new SuccessResponse("Entered play mode.");
                         }
@@ -72,6 +73,7 @@ namespace MCPForUnity.Editor.Tools
                     {
                         if (EditorApplication.isPlaying)
                         {
+                            if (EditorApplication.isPaused) PlayModeFocusGuard.BeforeResume();
                             EditorApplication.isPaused = !EditorApplication.isPaused;
                             return new SuccessResponse(
                                 EditorApplication.isPaused ? "Game paused." : "Game resumed."

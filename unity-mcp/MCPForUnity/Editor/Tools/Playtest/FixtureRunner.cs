@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using MCPForUnity.Editor.Helpers;
 using MCPForUnity.Runtime.Playtest;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -211,6 +212,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     job.phase = "enter";
                     job.deadline = Now + RunSeconds;
                     Save();
+                    PlayModeFocusGuard.BeforePlay();
                     EditorApplication.EnterPlaymode();
                     return;
                 }

@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using MCPForUnity.Editor.Helpers;
 using MCPForUnity.Runtime.Playtest;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
@@ -471,6 +472,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 float captureDt = Time.captureDeltaTime;
                 Time.captureDeltaTime = 0f;
                 PlaytestPerf.Start();
+                PlayModeFocusGuard.BeforeResume();
                 EditorApplication.isPaused = false;
                 await WaitSeconds(Math.Max(0, Math.Min(Math.Min(perfSeconds, MaxPerfSecondsPerScenario), JobSecondsLeft())));
                 EditorApplication.isPaused = true;

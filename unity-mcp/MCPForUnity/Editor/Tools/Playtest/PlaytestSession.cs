@@ -284,6 +284,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     s.phase = "entering";
                     Save();
                     // Entering paused makes the first frame the only unstepped one; level.restart resets it anyway.
+                    PlayModeFocusGuard.BeforePlay();
                     EditorApplication.isPaused = true;
                     EditorApplication.isPlaying = true;
                     return;
@@ -302,7 +303,11 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     if (Time.frameCount < 1)
                     {
                         // Entered paused before any frame ran: run exactly one so Awake/Start/first Update are done.
-                        if (s_PhaseTicks > 30 && EditorApplication.isPaused) EditorApplication.Step();
+                        if (s_PhaseTicks > 30 && EditorApplication.isPaused)
+                        {
+                            PlayModeFocusGuard.BeforeResume();
+                            EditorApplication.Step();
+                        }
                         return;
                     }
                     s.phase = "apply";
@@ -346,6 +351,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 restarted = true;
             }
 
+            if (!s.paused) PlayModeFocusGuard.BeforeResume();
             EditorApplication.isPaused = s.paused;
             var data = StatusData();
             data["paused"] = s.paused;

@@ -218,6 +218,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             r.SegmentStart = now;
             r.SegmentStartedAtS = r.Clock.Elapsed.TotalSeconds;
             PlaytestDriver.Arm(stop, r.Spec.UntilHook, r.Spec.UntilOp, r.Spec.UntilValue);
+            PlayModeFocusGuard.BeforeResume();
             EditorApplication.isPaused = false;
         }
 

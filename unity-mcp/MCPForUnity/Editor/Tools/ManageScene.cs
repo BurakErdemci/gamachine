@@ -1602,34 +1602,7 @@ namespace MCPForUnity.Editor.Tools
         {
             try
             {
-                // Ensure a Game View exists and has a chance to repaint before capture.
-                try
-                {
-                    if (!EditorApplication.ExecuteMenuItem("Window/General/Game"))
-                    {
-                        // Some Unity versions expose hotkey suffixes in menu paths.
-                        EditorApplication.ExecuteMenuItem("Window/General/Game %2");
-                    }
-                }
-                catch (Exception e)
-                {
-                    try { McpLog.Debug($"[ManageScene] screenshot: failed to open Game View via menu item: {e.Message}"); } catch { }
-                }
-
-                try
-                {
-                    var gameViewType = Type.GetType("UnityEditor.GameView,UnityEditor");
-                    if (gameViewType != null)
-                    {
-                        var window = EditorWindow.GetWindow(gameViewType);
-                        window?.Repaint();
-                    }
-                }
-                catch (Exception e)
-                {
-                    try { McpLog.Debug($"[ManageScene] screenshot: failed to repaint Game View: {e.Message}"); } catch { }
-                }
-
+                PlayModeFocusGuard.ShowGameView();
                 try { SceneView.RepaintAll(); }
                 catch (Exception e)
                 {

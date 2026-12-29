@@ -244,6 +244,7 @@ namespace MCPForUnity.Editor.Services
                 if (mode == TestMode.PlayMode)
                 {
                     TestRunnerNoThrottle.ApplyNoThrottlingPreemptive();
+                    PlayModeFocusGuard.SetTestRun(true);
                 }
 
                 _testRunnerApi.Execute(settings);
@@ -252,6 +253,7 @@ namespace MCPForUnity.Editor.Services
             }
             catch
             {
+                if (mode == TestMode.PlayMode) PlayModeFocusGuard.SetTestRun(false);
                 // Ensure the status is cleared if we failed to start the run.
                 TestRunStatus.MarkFinished();
                 if (adjustedPlayModeOptions)
@@ -324,6 +326,7 @@ namespace MCPForUnity.Editor.Services
             // This handles domain reload scenarios (e.g., PlayMode tests) where the TestRunnerService
             // is recreated and _runCompletionSource is lost, but TestJobManager state persists via
             // SessionState and the Test Runner still delivers the RunFinished callback.
+            PlayModeFocusGuard.SetTestRun(false);
             var payload = TestRunResult.Create(result, _leafResults);
 
             // Clean up state regardless of _runCompletionSource - these methods safely handle

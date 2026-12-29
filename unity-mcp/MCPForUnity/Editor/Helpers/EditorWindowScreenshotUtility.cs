@@ -118,11 +118,11 @@ namespace MCPForUnity.Editor.Helpers
         {
             try
             {
-                sceneView.Focus();
+                sceneView.ShowTab();
             }
             catch (Exception ex)
             {
-                McpLog.Debug($"[EditorWindowScreenshotUtility] SceneView focus failed: {ex.Message}");
+                McpLog.Debug($"[EditorWindowScreenshotUtility] SceneView tab selection failed: {ex.Message}");
             }
 
             try
