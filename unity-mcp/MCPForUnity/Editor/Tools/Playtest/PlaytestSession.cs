@@ -1,6 +1,9 @@
 using System;
+using System.Linq;
 using MCPForUnity.Editor.Helpers;
+using MCPForUnity.Editor.Tools.SceneVisits;
 using MCPForUnity.Runtime.Playtest;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -34,7 +37,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
             public float fixedDt = 1f / 60f;
             public bool paused = true;
             public bool active;
-            public string restoreScene = "";
+            public string restoreSetup = "";
             public float origCaptureDt;
             public float origFixedDt;
             public bool origRunInBackground;
@@ -156,7 +159,7 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 for (int i = 0; i < SceneManager.sceneCount; i++)
                 {
                     var sc = SceneManager.GetSceneAt(i);
-                    if (sc.isDirty)
+                    if (sc.isDirty || (string.IsNullOrEmpty(sc.path) && sc.rootCount != 0))
                     {
                         s.op = "";
                         Save();
@@ -165,7 +168,18 @@ namespace MCPForUnity.Editor.Tools.Playtest
                 }
                 if (active.path != scene)
                 {
-                    if (restoreSceneOnStop && string.IsNullOrEmpty(s.restoreScene)) s.restoreScene = active.path;
+                    // The scenario runner restores one path itself, but cannot reconstruct additive scenes.
+                    if ((restoreSceneOnStop || SceneManager.sceneCount > 1) && string.IsNullOrEmpty(s.restoreSetup))
+                    {
+                        s.restoreSetup = JsonConvert.SerializeObject(new SceneVisitJournal
+                        {
+                            Setup = EditorSceneManager.GetSceneManagerSetup(),
+                            Selected = Selection.objects.Select(obj => GlobalObjectId.GetGlobalObjectIdSlow(obj).ToString()).ToArray(),
+                            ActiveSelection = Selection.activeObject == null ? null :
+                                GlobalObjectId.GetGlobalObjectIdSlow(Selection.activeObject).ToString()
+                        });
+                        Save();
+                    }
                     EditorSceneManager.OpenScene(scene, OpenSceneMode.Single);
                 }
             }
@@ -251,6 +265,11 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     break;
                 case PlayModeStateChange.EnteredEditMode:
                     if (s.op == OpStart) Fail("play mode ended during start (compile errors or a stop in the editor?)");
+                    if (s.op != OpStop)
+                    {
+                        try { RestoreSetup(); }
+                        catch (Exception e) { McpLog.Warn($"[Playtest] Scene restore failed: {e.Message}"); }
+                    }
                     break;
             }
         }
@@ -375,20 +394,25 @@ namespace MCPForUnity.Editor.Tools.Playtest
             if (EditorApplication.isPlaying || EditorApplication.isPlayingOrWillChangePlaymode) return;
             if (EditorApplication.isCompiling || EditorApplication.isUpdating) return;
             EditorApplication.isPaused = false;
-            string restored = null;
-            if (!string.IsNullOrEmpty(s.restoreScene))
-            {
-                var active = SceneManager.GetActiveScene();
-                if (active.path != s.restoreScene && !active.isDirty && AssetDatabase.LoadAssetAtPath<SceneAsset>(s.restoreScene) != null)
-                {
-                    EditorSceneManager.OpenScene(s.restoreScene, OpenSceneMode.Single);
-                    restored = s.restoreScene;
-                }
-                s.restoreScene = "";
-            }
+            string restored = RestoreSetup();
             var data = StatusData();
             data["restored_scene"] = restored;
             Finish("Play session stopped.", data);
+        }
+
+        private static string RestoreSetup()
+        {
+            if (string.IsNullOrEmpty(s.restoreSetup)) return null;
+            if (SceneVisitJournal.UnsavedScenes().Length != 0)
+                throw new InvalidOperationException("Save or discard unsaved changes before restoring the pre-play scenes.");
+            var journal = JsonConvert.DeserializeObject<SceneVisitJournal>(s.restoreSetup);
+            foreach (var scene in journal.Setup)
+                if (!string.IsNullOrEmpty(scene.path) && AssetDatabase.LoadAssetAtPath<SceneAsset>(scene.path) == null)
+                    throw new InvalidOperationException($"Cannot restore missing scene '{scene.path}'.");
+            journal.Restore();
+            s.restoreSetup = "";
+            Save();
+            return SceneManager.GetActiveScene().path;
         }
 
         /// <summary>Undoes everything the session changed at runtime; safe to call more than once.</summary>

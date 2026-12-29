@@ -77,7 +77,7 @@ def test_lane_claim_refuses_another_helper(workspace):
     assert "Builder A" in reply["detail"]
 
 
-def test_play_lease_blocks_play_and_visits_until_turn_ends(workspace):
+def test_play_lease_blocks_play_and_visits_until_stopped_after_turn(workspace):
     _, _, _, parent, a, b = workspace
 
     async def turn_body(turn):
@@ -91,14 +91,17 @@ def test_play_lease_blocks_play_and_visits_until_turn_ends(workspace):
         return [frame async for frame in turn_runner.run_turn(turn, turn_body)]
 
     assert asyncio.run(run()) == ["turn done"]
-    assert check(workspace, a["child_conv"])["ok"]
+    assert not check(workspace, a["child_conv"], playing=True)["ok"]
+    assert not check(workspace, a["child_conv"])["ok"]
+    assert check(workspace, a["child_conv"], playing=False)["ok"]
 
 
 def test_play_and_copy_receipts_only_release_on_observed_outcome(workspace):
     _, _, _, parent, a, _ = workspace
     child = a["child_conv"]
     assert check(workspace, child, "scene_visit", "copy", operation_id="copy")["receipt_expected"]
-    assert check(workspace, child, "scene_visit", "publish", operation_id="publish")["receipt_expected"]
+    assert check(workspace, child, "scene_visit", "publish", operation_id="publish",
+                 receipts={"copy": {"success": True}})["receipt_expected"]
     denied = check(workspace, parent, receipts={"publish": {"success": False}})
     assert not denied["ok"]
     assert check(workspace, child, "scene_visit", "discard", operation_id="discard")["ok"]
@@ -140,15 +143,96 @@ def test_play_control_menu_items_require_the_lease(workspace, path):
     assert harmless["ok"]
 
 
-def test_stop_menu_releases_the_lease_on_a_successful_receipt(workspace):
+def test_stop_menu_requires_confirmation_after_dispatch(workspace):
     _, _, _, _, a, b = workspace
     assert check(workspace, a["child_conv"], "play_session", "start")["ok"]
     stop = check(workspace, a["child_conv"], "execute_menu_item", operation_id="stop",
                  args={"menu_path": "Edit/Stop"})
     assert stop["receipt_expected"]
     assert not check(workspace, b["child_conv"], "play_session", "start")["ok"]
-    assert check(workspace, b["child_conv"], "play_session", "start",
-                 receipts={"stop": {"success": True}})["ok"]
+    assert not check(workspace, b["child_conv"], "play_session", "start",
+                     receipts={"stop": {"success": True}}, playing=True)["ok"]
+    assert check(workspace, b["child_conv"], "play_session", "start", playing=False)["ok"]
+
+
+def test_editor_queue_fifo_retry_and_progress(workspace, monkeypatch):
+    _, _, _, parent, a, b = workspace
+    first, second = a["child_conv"], b["child_conv"]
+    now = 10
+    monkeypatch.setattr(scene_ownership, "monotonic", lambda: now)
+    assert check(workspace, parent, "play_session", "start")["ok"]
+    now += 4
+    refused = check(workspace, first, operation_id="denied")
+    assert not refused["ok"] and not refused["receipt_expected"]
+    assert all(s in refused["detail"] for s in ("Director", "#1", "4s", "retry"))
+    assert "#2" in check(workspace, second, "play_session", "start")["detail"]
+    assert "#1" in check(workspace, first)["detail"]
+    wait = subagents.row_progress(b)["wait"]
+    assert wait["holder"] == "Director" and wait["position"] == 2 and wait["for"] == "play"
+    assert not check(workspace, second, "play_session", "start", playing=False)["ok"]
+    assert not check(workspace, parent, "play_session", "start", playing=False)["ok"]
+    assert check(workspace, first, operation_id="visit", playing=False)["ok"]
+    assert not check(workspace, second, "play_session", "start", playing=False)["ok"]
+    assert check(workspace, second, "play_session", "start", playing=False,
+                 receipts={"visit": {"success": True}})["ok"]
+    assert not (subagents.row_progress(b) or {}).get("wait")
+
+
+@pytest.mark.parametrize("reason", ["expire", "cancel", "stop"])
+def test_editor_queue_drops_absent_waiters(workspace, monkeypatch, reason):
+    _, _, _, parent, a, b = workspace
+    now = 0
+    monkeypatch.setattr(scene_ownership, "monotonic", lambda: now)
+    assert check(workspace, parent, "manage_editor", "play")["ok"]
+    assert not check(workspace, a["child_conv"])["ok"]
+    if reason == "stop":
+        asyncio.run(subagents._stop_row(a))
+    elif reason == "cancel":
+        scene_ownership.release_play(a["child_conv"])
+    else:
+        now += scene_ownership.WAIT_TTL_S + 1
+    assert check(workspace, b["child_conv"], playing=False)["ok"]
+
+
+def test_editor_queue_scene_owner_can_publish_without_losing_waiter_order(workspace):
+    _, _, _, parent, a, b = workspace
+    assert check(workspace, a["child_conv"])["ok"]
+    assert "#1" in check(workspace, b["child_conv"])["detail"]
+    assert "#2" in check(workspace, parent)["detail"]
+    assert check(workspace, a["child_conv"], action="publish", operation_id="p")["ok"]
+    assert not check(workspace, parent, receipts={"p": {"success": True}})["ok"]
+    assert check(workspace, b["child_conv"])["ok"]
+
+
+def test_killed_owner_lost_receipt_and_explicit_recovery(workspace, monkeypatch):
+    _, _, _, parent, a, b = workspace
+    now = 0
+    monkeypatch.setattr(scene_ownership, "monotonic", lambda: now)
+    assert check(workspace, a["child_conv"], "play_session", "start", operation_id="lost")["ok"]
+    asyncio.run(subagents._stop_row(a))
+    now += 1000
+    assert not check(workspace, parent, playing=True)["ok"]
+    assert check(workspace, parent, "play_session", "stop", playing=True, operation_id="recover")["ok"]
+    assert not check(workspace, b["child_conv"], playing=True)["ok"]
+    assert check(workspace, parent, receipts={"recover": {"success": True, "playing": False}})["ok"]
+
+
+def test_failed_delivery_releases_scene_but_held_result_waits(workspace, monkeypatch):
+    _, db, _, parent, a, b = workspace
+    monkeypatch.setattr(subagents, "_ensure_sweep", lambda: None)
+    def fail(*args):
+        raise RuntimeError("queue unavailable")
+    monkeypatch.setattr(turn_runner, "start_background_turn", fail)
+    assert check(workspace, a["child_conv"])["ok"]
+    subagents._finish_turn(a, a["child_conv"], subagents.DONE, "Done.", "")
+    assert check(workspace, b["child_conv"])["ok"]
+    monkeypatch.setattr(subagents, "_PAUSED", {parent})
+    subagents._finish_turn(b, b["child_conv"], subagents.DONE, "Done.", "")
+    assert not check(workspace, parent)["ok"]
+    monkeypatch.setattr(db, "queue_turn_input", fail)
+    with pytest.raises(RuntimeError):
+        subagents.on_user_message(parent)
+    assert check(workspace, parent)["ok"]
 
 
 def test_folded_scene_paths_are_checked_for_ownership(workspace):

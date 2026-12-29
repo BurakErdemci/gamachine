@@ -375,6 +375,42 @@ def test_list_instances_helper_reads_mcp_instances_and_handles_errors(monkeypatc
     assert subagents._list_instances() == []
 
 
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_editor_queue_waits_only_for_import_reservation(lanes_env, monkeypatch, timeout):
+    env, state = lanes_env
+    parent = _main(env)
+    state.wait_gate = gate = threading.Event()
+    monkeypatch.setattr(subagents, "MEMORY_POLL_S", 0.01)
+    monkeypatch.setattr(subagents, "MEMORY_WAIT_S", 0.3 if timeout else 4)
+    monkeypatch.setattr(unity_lanes, "remove_lane", lambda *args, **kwargs: None)
+    try:
+        await _start_lane(env, parent, lane="importing")
+        await _until(lambda: len(state.waited) == 1)
+        state.free_bytes = int(13.5 * unity_lanes.GB)
+        second = await _start_lane(env, parent, lane="waiting")
+        child = second["chat_id"]
+        await _until(lambda: (subagents.progress(child) or {}).get("wait"))
+        assert "memory" in second["text"]
+        assert len(state.started) == 1
+        for endpoint in ("/subagents/list", "/subagents/overview"):
+            response = await _ep(env.srouter, endpoint)(conversation_id=parent, x_session_token="")
+            row = next(r for r in response["agents"] if r["child_conv"] == child)
+            wait = row["progress"]["wait"]
+            assert wait["for"] == "memory" and "importing" in wait["holder"]
+        if timeout:
+            await _until(lambda: child not in subagents._LANE_TASKS)
+            assert "available memory" in env.db.get_subagent(second["agent_id"])["last_result"]
+            assert len(state.started) == 1
+        else:
+            state.free_bytes = 11 * unity_lanes.GB
+            gate.set()
+            await _until(lambda: len(state.started) == 2)
+            assert state.started[1][1] == state.free_bytes and state.started[1][3] == 0
+    finally:
+        gate.set()
+        await _lanes_idle()
+
+
 async def test_lane_passes_starting_running_counts_and_probe_to_unity_lanes(lanes_env):
     env, state = lanes_env
     parent = _main(env)

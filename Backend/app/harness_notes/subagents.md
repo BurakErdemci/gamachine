@@ -17,6 +17,8 @@ A supported CLI chat can start background helpers on connected CLI models. Depth
 
 ## Share the editor or use a lane
 
+When play or scene_visit reports an editor queue position, retry at the suggested interval. The place expires after 60 seconds of silence. Stop your game before ending your turn. If the editor reports an abandoned game and you are first, call play_session(action="stop") and retry once Unity confirms it stopped.
+
 Ask the user before assigning several writers to one worktree or opening lanes. Give helpers distinct paths. For different scenes in the main Unity editor, use scene_visit. For independent playtests, use separate prefabs and one run_playtest(fixtures=[...]) batch in the main editor.
 
 - agent_start with lane="<name>" makes a Git worktree under .gamachine/lanes/ in a Unity Git root with a commit. Named lanes default to editorless. Use claimed_files to reserve paths per helper. An asset and its .meta share ownership. If another lane owns a file, continue the original helper or agree on ownership before editing.

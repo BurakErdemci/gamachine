@@ -152,6 +152,26 @@ def _locked_index(project, *, write, before_install=None):
                 os.unlink(lock)
 
 
+def _checkout_filters(project: str) -> list[str]:
+    """Supply the absent checkout half of clean-only filters for this invocation."""
+    config = _git(project, "config", "--null", "--get-regexp",
+                  r"^filter\..*\.(clean|smudge|process)$", utf8=True)
+    if config.returncode:
+        return []
+    drivers = {}
+    for entry in config.stdout.split("\0"):
+        key, _, value = entry.partition("\n")
+        driver, _, action = key.rpartition(".")
+        if driver:
+            drivers.setdefault(driver, {})[action] = value.strip()
+    options = []
+    for driver, commands in drivers.items():
+        if (driver.casefold() != "filter.lfs" and commands.get("clean")
+                and not commands.get("smudge") and not commands.get("process")):
+            options.extend(["-c", f"{driver}.smudge=cat"])
+    return options
+
+
 def _git(project: str, *args: str, timeout: int = _GIT_TIMEOUT_S,
          utf8: bool = False, index_file: Optional[str] = None,
          expected_branch: Optional[str] = None, work_tree: Optional[str] = None,
@@ -160,6 +180,13 @@ def _git(project: str, *args: str, timeout: int = _GIT_TIMEOUT_S,
     if expected_branch and _git_out(project, "symbolic-ref", "--quiet", "HEAD") != expected_branch:
         raise LaneError(f"The active branch changed before publication to {expected_branch}.")
 
+    command = args
+    while command[:1] == ("-c",):
+        command = command[2:]
+    checkout = (command[:2] == ("worktree", "add") or command[0] in ("checkout", "apply", "merge")
+                or command[:2] == ("--literal-pathspecs", "restore"))
+    options = _checkout_filters(project) if checkout else []
+
     def run(index):
         overrides = {}
         if index:
@@ -167,7 +194,7 @@ def _git(project: str, *args: str, timeout: int = _GIT_TIMEOUT_S,
         if work_tree:
             overrides["GIT_WORK_TREE"] = work_tree
         return subprocess.run(
-            ["git", "-C", project, *args],
+            ["git", "-C", project, *options, *args],
             capture_output=True, text=not binary, timeout=timeout,
             encoding="utf-8" if utf8 and not binary else None,
             errors="replace" if utf8 and not binary else None,
@@ -275,14 +302,14 @@ def free_memory_bytes() -> Optional[int]:
 
 
 def memory_refusal(free_bytes: Optional[int], running_lanes: int, starting_lanes: int = 0) -> Optional[str]:
-    if free_bytes is None:
-        return "Boş bellek ölçülemedi, bu yüzden yeni şerit başlatılmadı."
     # Ready lanes already hold their memory; lanes still starting have not allocated theirs yet.
     need = PER_LANE_BYTES * (1 + starting_lanes) + HEADROOM_BYTES
-    if free_bytes < need:
-        return (f"Yeni bir şerit için yeterli boş bellek yok: {free_bytes / GB:.1f} GB boş, "
-                f"en az {need / GB:.1f} GB gerekir (şerit başına 6 GB + 2 GB pay); "
-                f"şu an çalışan şerit: {running_lanes}.")
+    if free_bytes is None or free_bytes < need:
+        available = "ölçülemedi" if free_bytes is None else f"{free_bytes / GB:.1f} GiB"
+        return (f"Kullanılabilir RAM (available memory): {available}. Gereken: {need / GB:g} GiB "
+                f"(yeni import için şerit başına 6 GB + {starting_lanes} devam eden import için "
+                f"{starting_lanes * PER_LANE_BYTES / GB:g} GiB + 2 GiB sistem payı). "
+                'Use lane_mode="editorless" for a lane without its own editor.')
     return None
 
 

@@ -4,7 +4,9 @@ using MCPForUnity.Editor.Tools.Playtest;
 using MCPForUnity.Runtime.Playtest;
 using NUnit.Framework;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace MCPForUnityTests.Editor.Tools.Playtest
 {
@@ -47,6 +49,59 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
             foreach (var (field, value) in values) state.GetType().GetField(field).SetValue(state, value);
             _stateField.SetValue(null, state);
             return state;
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void Stop_RestoresAdditiveScenesAcrossReload(bool explicitStop)
+        {
+            var previous = EditorSceneManager.GetSceneManagerSetup();
+            string folder = "PlaySetup-" + Guid.NewGuid().ToString("N");
+            AssetDatabase.CreateFolder("Assets", folder);
+            string Save(string name, NewSceneMode mode)
+            {
+                var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, mode);
+                string path = $"Assets/{folder}/{name}.unity";
+                Assert.IsTrue(EditorSceneManager.SaveScene(scene, path));
+                return path;
+            }
+
+            try
+            {
+                NewState();
+                string target = Save("Target", NewSceneMode.Single);
+                string first = Save("First", NewSceneMode.Single);
+                string second = Save("Second", NewSceneMode.Additive);
+                SceneManager.SetActiveScene(SceneManager.GetSceneByPath(second));
+                Assert.IsNull(PlaytestSession.BeginStart(target, 1, 0.02f, true, 60, true));
+                Assert.AreEqual(target, SceneManager.GetActiveScene().path);
+                var state = JsonUtility.FromJson(SessionState.GetString(SessionKey, ""), _savedState.GetType());
+                _stateField.SetValue(null, state);
+                state.GetType().GetField("op").SetValue(state, "");
+                if (explicitStop)
+                {
+                    Assert.IsNull(PlaytestSession.BeginStop());
+                    state.GetType().GetField("phase").SetValue(state, "exit_requested");
+                    typeof(PlaytestSession).GetMethod("TickStop", Private).Invoke(null, null);
+                }
+                else
+                {
+                    typeof(PlaytestSession).GetMethod("OnPlayModeChanged", Private)
+                        .Invoke(null, new object[] { PlayModeStateChange.EnteredEditMode });
+                }
+                var setup = EditorSceneManager.GetSceneManagerSetup();
+                Assert.AreEqual(2, setup.Length);
+                Assert.AreEqual(first, setup[0].path);
+                Assert.AreEqual(second, setup[1].path);
+                Assert.IsTrue(setup[0].isLoaded && setup[1].isLoaded && setup[1].isActive);
+            }
+            finally
+            {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+                if (Array.Exists(previous, item => item.isLoaded && !string.IsNullOrEmpty(item.path)))
+                    EditorSceneManager.RestoreSceneManagerSetup(previous);
+                AssetDatabase.DeleteAsset("Assets/" + folder);
+            }
         }
 
         [Test]

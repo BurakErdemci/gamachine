@@ -228,6 +228,8 @@ def create_subagent_router(db: Any,
         for row in rows:
             full = subagents.row_progress(row)
             row["progress"] = full and {k: full.get(k) for k in _ROW_PROGRESS}
+            if full and "wait" in full:
+                row["progress"]["wait"] = full["wait"]
             row.pop("queued_input", None)
             if "protected" in row:
                 row["protected"] = bool(row["protected"])

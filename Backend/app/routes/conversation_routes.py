@@ -3492,6 +3492,7 @@ Max 300 kelime. Türkçe yaz.
     async def stop_chat(conversation_id: int) -> dict:
         """The desktop Stop, shared with the phone's `stop` (remote bridge)."""
         turn_events.note_stop(conversation_id)
+        scene_ownership.release_play(conversation_id)
         # Sub-agent results queued for this chat must not start a turn after
         # a Stop: they wait for the user's next message.
         try:

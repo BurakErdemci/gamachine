@@ -124,6 +124,27 @@ async def test_reopened_lane_uses_current_mcp_settings(project, monkeypatch, pre
     start_turn.assert_called_once_with(3, "Continue editing", "user")
 
 
+def test_lane_checkout_supplies_only_missing_smudge(project):
+    from pathlib import Path
+
+    root = Path(project)
+    (root / ".gitattributes").write_text(
+        "a.txt filter=strip.game\nb.txt filter=both\n", encoding="utf-8")
+    (root / "Assets/b.txt").write_text("input", encoding="utf-8")
+    _run(project, "add", "-A")
+    _run(project, "commit", "-qm", "Add filtered files")
+    for driver in ("strip.game", "both"):
+        _run(project, "config", f"filter.{driver}.clean", "cat")
+        _run(project, "config", f"filter.{driver}.required", "true")
+    _run(project, "config", "filter.both.smudge", "sed s/input/output/")
+    config = root / ".git/config"
+    before = config.read_bytes()
+    lane = ul.create_lane(project, "filtered")
+    assert (Path(lane.dir) / "Assets/a.txt").read_text() == "x"
+    assert (Path(lane.dir) / "Assets/b.txt").read_text() == "output"
+    assert config.read_bytes() == before
+
+
 def test_create_lane_and_exclude_once(project):
     a = ul.create_lane(project, "one")
     b = ul.create_lane(project, "two")
@@ -219,6 +240,8 @@ def test_remove_refuses_escape(project, tmp_path):
 
 
 def test_memory_refusal():
+    reason = ul.memory_refusal(13.5 * GB, 4, starting_lanes=1)
+    assert all(word in reason for word in ("available memory", "13.5", "14", "import", "editorless"))
     assert "ölçülemedi" in ul.memory_refusal(None, 0)
     assert ul.memory_refusal(8 * GB - 1, 0)
     assert "şerit başına 6 GB" in ul.memory_refusal(8 * GB - 1, 0)

@@ -148,6 +148,10 @@ _MERGING_LANES: set = set()
 # Child chat -> when its lane's startup began / why it failed (progress shows both).
 _LANE_STARTED: Dict[int, float] = {}
 _LANE_FAILED: Dict[int, str] = {}
+_MEMORY_WAITS: Dict[int, dict] = {}
+MEMORY_WAIT_S = 900
+MEMORY_POLL_S = 3
+_MEMORY_NOTE = "If another import reserves the available memory, startup waits up to 15 minutes and rechecks RAM."
 _ADMISSION_LOCKS: Dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
 _APPLY_QUEUES: Dict[tuple, asyncio.Lock] = {}
 
@@ -220,6 +224,7 @@ def _clear_state_locked() -> None:
     _MERGING_LANES.clear()
     _LANE_STARTED.clear()
     _LANE_FAILED.clear()
+    _MEMORY_WAITS.clear()
     _ADMISSION_LOCKS.clear()
     _APPLY_QUEUES.clear()
     _RELEASED.clear()
@@ -604,13 +609,46 @@ def _probe_instance(instance: dict) -> bool:
     return False
 
 
+class _ImportReservation(unity_lanes.LaneError):
+    pass
+
+
 def _start_editor_sync(record: unity_lanes.LaneRecord, running: int, starting: int = 0) -> None:
-    unity_lanes.start_editor(
-        record,
-        free_bytes=unity_lanes.free_memory_bytes(),
-        running=running,
-        starting=starting,
-    )
+    free = unity_lanes.free_memory_bytes()
+    reason = unity_lanes.memory_refusal(free, running, starting)
+    if reason:
+        if starting and not unity_lanes.memory_refusal(free, running):
+            raise _ImportReservation(reason)
+        raise unity_lanes.LaneError(reason)
+    unity_lanes.start_editor(record, free_bytes=free, running=running, starting=starting)
+
+
+async def _admit_editor(child: int, lane_key: tuple, record: unity_lanes.LaneRecord) -> None:
+    deadline = time.monotonic() + MEMORY_WAIT_S
+    try:
+        while True:
+            async with _get_admission_lock():
+                running, starting = _lane_counts(exclude_key=lane_key)
+                try:
+                    await asyncio.to_thread(_start_editor_sync, record, running, starting)
+                except _ImportReservation:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    with _LOCK:
+                        names = [r.name for k, r in _LANES.items()
+                                 if k in _ADMITTED_LANES and r.state == "starting" and k != lane_key]
+                        _MEMORY_WAITS[child] = {"for": "memory", "holder": ", ".join(names),
+                                                "position": None, "remaining_s": int(remaining)}
+                else:
+                    with _LOCK:
+                        _ADMITTED_LANES.add(lane_key)
+                    return
+            # Other lanes can finish or start while this one has no reservation.
+            await asyncio.sleep(min(remaining, MEMORY_POLL_S))
+    finally:
+        with _LOCK:
+            _MEMORY_WAITS.pop(child, None)
 
 
 async def _stop_lane_editor(lane_key: tuple, record: unity_lanes.LaneRecord) -> None:
@@ -716,21 +754,17 @@ async def _run_lane_and_turn(row: dict, lane_key: tuple, main_project: Optional[
                     _LANES[lane_key] = created
                 record = created
         if not record.editorless:
-            async with _get_admission_lock():
-                running_count, starting_count = _lane_counts(exclude_key=lane_key)
-                if not created_here:
-                    from unity_ai_mcp.unity_mcp_manager import unity_mcp_disabled, unity_mcp_manager
+            if not created_here:
+                from unity_ai_mcp.unity_mcp_manager import unity_mcp_disabled, unity_mcp_manager
 
-                    async with unity_mcp_manager.mcp_lock:
-                        await asyncio.to_thread(
-                            unity_mcp_manager._write_autoconnect_settings,
-                            record.dir,
-                            auto_start=unity_mcp_manager.enabled and not unity_mcp_disabled(),
-                        )
-                await asyncio.to_thread(_start_editor_sync, record, running_count, starting_count)
-                started_editor = True
-                with _LOCK:
-                    _ADMITTED_LANES.add(lane_key)
+                async with unity_mcp_manager.mcp_lock:
+                    await asyncio.to_thread(
+                        unity_mcp_manager._write_autoconnect_settings,
+                        record.dir,
+                        auto_start=unity_mcp_manager.enabled and not unity_mcp_disabled(),
+                    )
+            await _admit_editor(child, lane_key, record)
+            started_editor = True
             await asyncio.to_thread(
                 unity_lanes.wait_ready,
                 record,
@@ -887,7 +921,7 @@ def start(parent: int, user_id: int, *, model: Any, effort: Any, brief: Any,
                      if op_id else f"Sub-agent #{row['id']} \"{name}\" ({model}, effort {effort}) started "
                      f"in lane \"{lane_name}\". The lane is starting (a new lane needs a few "
                      "minutes for its first Unity import); its result arrives in this chat by "
-                     "itself when it finishes; do not poll agent_list."),
+                     "itself when it finishes; do not poll agent_list. " + _MEMORY_NOTE),
         }
     try:
         # "user": the brief is this chat's instruction, and a CLI handoff
@@ -1058,7 +1092,7 @@ def message(parent: int, agent_id: Any, text: Any, *, from_user: bool = False) -
         return {
             "status": "started", "agent_id": row["id"], **receipt,
             "text": (f"Sub-agent #{row['id']} \"{row['name']}\" lane \"{record.name}\" is "
-                     "starting; it continues with the message once ready. Its result arrives by itself."),
+                     "starting; it continues with the message once ready. Its result arrives by itself. " + _MEMORY_NOTE),
         }
     status = (turn_runner.start_pending_turn(child) if from_user
               else turn_runner.start_background_turn(child, clean_text, origin))
@@ -1590,6 +1624,11 @@ def _duration(seconds: int) -> str:
 def _doing(p: dict) -> str:
     """`<phase>, <tool target> (<s> s)`: what the helper does right now."""
     text = p["phase"]
+    wait = p.get("wait")
+    if wait:
+        if wait["for"] == "memory":
+            return f"waiting for memory during import of {wait['holder']} (up to {wait['remaining_s']}s left)"
+        return f"waiting for {wait['for']} #{wait['position']}, editor held by {wait['holder'] or 'nobody'}"
     lane = p.get("lane")
     if lane:
         if p["phase"] == LANE_FAILED:
@@ -2039,6 +2078,24 @@ def _lane_view(conv: int, now: float) -> Optional[dict]:
 
 
 def progress(conv: int, *, queued: Optional[bool] = None) -> Optional[dict]:
+    """Both list and overview include progress.wait only while waiting.
+
+    for: play, scene_visit or memory. holder: editor owner (null if free)
+    or importing lane names. position: one-based FIFO rank, null for RAM.
+    held_s is editor occupancy in seconds. remaining_s bounds the RAM wait.
+    """
+    view = _progress_view(conv, queued=queued)
+    with _LOCK:
+        wait = _MEMORY_WAITS.get(conv)
+    wait = wait or scene_ownership.wait_progress(conv)
+    if wait:
+        if view is None:
+            view = _progress_view(conv, queued=True)
+        view["wait"] = wait
+    return view
+
+
+def _progress_view(conv: int, *, queued: Optional[bool] = None) -> Optional[dict]:
     """What this helper chat is doing (the SUBAGENTS_API.md `progress`
     object); None when it has never run a turn in this process and waits for
     nothing. A running turn's record is live; an ended one is frozen; inputs
@@ -2215,9 +2272,11 @@ def _finish_turn(row: dict, child: int, status: str, body: str, note: str) -> No
     if status != RUNNING:
         _schedule_stop_lane(child)
         _ensure_sweep()
-    delivered = _deliver({**row, "status": status}, body, note)
-    if status != RUNNING and delivered:
-        scene_ownership.release_chat(child)
+    try:
+        _deliver({**row, "status": status}, body, note)
+    finally:
+        if status != RUNNING:
+            scene_ownership.release_unless_held(child)
 
 
 def _lane_record(child: int):
@@ -2336,9 +2395,13 @@ def on_user_message(parent: int) -> None:
 
 
 def _queue_held_results(parent: int, ids: list[int]) -> None:
-    for mid in ids:
-        _DB.queue_turn_input(parent, mid, RESULT_ORIGIN)
-        scene_ownership.held_result_queued(_DB, mid)
+    try:
+        for mid in ids:
+            _DB.queue_turn_input(parent, mid, RESULT_ORIGIN)
+    finally:
+        # take_held_results already removed all of these from the durable queue.
+        for mid in ids:
+            scene_ownership.held_result_queued(_DB, mid)
 
 
 def pause_results(conv_id: int) -> None:
