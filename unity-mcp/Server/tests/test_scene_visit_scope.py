@@ -135,7 +135,7 @@ def test_direct_menu_reaches_lease_check_before_dispatch(monkeypatch, admit, pat
     )
     dispatch = AsyncMock()
 
-    with pytest.raises(ToolError, match="Busy, played by Builder 1"):
+    with pytest.raises(ToolError, match="held by Builder 1"):
         asyncio.run(mw.on_call_tool(ctx, dispatch))
     approval.assert_not_awaited()
     dispatch.assert_not_awaited()
@@ -163,7 +163,7 @@ def test_nested_batch_preserves_play_intent_and_omits_tool_payloads(admit, tool,
         ]}},
     ]}
     detail, _ = admit(2, projected.tool, projected.args)
-    assert "Busy, played by Builder 1" in detail
+    assert "held by Builder 1" in detail
 
 
 def test_projected_harmless_menu_is_admitted_with_play_lease(admit):

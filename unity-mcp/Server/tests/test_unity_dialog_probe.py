@@ -227,14 +227,19 @@ async def test_blocking_dialog_errors_list_first_dialog_buttons(command_hub, mon
 async def test_result_survives_several_wait_slices(command_hub, monkeypatch):
     result = {"success": True, "data": {"scene": "unchanged"}}
     polls = []
+    loop = asyncio.get_running_loop()
+    future = None
 
     def probe():
+        # Answer from the second look on: a fixed delay raced the Windows timer.
         polls.append(None)
+        if len(polls) == 2:
+            loop.call_soon_threadsafe(future.set_result, result)
         return []
 
     async def sent(_message):
+        nonlocal future
         future = next(iter(PluginHub._pending.values()))["future"]
-        asyncio.get_running_loop().call_later(0.045, future.set_result, result)
 
     command_hub.send_json.side_effect = sent
     monkeypatch.setattr(plugin_hub, "_find_unity_dialogs", probe)
