@@ -1627,13 +1627,22 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
             row_id = db.add_message(cid, "assistant", before, provider=provider, model=model)
             turn_events.RING.agent_reply_saved(cid, row_id)
         db.add_message(cid, "user", text)
+        if subagents.on_user_message(cid):
+            turn_runner.kick(cid)
+
+    def _unheard_turn_end(cid, reply="", error=None, cancelled=False, unprompted=False):
+        try:
+            if subagents.is_child(cid):
+                subagents.unheard_turn_ended(cid, reply, error, cancelled, unprompted)
+        finally:
+            turn_runner.end_detached(cid)
 
     try:
         from providers.claude_sdk_session import (set_db_saver, set_inject_saver,
                                                   set_unheard_turn_end_listener)
         set_db_saver(_save_detached_claude_turn)
         set_inject_saver(_save_injected_split)
-        set_unheard_turn_end_listener(turn_runner.end_detached)
+        set_unheard_turn_end_listener(_unheard_turn_end)
     except Exception as e:
         logger.warning(f"[conversation_routes] db saver kaydedilemedi: {e}")
 
@@ -2612,7 +2621,7 @@ Max 300 kelime. Türkçe yaz.
                     db.add_message(conv, "system", notice)
         turn.on_abandon = _abandoned
         turn.queued_frame = _queued_frame(user_id, conv)
-        frames = turn_runner.run_turn(turn, lambda t: _turn_stream(t, accepted))
+        frames = turn_runner.run_turn(turn, lambda t: _routed_turn(t, accepted))
         return _TurnResponse(turn, localize_sse(_tag_sse_stream(frames, conv), turn.ui_language),
                              media_type="text/event-stream")
 
@@ -2660,6 +2669,9 @@ Max 300 kelime. Türkçe yaz.
         if db.get_conversation_owner(conv_id) is None:
             raise ValueError(f"conversation {conv_id} does not exist")
         db.add_turn_input(conv_id, "user" if origin == "user" else "system", text, origin)
+        # Helpers also receive agent-authored briefs with the user role.
+        if origin == "user" and not subagents.is_child(conv_id):
+            subagents.on_user_message(conv_id)
 
     def _has_pending_inputs(conv_id: int) -> bool:
         return db.count_turn_inputs(conv_id) > 0
@@ -2721,61 +2733,68 @@ Max 300 kelime. Türkçe yaz.
         finally:
             await frames.aclose()
 
-    async def _background_turn(turn: turn_runner.TurnInput):
-        if not subagents.is_child(turn.conversation_id):
-            async for frame in _turn_stream(turn, None):
-                yield frame
-            return
-        async for frame in _subagent_turn(turn):
-            yield frame
+    def _routed_turn(turn: turn_runner.TurnInput, accepted: Optional[_Accepted] = None):
+        stream = _turn_stream(turn, accepted)
+        if subagents.is_child(turn.conversation_id):
+            return _subagent_turn(turn, stream)
+        return stream
 
-    async def _subagent_turn(turn: turn_runner.TurnInput):
+    async def _subagent_turn(turn: turn_runner.TurnInput, stream):
         """A sub-agent chat's turn: its last reply (or error) goes to the
         chat that started it when the turn ends (agentic/subagents.py)."""
         conv = turn.conversation_id
         floor = subagents.max_message_id(conv)
         reply = _TurnReply()
         errors: List[str] = []
-        ran = cancelled = False
+        ran = cancelled = deferred = terminal = False
         progress_failed = False
 
-        def _note(hook, *args) -> None:
+        def _note(hook, *args):
             # The progress record is for watching: its failure never ends the
             # turn or holds back the result (logged once per turn).
             nonlocal progress_failed
             try:
-                hook(conv, *args)
+                return hook(conv, *args)
             except Exception:
                 if not progress_failed:
                     logger.exception("[subagents] conv=%s progress not recorded", conv)
                 progress_failed = True
 
-        _note(subagents.note_turn_start)
+        record = _note(subagents.note_turn_start)
         try:
-            async for frame in _turn_stream(turn, None):
+            async for frame in stream:
                 event = _sse_event(frame)
                 if event is not None:
                     ran = True
                     reply.add(event)
+                    if event.type in ("done", "error"):
+                        terminal = True
+                        deferred = event.data.get("stop_reason") == "wake_deferred"
                     _note(subagents.note_event, event)
                     if event.type == "error":
                         errors.append(str(event.data.get("message") or "error"))
                 yield frame
         except (asyncio.CancelledError, GeneratorExit):
-            cancelled = True
+            # The window can close just after consuming the terminal frame.
+            cancelled = not terminal
             raise
         except Exception as exc:
             errors.append(f"{type(exc).__name__}: {exc}")
             raise
         finally:
+            await stream.aclose()
             _note(subagents.note_turn_end)
-            if ran or cancelled:
+            if deferred and record:
+                record["phase"] = subagents.WAITING_BACKGROUND
+            if ran and not deferred:
                 subagents.child_turn_ended(conv, reply.value(), errors[-1] if errors else None,
                                            cancelled, floor,
                                            # Restored inputs: the gate retries it.
-                                           open_failed=turn.open_failed and not turn.claimed)
+                                           open_failed=not turn.http and turn.open_failed and not turn.claimed)
+            if record:
+                subagents.flush_unheard(conv, record)
 
-    turn_runner.set_executor(_background_turn, accept=_accept_input,
+    turn_runner.set_executor(_routed_turn, accept=_accept_input,
                              has_pending=_has_pending_inputs)
 
     def _accept_turn(turn: turn_runner.TurnInput, queued_request=None) -> _Accepted:
@@ -2788,6 +2807,10 @@ Max 300 kelime. Türkçe yaz.
             turn.conversation_id)
         wake_notices = (wake_queue.take_ticket_notices(turn.conversation_id)
                         if turn.origin == "wake" else [])
+        if ticketed_wake and subagents.is_child(turn.conversation_id):
+            helper = db.get_subagent_by_child(turn.conversation_id)
+            if not helper or helper["status"] == subagents.STOPPED:
+                ticketed_wake = False
         if turn.origin == "wake" and not ticketed_wake:
             # No ticket (expired or already claimed): the notices stay queued
             # and are offered again. The client's text is not a user message.
@@ -2871,6 +2894,8 @@ Max 300 kelime. Türkçe yaz.
             # notices stay: that work finished and still needs its continuation.
             wake_queue.drop_mail_notices(turn.conversation_id)
             wake_queue.reset_chain(turn.conversation_id)
+            _turn_user_row = (store_opening(turn, queued_request) if queued_request else
+                              db.add_message(turn.conversation_id, "user", turn.message))
             # Sub-agent results: the fuse resets, held results ride this turn.
             try:
                 subagents.on_user_message(turn.conversation_id)
@@ -2880,8 +2905,6 @@ Max 300 kelime. Türkçe yaz.
             # The user's next message ends a computer-use Stop; a wake that lost its ticket is not one.
             if turn.origin != "wake":
                 _computer_halted.discard(turn.conversation_id)
-            _turn_user_row = (store_opening(turn, queued_request) if queued_request else
-                              db.add_message(turn.conversation_id, "user", turn.message))
             _begin_turn_reply(turn.conversation_id, _turn_user_row)
             try:
                 turn_message = _with_mentions(turn.conversation_id, user_id, turn.message)
@@ -3114,7 +3137,10 @@ Max 300 kelime. Türkçe yaz.
             stop_reason = None
             runner_events = None
             receipt_sent = False
+            check_commit = None
             try:
+                check_commit = await subagents.watch_commits(
+                    conv, workspace_path, can_continue=_turn_agent == "claude")
                 tap.start()
                 # Labels the answer being streamed with the agent that runs it,
                 # not with whatever the selector shows later.
@@ -3334,6 +3360,8 @@ Max 300 kelime. Türkçe yaz.
                     await runner_events.aclose()
                 if receipt and not receipt.deferred and not turn.detached:
                     receipt.settle(False)
+                if check_commit and not turn.detached:
+                    await check_commit()
 
         return stream
 

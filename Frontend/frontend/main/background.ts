@@ -1063,6 +1063,25 @@ handleSecure('approval-mode-set', async (_event, mode: unknown, source: unknown)
   return response.data
 })
 
+handleSecure('subagent-continue', async (_event, conversationId: unknown) => {
+  if (!Number.isSafeInteger(conversationId)) throw new Error('Invalid conversation.')
+  try {
+    const { data } = await axios.post(
+      getBackendBaseUrl() + '/subagents/continue',
+      { conversation_id: conversationId },
+      {
+        timeout: 10000,
+        headers: { 'X-Session-Token': localAppToken, 'X-Gamachine-UI-Secret': uiSecret },
+      },
+    )
+    return data?.status === 'started' ? 'ok' : 'failed'
+  } catch (error) {
+    const response = (error as { response?: { status: number; data?: { detail?: { code?: string } } } }).response
+    if (response?.status !== 409) return 'failed'
+    return response.data?.detail?.code === 'nothing_held' ? 'ok' : 'running'
+  }
+})
+
 handleSecure('subagent-say', async (_event, conversationId: unknown, agentId: unknown, text: unknown) => {
   if (!Number.isSafeInteger(conversationId) || !Number.isSafeInteger(agentId) ||
       typeof text !== 'string' || !text.trim()) {

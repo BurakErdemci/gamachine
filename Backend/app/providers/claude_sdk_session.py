@@ -93,13 +93,12 @@ def set_db_saver(cb: Callable[..., None]) -> None:
     _DB_SAVE_CB = cb
 
 
-# Called as (conv_id) when a turn ends with no stream listening (a closed
-# window's turn, the CLI's own turn): the chat's turn gate waits for it
-# (agentic/turn_runner.end_detached).
-_UNHEARD_TURN_END_CB: Optional[Callable[[int], None]] = None
+# The gate and helper reporting both need the outcome when a stream
+# disconnected or the CLI continued on its own.
+_UNHEARD_TURN_END_CB: Optional[Callable[..., None]] = None
 
 
-def set_unheard_turn_end_listener(cb: Optional[Callable[[int], None]]) -> None:
+def set_unheard_turn_end_listener(cb: Optional[Callable[..., None]]) -> None:
     global _UNHEARD_TURN_END_CB
     _UNHEARD_TURN_END_CB = cb
 
@@ -2046,11 +2045,12 @@ class ClaudeSDKSession:
             return self._ended_tasks.setdefault(task_id, "Görev"), False
         desc = self._active_tasks.pop(task_id)
         self._ended_tasks[task_id] = desc
-        meta = self._task_meta.pop(task_id, None) or {}
+        can_wake = self._can_wake(task_id)
+        self._task_meta.pop(task_id, None)
         if (status != "completed" and task_id in self._cancel_tasks
                 and time.time() - self._cancel_at <= _STOP_KILL_WINDOW_S):
             self._stop_killed.append(desc)
-        elif not (meta.get("foreground") or meta.get("subagent_owned")):
+        elif can_wake:
             # Only background work the main agent started can wake the chat;
             # a foreground tool call was reported in its own turn, and a
             # subagent's internal task belongs to that subagent.
@@ -2069,6 +2069,17 @@ class ClaudeSDKSession:
         if reset:
             lines.append(reset)
         return "\n".join(lines)
+
+    @property
+    def background_pending(self) -> bool:
+        """Work that can continue this chat after its stream ends."""
+        return not self._retired and bool(
+            self._done_tasks or self._drain_state or self.unprompted_turn_active
+            or any(self._can_wake(tid) for tid in self._active_tasks))
+
+    def _can_wake(self, task_id: str) -> bool:
+        meta = self._task_meta.get(task_id) or {}
+        return not (meta.get("foreground") or meta.get("subagent_owned"))
 
     @property
     def unprompted_turn_active(self) -> bool:
@@ -2246,7 +2257,11 @@ class ClaudeSDKSession:
             self._end_unprompted_computer_presence()
             if _UNHEARD_TURN_END_CB is not None:
                 try:
-                    _UNHEARD_TURN_END_CB(self.conversation_id)
+                    from secret_redaction import redact_secrets
+                    _UNHEARD_TURN_END_CB(
+                        self.conversation_id, self.last_reply_text or ("" if self.turn_had_tool_call else final),
+                        redact_secrets(str(error)) if error else None,
+                        self._cancel_requested, self._turn_unprompted)
                 except Exception:
                     logger.exception("[ClaudeSDKSession] unheard turn end not reported")
         # Tasks finished while this turn ran: the model saw the notification

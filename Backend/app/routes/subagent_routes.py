@@ -7,8 +7,8 @@ sub-agent's own chat (depth 1); a sub-agent is only reachable from the chat
 that started it. Calls that change something also need a turn of the caller
 in flight: a tool call only comes out of a running turn.
 
-The desktop UI calls list, overview, fuse and continue with the same app token; continue
-is the user's own click, so it needs no running turn. The JSON contract is in
+The desktop UI calls list, overview and fuse with the app token. Continue
+and say also require the UI secret. The JSON contract is in
 SUBAGENTS_API.md next to this file.
 """
 from __future__ import annotations
@@ -139,7 +139,9 @@ def create_subagent_router(db: Any,
         parent = _as_id(body.get("conversation_id"))
         _caller(x_session_token, parent)
         try:
-            return subagents.message(parent, _as_id(body.get("agent_id")), body.get("text"), from_user=True)
+            receipt = subagents.message(parent, _as_id(body.get("agent_id")), body.get("text"), from_user=True)
+            subagents.on_progress(parent)
+            return receipt
         except subagents.SubagentError as exc:
             raise _refused(exc)
 
@@ -287,10 +289,12 @@ def create_subagent_router(db: Any,
 
     @router.post("/subagents/continue")
     async def subagent_continue(body: dict,
-                                x_session_token: str = Header(alias="X-Session-Token", default="")):
-        """The fuse notice's Continue button (desktop UI): no turn of the chat
-        needs to run; the user's click is the go-ahead."""
+                                x_session_token: str = Header(alias="X-Session-Token", default=""),
+                                x_ui_secret: str = Header(alias="X-Gamachine-UI-Secret", default="")):
+        """Only the desktop or a paired phone may release held results."""
         _check_token(x_session_token)
+        if not approval_mode.check_ui_secret(x_ui_secret):
+            raise HTTPException(status_code=403, detail="Only the user interface can continue.")
         parent = _as_id(body.get("conversation_id")) if isinstance(body, dict) else None
         _caller(x_session_token, parent)
         try:

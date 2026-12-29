@@ -875,8 +875,12 @@ async def test_a_message_during_the_lane_read_is_not_overwritten_by_the_stale_re
     release.set()
     await asyncio.sleep(0.5)
     assert env.db.get_subagent(aid)["status"] == "running"
-    assert _results(env.db, parent) == []
+    (report,) = _results(env.db, parent)
+    assert ": running\n" in report and "Assets/x.cs" not in report
+    assert env.db.get_subagent(aid)["last_result"] is None
     _Runner.holds.setdefault(child, asyncio.Event()).set()
+    await _lanes_idle()
+    assert len(_results(env.db, parent)) == 2
 
 
 # 7. an unknown or repeated result closes no other call
@@ -982,7 +986,9 @@ async def test_a_message_queued_during_the_lane_read_also_stops_the_stale_result
     child = started["chat_id"]
     holder["child"] = child
     await _lanes_idle()
-    assert _results(env.db, parent) == []
+    (report,) = _results(env.db, parent)
+    assert ": running\n" in report and "Assets/x.cs" not in report
+    assert env.db.get_subagent(started["agent_id"])["last_result"] is None
     assert env.db.get_subagent(started["agent_id"])["status"] == "running"
 
 

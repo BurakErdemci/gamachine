@@ -11,7 +11,7 @@ import { isRemotePage } from '../../lib/remote/transport';
 import { picturePath } from '../../lib/playtest-motion';
 
 export type HelperStatus = 'running' | 'done' | 'idle' | 'error' | 'stopped' | 'interrupted';
-export type HelperPhase = 'thinking' | 'writing' | 'running_tool' | 'waiting_approval' | 'queued' | 'lane_starting' | 'lane_failed';
+export type HelperPhase = 'thinking' | 'writing' | 'running_tool' | 'waiting_approval' | 'waiting_background' | 'queued' | 'lane_starting' | 'lane_failed';
 
 export interface HelperStep { tool: string; target?: string | null; seconds?: number | null }
 export interface HelperLastStep { tool: string; target?: string | null; ok?: boolean; seconds?: number | null }
@@ -317,11 +317,16 @@ export function useHelpers({ API, conversationId, token, http = axios as unknown
     if (!API || id == null) return 'failed';
     fence();
     try {
-      await http.post(`${API}/subagents/continue`, { conversation_id: id }, headers);
+      if (isRemotePage()) {
+        await http.post(`${API}/subagents/continue`, { conversation_id: id }, headers);
+      } else {
+        const answer = await (window as any).ipc?.invoke('subagent-continue', id);
+        if (answer !== 'ok') return answer === 'running' ? 'running' : 'failed';
+      }
     } catch (err: any) {
       if (err?.response?.status !== 409) return 'failed';
       // 409 nothing_held: already released (a second click, another window). Any other 409: a turn
-      // of the chat or one of its helpers still runs, and the results wait for it to stop.
+      // of the parent chat is still running.
       if (err?.response?.data?.detail?.code !== 'nothing_held') return 'running';
     }
     fence();

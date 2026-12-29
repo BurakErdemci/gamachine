@@ -8,10 +8,10 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from agentic import cards, subagents
+from agentic import approval_mode, cards, subagents
 from routes.subagent_routes import _turn_in_flight
 from tests.test_subagents import (CODEX, DONE, _Runner, _ep, _idle, _main, _post, _results,  # noqa: F401
-                                  _start, _until, env, network_guard)
+                                  _repeat_reports, _start, _until, env, network_guard)
 
 
 def ev(kind, **data):
@@ -284,13 +284,18 @@ async def test_a_failing_progress_feed_never_breaks_the_turn_or_its_result(env, 
 
 
 # ── the fuse's Continue ──────────────────────────────────────────────────────
+@pytest.fixture(autouse=True)
+def ui_auth(monkeypatch):
+    monkeypatch.setattr(approval_mode, "_ui_secret", b"test-ui")
+
+
+async def _continue(env, parent):
+    return await _ep(env.srouter, "/subagents/continue")(
+        body={"conversation_id": parent}, x_session_token="", x_ui_secret="test-ui")
+
+
 async def _trip_the_fuse(env, parent, held_text="TUTULAN"):
-    for i in range(subagents.FUSE_LIMIT):
-        await _start(env, parent, name=f"a{i}")
-        await _idle()
-    held = await _start(env, parent, name="tutulan")
-    _Runner.replies[held["chat_id"]] = held_text
-    await _idle()
+    await _repeat_reports(env, parent, held_text)
     assert len(_Runner.of(parent)) == subagents.FUSE_LIMIT
 
 
@@ -302,7 +307,7 @@ async def test_continue_releases_the_held_results_once_and_resets_the_fuse(env):
         "tripped": True, "count": subagents.FUSE_LIMIT, "limit": subagents.FUSE_LIMIT,
         "paused": False, "held": 1}
     env.in_flight.discard(parent)   # the user's click: no turn of the chat runs
-    done = await _post(env, "/subagents/continue", conversation_id=parent)
+    done = await _continue(env, parent)
     assert (done["status"], done["released"]) == ("started", 1)
     await _idle()
     turns = _Runner.of(parent)
@@ -311,7 +316,7 @@ async def test_continue_releases_the_held_results_once_and_resets_the_fuse(env):
     assert subagents.fuse_count(parent) == 0
     assert (await fuse(conversation_id=parent, x_session_token=""))["held"] == 0
     with pytest.raises(HTTPException) as exc:
-        await _post(env, "/subagents/continue", conversation_id=parent)
+        await _continue(env, parent)
     assert exc.value.status_code == 409 and exc.value.detail["code"] == "nothing_held"
     # The fuse counts again from zero: the next result starts its own turn.
     env.in_flight.add(parent)
@@ -324,10 +329,10 @@ async def test_continue_releases_the_held_results_once_and_resets_the_fuse(env):
 async def test_continue_refuses_with_nothing_held_and_for_a_foreign_chat(env):
     parent = _main(env)
     with pytest.raises(HTTPException) as exc:
-        await _post(env, "/subagents/continue", conversation_id=parent)
+        await _continue(env, parent)
     assert exc.value.status_code == 409
     with pytest.raises(HTTPException) as exc:
-        await _post(env, "/subagents/continue", conversation_id=parent + 999)
+        await _continue(env, parent + 999)
     assert exc.value.status_code == 404
 
 
@@ -342,7 +347,7 @@ async def test_continue_after_a_stop_releases_the_paused_results(env):
     await _idle()
     assert _Runner.of(parent) == [] and subagents.fuse_state(parent)["paused"] is True
     env.in_flight.discard(parent)   # the user's click comes from an idle chat
-    done = await _post(env, "/subagents/continue", conversation_id=parent)
+    done = await _continue(env, parent)
     assert done["released"] == 1
     await _idle()
     assert "DURDUKTAN SONRA" in _Runner.of(parent)[-1]
@@ -387,29 +392,26 @@ async def test_the_desktops_stop_takes_string_ids_and_needs_no_running_parent_tu
         assert exc.value.status_code == 404, bad
 
 
-async def test_continue_is_refused_while_the_chat_or_a_helper_runs_a_turn(env):
+async def test_continue_refuses_a_running_parent_but_allows_a_running_helper(env):
     parent = _main(env)
     await _trip_the_fuse(env, parent)
-    # The agent's own tool call comes from a running turn of the chat.
+    # Even an authenticated click must wait for the parent.
     with pytest.raises(HTTPException) as exc:
-        await _post(env, "/subagents/continue", conversation_id=parent)
+        await _continue(env, parent)
     assert exc.value.status_code == 409 and exc.value.detail["code"] == "turn_running"
     env.in_flight.discard(parent)
-    # A helper still at work: refused too.
+    # A helper still at work does not block the user's click.
     busy = await _start_unchecked(env, parent)
     _Runner.scripts[busy] = ["hang"]
-    await asyncio.sleep(0.02)
-    with pytest.raises(HTTPException) as exc:
-        await _post(env, "/subagents/continue", conversation_id=parent)
-    assert exc.value.status_code == 409 and exc.value.detail["code"] == "turn_running"
+    await _until(lambda: _Runner.of(busy))
     assert subagents.fuse_state(parent)["held"] == 1 and subagents.fuse_count(parent) == subagents.FUSE_LIMIT
-    env.in_flight.add(parent)
+    done = await _continue(env, parent)
+    assert done["released"] == 1
+    await _until(lambda: any("TUTULAN" in msg for msg in _Runner.of(parent)))
+    assert env.db.get_subagent_by_child(busy)["status"] == "running"
     await _post(env, "/subagents/stop", conversation_id=parent,
                 agent_id=env.db.get_subagent_by_child(busy)["id"])
     await _idle()
-    env.in_flight.discard(parent)
-    done = await _post(env, "/subagents/continue", conversation_id=parent)
-    assert done["released"] == 1
 
 
 async def _start_unchecked(env, parent):

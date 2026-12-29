@@ -177,7 +177,7 @@ _DENY: List[Tuple[Optional[Tuple[str, ...]], str]] = [
 
 # The only routes that get the UI secret, and only for these methods.
 _SECRET = [("POST", re.compile(rf"/mcp-approval-respond/{_ID}")),
-           ("POST", re.compile(r"/subagents/say")),
+           ("POST", re.compile(r"/subagents/(say|continue)")),
            ("POST", re.compile(rf"/computer-use/halt/{_ID}")),
            ("POST", re.compile(r"/computer-use/settings(/cards)?")),
            ("DELETE", re.compile(rf"/computer-use/grants/{_ID}")),

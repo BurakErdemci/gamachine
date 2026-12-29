@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { render, screen, cleanup, fireEvent, renderHook, act } from '@testing-library/react'
 
+import * as transport from '../renderer/lib/remote/transport'
 import { FuseNotice } from '../renderer/components/home/MessageNotices'
 import { useHelpers } from '../renderer/hooks/home/useHelpers'
 import { HelperResultCard, parseHelperResult, isHelperResult, isHelperFuse } from '../renderer/components/home/HelperResultCard'
@@ -18,7 +19,7 @@ import { aktifDilAyarla } from '../renderer/lib/i18n'
 const flush = () => act(async () => { await Promise.resolve(); await Promise.resolve() })
 
 beforeEach(() => aktifDilAyarla('en'))
-afterEach(() => { cleanup(); aktifDilAyarla('tr') })
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); cleanup(); aktifDilAyarla('tr') })
 
 describe('fuse notice', () => {
   it('one sentence, one button; Continue calls the backend once', async () => {
@@ -27,6 +28,7 @@ describe('fuse notice', () => {
     const notice = screen.getByTestId('fuse-notice')
     expect(notice.textContent).toContain('Paused after 10 automatic turns.')
     expect(notice.textContent).toContain('allows 10 more automatic turns')
+    expect(notice.textContent).toContain('No new commit')
     expect(notice.querySelectorAll('button')).toHaveLength(1)
     await act(async () => { fireEvent.click(screen.getByTestId('fuse-continue')) })
     expect(onContinue).toHaveBeenCalledTimes(1)
@@ -40,7 +42,22 @@ describe('fuse notice', () => {
     expect((screen.getByTestId('fuse-continue') as HTMLButtonElement).disabled).toBe(false)
   })
 
+  it('desktop Continue uses authenticated IPC and fails closed without it', async () => {
+    const http = { get: vi.fn(async () => ({ data: { agents: [] } })), post: vi.fn() }
+    const invoke = vi.fn().mockResolvedValueOnce('running').mockResolvedValueOnce('ok')
+    vi.stubGlobal('ipc', { invoke })
+    const { result } = renderHook(() => useHelpers({ API: 'http://x', conversationId: 12, http }))
+    await flush()
+    await act(async () => { expect(await result.current.continueTurns()).toBe('running') })
+    expect(invoke).toHaveBeenCalledWith('subagent-continue', 12)
+    await act(async () => { expect(await result.current.continueTurns()).toBe('ok') })
+    vi.stubGlobal('ipc', undefined)
+    await act(async () => { expect(await result.current.continueTurns()).toBe('failed') })
+    expect(http.post).not.toHaveBeenCalled()
+  })
+
   it('continueTurns posts the parent chat and clears the fuse; 409 nothing_held counts as released, another 409 as still running', async () => {
+    vi.spyOn(transport, 'isRemotePage').mockReturnValue(true)
     const http = {
       get: vi.fn(async () => ({ data: { agents: [], fuse: { tripped: true, held: 2, paused: false } } })),
       post: vi.fn(async () => ({ data: { status: 'started', released: 2 } })),
@@ -82,7 +99,7 @@ describe('fuse notice', () => {
     render(<FuseNotice onContinue={async () => 'running'} tripped={false} held={1} />)
     expect(screen.getByTestId('fuse-notice').textContent).toContain('1 result is waiting')
     await act(async () => { fireEvent.click(screen.getByTestId('fuse-continue')) })
-    expect(screen.getByTestId('fuse-hint').textContent).toBe('Something is still running; try again when it stops.')
+    expect(screen.getByTestId('fuse-hint').textContent).toBe('Try again when the main chat finishes its turn.')
     expect((screen.getByTestId('fuse-continue') as HTMLButtonElement).disabled).toBe(false)
   })
 

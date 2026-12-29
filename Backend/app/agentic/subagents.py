@@ -1,9 +1,8 @@
 """Sub-agents: a CLI main agent runs other CLI models as background helpers.
 
 A sub-agent is a hidden child chat (`conversations.agent_of` = the parent
-chat) plus a `subagents` row. Every turn of it runs through the ordinary turn
-body (`turn_runner.start_background_turn`), so each provider's own session,
-resume and storage path is reused and the child's cards are the child's.
+chat) plus a `subagents` row. Routed turns and the CLI's own continuations
+share the same result delivery path.
 
 Flow:
 - start: the child chat is created with the picked model and effort, its first
@@ -14,8 +13,7 @@ Flow:
   starts an idle parent's turn. Results that arrive together ride one turn
   (the gate merges pending inputs).
 - fuse: at most FUSE_LIMIT automatic parent turns started by results since
-  the parent's last user message; later results are stored in the parent and
-  held (`subagent_held`) until the user writes, then ride that turn.
+  the last progress or user message. Later results wait in subagent_held.
 - stop: the child's pending inputs are dropped and its running turn and cards
   are stopped (the router's stop hook). A parent's Stop or delete does the
   same to its children; deleting it deletes them.
@@ -130,7 +128,7 @@ ReleaseAttempt = bool | asyncio.Task[bool]
 _RELEASE_CHILD: Optional[Callable[[int, float], Awaitable[ReleaseAttempt]]] = None
 _RESUME_CHILD: Optional[Callable[[int], None]] = None
 _LOCK = threading.Lock()
-# Automatic parent turns started by results since the parent's last user message.
+# Automatic parent turns started by results since the last progress.
 _FUSE: Dict[int, int] = {}
 # Parents told (once per fuse trip) that results are waiting.
 _FUSE_NOTED: set = set()
@@ -160,6 +158,7 @@ THINKING, WRITING, RUNNING_TOOL, WAITING_APPROVAL, QUEUED = (
     "thinking", "writing", "running_tool", "waiting_approval", "queued")
 # A lane helper's lane is opening before its first turn can begin / it never opened.
 LANE_STARTING, LANE_FAILED = "lane_starting", "lane_failed"
+WAITING_BACKGROUND = "waiting_background"
 LANE_PENDING_PATHS = 20
 LANE_PATH_CHARS = 120
 LAST_STEPS = 5
@@ -216,6 +215,10 @@ def _clear_state_locked() -> None:
     _PAUSED.clear()
     _OPEN_FAILS.clear()
     _PROGRESS.clear()
+    for pending in _TURN_END_TASKS.values():
+        if not pending.done() and not pending.get_loop().is_closed():
+            pending.cancel()
+    _TURN_END_TASKS.clear()
     _LANES.clear()
     _CHILD_LANE.clear()
     _LANE_TASKS.clear()
@@ -1204,6 +1207,9 @@ def _ensure_sweep() -> None:
 async def _stop_row(row: dict) -> None:
     child = row["child_conv"]
     _DB.set_subagent_status(row["id"], STOPPED)
+    pending = _TURN_END_TASKS.pop(child, None)
+    if pending:
+        pending.cancel()
     scene_ownership.release_chat(child)
     try:
         _DB.claim_turn_inputs(child)  # queued messages are dropped, not run later
@@ -1629,6 +1635,8 @@ def _doing(p: dict) -> str:
         if wait["for"] == "memory":
             return f"waiting for memory during import of {wait['holder']} (up to {wait['remaining_s']}s left)"
         return f"waiting for {wait['for']} #{wait['position']}, editor held by {wait['holder'] or 'nobody'}"
+    if text == WAITING_BACKGROUND:
+        return "waiting for its background work"
     lane = p.get("lane")
     if lane:
         if p["phase"] == LANE_FAILED:
@@ -1857,15 +1865,20 @@ def forget_released(conv: int) -> None:
         _RELEASING.pop(conv, None)
 
 
-def note_turn_start(conv: int) -> None:
+def note_turn_start(conv: int) -> dict:
     """A turn of this helper chat begins: a fresh record (the last one goes)."""
     now = _now()
     forget_released(conv)
     with _LOCK:
+        previous = _PROGRESS.get(conv, {})
         _PROGRESS[conv] = {
+            "completed": previous.get("completed", False),
+            # The task may commit between the first Result and its continuation.
+            "check_commit": previous.get("check_commit") if previous.get("phase") == WAITING_BACKGROUND else None,
             "started": now, "ended": None, "event_at": now, "phase": THINKING,
             "open": [], "done": 0, "failed": 0, "last": deque(maxlen=LAST_STEPS),
             "said": "", "tail": "", "gate": False, "seq": 0, "closed_seq": 0, "pictures": []}
+        return _PROGRESS[conv]
 
 
 def note_turn_end(conv: int) -> None:
@@ -2110,6 +2123,8 @@ def _progress_view(conv: int, *, queued: Optional[bool] = None) -> Optional[dict
         card = _pending_card(conv)
         phase = WAITING_APPROVAL if card is not None or snap["gate"] else snap["phase"]
         return _view(snap, now, phase, card)
+    if snap and snap["phase"] == WAITING_BACKGROUND:
+        return _view(snap, now)
     lane_view = _lane_view(conv, now)
     if lane_view is not None:
         return lane_view
@@ -2142,28 +2157,19 @@ def continue_held(parent: int, in_flight: Optional[Callable[[int], bool]] = None
     one parent turn (as with a user message, without its text). Must be
     called on the backend's event loop.
 
-    Refused while the chat or any of its helpers has a turn in flight: the
-    route takes the same app token the agent's tools carry, so a turn could
-    otherwise reset its own fuse; the user's click comes from an idle chat.
-    `in_flight(conv)`: the router's extra check (a provider turn outside the
-    gate)."""
+    Only the authenticated UI can call this. The parent's provider turn
+    can also run outside the gate."""
     if _DB is None or _DB.count_held_results(parent) == 0:
         raise SubagentError(409, "No sub-agent results are waiting in this chat.", "nothing_held")
-    chats = [parent] + [r["child_conv"] for r in _DB.list_subagents(parent)]
-    if any(turn_runner.busy(c) or (in_flight is not None and in_flight(c)) for c in chats):
-        raise SubagentError(409, "This chat or one of its sub-agents is still running a turn; "
-                                 "Continue works once they are idle.", "turn_running")
-    with _LOCK:
-        _FUSE.pop(parent, None)
-        _FUSE_NOTED.discard(parent)
-        _PAUSED.discard(parent)
-    ids = _DB.take_held_results(parent)
-    if not ids:  # another Continue took them first
+    if turn_runner.busy(parent) or (in_flight is not None and in_flight(parent)):
+        raise SubagentError(409, "This chat is still running a turn. Try again when it ends.",
+                            "turn_running")
+    released = _reset_fuse(parent, user=True)
+    if not released:  # another Continue took them first
         raise SubagentError(409, "No sub-agent results are waiting in this chat.", "nothing_held")
-    _queue_held_results(parent, ids)
     turn_runner.kick(parent)
-    return {"status": "started", "released": len(ids),
-            "text": f"{len(ids)} sub-agent result(s) released to this chat's turn."}
+    return {"status": "started", "released": released,
+            "text": f"{released} sub-agent result(s) released to this chat's turn."}
 
 
 # ── a child's turn ended ─────────────────────────────────────────────────────
@@ -2186,8 +2192,42 @@ def max_message_id(conv_id: int) -> int:
     return max([m.get("id") or 0 for m in rows] or [0])
 
 
+def _background_pending(child: int) -> bool:
+    from agentic import wake_queue
+    from providers.claude_sdk_session import peek_session
+    session = peek_session(child)
+    return getattr(session, "background_pending", False) is True or wake_queue.task_pending(child)
+
+
+def unheard_turn_ended(child: int, reply: str, error: Optional[str], cancelled: bool,
+                       unprompted: bool) -> None:
+    """A CLI continuation can finish while the preceding stream still drains."""
+    if cancelled:
+        return
+    with _LOCK:
+        record = _PROGRESS.get(child)
+        if unprompted and record and record["ended"] is None:
+            record.setdefault("following", deque()).append((reply, error))
+            return
+    if unprompted or not record:
+        note_turn_start(child)
+    note_turn_end(child)
+    child_turn_ended(child, reply, error, False, None)
+
+
+def flush_unheard(child: int, record: dict) -> None:
+    following = record.pop("following", None)
+    while following:
+        reply, error = following.popleft()
+        current = note_turn_start(child)
+        note_turn_end(child)
+        if following:
+            current["following"] = following
+        child_turn_ended(child, reply, error, False, None)
+
+
 def child_turn_ended(child: int, reply: str, error: Optional[str], cancelled: bool,
-                     floor: int, open_failed: bool = False) -> None:
+                     floor: Optional[int], open_failed: bool = False) -> None:
     """Called by the router when a turn of a sub-agent chat ends. Never raises.
     `open_failed`: the turn failed before it took its inputs (the gate
     retries such a turn up to turn_runner.MAX_FAILED_OPENS times)."""
@@ -2198,7 +2238,7 @@ def child_turn_ended(child: int, reply: str, error: Optional[str], cancelled: bo
 
 
 def _child_turn_ended(child: int, reply: str, error: Optional[str], cancelled: bool,
-                      floor: int, open_failed: bool = False) -> None:
+                      floor: Optional[int], open_failed: bool = False) -> None:
     row = _DB.get_subagent_by_child(child)
     if row is None or row["status"] == STOPPED or cancelled:
         # A stop or a shutdown: nothing to report (a shutdown leaves it
@@ -2217,7 +2257,10 @@ def _child_turn_ended(child: int, reply: str, error: Optional[str], cancelled: b
         return
     with _LOCK:
         turn_rec = _PROGRESS.get(child)
-    text = (reply or "").strip() or _last_assistant_after(child, floor)
+    following = bool(turn_rec and turn_rec.get("following"))
+    text = (reply or "").strip()
+    if not text and floor is not None and not following:
+        text = _last_assistant_after(child, floor)
     if error:
         status = ERROR
         kind = "quota exhausted" if _is_quota(error) else "error"
@@ -2226,54 +2269,87 @@ def _child_turn_ended(child: int, reply: str, error: Optional[str], cancelled: b
         status, body = DONE, text
     else:
         status, body = IDLE, "(the sub-agent ended its turn without a reply)"
-    if _DB.count_turn_inputs(child) > 0:
+    if following or _background_pending(child):
+        status = RUNNING
+        if turn_rec:
+            turn_rec["phase"] = WAITING_BACKGROUND
+    elif _DB.count_turn_inputs(child) > 0:
         status = RUNNING  # a queued message starts its next turn now
-    if status != RUNNING and _lane_record(child) is not None:
+    previous = _TURN_END_TASKS.get(child)
+    # An unheard turn has no runner to compare its workspace at stream end.
+    check_commit = turn_rec.get("check_commit") if floor is None and turn_rec else None
+    if previous or check_commit or (status != RUNNING and _lane_record(child) is not None):
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
         if loop is not None:
-            # The lane's git status can take long: it is read off the event loop,
-            # the result is recorded and delivered when it returns.
-            task = loop.create_task(_finish_with_lane_note(row, child, status, body, turn_rec))
-            _TURN_END_TASKS.add(task)
-            task.add_done_callback(_TURN_END_TASKS.discard)
+            task = loop.create_task(_finish_after_git(
+                row, child, status, body, turn_rec, previous, check_commit))
+            _TURN_END_TASKS[child] = task
             return
         _finish_turn(row, child, status, body, _pending_lane_note(child))
         return
     _finish_turn(row, child, status, body, "")
 
 
-_TURN_END_TASKS: set = set()
+# Serialize the slow lane notes per child, without holding the child's turn gate.
+_TURN_END_TASKS: Dict[int, asyncio.Task] = {}
 
 
-async def _finish_with_lane_note(row: dict, child: int, status: str, body: str, turn_rec: Optional[dict]) -> None:
+async def _finish_after_git(row: dict, child: int, status: str, body: str,
+                            turn_rec: Optional[dict], previous: Optional[asyncio.Task],
+                            check_commit: Optional[Callable[[], Awaitable[None]]]) -> None:
     try:
-        try:
-            note = await asyncio.to_thread(_pending_lane_note, child)
-        except Exception:
-            logger.exception("[subagents] lane note of chat %s not read", child)
-            note = ""
+        if previous:
+            await previous
+        if check_commit:
+            await check_commit()
+        note = ""
+        if status != RUNNING and _lane_record(child) is not None:
+            try:
+                note = await asyncio.to_thread(_pending_lane_note, child)
+            except Exception:
+                logger.exception("[subagents] lane note of chat %s not read", child)
         cur = _DB.get_subagent(row["id"])
         if cur is None or cur["status"] == STOPPED:
-            return  # stopped while the lane was read: nothing to report
+            return
         with _LOCK:
             moved_on = _PROGRESS.get(child) is not turn_rec
         if moved_on or _DB.count_turn_inputs(child) > 0:
-            return  # a message started the next turn meanwhile: this result is stale, that turn reports its own
-        _finish_turn(row, child, status, body, note)
+            # The report still belongs to the parent. Only the newer turn owns
+            # status, last_result and the editor now.
+            _deliver({**cur, "status": RUNNING}, body)
+            return
+        if _background_pending(child):
+            if turn_rec:
+                turn_rec["phase"] = WAITING_BACKGROUND
+            status, note = RUNNING, ""
+        _finish_turn(cur, child, status, body, note)
     except Exception:
         logger.exception("[subagents] result of chat %s not delivered", child)
+    finally:
+        if _TURN_END_TASKS.get(child) is asyncio.current_task():
+            _TURN_END_TASKS.pop(child, None)
 
 
 def _finish_turn(row: dict, child: int, status: str, body: str, note: str) -> None:
-    _DB.set_subagent_status(row["id"], status, last_result=body + note)
+    if not _DB.set_subagent_status(row["id"], status, last_result=body + note):
+        return
+    first = False
+    if status == DONE:
+        with _LOCK:
+            rec = _PROGRESS.get(child)
+            first = not rec["completed"] if rec else not row.get("last_result")
+            if rec:
+                rec["completed"] = True
+        if first:
+            on_progress(row["parent_conv"])
     if status != RUNNING:
         _schedule_stop_lane(child)
         _ensure_sweep()
     try:
-        _deliver({**row, "status": status}, body, note)
+        _deliver({**row, "status": status}, body, note, first=first)
     finally:
         if status != RUNNING:
             scene_ownership.release_unless_held(child)
@@ -2334,7 +2410,7 @@ def format_result(row: dict, body: str, note: str = "", user_note: str = "") -> 
             f"{user_note}\n\n" + body)
 
 
-def _deliver(row: dict, body: str, note: str = "") -> bool:
+def _deliver(row: dict, body: str, note: str = "", *, first: bool = False) -> bool:
     parent = row["parent_conv"]
     child = row["child_conv"]
     excerpts = _DB.unreported_helper_user_messages(child, USER_QUOTE_CHARS)
@@ -2344,9 +2420,10 @@ def _deliver(row: dict, body: str, note: str = "") -> bool:
                            for _, words in reversed(excerpts))
         user_note = f"\nThe user wrote to this helper directly: {quotes}"
     text = format_result(row, body, note, user_note)
+    pending_before = _DB.count_turn_inputs(parent) > 0
     with _LOCK:
         paused = parent in _PAUSED
-        held = paused or _FUSE.get(parent, 0) >= FUSE_LIMIT
+        held = paused or (not pending_before and _FUSE.get(parent, 0) >= FUSE_LIMIT)
         first_hold = held and not paused and parent not in _FUSE_NOTED
         if first_hold:
             _FUSE_NOTED.add(parent)
@@ -2360,14 +2437,13 @@ def _deliver(row: dict, body: str, note: str = "") -> bool:
     if held:
         if first_hold:
             _DB.add_message(parent, "system", (
-                f"{FUSE_MARKER} {FUSE_LIMIT} sub-agent results in a row started this chat's "
-                "turns without a message from you; the next ones wait here and go to the AI "
-                "with your next message. / Alt ajan sonuçları art arda bu sohbeti "
-                f"{FUSE_LIMIT} kez yürüttü; sıradakiler bir sonraki mesajını bekliyor."))
+                f"{FUSE_MARKER} {FUSE_LIMIT} automatic turns without a new commit, a helper's "
+                "first completion or a user message. Results wait for progress or Continue. / "
+                f"{FUSE_LIMIT} otomatik turda yeni commit, ilk kez tamamlanan yardımcı görevi "
+                "veya kullanıcı mesajı yok. Sonuçlar ilerleme ya da Devam et komutunu bekliyor."))
         logger.info("[subagents] parent %s %s: result of #%s held", parent,
                     "stopped" if paused else "fuse full", row["id"])
         return False
-    pending_before = _DB.count_turn_inputs(parent) > 0
     try:
         status = turn_runner.start_background_turn(parent, text, RESULT_ORIGIN)
     except Exception:
@@ -2377,24 +2453,64 @@ def _deliver(row: dict, body: str, note: str = "") -> bool:
         _DB.mark_helper_user_messages_reported(child, excerpts[0][0])
     # A result that rides inputs already pending joins their turn; any other
     # starts (now or when the running turn ends) one automatic turn.
-    if status == "started" or (status == "queued" and not pending_before):
+    # When a first completion resets the counter, its batch still counts once.
+    if status == "started" or (status == "queued" and (first or not pending_before)):
         with _LOCK:
             _FUSE[parent] = _FUSE.get(parent, 0) + 1
     return True
 
 
-def on_user_message(parent: int) -> None:
-    """A user message in this chat: the fuse resets and held results ride its turn."""
+async def watch_commits(conv: int, workspace: str, *, can_continue: bool = False
+                        ) -> Optional[Callable[[], Awaitable[None]]]:
+    """Compare only this runner's Git worktree, including its CLI continuations."""
+    if not workspace:
+        return None
+    owner = parent_of(conv)
+    # No allowance to restore on a fresh chat. A Claude helper still needs
+    # the baseline for work that can continue after its first report.
+    if not (owner and can_continue) and not fuse_count(owner or conv):
+        return None
+    if not _is_git_worktree(workspace):
+        return None
     with _LOCK:
-        _FUSE.pop(parent, None)
+        record = _PROGRESS.get(conv)
+        if record and record.get("check_commit"):
+            return record["check_commit"]
+
+    async def head():
+        return await asyncio.to_thread(unity_lanes._git_out, workspace, "rev-parse", "--verify", "HEAD")
+
+    before = await head()
+    if not before:
+        return None
+
+    async def check():
+        nonlocal before
+        after = await head()
+        if after and after != before:
+            # A rewind to an older commit added no history.
+            old, before = before, after
+            if await asyncio.to_thread(unity_lanes._git_out, workspace,
+                                       "rev-list", "-1", after, "^" + old):
+                on_progress(owner or conv)
+
+    if record:
+        record["check_commit"] = check
+    return check
+
+
+def _reset_fuse(parent: int, *, user: bool) -> int:
+    """Only an explicit parent input or Continue can lift the user's Stop."""
+    with _LOCK:
+        if user:
+            _PAUSED.discard(parent)
+        elif parent in _PAUSED:
+            return 0
+        count = _FUSE.pop(parent, 0)
         _FUSE_NOTED.discard(parent)
-        _PAUSED.discard(parent)
-    if _DB is None:
-        return
-    _queue_held_results(parent, _DB.take_held_results(parent))
-
-
-def _queue_held_results(parent: int, ids: list[int]) -> None:
+    if _DB is None or (not user and count < FUSE_LIMIT):
+        return 0
+    ids = _DB.take_held_results(parent)
     try:
         for mid in ids:
             _DB.queue_turn_input(parent, mid, RESULT_ORIGIN)
@@ -2402,6 +2518,21 @@ def _queue_held_results(parent: int, ids: list[int]) -> None:
         # take_held_results already removed all of these from the durable queue.
         for mid in ids:
             scene_ownership.held_result_queued(_DB, mid)
+    return len(ids)
+
+
+def on_progress(parent: int) -> None:
+    if _reset_fuse(parent, user=False):
+        turn_runner.kick(parent)
+
+
+def on_user_message(conv: int) -> int:
+    """A message in a helper counts as progress for its parent."""
+    owner = parent_of(conv)
+    if owner is not None:
+        on_progress(owner)
+        return 0
+    return _reset_fuse(conv, user=True)
 
 
 def pause_results(conv_id: int) -> None:

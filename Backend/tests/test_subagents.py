@@ -1,7 +1,7 @@
 """Sub-agents (agentic/subagents.py, routes/subagent_routes.py): a CLI main
 agent starts hidden child chats that run in the background; each child turn's
 result reaches the parent as one queued input that wakes an idle parent; depth
-1; a fuse of 10 automatic parent turns without a user message; stop and delete
+1; a fuse of 10 automatic parent turns without progress; stop and delete
 cascade to children. Every runner is a fake; no CLI or provider starts, and
 `network_guard` fails a test on any connection it did not stub."""
 import asyncio
@@ -397,15 +397,22 @@ async def test_model_and_effort_are_checked_against_the_catalog_and_registry(env
 
 
 # ── the fuse ─────────────────────────────────────────────────────────────────
+async def _repeat_reports(env, parent, held_text):
+    """One assignment, no further progress after the first completion."""
+    helper = await _start(env, parent)
+    await _idle()
+    for _ in range(subagents.FUSE_LIMIT - 1):
+        subagents.message(parent, helper["agent_id"], "report again")
+        await _idle()
+    _Runner.replies[helper["chat_id"]] = held_text
+    subagents.message(parent, helper["agent_id"], "one more report")
+    await _idle()
+
+
 async def test_the_fuse_holds_the_eleventh_automatic_parent_turn_until_a_user_message(env):
     parent = _main(env)
-    for i in range(subagents.FUSE_LIMIT):
-        await _start(env, parent, name=f"a{i}")
-        await _idle()
-    assert len(_Runner.of(parent)) == subagents.FUSE_LIMIT
-    eleventh = await _start(env, parent, name="on-birinci")
-    _Runner.replies[eleventh["chat_id"]] = "ON BIRINCI SONUC"
-    await _idle()
+    await _repeat_reports(env, parent, "ON BIRINCI SONUC")
+    assert len(_results(env.db, parent)) == subagents.FUSE_LIMIT + 1
     # Stored and shown, but no parent turn ran on it.
     assert len(_Runner.of(parent)) == subagents.FUSE_LIMIT
     assert any("ON BIRINCI SONUC" in c for c in _results(env.db, parent))
@@ -577,12 +584,8 @@ async def test_B1_a_child_runs_where_its_parent_ran_when_it_was_started(env, tmp
 
 async def test_B2_a_held_result_survives_compaction_and_rides_the_users_turn(env):
     parent = _main(env)
-    for i in range(subagents.FUSE_LIMIT):
-        await _start(env, parent, name=f"a{i}")
-        await _idle()
-    held = await _start(env, parent, name="tutulan")
-    _Runner.replies[held["chat_id"]] = "TUTULAN SONUC"
-    await _idle()
+    await _repeat_reports(env, parent, "TUTULAN SONUC")
+    assert env.db.count_held_results(parent) == 1
     assert env.db.compact_conversation(parent, "OZET", through_id=subagents.max_message_id(parent))
     assert any("TUTULAN SONUC" in c for c in _results(env.db, parent))
     await _http_turn(env, parent, "devam")

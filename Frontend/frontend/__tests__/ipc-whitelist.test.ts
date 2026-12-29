@@ -107,8 +107,10 @@ describe('IPC Whitelist — Set doğruluğu', () => {
   // 49 -> 51: the desktop sign-in panel starts and stops its dedicated PTY.
   // 51 -> 52: git-original, a file's text in the last commit for the change view.
   // 52 -> 53: the user's own words to a helper, sent with the UI secret the renderer never sees.
-  it('contains exactly 53 channels', () => {
-    expect(ALLOWED_INVOKE_CHANNELS.size).toBe(53)
+  // 53 -> 54: Continue is authenticated in the main process just like subagent-say.
+  it('contains exactly 54 channels', () => {
+    expect(ALLOWED_INVOKE_CHANNELS.size).toBe(54)
+    expect(() => assertAllowedInvokeChannel('subagent-continue')).not.toThrow()
     expect(ALLOWED_INVOKE_CHANNELS.has('ui-language-set')).toBe(true)
     expect(() => assertAllowedInvokeChannel('ui-language-set')).not.toThrow()
     expect(ALLOWED_INVOKE_CHANNELS.has('computer-use')).toBe(true)

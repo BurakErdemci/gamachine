@@ -224,6 +224,14 @@ def consume_ticket(conv_id: int) -> bool:
     return True
 
 
+def task_pending(conv_id: int) -> bool:
+    """A task wake may already be in a renderer frame awaiting its claim."""
+    from agentic.mailbox import is_mail_notice
+    entry = _QUEUES.get(conv_id)
+    return any(not is_mail_notice(n) for notices in (
+        entry.notices if entry else (), _TICKET_NOTICES.get(conv_id, ())) for n in notices)
+
+
 def pending(conv_id: int) -> int:
     e = _QUEUES.get(conv_id)
     return len(e.notices) if e else 0

@@ -164,6 +164,7 @@ export function helperDoing(h: Pick<Helper, 'status' | 'chat_id' | 'progress' | 
   if (h.status === 'idle') return p?.phase === 'queued' ? { phase: 'wait', key: 'crew.queued' } : { phase: 'idle', key: 'helper.st.idle' };
   switch (p?.phase) {
     case 'queued': return { phase: 'wait', key: 'crew.queued' };
+    case 'waiting_background': return { phase: 'wait', key: 'helper.doing.background' };
     case 'lane_starting': return { phase: 'wait', key: 'crew.lane' };
     case 'lane_failed': return { phase: 'fail', key: 'crew.laneFailed' };
     case 'running_tool': return p.step ? stepDoing(p.step.tool, undefined, p.step.target ?? '') : { phase: 'run', key: 'now.tool' };

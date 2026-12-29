@@ -74,6 +74,12 @@ describe('helper strip', () => {
     expect(line.querySelector('svg')).toBeTruthy()
   })
 
+  it('shows a background wait even after the idle threshold', () => {
+    strip([helper({ name: 'builder', progress: { phase: 'waiting_background', idle_s: 180 } })])
+    expect(screen.getByTestId('helper-doing').textContent).toBe('waiting for its background work')
+    expect(screen.getByTestId('helper-chip-builder').querySelector('.crew-x')).toBeTruthy()
+  })
+
   it('waiting on an approval: "Needs you" and the wait in m:ss', () => {
     strip([helper({ name: 'tester', progress: { ...helper({ name: 'x' }).progress!, phase: 'waiting_approval', step: null, card: { title: 'Run a command', waiting_s: 14 } } })])
     const chip = screen.getByTestId('helper-chip-tester')

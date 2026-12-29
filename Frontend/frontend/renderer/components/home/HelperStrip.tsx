@@ -22,7 +22,7 @@ const STATUS_WORD: Record<HelperShown, string> = {
   stale: 'helper.st.stale', started: 'crew.started',
 };
 
-const KNOWN_PHASES: ReadonlySet<string> = new Set(['thinking', 'writing', 'running_tool', 'waiting_approval', 'queued', 'lane_starting', 'lane_failed']);
+const KNOWN_PHASES: ReadonlySet<string> = new Set(['thinking', 'writing', 'running_tool', 'waiting_approval', 'waiting_background', 'queued', 'lane_starting', 'lane_failed']);
 
 export const shownStatus = (h: Helper, asking?: ReadonlySet<number>): HelperShown =>
   h.stale ? 'stale' : (h.status === 'running' || h.status === 'idle') && (asking?.has(h.chat_id) || h.progress?.phase === 'waiting_approval')
@@ -71,6 +71,7 @@ export function doingLine(h: Helper, t: T, drift = 0, asking?: ReadonlySet<numbe
     return { text: `${t('helper.doing.asks')} · ${clock(waited)}`, tone: 'asks' };
   }
   if (h.status === 'running' || (h.status === 'idle' && p?.phase === 'queued')) {
+    if (p?.phase === 'waiting_background') return { text: t('helper.doing.background') };
     if (p?.phase === 'queued') return { text: t('helper.doing.queued') };
     if (p?.phase === 'lane_failed') {
       const why = stripBidi(p.lane?.reason || '').slice(0, 120);
