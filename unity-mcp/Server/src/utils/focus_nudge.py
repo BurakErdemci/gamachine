@@ -59,6 +59,7 @@ class _FrontmostAppInfo:
 
     name: str
     bundle_id: str | None = None  # macOS only: bundle identifier for precise activation
+    hwnd: int | None = None  # Windows titles can change while Unity is active.
 
     def __str__(self) -> str:
         return self.name
@@ -356,90 +357,71 @@ end tell
 
 
 def _get_frontmost_app_windows() -> _FrontmostAppInfo | None:
-    """Get the title of the frontmost window on Windows."""
+    """Keep the original window handle even if its title changes during a nudge."""
+    import ctypes
+    from ctypes import wintypes
+
     try:
-        # PowerShell command to get active window title
-        script = '''
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class Win32 {
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")]
-    public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder text, int count);
-}
-"@
-$hwnd = [Win32]::GetForegroundWindow()
-$sb = New-Object System.Text.StringBuilder 256
-[Win32]::GetWindowText($hwnd, $sb, 256)
-$sb.ToString()
-'''
-        result = subprocess.run(
-            ["powershell", "-Command", script],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode == 0:
-            return _FrontmostAppInfo(name=result.stdout.strip())
-    except Exception as e:
+        user32 = ctypes.windll.user32
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        hwnd = user32.GetForegroundWindow()
+        if hwnd:
+            title = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(wintypes.HWND(hwnd), title, len(title))
+            return _FrontmostAppInfo(name=title.value, hwnd=hwnd)
+    except (AttributeError, OSError) as e:
         logger.debug(f"Failed to get frontmost window: {e}")
     return None
 
 
-def _focus_app_windows(window_title: str) -> bool:
-    """Focus a window by title on Windows. For Unity, uses Unity Editor pattern."""
+def _windows_user_active() -> bool:
+    """Treat unknown input state as active. Both tick counters wrap at 32 bits."""
+    import ctypes
+    from ctypes import wintypes
+
+    class LastInputInfo(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
     try:
-        # For Unity, we use a pattern match since the title varies
-        if window_title == "Unity":
-            script = '''
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class Win32 {
-    [DllImport("user32.dll")]
-    public static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")]
-    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-}
-"@
-$unity = Get-Process | Where-Object {$_.MainWindowTitle -like "*Unity*"} | Select-Object -First 1
-if ($unity) {
-    [Win32]::ShowWindow($unity.MainWindowHandle, 9)
-    [Win32]::SetForegroundWindow($unity.MainWindowHandle)
-}
-'''
+        info = LastInputInfo()
+        info.cbSize = ctypes.sizeof(info)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+            return True
+        idle_ms = (ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF
+        return idle_ms < 60_000
+    except (AttributeError, OSError):
+        return True
+
+
+def _focus_app_windows(app: _FrontmostAppInfo) -> bool:
+    """Check for new input after looking up Unity, never when returning focus."""
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        if app.hwnd:
+            hwnd = wintypes.HWND(app.hwnd)
+        elif app.name == "Unity":
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 'Get-Process Unity | Where-Object {$_.MainWindowHandle -ne 0} | '
+                 'Select-Object -First 1 -ExpandProperty MainWindowHandle'],
+                capture_output=True, text=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if result.returncode or not result.stdout.strip():
+                return False
+            hwnd = wintypes.HWND(int(result.stdout.strip()))
+            if not hwnd.value or _windows_user_active():
+                return False
         else:
-            # Try to find window by title - escape special PowerShell characters
-            safe_title = window_title.replace("'", "''").replace("`", "``")
-            script = f'''
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class Win32 {{
-    [DllImport("user32.dll")]
-    public static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")]
-    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-}}
-"@
-$proc = Get-Process | Where-Object {{$_.MainWindowTitle -eq '{safe_title}'}} | Select-Object -First 1
-if ($proc) {{
-    [Win32]::ShowWindow($proc.MainWindowHandle, 9)
-    [Win32]::SetForegroundWindow($proc.MainWindowHandle)
-}}
-'''
-        result = subprocess.run(
-            ["powershell", "-Command", script],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        return result.returncode == 0
+            return False
+        user32 = ctypes.windll.user32
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        return bool(user32.SetForegroundWindow(hwnd))
     except Exception as e:
-        logger.debug(f"Failed to focus window {window_title}: {e}")
-    return False
+        logger.debug(f"Failed to focus window {app}: {e}")
+        return False
 
 
 def _get_frontmost_app_linux() -> _FrontmostAppInfo | None:
@@ -516,7 +498,7 @@ def _focus_app(
     if system == "Darwin":
         return _focus_app_macos(app_info.name, unity_project_path, app_info.bundle_id)
     elif system == "Windows":
-        return _focus_app_windows(app_info.name)
+        return _focus_app_windows(app_info)
     elif system == "Linux":
         return _focus_app_linux(app_info.name)
     return False
@@ -565,6 +547,10 @@ async def nudge_unity_focus(
         logger.debug(f"Skipping nudge - too soon since last nudge (interval: {current_interval:.1f}s)")
         return False
 
+    # Scheduled nudges may run much later than the poll that requested them.
+    if platform.system() == "Windows" and _windows_user_active():
+        return False
+
     # Get current frontmost app
     original_app = _get_frontmost_app()
     if original_app is None:
@@ -583,6 +569,20 @@ async def nudge_unity_focus(
     if not _focus_app("Unity", unity_project_path):
         logger.warning(f"Failed to focus Unity{project_info}")
         return False
+
+    if platform.system() == "Windows":
+        _last_nudge_time = now
+        _consecutive_nudges += 1
+        try:
+            remaining = focus_duration_s
+            while remaining > 0 and not _windows_user_active():
+                interval = min(remaining, 0.1)
+                await asyncio.sleep(interval)
+                remaining -= interval
+        finally:
+            if not _focus_app(original_app):
+                logger.warning(f"Failed to return focus to {original_app}")
+        return True
 
     # Wait for window switch animation to complete before starting timer
     # macOS activate is asynchronous, so Unity might not be visible yet
@@ -617,6 +617,7 @@ def should_nudge(
     last_update_unix_ms: int | None,
     current_time_ms: int | None = None,
     stall_threshold_ms: int = 3_000,
+    mode: str | None = None,
 ) -> bool:
     """
     Determine if we should nudge Unity based on test job state.
@@ -628,6 +629,7 @@ def should_nudge(
 
     Args:
         status: Job status ("running", "succeeded", "failed")
+        mode: Unity test mode, when reported by the editor.
         editor_is_focused: Whether Unity reports being focused
         last_update_unix_ms: Last time the job was updated (Unix ms)
         current_time_ms: Current time (Unix ms), or None to use current time
@@ -643,6 +645,10 @@ def should_nudge(
 
     # Only nudge unfocused Unity
     if editor_is_focused:
+        return False
+
+    # The editor drives PlayMode frames in the background on Windows.
+    if platform.system() == "Windows" and (mode == "PlayMode" or _windows_user_active()):
         return False
 
     # Check if job appears stalled

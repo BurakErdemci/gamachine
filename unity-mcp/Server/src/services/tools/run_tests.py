@@ -453,6 +453,7 @@ async def get_test_job(
                 status=status,
                 editor_is_focused=editor_is_focused,
                 last_update_unix_ms=last_update_unix_ms,
+                mode=data.get("mode"),
                 current_time_ms=current_time_ms,
                 # Use default stall_threshold_ms (3s)
             ):
@@ -495,6 +496,7 @@ async def get_test_job(
             status=status,
             editor_is_focused=editor_is_focused,
             last_update_unix_ms=last_update_unix_ms,
+            mode=data.get("mode"),
             current_time_ms=current_time_ms,
         ):
             logger.info(f"Test job {job_id} appears stalled (unfocused Unity), scheduling background nudge...")

@@ -10,11 +10,17 @@ from utils.focus_nudge import (
     reset_nudge_backoff,
     nudge_unity_focus,
     _is_available,
+    _windows_user_active,
 )
 
 
 class TestShouldNudge:
     """Tests for should_nudge() decision logic."""
+
+    @pytest.fixture(autouse=True)
+    def idle_user(self):
+        with patch("utils.focus_nudge._windows_user_active", return_value=False):
+            yield
 
     def test_returns_false_when_not_running(self):
         assert should_nudge(status="succeeded", editor_is_focused=False, last_update_unix_ms=0, current_time_ms=99999) is False
@@ -49,6 +55,81 @@ class TestShouldNudge:
 
     def test_returns_false_for_cancelled_status(self):
         assert should_nudge(status="cancelled", editor_is_focused=False, last_update_unix_ms=0, current_time_ms=99999) is False
+
+
+class TestWindowsInput:
+    @pytest.mark.parametrize(
+        ("success", "last", "now", "active"),
+        [(True, 123, 200, True), (True, 0xFFFFFFF0, 100, True),
+         (True, 500, 60500, False), (False, 0, 100000, True)],
+    )
+    def test_input_age_including_tick_rollover_and_api_failure(self, success, last, now, active):
+        def read_input(pointer):
+            pointer._obj.dwTime = last
+            return success
+
+        with patch("ctypes.windll", create=True) as api:
+            api.user32.GetLastInputInfo.side_effect = read_input
+            api.kernel32.GetTickCount.return_value = now
+            assert _windows_user_active() is active
+
+    @pytest.mark.parametrize("updated", [0, None])
+    def test_typing_blocks_even_stalled_jobs(self, updated):
+        with patch("utils.focus_nudge.platform.system", return_value="Windows"), \
+             patch("utils.focus_nudge._windows_user_active", return_value=True):
+            assert not should_nudge("running", False, updated, current_time_ms=99999)
+
+    @pytest.mark.asyncio
+    async def test_forced_nudge_checks_input_again_before_switching(self):
+        with patch("utils.focus_nudge.platform.system", return_value="Windows"), \
+             patch("utils.focus_nudge._is_available", return_value=True), \
+             patch("utils.focus_nudge._windows_user_active", return_value=True), \
+             patch("utils.focus_nudge._get_frontmost_app") as frontmost:
+            assert not await nudge_unity_focus(force=True)
+            frontmost.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_typing_during_nudge_returns_to_original_window(self):
+        with patch("utils.focus_nudge.platform.system", return_value="Windows"), \
+             patch("utils.focus_nudge._is_available", return_value=True), \
+             patch("utils.focus_nudge._windows_user_active", return_value=False) as active, \
+             patch("utils.focus_nudge.asyncio.sleep", new_callable=AsyncMock) as sleep, \
+             patch("subprocess.CREATE_NO_WINDOW", 0, create=True), \
+             patch("subprocess.run") as run, patch("ctypes.windll", create=True) as api:
+            api.user32.GetForegroundWindow.return_value = 202
+            api.user32.IsIconic.return_value = False
+            run.return_value.returncode = 0
+            run.return_value.stdout = "101"
+
+            def start_typing(_duration):
+                active.return_value = True
+
+            sleep.side_effect = start_typing
+            assert await nudge_unity_focus(focus_duration_s=10, force=True)
+            assert [c.args[0].value for c in api.user32.SetForegroundWindow.call_args_list] == [101, 202]
+            assert sum(c.args[0] for c in sleep.await_args_list) < 1
+
+    @pytest.mark.asyncio
+    async def test_input_during_unity_lookup_prevents_activation(self):
+        with patch("utils.focus_nudge.platform.system", return_value="Windows"), \
+             patch("utils.focus_nudge._is_available", return_value=True), \
+             patch("utils.focus_nudge._windows_user_active", side_effect=[False, True]), \
+             patch("subprocess.CREATE_NO_WINDOW", 0, create=True), \
+             patch("subprocess.run") as run, patch("ctypes.windll", create=True) as api:
+            api.user32.GetForegroundWindow.return_value = 202
+            run.return_value.returncode = 0
+            run.return_value.stdout = "101"
+            assert not await nudge_unity_focus(force=True)
+            run.assert_called_once()
+            api.user32.ShowWindow.assert_not_called()
+            api.user32.SetForegroundWindow.assert_not_called()
+
+    @pytest.mark.parametrize("system", ["Windows", "Darwin", "Linux"])
+    def test_only_windows_playmode_uses_background_frames_when_idle(self, system):
+        with patch("utils.focus_nudge.platform.system", return_value=system), \
+             patch("utils.focus_nudge._windows_user_active", return_value=False):
+            assert should_nudge("running", False, None, mode="PlayMode") == (system != "Windows")
+            assert should_nudge("running", False, None, mode="EditMode")
 
 
 class TestResetNudgeBackoff:
