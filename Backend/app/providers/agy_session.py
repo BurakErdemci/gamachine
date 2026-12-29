@@ -15,7 +15,7 @@ from typing import AsyncGenerator, Dict, Optional
 
 from agy_step_gate import BALANCED_MODE, SIDE_MODE
 from .agy_provider import AgyProvider, AgyStepGateError, _gate_write_failed, chat_profile_home, gate_state_path
-from .cli_base import BaseCLIProvider, _CREATE_NO_WINDOW, accept_queued_turn, build_spawn_env, cli_job
+from .cli_base import BaseCLIProvider, _CREATE_NO_WINDOW, build_spawn_env, cli_job
 from .saglayici_sahipligi import SaglayiciSahipligi, oturumu_kapat
 from .text_blocks import block_break
 from secret_redaction import redact_secrets
@@ -1570,8 +1570,6 @@ class AgyStreamSession(SaglayiciSahipligi):
                                 and step["conversation_id"] != self.session_id):
                             continue
                         self._remember_id(step.get("conversation_id"))
-                        if step.get("step_type") == "user_input" and step.get("state") == "DONE":
-                            accept_queued_turn(self.conversation_id)
                         if step.get("step_type") != "agent_response" and (held := replay.end()):
                             yield text_event(held)
                         if step.get("step_type") == "agent_response":
@@ -1654,8 +1652,6 @@ class AgyStreamSession(SaglayiciSahipligi):
                         if result.get("status") != "SUCCESS":
                             raise RuntimeError(str(result.get("error") or result.get("response")
                                                    or f"agy result status: {result.get('status')}"))
-                        # Some versions omit the user_input step.
-                        accept_queued_turn(self.conversation_id)
                         # A failing result leaves held text to the except path.
                         if held := replay.end():
                             yield text_event(held)

@@ -21,7 +21,8 @@ TOKEN = "app-token-for-410-routes"
 @pytest.mark.parametrize("method,path", [
     ("GET", "/subagents/list"), ("GET", "/subagents/fuse"), ("POST", "/subagents/continue"),
     ("POST", "/subagents/stop"), ("GET", "/conversations/12/queue"),
-    ("DELETE", "/conversations/12/queue/881"),
+    ("DELETE", "/conversations/12/queue/881"), ("POST", "/conversations/12/queue"),
+    ("DELETE", "/conversations/12/queue"),
 ])
 def test_the_410_routes_are_allowed(method, path):
     assert d.http_allowed(method, path) is True
@@ -29,8 +30,7 @@ def test_the_410_routes_are_allowed(method, path):
 
 @pytest.mark.parametrize("method,path", [
     ("POST", "/subagents/start"), ("POST", "/subagents/message"), ("GET", "/subagents/models"),
-    ("GET", "/subagents/result"), ("DELETE", "/subagents/list"), ("POST", "/conversations/12/queue"),
-    ("DELETE", "/conversations/12/queue"), ("PUT", "/agent-settings/script-tool"),
+    ("GET", "/subagents/result"), ("DELETE", "/subagents/list"), ("POST", "/chat-inject/12"), ("PUT", "/agent-settings/script-tool"),
 ])
 def test_the_agents_own_routes_stay_closed(method, path):
     assert d.http_allowed(method, path) is False
@@ -85,9 +85,9 @@ async def test_the_phone_lists_stops_continues_and_withdraws(env, phone):
 
     mid = env.db.add_turn_input(parent, "user", "telefondan sıradaki", "user")
     status, body = await _http(phone, "GET", f"/conversations/{parent}/queue", 5)
-    assert status == 200 and [q["id"] for q in body["queue"]] == [mid]
+    assert status == 200 and [q["id"] for q in body["items"]] == [mid]
     status, body = await _http(phone, "DELETE", f"/conversations/{parent}/queue/{mid}", 6)
-    assert status == 200 and body["status"] == "withdrawn" and body["queue"] == []
+    assert status == 200 and body == {"item": {"message": "telefondan sıradaki"}}
 
 
 async def test_the_routes_check_the_chat_through_the_phone_too(env, phone):

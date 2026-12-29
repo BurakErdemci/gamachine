@@ -30,7 +30,8 @@ def create_server() -> MCPServer:
 
 
 def main():
-    create_server().run(transport="stdio")
+    from unity_ai_mcp.waiting_messages import install
+    install(create_server()).run(transport="stdio")
 
 
 if __name__ == "__main__":

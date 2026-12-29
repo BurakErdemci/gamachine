@@ -296,7 +296,7 @@ async def test_a_message_to_a_running_child_queues_to_its_next_turn(env):
     await asyncio.sleep(0.02)
     sent = await _post(env, "/subagents/message", conversation_id=parent,
                        agent_id=started["agent_id"], text="Bir de testleri say.")
-    assert sent["status"] == "queued" and "next turn boundary" in sent["text"]
+    assert sent["status"] == "queued" and "next tool boundary" in sent["text"]
     assert len(_Runner.of(child)) == 1
     _Runner.holds[child].set()
     await _idle(parent, child)

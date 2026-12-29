@@ -319,7 +319,8 @@ def from_env(root: Optional[Path] = None) -> ConnectorsServer:
 
 
 async def serve(server: ConnectorsServer) -> None:
-    lowlevel = server.lowlevel()
+    from unity_ai_mcp.waiting_messages import install
+    lowlevel = install(server).lowlevel()
     async with stdio_server() as (read, write):
         await lowlevel.run(read, write, lowlevel.create_initialization_options())
 

@@ -3,20 +3,19 @@ import inspect
 import json
 import os
 import re
-import sqlite3
 import threading
 import types
 import uuid
 from datetime import datetime, timedelta
 from typing import Dict, List, Any, Optional
 import logging
-from collections import defaultdict, deque
-from contextlib import closing
+from collections import defaultdict
 from time import time
-from weakref import WeakSet
+from typing import Literal
+from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, Header, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 import chat_files
@@ -49,7 +48,7 @@ from computer_use import platform as computer_platform
 from computer_use.platform import valid_app_id as valid_bundle_id
 from unity_ai_mcp import unity_project_presence
 from providers.agy_provider import AgyStepGateError
-from providers.cli_base import QueueReceipt, queued_turn
+from agentic import turn_input
 
 logger = logging.getLogger(__name__)
 
@@ -246,32 +245,15 @@ class _TurnRecord:
         return part
 
 
-class ChatInjectRequest(BaseModel):
-    # The cap of the chat message routes (schemas.ChatRequest).
-    message: str = Field(max_length=200_000)
+class QueueRequest(ChatRequest):
+    conversation_id: Optional[int] = None
+    user_id: Optional[int] = None
     client_id: str = Field(min_length=1, max_length=128)
-    queue_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
-
-
-class StreamChatRequest(ChatRequest):
-    queue_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
-    client_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
-
-
-async def _queued_events(events, receipt):
-    """Bind the receipt only while advancing this runner, never across SSE yields."""
-    try:
-        while True:
-            token = queued_turn.set(receipt)
-            try:
-                event = await anext(events)
-            except StopAsyncIteration:
-                return
-            finally:
-                queued_turn.reset(token)
-            yield event
-    finally:
-        await events.aclose()
+    kind: Literal["message", "command"] = "message"
+    when: Literal["next", "now"] = "next"
+    origin: Literal["user"] = "user"
+    browser_context: Any = None
+    model_config = {"extra": "allow"}
 
 
 class _TurnReply:
@@ -292,7 +274,10 @@ class _TurnReply:
         self._after_tool = False
 
     def add(self, event) -> None:
-        if event.type == "text":
+        if event.type == "user_injected":
+            self._streamed = self._response = ""
+            self._after_tool = False
+        elif event.type == "text":
             self._streamed += (event.data or {}).get("content") or ""
         elif event.type in self._RESETS:
             self._streamed = ""
@@ -791,7 +776,6 @@ class _Accepted:
         self.mail_depth = mail_depth
         self.mail_rows = mail_rows
         self.user_row = user_row
-        self.receipt = None
         # The rows this turn's request stored as its input.
         self.own_rows = own_rows or []
 
@@ -861,103 +845,31 @@ CONNECTOR_HALTED_REASON = "The user pressed Stop in this chat. Do not call conne
 
 
 def create_conversation_router(db, progress_store=None):  # Kept only for call compatibility.
-    router = APIRouter()
-    # Receipt history survives stream loss and transcript compaction. Like
-    # the turn ring it is process-local and contains no submitted text.
-    queue_history = defaultdict(lambda: deque(maxlen=512))
-    # Only a live provider, gate or request should keep an attempt pending.
-    pending_receipts = defaultdict(WeakSet)
-    queue_listeners = set()
-    # If an HTTP stream disconnects at the turn gate, its stored row can be
-    # claimed by a later or background turn. Follow the row, not the socket.
-    waiting_receipts = defaultdict(dict)
-    # A returned opening remains a draft. A later attempt replaces only its
-    # own row, even if two drafts have identical text.
-    draft_rows = {}
-    # User rows normally have no provider. Mark drafts until handoff so a
-    # transcript read can hide them after restart without a second DB read.
-    draft_provider = "__queued_opening__"
+    @asynccontextmanager
+    async def resume_inputs(app):
+        for cid in db.restart_inputs():
+            turn_runner.kick(cid)
+        yield
 
-    def store_opening(turn, request):
-        conv = turn.conversation_id
-        key = request.queue_id
-        with closing(sqlite3.connect(db.db_path)) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute("CREATE TABLE IF NOT EXISTS queued_openings ("
-                         "conversation_id INTEGER, queue_id TEXT, client_id TEXT, message_id INTEGER UNIQUE, "
-                         "PRIMARY KEY (conversation_id, queue_id))")
-            conn.execute("CREATE TRIGGER IF NOT EXISTS remove_queued_opening AFTER DELETE ON messages "
-                         "BEGIN DELETE FROM queued_openings WHERE message_id = OLD.id; END")
-            old = draft_rows[conv].get(key)
-            if old is not None:
-                conn.execute("DELETE FROM messages WHERE conversation_id = ? AND id = ?", (conv, old))
-            row, _ = db.insert_message_in(conn, conv, "user", turn.message, provider=draft_provider)
-            conn.execute("INSERT INTO queued_openings VALUES (?, ?, ?, ?)", (conv, key, request.client_id, row))
-        draft_rows[conv][key] = row
-        return row
+    router = APIRouter(lifespan=resume_inputs)
+    queue_listeners = set()
+
+    def publish_queue(cid, frame):
+        if frame["type"] == "context_usage":
+            if not queue_listeners:
+                return
+            frame = _context_usage_payload(db, cid, reading=frame["reading"])
+        for listener in tuple(queue_listeners):
+            listener(cid, frame)
+
+    turn_input.configure(db, publish_queue)
 
     def visible_messages(conv):
         messages = db.get_conversation_messages(conv)
-        hidden = set(draft_rows.get(conv, {}).values())
         if not isinstance(messages, list):
             return messages
-        return [m for m in messages if m.get("id") not in hidden and m.get("provider") != draft_provider]
-
-    def check_queue_attempt(conv_id, key):
-        recover_openings(conv_id)
-        if any(item.queue_id == key and item.frame is None for item in pending_receipts.get(conv_id, ())):
-            raise HTTPException(status_code=409, detail="The queued message is still pending.")
-        if any(item["queue_id"] == key and item["type"] == "queued_consumed"
-               for item in queue_history.get(conv_id, ())):
-            raise HTTPException(status_code=409, detail="The queued message was already consumed.")
-
-    def publish_queue(conv_id, frame):
-        queue_history[conv_id].append(dict(frame))
-        if frame["type"] == "queued_consumed":
-            row = draft_rows.get(conv_id, {}).pop(frame["queue_id"], None)
-            if row is not None:
-                with closing(sqlite3.connect(db.db_path)) as conn, conn:
-                    # A retry injected into a live turn has its own transcript
-                    # split. Only an opening consumes the stored row in place.
-                    conn.execute("DELETE FROM messages WHERE id = ? AND conversation_id = ? "
-                                 "AND EXISTS (SELECT 1 FROM queued_openings WHERE message_id = ? AND client_id <> ?)",
-                                 (row, conv_id, row, frame["client_id"]))
-                    conn.execute("UPDATE messages SET provider = NULL WHERE id = ? AND provider = ?",
-                                 (row, draft_provider))
-                    conn.execute("DELETE FROM queued_openings WHERE message_id = ?", (row,))
-        for listener in tuple(queue_listeners):
-            listener(conv_id, frame)
-
-    def new_receipt(conv_id, request):
-        receipt = QueueReceipt(conv_id, request.queue_id, request.client_id, publish_queue)
-        pending_receipts[conv_id].add(receipt)
-        return receipt
-
-    def recover_openings(conv, claimed=()):
-        """Load a chat once, only on queue access or when a turn took pending inputs."""
-        if conv in draft_rows:
-            return
-        path = getattr(db, "db_path", None)
-        if not isinstance(path, (str, os.PathLike)) or not os.path.isfile(os.fspath(path)):
-            draft_rows[conv] = {}
-            return
-        with closing(sqlite3.connect(path)) as conn:
-            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='queued_openings'").fetchone():
-                draft_rows[conv] = {}
-                return
-            rows = conn.execute(
-                "SELECT q.queue_id, q.client_id, q.message_id, t.id "
-                "FROM queued_openings q LEFT JOIN turn_inputs t ON t.message_id = q.message_id "
-                "WHERE q.conversation_id = ?", (conv,)
-            ).fetchall()
-        # A turn can be the first caller after restart. Claiming already
-        # removed its turn_inputs marks, but those rows still need receipts.
-        draft_rows[conv] = {key: row for key, _, row, _ in rows}
-        for key, attempt, row, parked in rows:
-            if parked is not None or row in claimed:
-                receipt = QueueReceipt(conv, key, attempt, publish_queue)
-                pending_receipts[conv].add(receipt)
-                waiting_receipts[conv][row] = receipt
+        hidden = set(db.pending_turn_input_ids(conv))
+        return [m for m in messages if m.get("id") not in hidden]
 
     _mcp_pending: dict = {}   # gate_id → {tool, params, workspace_path}
     _computer_session_grants: set[tuple[int, str]] = set()
@@ -1642,13 +1554,19 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         except Exception:
             logger.exception("[mailbox] conv=%s detached reply not forwarded", cid)
 
-    def _save_injected_split(cid, before, text, model=None, provider="claude"):
+    def _save_injected_split(cid, before, text, model=None, provider="claude", row_ids=None):
         """A message sent into a running turn: the assistant text so far, then
         the user message, so a reload shows them in the order they happened."""
-        if before and before.strip():
+        if row_ids:
+            row_id = db.record_injection(cid, row_ids, before or "", provider, model)
+            if row_id:
+                turn_events.RING.agent_reply_saved(cid, row_id)
+            turn_input.changed(cid)
+        elif before and before.strip():
             row_id = db.add_message(cid, "assistant", before, provider=provider, model=model)
             turn_events.RING.agent_reply_saved(cid, row_id)
-        db.add_message(cid, "user", text)
+        if not row_ids:
+            db.add_message(cid, "user", text)
         if subagents.on_user_message(cid):
             turn_runner.kick(cid)
 
@@ -1657,7 +1575,9 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
             if subagents.is_child(cid):
                 subagents.unheard_turn_ended(cid, reply, error, cancelled, unprompted)
         finally:
+            turn_input.cleanup(cid)
             turn_runner.end_detached(cid)
+            turn_runner.kick(cid)
 
     try:
         from providers.claude_sdk_session import (set_db_saver, set_inject_saver,
@@ -1904,8 +1824,8 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
                         frame = pending_remote if pending_remote is not None else remote_q.get_nowait()
                         pending_remote = None
                         # CHANNEL is shared by every stream: a chat's image goes only to its owner's.
-                        if frame.get("type") in (chat_files.FRAME_TYPE, "queued_consumed", "queued_returned",
-                                                "user_injected", "user_injected_dropped") and not frame_owned(frame):
+                        if frame.get("type") in (chat_files.FRAME_TYPE, "queue_changed",
+                                                "context_usage", "user_injected") and not frame_owned(frame):
                             continue
                         last_frame = time()
                         yield "data: " + json.dumps(frame) + "\n\n"
@@ -1982,40 +1902,78 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         require_conversation_owner(db, x_session_token, conv_id)
         return visible_messages(conv_id)
 
-    @router.get("/conversations/{conv_id}/queue")
-    async def get_turn_queue(conv_id: int, x_session_token: str = Header(alias="X-Session-Token")):
-        """The chat's user messages accepted for a later turn and not taken by
-        one yet (turn_inputs), in the order they will run. A chat-stream
-        request still waiting at the gate is not listed (routes/SUBAGENTS_API.md)."""
+    @router.post("/conversations/{conv_id}/queue")
+    async def enqueue(conv_id: int, body: QueueRequest, x_session_token: str = Header(alias="X-Session-Token"),
+                      x_ui_lang: str | None = Header(default=None, alias="X-UI-Lang")):
         require_conversation_owner(db, x_session_token, conv_id)
         _refuse_side_chat(conv_id)
-        return {"conversation_id": conv_id, "queue": db.list_queued_user_inputs(conv_id)}
+        owner = db.get_conversation_owner(conv_id)
+        if body.conversation_id not in (None, conv_id) or body.user_id not in (None, owner):
+            raise HTTPException(403, "Mismatched chat or user")
+        request = body.model_dump()
+        request.update(conversation_id=conv_id, user_id=owner, ui_language=_stream_language(body, x_ui_lang))
+        if body.message.lstrip().startswith(("/", "!")):
+            request["kind"] = "command"
+        mid, fresh = db.enqueue_request(conv_id, request, lambda: _check_chat_rate_limit(owner))
+        state = "waiting"
+        if fresh:
+            turn_input.changed(conv_id)
+            from providers.claude_sdk_session import peek_session
+            session = peek_session(conv_id)
+            live = session is not None and getattr(session, "_turn_active", False) is True
+            from providers.codex_session import peek_session as peek_codex
+            codex = peek_codex(conv_id)
+            if not live and not (codex and codex.turn_live) and not turn_runner.busy(conv_id):
+                state = "started" if turn_runner.start_pending_turn(conv_id) == "started" else "waiting"
+            elif request["kind"] == "message" and body.when == "now":
+                if live:
+                    await session.deliver_waiting("now")
+                else:
+                    await stop_chat(conv_id)
+        elif mid not in db.pending_turn_input_ids(conv_id):
+            state = "started"
+        return {"id": mid, "client_id": body.client_id, "state": state}
+
+    @router.get("/conversations/{conv_id}/queue")
+    async def get_turn_queue(conv_id: int, x_session_token: str = Header(alias="X-Session-Token")):
+        require_conversation_owner(db, x_session_token, conv_id)
+        _refuse_side_chat(conv_id)
+        return {"items": db.list_queued_user_inputs(conv_id)}
+
+    def withdraw(conv_id, token, mid=None):
+        require_conversation_owner(db, token, conv_id)
+        _refuse_side_chat(conv_id)
+        outcome, rows = db.withdraw_inputs(conv_id, mid)
+        if outcome == "missing":
+            raise HTTPException(404, "Queued message not found.")
+        if outcome == "claimed":
+            return JSONResponse({"code": "claimed"}, status_code=409)
+        if outcome == "not_user":
+            raise HTTPException(409, detail={"code": outcome})
+        for row, _ in rows:
+            _end_turn_reply(conv_id, row, None, "stopped")
+        if rows:
+            turn_input.changed(conv_id)
+        return {"items": [item for _, item in rows]} if mid is None else {"item": rows[0][1]}
 
     @router.delete("/conversations/{conv_id}/queue/{input_id}")
     async def withdraw_turn_input(conv_id: int, input_id: int,
                                   x_session_token: str = Header(alias="X-Session-Token")):
-        """Remove from queue: the message and its pending mark go together, so a
-        withdrawn message never runs; 409 once a turn has taken it."""
-        require_conversation_owner(db, x_session_token, conv_id)
-        _refuse_side_chat(conv_id)
-        recover_openings(conv_id)
-        outcome = db.withdraw_turn_input(conv_id, input_id)
-        if outcome == "missing":
-            raise HTTPException(status_code=404, detail="Queued message not found.")
-        if outcome == "claimed":
-            raise HTTPException(status_code=409, detail={
-                "code": "claimed", "message": "A turn has already taken this message."})
-        if outcome == "not_user":
-            raise HTTPException(status_code=409, detail={
-                "code": "not_user", "message": "Only your own queued messages can be removed."})
-        # A terminal agent waiting on this message's reply learns that none comes.
-        receipt = waiting_receipts.get(conv_id, {}).pop(input_id, None)
-        if receipt:
-            draft_rows.get(conv_id, {}).pop(receipt.queue_id, None)
-            receipt.settle(False)
-        _end_turn_reply(conv_id, input_id, None, "stopped")
-        return {"status": "withdrawn", "id": input_id,
-                "queue": db.list_queued_user_inputs(conv_id)}
+        return withdraw(conv_id, x_session_token, input_id)
+
+    @router.delete("/conversations/{conv_id}/queue")
+    async def withdraw_all(conv_id: int, x_session_token: str = Header(alias="X-Session-Token")):
+        return withdraw(conv_id, x_session_token)
+
+    @router.post("/mcp-waiting/{conv_id}")
+    async def attach_waiting(conv_id: int, offer: str | None = None, x_session_token: str = Header(alias="X-Session-Token", default="")):
+        _check_token(x_session_token)
+        owner, why = _verified_mcp_owner(conv_id, x_session_token, allow_unprompted=False)
+        if owner != conv_id:
+            raise HTTPException(403, why)
+        if offer:
+            return {"confirmed": turn_input.confirm(conv_id, offer)}
+        return await turn_input.attach(conv_id)
 
     @router.get("/conversations/{conv_id}/model")
     async def get_conversation_model(conv_id: int, x_session_token: str = Header(alias="X-Session-Token")):
@@ -2192,10 +2150,6 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         # After the cards close above, so their card_closed events do not
         # outlive the chat; later writes for this id are ignored.
         turn_events.drop(conv_id)
-        queue_history.pop(conv_id, None)
-        pending_receipts.pop(conv_id, None)
-        waiting_receipts.pop(conv_id, None)
-        draft_rows.pop(conv_id, None)
         turn_runner.forget(conv_id)
         _waiting_rows.pop(conv_id, None)
         subagents.forget_progress(conv_id)
@@ -2579,7 +2533,7 @@ Max 300 kelime. Türkçe yaz.
         return await asyncio.shield(task)
 
     @router.post("/chat-stream")
-    async def chat_stream(request: StreamChatRequest, x_session_token: str = Header(alias="X-Session-Token"),
+    async def chat_stream(request: ChatRequest, x_session_token: str = Header(alias="X-Session-Token"),
                           x_ui_lang: str | None = Header(default=None, alias="X-UI-Lang")):
         """
         Agentic Architecture (Phase 3) için SSE tabanlı akış endpoint'i.
@@ -2602,16 +2556,9 @@ Max 300 kelime. Türkçe yaz.
         # Accepting stores this turn's input now, inside the request (its row,
         # wake ticket, mail claim; their errors stay HTTP errors). The turn
         # opens (history, runner) only once it holds the chat's gate.
-        queued = bool(getattr(request, "queue_id", None) and request.client_id and turn.origin == "user")
-        if queued:
-            check_queue_attempt(conv, request.queue_id)
-        accepted = _accept_turn(turn, request if queued else None)
+        accepted = _accept_turn(turn)
         accepted.turn_id = request.turn_id
-        if queued:
-            accepted.receipt = new_receipt(conv, request)
         if accepted.early is not None:
-            if accepted.receipt:
-                accepted.receipt.settle(False)
             return StreamingResponse(
                 localize_sse(_tag_sse_stream(accepted.early(), conv), turn.ui_language),
                 media_type="text/event-stream")
@@ -2623,24 +2570,10 @@ Max 300 kelime. Türkçe yaz.
                 # The window closed while this message waited: a background
                 # turn answers it instead of it going unanswered (nothing is
                 # marked when the chat was deleted meanwhile).
-                if accepted.receipt and (turn.files or turn.images or turn.videos or turn.editor_code):
-                    # The parked row contains only text. Leave the complete
-                    # prompt with its sender instead of running a partial copy.
-                    accepted.receipt.settle(False)
-                    _end_turn_reply(conv, accepted.user_row, None, "stopped")
-                    return
-                db.queue_turn_input(conv, accepted.user_row, "user")
-                if accepted.receipt:
-                    waiting_receipts[conv][accepted.user_row] = accepted.receipt
-                if turn.files and accepted.user_row in db.pending_turn_input_ids(conv):
-                    notice = (
-                        "Bağlantı kapandığı için sıradaki mesajın dosya ekleri modele ulaşmadı. "
-                        "Dosyaları yeniden ekleyip gönderin."
-                        if (turn.ui_language or turn.language) == "tr" else
-                        "The queued message's file attachments were not delivered because the connection closed. "
-                        "Attach the files again to send them."
-                    )
-                    db.add_message(conv, "system", notice)
+                body = request.model_dump()
+                body.update(ui_language=turn.ui_language, kind="command" if turn.message.lstrip().startswith(("/", "!")) else "message")
+                db.queue_turn_input(conv, accepted.user_row, "user", body)
+                turn_input.changed(conv)
         turn.on_abandon = _abandoned
         turn.queued_frame = _queued_frame(user_id, conv)
         frames = turn_runner.run_turn(turn, lambda t: _routed_turn(t, accepted))
@@ -2691,6 +2624,8 @@ Max 300 kelime. Türkçe yaz.
         if db.get_conversation_owner(conv_id) is None:
             raise ValueError(f"conversation {conv_id} does not exist")
         db.add_turn_input(conv_id, "user" if origin == "user" else "system", text, origin)
+        if origin == "user":
+            turn_input.changed(conv_id)
         # Helpers also receive agent-authored briefs with the user role.
         if origin == "user" and not subagents.is_child(conv_id):
             subagents.on_user_message(conv_id)
@@ -2728,13 +2663,11 @@ Max 300 kelime. Türkçe yaz.
             stream = _open_turn(turn, accepted, claimed, inflight)
         except Exception:
             logger.exception("[turn-gate] conv=%s turn not opened", turn.conversation_id)
-            if accepted and accepted.receipt:
-                accepted.receipt.settle(False)
-                yield f"data: {json.dumps(accepted.receipt.frame)}\n\n"
             if claimed:
                 # Nothing ran on them: they wait for the chat's next turn.
                 try:
                     db.restore_turn_inputs(turn.conversation_id, claimed)
+                    turn_input.changed(turn.conversation_id)
                     turn.claimed = False
                 except Exception:
                     logger.exception("[turn-gate] conv=%s claimed inputs not restored",
@@ -2817,9 +2750,9 @@ Max 300 kelime. Türkçe yaz.
                 subagents.flush_unheard(conv, record)
 
     turn_runner.set_executor(_routed_turn, accept=_accept_input,
-                             has_pending=_has_pending_inputs)
+                             has_pending=_has_pending_inputs, waiting_user=lambda cid: db.waiting_user(cid))
 
-    def _accept_turn(turn: turn_runner.TurnInput, queued_request=None) -> _Accepted:
+    def _accept_turn(turn: turn_runner.TurnInput) -> _Accepted:
         """The request-time part of an HTTP turn: wake ticket and mail claim,
         the user row and the human-presence bookkeeping."""
         from agentic import wake_queue
@@ -2916,8 +2849,7 @@ Max 300 kelime. Türkçe yaz.
             # notices stay: that work finished and still needs its continuation.
             wake_queue.drop_mail_notices(turn.conversation_id)
             wake_queue.reset_chain(turn.conversation_id)
-            _turn_user_row = (store_opening(turn, queued_request) if queued_request else
-                              db.add_message(turn.conversation_id, "user", turn.message))
+            _turn_user_row = db.add_message(turn.conversation_id, "user", turn.message)
             # Sub-agent results: the fuse resets, held results ride this turn.
             try:
                 subagents.on_user_message(turn.conversation_id)
@@ -2988,31 +2920,47 @@ Max 300 kelime. Türkçe yaz.
         # row stored later (the previous turn's answer) may follow them; the
         # history readers below take the LAST row as the turn's own input.
         _own_ids = list(accepted.own_rows) if accepted is not None else []
-        if turn.origin != "wake" and not (turn.http and _is_slash_command(turn_message)):
-            carried = list(db.claim_turn_inputs(conv))
+        if turn.origin != "wake" and not (turn.http and (
+                _is_slash_command(turn_message) or turn_message.lstrip().startswith("!"))):
+            carried = db.claim_turn_inputs(conv, opening=True, http=turn.http)
             claimed.extend(carried)
             turn.claimed = True
             if carried:
-                recover_openings(conv, {r["message_id"] for r in carried})
+                turn_input.changed(conv)
             _own_ids += [r["message_id"] for r in carried]
         if not turn.http:
             if not carried:
                 return None
-            # No human is here: the wake chain, mail notices and a
-            # computer-use Stop stay as they are.
             origins = {r["origin"] for r in carried}
             turn.origin = origins.pop() if len(origins) == 1 else "background"
             turn_message = "\n\n".join(r["content"] for r in carried)
             _turn_user_row = next((r["message_id"] for r in carried if r["role"] == "user"), None)
+            body = carried[0]["request"]
+            if body:
+                for key in ("language", "ui_language", "editor_code", "thinking_level", "images",
+                            "videos", "files", "effort_level", "ultracode"):
+                    if key in body:
+                        setattr(turn, key, body[key])
+                turn.user_id = user_id
+                turn.message = turn_message
+                _remember_turn_settings(turn)
+                wake_queue.drop_mail_notices(conv)
+                wake_queue.reset_chain(conv)
+                _computer_halted.discard(conv)
+                subagents.on_user_message(conv)
+                turn_message = _with_mentions(conv, user_id, turn_message)
+                if body.get("browser_context"):
+                    turn_message += "\n\n" + json.dumps(body["browser_context"], ensure_ascii=False)
             _begin_turn_reply(conv, _turn_user_row)
             carried = []
 
+        command = _is_slash_command(turn_message) or turn_message.lstrip().startswith("!")
         # Background tasks a Stop or a session close ended: one line in front
         # of this turn's message tells the model; the chat shows it as a system row.
         # A slash command must reach the CLI bare: the notice stays pending for
         # the next ordinary message.
         try:
-            if not _is_slash_command(turn_message):
+            if not command:
                 from providers.claude_sdk_session import (peek_session as _peek_claude,
                                                           take_reset_notice as _take_reset_notice)
                 _claude = _peek_claude(turn.conversation_id)
@@ -3027,7 +2975,7 @@ Max 300 kelime. Türkçe yaz.
         # A turn that fails before its stream starts still ends its record.
         try:
             if (not ticketed_wake and _turn_user_row is not None
-                    and not _is_slash_command(turn_message)):
+                    and not command):
                 team_rows = _claim_mail(conv, team_only=True)
                 if team_rows:
                     mail_note = mailbox.stored_text(team_rows)
@@ -3118,15 +3066,6 @@ Max 300 kelime. Türkçe yaz.
             _end_turn_reply(turn.conversation_id, _turn_user_row, None, "error")
             raise
 
-        receipt = accepted.receipt if accepted else None
-        for row in claimed:
-            waiting = waiting_receipts.get(conv, {}).pop(row["message_id"], None)
-            if waiting:
-                if receipt is None:
-                    receipt = waiting
-                else:
-                    receipt.carried.append(waiting)
-
         async def stream():
             _msg = "\n\n".join([combined_msg] + [r["content"] for r in carried])
             entry = _TurnRecord()
@@ -3155,10 +3094,10 @@ Max 300 kelime. Türkçe yaz.
             # tap feeds the turn-event ring for all of them.
             tap = turn_events.TurnTap(turn.conversation_id, _turn_agent, model_name,
                                       "wake" if ticketed_wake else ("user" if turn.http else turn.origin),
-                                      turn_id=accepted.turn_id if accepted else None)
+                                      turn_id=accepted.turn_id if accepted else
+                                      ((claimed[0].get("request") or {}).get("turn_id") if claimed else None))
             stop_reason = None
             runner_events = None
-            receipt_sent = False
             check_commit = None
             try:
                 check_commit = await subagents.watch_commits(
@@ -3172,28 +3111,17 @@ Max 300 kelime. Türkçe yaz.
                     # stored one, so the screen shows what the chat really got.
                     yield f"data: {json.dumps({'type': 'wake_message', 'content': mail_note})}\n\n"
                 runner_events = runner.run(_msg)
-                if receipt:
-                    runner_events = _queued_events(runner_events, receipt)
+                mcp = _turn_agent != "claude" and not _turn_agent.startswith("api-")
+                runner_events = turn_input.with_boundaries(conv, runner_events, mcp=mcp)
                 async for event in runner_events:
-                    if receipt and not receipt_sent:
-                        if event.type in ("done", "error") and not receipt.deferred:
-                            receipt.settle(False)
-                        if receipt.frame:
-                            for item in [receipt, *receipt.carried]:
-                                yield f"data: {json.dumps(item.frame)}\n\n"
-                            receipt_sent = True
-                    if event.type in ("queued_consumed", "queued_returned"):
-                        # A provider already published this receipt to wake
-                        # listeners. Preserve its exact place in the turn too.
-                        yield event.to_sse()
-                        continue
                     if event.type == "user_injected":
                         # A message sent into this turn reached the agent:
                         # the text so far, then that message, then the rest.
                         try:
                             _save_injected_split(turn.conversation_id, entry.split(),
                                                  (event.data or {}).get("text") or "",
-                                                 model=model_name, provider=_turn_agent)
+                                                 model=model_name, provider=_turn_agent,
+                                                 row_ids=event.data.get("row_ids"))
                         except Exception:
                             logger.exception("[chat-stream] injected message not stored")
                     entry.add(event)
@@ -3222,6 +3150,11 @@ Max 300 kelime. Türkçe yaz.
                     # elimizdeki tek ÖLÇÜLMÜŞ sayıyı hiç görmüyor.
                     if event.type == "turn_usage":
                         last_usage = event.data or None
+                    if event.type == "tool_result" and _turn_agent != "claude":
+                        reading = _live_context_reading(conv, chat_model.cli_family(provider_type, model_name),
+                                                        provider_type, model_name)
+                        if reading:
+                            turn_input.context_changed(conv, reading)
                     # Tur biterken CLI'ın oturum kimliğini SAKLA — bir sonraki
                     # açılışta transcript'i yeniden enjekte etmek yerine resume
                     # edebilmenin tek koşulu bu.
@@ -3323,9 +3256,6 @@ Max 300 kelime. Türkçe yaz.
                 # ve kütüphane detayları taşıyabiliyor. Tanı için tam traceback
                 # log'a yazılır, istemci sabit/anlaşılır bir mesaj görür.
                 logger.exception("Streaming hatası")
-                if receipt and not receipt_sent and not receipt.deferred:
-                    receipt.settle(False)
-                    yield f"data: {json.dumps(receipt.frame)}\n\n"
                 tap.end("error")
                 if not turn.http and not _bg_error_stored:
                     _store_background_error(turn)
@@ -3380,8 +3310,8 @@ Max 300 kelime. Türkçe yaz.
                         _turn_reply_detached[turn.conversation_id] = _turn_user_row
                 if runner_events is not None:
                     await runner_events.aclose()
-                if receipt and not receipt.deferred and not turn.detached:
-                    receipt.settle(False)
+                if not turn.detached:
+                    turn_input.cleanup(conv)
                 if check_commit and not turn.detached:
                     await check_commit()
 
@@ -3429,15 +3359,9 @@ Max 300 kelime. Türkçe yaz.
 
     @router.get("/conversations/{conv_id}/turn-events")
     async def get_turn_events(conv_id: int, since: int = Query(0, ge=0),
-                              queue_only: bool = False,
                               x_session_token: str = Header(alias="X-Session-Token")):
         """The chat's turn events after `since` (docs/remote-control.md)."""
         require_conversation_owner(db, x_session_token, conv_id)
-        if queue_only:
-            recover_openings(conv_id)
-            return {"queue_events": list(queue_history.get(conv_id, ())),
-                    "queue_pending": [item.client_id for item in pending_receipts.get(conv_id, ())
-                                      if item.frame is None]}
         return turn_events.since(conv_id, since)
 
     @router.post("/command-approval/{gate_id}")
@@ -3497,39 +3421,6 @@ Max 300 kelime. Türkçe yaz.
         _check_token(x_session_token)
         return await stop_chat(conversation_id)
 
-    @router.post("/chat-inject/{conversation_id}")
-    async def chat_inject(conversation_id: int, body: ChatInjectRequest,
-                          x_session_token: str = Header(alias="X-Session-Token", default="")):
-        """A message sent while a Claude turn runs: it reaches the agent at the
-        next tool boundary of the same turn, as in terminal Claude Code. Never
-        stops the turn; `not_running` sends the client back to its queue."""
-        _check_token(x_session_token)
-        user_id, _ = require_conversation_owner(db, x_session_token, conversation_id)
-        # Each inject is a CLI turn's worth of input, like a chat message.
-        _check_chat_rate_limit(user_id)
-        from providers.claude_sdk_session import peek_session as _peek_claude
-        from providers.codex_session import peek_session as _peek_codex
-        if body.queue_id:
-            check_queue_attempt(conversation_id, body.queue_id)
-        receipt = new_receipt(conversation_id, body) if body.queue_id else None
-        sess = _peek_claude(conversation_id)
-        # Codex: turn/steer into the running turn, never turn/interrupt.
-        codex = _peek_codex(conversation_id)
-        if codex and getattr(codex, "turn_live", False):
-            sess = None
-        ok = False
-        try:
-            if (sess or codex) and body.message.strip():
-                deliver = sess.inject if sess else codex.steer
-                kwargs = {"receipt": receipt} if receipt else {}
-                ok = await deliver(body.message, body.client_id, **kwargs)
-        except Exception:
-            logger.exception("[chat-inject] conv=%s inject failed", conversation_id)
-        if receipt and not ok:
-            receipt.settle(False)
-            ok = receipt.consumed
-        return {"status": "injected" if ok else "not_running"}
-
     def _is_ordinary_chat(conversation_id: int) -> bool | None:
         """True for a chat with a row that is not a side chat; None when the lookup fails."""
         try:
@@ -3571,7 +3462,10 @@ Max 300 kelime. Türkçe yaz.
                 close_session as close_agy_session,
             )
             stopped = False
-            sess = _CLAUDE_SESSIONS.get(conversation_id) or _CODEX_SESSIONS.get(conversation_id)
+            sess = _CLAUDE_SESSIONS.get(conversation_id)
+            codex = _CODEX_SESSIONS.get(conversation_id)
+            if codex and (not sess or codex.turn_live):
+                sess = codex
             if sess is not None:
                 await sess.cancel_turn()
                 stopped = True

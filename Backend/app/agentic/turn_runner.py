@@ -137,12 +137,14 @@ _EXECUTOR: Optional[Executor] = None
 _ACCEPT: Optional[Callable[[int, str, str], None]] = None
 # has_pending(conv) -> bool: does the chat hold accepted, unclaimed inputs?
 _HAS_PENDING: Optional[Callable[[int], bool]] = None
+_WAITING_USER: Optional[Callable[[int], bool]] = None
 _SHUTTING_DOWN = False
 
 
-def set_executor(executor: Executor, accept=None, has_pending=None) -> None:
+def set_executor(executor: Executor, accept=None, has_pending=None, waiting_user=None) -> None:
     """The turn body and storage hooks (the router's, set at its creation)."""
-    global _EXECUTOR, _ACCEPT, _HAS_PENDING
+    global _EXECUTOR, _ACCEPT, _HAS_PENDING, _WAITING_USER
+    _WAITING_USER = waiting_user
     _EXECUTOR, _ACCEPT, _HAS_PENDING = executor, accept, has_pending
 
 
@@ -229,10 +231,19 @@ def _release(conv_id: int) -> None:
             g.timer.cancel()
         g.detached, g.timer = False, None
         scene_ownership.release_play(conv_id)
-        if _hand(g):
-            return
-        if (not _SHUTTING_DOWN and g.failed_opens < MAX_FAILED_OPENS
-                and g.loop is not None and not g.loop.is_closed() and _pending(conv_id)):
+        can_start = (not _SHUTTING_DOWN and g.failed_opens < MAX_FAILED_OPENS
+                     and g.loop is not None and not g.loop.is_closed())
+        # An HTTP wake may already hold a ticket when a user writes.
+        pending = can_start and _pending(conv_id)
+        if g.waiters:
+            try:
+                priority = pending and _WAITING_USER and _WAITING_USER(conv_id)
+            except Exception:
+                logger.exception("Could not determine input priority for chat %s", conv_id)
+                priority = False
+            if _hand(g, takeover_only=bool(priority)):
+                return
+        if pending:
             spawn_on = g.loop
         else:
             if g.failed_opens >= MAX_FAILED_OPENS:
@@ -277,12 +288,22 @@ def end_detached(conv_id: int) -> None:
     _release(conv_id)
 
 
+def _native_turn(cid):
+    from providers import claude_sdk_session, codex_session
+    session = claude_sdk_session.peek_session(cid)
+    codex = codex_session.peek_session(cid)
+    return ((session and getattr(session, "unprompted_turn_active", False) is True)
+            or (codex and getattr(codex, "_autonomous", False) is True))
+
+
 def kick(conv_id: int) -> None:
     """Run the chat's pending inputs now if the chat is idle."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return  # the next turn of the chat claims them
+    if _native_turn(conv_id):
+        return
     with _LOCK:
         g = _gate(conv_id)
         if g.busy or _SHUTTING_DOWN or not _pending(conv_id):
@@ -481,6 +502,8 @@ def start_pending_turn(conversation_id: int) -> str:
 
 
 def _start_pending_turn(conversation_id: int, loop: asyncio.AbstractEventLoop) -> str:
+    if _native_turn(conversation_id):
+        return "queued"  # The native owner kicks the chat at its end.
     with _LOCK:
         g = _gate(conversation_id)
         g.failed_opens = 0

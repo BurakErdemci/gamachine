@@ -518,6 +518,13 @@ class UnityInstanceMiddleware(Middleware):
                 await ctx.set_state("unity_session_id", session_id, serializable=False)
 
     async def on_call_tool(self, context: MiddlewareContext, call_next):
+        from transport.approval_gate import append_waiting
+
+        result = await self._dispatch_tool(context, call_next)
+        await append_waiting(result, self._request_conversation_id())
+        return result
+
+    async def _dispatch_tool(self, context, call_next):
         """Inject active Unity instance into tool context if available."""
         arrived_at = time.monotonic()
         try:

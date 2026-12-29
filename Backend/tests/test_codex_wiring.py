@@ -186,7 +186,9 @@ def test_codex_kept_line_has_an_english_translation():
 
 # ── 3. mid-turn message ─────────────────────────────────────────────────────
 
-def test_chat_inject_steers_a_running_codex_turn(env, sessions, monkeypatch):
+def test_queue_steers_at_tool_completion(env, sessions, monkeypatch):
+    from agentic import turn_runner
+    monkeypatch.setattr(turn_runner, "busy", lambda cid: True)
     db, client = env
     cid = db.create_conversation(1, "codex chat")
     session, server = _live(cid)
@@ -195,10 +197,15 @@ def test_chat_inject_steers_a_running_codex_turn(env, sessions, monkeypatch):
     sessions.table[cid] = session
     monkeypatch.setattr(claude_sdk_session, "peek_session", lambda c: None)
 
-    r = client.post(f"/chat-inject/{cid}", json={"message": "also the lights", "client_id": "c1"}, headers=H)
+    r = client.post(f"/conversations/{cid}/queue", json={"message": "also the lights", "client_id": "c1"}, headers=H)
 
     assert r.status_code == 200
-    assert r.json() == {"status": "injected"}
+    assert r.json()["state"] == "waiting" and server.methods() == []
+
+    async def boundary():
+        await session._handle_notification(_completed("commandExecution", "cmd"))
+        await asyncio.gather(*session._boundary_tasks)
+    asyncio.run(boundary())
     assert server.methods() == ["turn/steer"]
     params = server.calls[0][1]
     assert (params["expectedTurnId"], params["clientUserMessageId"]) == ("turn-9", "c1")
@@ -206,11 +213,8 @@ def test_chat_inject_steers_a_running_codex_turn(env, sessions, monkeypatch):
     assert "turn/interrupt" not in server.methods()
     sessions.kill.assert_not_awaited()
 
-    # Once the turn has ended the client is sent back to its queue.
-    session._out_q = None
-    r = client.post(f"/chat-inject/{cid}", json={"message": "later", "client_id": "c2"}, headers=H)
-    assert r.json() == {"status": "not_running"}
-    assert server.methods() == ["turn/steer"]
+    items = client.get(f"/conversations/{cid}/queue", headers=H).json()["items"]
+    assert items[0]["state"] == "handed" and items[0]["client_id"] == "c1"
 
 
 # ── 4. chat delete ends the chat's shell jobs ───────────────────────────────

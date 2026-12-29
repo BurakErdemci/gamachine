@@ -245,28 +245,16 @@ session or a kept agy process keeps its tools until its next start (a new chat, 
 restart). A Claude chat's harness server entry changes with the switch, so its session is rebuilt at its
 next turn and follows the setting from then on.
 
-## GET /conversations/{id}/queue
+## /conversations/{id}/queue
 
-The chat's user messages accepted for a later turn and not yet taken by one, in the order they run:
+POST accepts the chat-stream body, a required `client_id`, `kind` (message or command)
+and `when` (next or now). Retrying a client ID returns the same row. The response
+contains `id`, `client_id` and `state` (waiting or started).
 
-```json
-{"conversation_id": 12,
- "queue": [{"id": 881, "text": "and the tests too", "created_at": "2026-11-25 21:40:03", "order": 1}]}
-```
+GET returns ordered `items`. Each has id, client_id, text, images, kind, created_at
+and state (waiting or handed). A running helper receives messages from either sender
+at its next supported tool boundary. Commands run alone after the turn.
 
-`id` is the message id (the same row `/conversations/{id}/messages` returns); `created_at` is its
-timestamp. Only user-origin inputs are listed (not sub-agent results or other background inputs).
-These are stored inputs: a message whose window closed while it waited, a sub-agent's messages from its
-main agent. A `/chat-stream` request that is still open and waiting at the chat's gate (it got the
-`turn_queued` status) is not a stored input and is not listed; closing that request queues its message
-here.
-
-## DELETE /conversations/{id}/queue/{input_id}
-
-Remove from queue. The pending mark and the message row are deleted in one transaction, so a withdrawn
-message never runs and leaves the chat history.
-
-- 200 `{"status": "withdrawn", "id": 881, "queue": [...]}` (the queue after the removal).
-- 409 `{"detail": {"code": "claimed", ...}}`: a turn has already taken it (it runs or ran).
-- 409 `{"detail": {"code": "not_user", ...}}`: a pending input that is not a user message.
-- 404: no such message in this chat.
+DELETE returns waiting requests in `items`. DELETE with a row ID appended returns
+one complete request in `item`, 409 with code claimed after handover, or 404 for an
+unknown row. Helper results and wake prompts are outside this list.

@@ -417,6 +417,17 @@ class DatabaseManager:
                 origin TEXT NOT NULL)''')
             cursor.execute(
                 'CREATE INDEX IF NOT EXISTS idx_turn_inputs_conv ON turn_inputs (conversation_id)')
+            columns = {r[1] for r in cursor.execute("PRAGMA table_info(turn_inputs)")}
+            if "request" not in columns:
+                cursor.execute("ALTER TABLE turn_inputs ADD COLUMN request TEXT")
+            if "state" not in columns:
+                cursor.execute("ALTER TABLE turn_inputs ADD COLUMN state TEXT NOT NULL DEFAULT 'waiting'")
+            # Keep only the idempotency key after an input leaves the list.
+            cursor.execute('''CREATE TABLE IF NOT EXISTS turn_clients (
+                conversation_id INTEGER, client_id TEXT, message_id INTEGER,
+                PRIMARY KEY (conversation_id, client_id))''')
+            cursor.execute('''CREATE TRIGGER IF NOT EXISTS forget_turn_clients AFTER DELETE ON conversations
+                BEGIN DELETE FROM turn_clients WHERE conversation_id = OLD.id; END''')
             # The settings of a chat's last HTTP turn; background turns use them.
             cursor.execute('''CREATE TABLE IF NOT EXISTS turn_settings (
                 conversation_id INTEGER PRIMARY KEY,
@@ -979,20 +990,20 @@ class DatabaseManager:
             conn.commit()
             return message_id
 
-    def queue_turn_input(self, conv_id: int, message_id: int, origin: str) -> None:
+    def queue_turn_input(self, conv_id: int, message_id: int, origin: str, request=None) -> None:
         """Mark an already stored message as pending for the chat's next turn;
         nothing when the message (or its chat) is gone."""
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
-            conn.execute('INSERT INTO turn_inputs (conversation_id, message_id, origin) '
-                         'SELECT ?, id, ? FROM messages WHERE id = ? AND conversation_id = ?',
-                         (conv_id, origin, message_id, conv_id))
+            conn.execute('INSERT INTO turn_inputs (conversation_id, message_id, origin, request) '
+                         'SELECT ?, id, ?, ? FROM messages WHERE id = ? AND conversation_id = ?',
+                         (conv_id, origin, json.dumps(request) if request else None, message_id, conv_id))
             conn.commit()
 
     def count_turn_inputs(self, conv_id: int) -> int:
         """Pending inputs whose message still exists."""
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             return conn.execute('SELECT COUNT(*) FROM turn_inputs t JOIN messages m '
-                                'ON m.id = t.message_id WHERE t.conversation_id = ?',
+                                "ON m.id = t.message_id WHERE t.conversation_id = ? AND t.state = 'waiting'",
                                 (conv_id,)).fetchone()[0]
 
     def pending_turn_input_ids(self, conv_id: int) -> List[int]:
@@ -1001,23 +1012,98 @@ class DatabaseManager:
             return [r[0] for r in conn.execute(
                 'SELECT message_id FROM turn_inputs WHERE conversation_id = ?', (conv_id,))]
 
-    def claim_turn_inputs(self, conv_id: int) -> List[Dict[str, Any]]:
-        """Take every pending input of the chat, in arrival order, at most once.
-        A mark whose message is gone (compacted) is dropped with the rest."""
+    def waiting_user(self, conv_id):
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return conn.execute("SELECT 1 FROM turn_inputs WHERE conversation_id=? AND state='waiting' "
+                                "AND origin IN ('user', ?) LIMIT 1", (conv_id, HELPER_USER_ORIGIN)).fetchone() is not None
+
+    def restart_inputs(self):
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
-            conn.execute('BEGIN IMMEDIATE')
-            rows = conn.execute(
-                'SELECT t.message_id, m.role, m.content, t.origin, t.id FROM turn_inputs t '
-                'JOIN messages m ON m.id = t.message_id '
-                'WHERE t.conversation_id = ? ORDER BY t.id ASC', (conv_id,)).fetchall()
-            conn.execute('DELETE FROM turn_inputs WHERE conversation_id = ?', (conv_id,))
-            conn.commit()
-        return [
-            {"message_id": r[0], "role": r[1],
-             "content": _HELPER_USER_NOTE + r[2] if r[3] == HELPER_USER_ORIGIN else r[2],
-             "origin": r[3], "mark_id": r[4]}
-            for r in rows
-        ]
+            conn.execute("UPDATE turn_inputs SET state='waiting' WHERE state='claimed'")
+            return [r[0] for r in conn.execute("SELECT DISTINCT conversation_id FROM turn_inputs "
+                                                "WHERE state='waiting' AND request IS NOT NULL")]
+
+    def enqueue_request(self, conv_id, request, check_limit):
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            key = (conv_id, request["client_id"])
+            old = conn.execute("SELECT message_id FROM turn_clients WHERE conversation_id=? AND client_id=?",
+                               key).fetchone()
+            if old:
+                return old[0], False
+            check_limit()
+            mid = self.insert_message_in(conn, conv_id, "user", request["message"])[0]
+            conn.execute("INSERT INTO turn_clients VALUES (?, ?, ?)", (*key, mid))
+            conn.execute("INSERT INTO turn_inputs (conversation_id, message_id, origin, request) "
+                         "VALUES (?, ?, 'user', ?)", (conv_id, mid, json.dumps(request)))
+            return mid, True
+
+    @staticmethod
+    def _inputs(conn, conv_id):
+        rows = conn.execute(
+            "SELECT t.message_id, m.role, m.content, t.origin, t.id, t.request, t.state, m.timestamp "
+            "FROM turn_inputs t JOIN messages m ON m.id=t.message_id WHERE t.conversation_id=? ORDER BY t.id",
+            (conv_id,))
+        return [dict(message_id=mid, role=role, content=(_HELPER_USER_NOTE if origin == HELPER_USER_ORIGIN
+                                                       else "") + text, origin=origin, mark_id=mark,
+                     request=json.loads(body) if body else None, state=state, created_at=created, text=text)
+                for mid, role, text, origin, mark, body, state, created in rows]
+
+    def claim_turn_inputs(self, conv_id, *, boundary=None, opening=False, http=False):
+        """Reserve a prefix atomically. A command or full request opens its own turn."""
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = [r for r in self._inputs(conn, conv_id) if r["state"] == "waiting"]
+            users = [r for r in rows if r["origin"] in ("user", HELPER_USER_ORIGIN)]
+            if boundary:
+                rows = []
+                for row in users:
+                    body = row["request"] or {}
+                    if body.get("kind") == "command":
+                        continue
+                    if not boundary(row):
+                        break
+                    rows.append(row)
+                conn.executemany("UPDATE turn_inputs SET state='claimed' WHERE id=?",
+                                 [(r["mark_id"],) for r in rows])
+            else:
+                if opening and users:
+                    if users[0]["request"]:
+                        rows = [] if http else users[:1]
+                    else:
+                        rows = []
+                        for row in users:
+                            if row["request"]:
+                                break
+                            rows.append(row)
+                conn.executemany("DELETE FROM turn_inputs WHERE id=?", [(r["mark_id"],) for r in rows])
+            return rows
+
+    def input_state(self, conv_id, ids, state):
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            # A terminal notification can restore a steer before its RPC returns.
+            conn.executemany("UPDATE turn_inputs SET state=? WHERE conversation_id=? AND message_id=? "
+                             "AND (?='waiting' OR state='claimed')",
+                             [(state, conv_id, mid, state) for mid in ids])
+
+    def record_injection(self, conv_id, ids, before, provider, model):
+        """Move staged messages after the prefix of the answer in one transaction."""
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = [r for r in self._inputs(conn, conv_id) if r["message_id"] in ids
+                    and r["state"] != "waiting"]
+            if not rows:
+                return None
+            prefix = (self.insert_message_in(conn, conv_id, "assistant", before,
+                                             provider=provider, model=model)[0] if before.strip() else None)
+            for r in rows:
+                conn.execute("DELETE FROM turn_inputs WHERE id=?", (r["mark_id"],))
+                conn.execute("DELETE FROM messages WHERE id=?", (r["message_id"],))
+                mid = self.insert_message_in(conn, conv_id, "user", r["text"])[0]
+                if r["origin"] == HELPER_USER_ORIGIN:
+                    conn.execute("UPDATE messages SET helper_user=1 WHERE id=?", (mid,))
+            return prefix
+
 
     def unreported_helper_user_messages(self, conv_id: int, excerpt_chars: int) -> List[Tuple[int, str]]:
         """Recent excerpts for the next result's one-line note to the parent."""
@@ -1041,9 +1127,9 @@ class DatabaseManager:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             for r in rows:
                 conn.execute(
-                    'INSERT OR IGNORE INTO turn_inputs (id, conversation_id, message_id, origin) '
-                    'SELECT ?, ?, id, ? FROM messages WHERE id = ? AND conversation_id = ?',
-                    (r["mark_id"], conv_id, r["origin"], r["message_id"], conv_id))
+                    'INSERT OR IGNORE INTO turn_inputs (id, conversation_id, message_id, origin, request) '
+                    'SELECT ?, ?, id, ?, ? FROM messages WHERE id = ? AND conversation_id = ?',
+                    (r["mark_id"], conv_id, r["origin"], json.dumps(r.get("request")), r["message_id"], conv_id))
             conn.commit()
 
     def save_turn_settings(self, conv_id: int, user_id: int, language: Optional[str],
@@ -1429,45 +1515,38 @@ class DatabaseManager:
                                 'ON m.id = h.message_id WHERE h.parent_conv = ?',
                                 (parent_conv,)).fetchone()[0]
 
-    def list_queued_user_inputs(self, conv_id: int) -> List[Dict[str, Any]]:
-        """The chat's pending user-origin inputs, in the order a turn takes them:
-        [{id (the message id), text, created_at, order (1-based)}]."""
-        with closing(sqlite3.connect(self.db_path)) as conn, conn:
-            rows = conn.execute(
-                'SELECT t.message_id, m.content, m.timestamp FROM turn_inputs t '
-                'JOIN messages m ON m.id = t.message_id '
-                "WHERE t.conversation_id = ? AND t.origin = 'user' ORDER BY t.id ASC",
-                (conv_id,)).fetchall()
-        return [{"id": r[0], "text": r[1], "created_at": r[2], "order": i + 1}
-                for i, r in enumerate(rows)]
+    def list_queued_user_inputs(self, conv_id):
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return [dict(id=r["message_id"], client_id=body.get("client_id"), text=r["text"],
+                         images=body.get("images") or [], kind=body.get("kind", "message"),
+                         created_at=r["created_at"], state="waiting" if r["state"] == "waiting" else "handed")
+                    for r in self._inputs(conn, conv_id) if r["origin"] in ("user", HELPER_USER_ORIGIN)
+                    for body in [r["request"] or {}]]
 
-    def withdraw_turn_input(self, conv_id: int, message_id: int) -> str:
-        """Withdraw a pending user input: its mark and its message go in one
-        transaction, so a turn either claimed it first or never sees it.
-        "withdrawn"; "claimed" (no longer pending: a turn took it); "not_user"
-        (a pending input of another origin); "missing" (no such message here)."""
+    def withdraw_inputs(self, conv_id, message_id=None):
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
-            conn.execute('BEGIN IMMEDIATE')
-            marks = conn.execute(
-                'SELECT id, origin FROM turn_inputs WHERE conversation_id = ? AND message_id = ?',
-                (conv_id, message_id)).fetchall()
-            exists = conn.execute('SELECT 1 FROM messages WHERE id = ? AND conversation_id = ?',
-                                  (message_id, conv_id)).fetchone() is not None
-            if not exists:
-                conn.rollback()
-                return "missing"
-            if not marks:
-                conn.rollback()
-                return "claimed"
-            if any(origin != "user" for _, origin in marks):
-                conn.rollback()
-                return "not_user"
-            conn.execute('DELETE FROM turn_inputs WHERE conversation_id = ? AND message_id = ?',
-                         (conv_id, message_id))
-            conn.execute('DELETE FROM messages WHERE id = ? AND conversation_id = ?',
-                         (message_id, conv_id))
-            conn.commit()
-        return "withdrawn"
+            conn.execute("BEGIN IMMEDIATE")
+            rows = [r for r in self._inputs(conn, conv_id)
+                    if message_id is None or r["message_id"] == message_id]
+            if message_id is not None:
+                if not rows:
+                    exists = conn.execute("SELECT 1 FROM messages WHERE conversation_id=? AND id=? "
+                                          "UNION SELECT 1 FROM turn_clients WHERE conversation_id=? AND message_id=?",
+                                          (conv_id, message_id, conv_id, message_id)).fetchone()
+                    return "claimed" if exists else "missing", []
+                if rows[0]["origin"] not in ("user", HELPER_USER_ORIGIN):
+                    return "not_user", []
+                if rows[0]["state"] != "waiting":
+                    return "claimed", []
+            items = []
+            for r in rows:
+                if r["origin"] not in ("user", HELPER_USER_ORIGIN) or r["state"] != "waiting":
+                    continue
+                conn.execute("DELETE FROM turn_inputs WHERE id=?", (r["mark_id"],))
+                conn.execute("DELETE FROM messages WHERE id=?", (r["message_id"],))
+                items.append((r["message_id"], r["request"] or {"message": r["text"]}))
+            return "withdrawn", items
+
 
     # ===================== SIDE CHATS =====================
     def create_side_chat(self, main_id: int, user_id: int) -> Optional[int]:

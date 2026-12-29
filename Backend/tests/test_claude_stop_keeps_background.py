@@ -163,8 +163,9 @@ def test_a_mid_turn_send_never_interrupts_or_stops_a_task():
     async def main():
         sess = _listened_turn()
         await _tasks(sess)
-        assert await sess.inject("and also this", "c1") is True
+        assert await sess._send_inject("and also this", {"client_ids": ["c1"], "row_ids": [5]}) is True
         assert sess._client.interrupts == 0
         assert sess._client.stopped == []
-        assert sess._client.queries == ["and also this"]
+        envelope = await anext(sess._client.queries[0])
+        assert envelope["message"]["content"] == "and also this" and envelope["priority"] == "next"
     asyncio.run(main())

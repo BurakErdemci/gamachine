@@ -26,10 +26,9 @@ async def test_the_queue_lists_only_user_inputs_in_run_order(env):
     env.db.add_turn_input(cid, "system", "[SUB-AGENT RESULT] #1", "subagent")
     second = env.db.add_turn_input(cid, "user", "ikinci", "user")
     got = await _queue(env)(conv_id=cid, x_session_token="")
-    assert got["conversation_id"] == cid
-    assert [(q["id"], q["text"], q["order"]) for q in got["queue"]] == [(first, "ilk", 1),
-                                                                          (second, "ikinci", 2)]
-    assert all(isinstance(q["created_at"], str) and q["created_at"] for q in got["queue"])
+    assert [(q["id"], q["text"], q["state"]) for q in got["items"]] == [(first, "ilk", "waiting"),
+                                                                          (second, "ikinci", "waiting")]
+    assert all(isinstance(q["created_at"], str) and q["created_at"] for q in got["items"])
 
 
 async def test_withdraw_removes_the_message_and_its_mark_and_refuses_after_a_claim(env):
@@ -38,7 +37,8 @@ async def test_withdraw_removes_the_message_and_its_mark_and_refuses_after_a_cla
     b = env.db.add_turn_input(cid, "user", "kalsın", "user")
     result = env.db.add_turn_input(cid, "system", "sonuç", "subagent")
     done = await _withdraw(env)(conv_id=cid, input_id=a, x_session_token="")
-    assert done["status"] == "withdrawn" and [q["id"] for q in done["queue"]] == [b]
+    assert done == {"item": {"message": "geri al"}}
+    assert [q["id"] for q in (await _queue(env)(cid, ""))["items"]] == [b]
     assert ("user", "geri al") not in _rows(env.db, cid)
     assert env.db.pending_turn_input_ids(cid) == [b, result]
     # Not a user message: refused, left pending.
@@ -47,9 +47,8 @@ async def test_withdraw_removes_the_message_and_its_mark_and_refuses_after_a_cla
     assert exc.value.status_code == 409 and exc.value.detail["code"] == "not_user"
     # A turn took it: 409, and the message stays.
     env.db.claim_turn_inputs(cid)
-    with pytest.raises(HTTPException) as exc:
-        await _withdraw(env)(conv_id=cid, input_id=b, x_session_token="")
-    assert exc.value.status_code == 409 and exc.value.detail["code"] == "claimed"
+    conflict = await _withdraw(env)(conv_id=cid, input_id=b, x_session_token="")
+    assert conflict.status_code == 409 and conflict.body == b'{"code":"claimed"}'
     assert ("user", "kalsın") in _rows(env.db, cid)
     # Gone, or another chat's message: 404.
     for conv, mid in ((cid, a), (_main(env, "Başka"), b)):
@@ -65,7 +64,7 @@ async def test_a_withdrawn_message_never_runs(env):
     await asyncio.sleep(0.02)
     assert turn_runner.start_background_turn(cid, "GERI ALINAN", "user") == "queued"
     assert turn_runner.start_background_turn(cid, "KALAN", "user") == "queued"
-    listed = (await _queue(env)(conv_id=cid, x_session_token=""))["queue"]
+    listed = (await _queue(env)(conv_id=cid, x_session_token=""))["items"]
     assert [q["text"] for q in listed] == ["GERI ALINAN", "KALAN"]
     await _withdraw(env)(conv_id=cid, input_id=listed[0]["id"], x_session_token="")
     _Runner.scripts[cid] = None
@@ -74,7 +73,7 @@ async def test_a_withdrawn_message_never_runs(env):
     await _idle(cid)
     assert _Runner.of(cid) == ["kullanıcı turu", "KALAN"]
     assert not any("GERI ALINAN" in c for _, c in _rows(env.db, cid))
-    assert (await _queue(env)(conv_id=cid, x_session_token=""))["queue"] == []
+    assert (await _queue(env)(conv_id=cid, x_session_token=""))["items"] == []
 
 
 async def test_the_queue_needs_an_owned_ordinary_chat(env):

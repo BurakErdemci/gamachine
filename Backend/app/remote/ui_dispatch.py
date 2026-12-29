@@ -94,7 +94,6 @@ _ALLOW: List[Tuple[Tuple[str, ...], str]] = [
     # chat
     (("POST",), r"/chat-stream"),
     (("POST",), rf"/chat-stop/{_ID}"),
-    (("POST",), rf"/chat-inject/{_ID}"),
     (("POST",), rf"/conversations/{_ID}/side-stream"),
     (("GET",), r"/wake-stream-all"),
     (("GET",), rf"/conversations/{_ID}/turn-events"),
@@ -122,7 +121,7 @@ _ALLOW: List[Tuple[Tuple[str, ...], str]] = [
     (("PUT",), rf"/conversations/{_ID}/hidden"),
     # The chat's queued messages and its helpers (routes/SUBAGENTS_API.md); the routes check the
     # chat's owner as every chat route does.
-    (("GET",), rf"/conversations/{_ID}/queue"),
+    (("GET", "POST", "DELETE"), rf"/conversations/{_ID}/queue"),
     (("DELETE",), rf"/conversations/{_ID}/queue/{_ID}"),
     (("GET",), r"/subagents/(list|overview|fuse|retention)"),
     (("POST",), r"/subagents/(continue|stop|dismiss|restore|say)"),
@@ -301,7 +300,7 @@ def ipc_event_allowed(channel: Any) -> bool:
 BROWSER_FRAME_TYPES = frozenset({"title", desktop_channel.CARD_CLOSED_TYPE, desktop_channel.MODE_CHANGED_TYPE,
                                  desktop_channel.MODEL_CHANGED_TYPE, desktop_channel.TURN_LIVE_TYPE,
                                  "chat_file", desktop_channel.BG_TASKS_TYPE,
-                                 "queued_consumed", "queued_returned"})
+                                 "queue_changed", "user_injected", "context_usage"})
 
 # The desktop channel queues that belong to a remote session's copy of
 # /wake-stream-all (the route marks them).

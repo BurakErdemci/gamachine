@@ -209,7 +209,8 @@ def register_browser_tools(mcp: MCPServer, handler: BrowserServer | None = None)
 def main():
     from unity_ai_mcp.server import _redirect_stderr_to_log
     _redirect_stderr_to_log()
-    create_server().run(transport="stdio")
+    from unity_ai_mcp.waiting_messages import install
+    install(create_server()).run(transport="stdio")
 
 
 if __name__ == "__main__":

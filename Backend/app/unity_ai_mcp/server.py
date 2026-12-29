@@ -234,7 +234,8 @@ def main():
         mcp = create_agents_server()
     else:
         mcp = create_server()
-    mcp.run(transport="stdio")
+    from unity_ai_mcp.waiting_messages import install
+    install(mcp).run(transport="stdio")
 
 
 if __name__ == "__main__":

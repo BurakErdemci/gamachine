@@ -43,7 +43,7 @@ from browser_use import registration as browser_registration
 from connectors import registration as connectors_registration
 from game_pictures import captures_in_text, is_play_tool
 from providers.text_blocks import block_break
-from providers.cli_base import QueueReceipt, accept_queued_turn
+from agentic import turn_input
 from secret_redaction import redact_secrets
 from agentic.command_gates import APPROVAL_GATES, APPROVAL_RESULTS, APPROVAL_TIMEOUT_S
 from agentic.command_gates import cancel_gate, mark_timed_out, register_gate, release_gate
@@ -1025,8 +1025,11 @@ class CodexSession:
         self._turn_effort: Optional[str] = None
         # cwd the thread was started with; a different self.cwd is sent per turn.
         self._thread_cwd: Optional[str] = None
-        # The first steer reply or client-id echo spends this entry.
-        self._steer_pending: Dict[str, tuple[str, Optional[QueueReceipt]]] = {}
+        # A steer acknowledgement can precede the corresponding user item.
+        self._steer_pending: Dict[str, dict] = {}
+        self._boundary_tasks = set()
+        self._autonomous = False
+        self._steer_unavailable = False
         # Set by thread/compacted (or a contextCompaction item) while compact() waits.
         self._compacted_event = asyncio.Event()
         # Ids of started, not yet completed commandExecution / collabAgentToolCall
@@ -1227,6 +1230,8 @@ class CodexSession:
             if not fut.done():
                 fut.cancel()
         self._pending.clear()
+        if self._autonomous:
+            await self._emit_terminal({"type": "done", "stop_reason": "cancelled"})
         self._return_steers()
         self._running_work.clear()
         self._open_tools.clear()
@@ -1613,11 +1618,7 @@ class CodexSession:
         if q is None or self._terminal_sent:
             return False
         self._terminal_sent = True
-        # An unanswered steer may already have run. Release it as unknown,
-        # so replay can restore a paused draft without an automatic resend.
-        for key, (_, receipt) in list(self._steer_pending.items()):
-            if receipt and receipt.deferred:
-                self._steer_pending.pop(key)
+        self._return_steers()
         # The turn is over, so its id is stale from here on. Recorded at the one
         # gate every ending goes through, which is why no ending can forget to.
         if self._current_turn_id:
@@ -1625,6 +1626,9 @@ class CodexSession:
         if event["type"] == "error" and self._final_text:
             await q.put({"type": "response", "content": self._final_text})
         await q.put(event)
+        if self._autonomous:
+            self._autonomous = False
+            self._out_q = None
         await q.put(None)  # sentinel → stream biter
         return True
 
@@ -1651,6 +1655,9 @@ class CodexSession:
                 self.context_reading = {
                     "used": used, "window": window, "percent": 100 * used / window, "model": "",
                 }
+                if self._autonomous:
+                    asyncio.get_running_loop().call_soon(turn_input.context_changed, self.conversation_id,
+                                                        self.context_reading)
             else:
                 logger.debug("[CodexSession:%s] malformed context reading ignored",
                              self.conversation_id)
@@ -1664,6 +1671,20 @@ class CodexSession:
             agent_guide.briefing_of(self).forget()
             self._compacted_event.set()
             return
+
+        if (method == "turn/started" and self._out_q is None and thread == self.thread_id
+                and self.thread_id and self._started and not self._turn_lock.locked()):
+            turn_id = _notification_turn_id(params)
+            if turn_id and turn_id not in self._retired_turn_ids:
+                self._autonomous = True
+                self._current_turn_id = turn_id
+                self._terminal_sent = False
+                self._final_text = ""
+                self._blocked_hook_reason = None
+                self._out_q = asyncio.Queue()
+                task = asyncio.create_task(turn_input.follow_codex(self.conversation_id, self.model, self._out_q))
+                self._boundary_tasks.add(task)
+                task.add_done_callback(self._boundary_tasks.discard)
 
         out_q = self._out_q
         if out_q is None:
@@ -1771,6 +1792,11 @@ class CodexSession:
                 if txt:
                     await out_q.put({"type": "thinking", "text": txt})
                 return
+            # Never wait on a JSON-RPC response in the reader that must handle it.
+            if self._current_turn_id and not self._terminal_sent:
+                task = asyncio.create_task(self._deliver_waiting(self._current_turn_id))
+                self._boundary_tasks.add(task)
+                task.add_done_callback(self._boundary_tasks.discard)
             # Araç sonucu — çıktı (komut stdout'u / değişiklik dökümü) chip'in ÇIKTI paneline
             exit_code = item.get("exitCode")
             success = (exit_code in (0, None)) and item.get("status") not in ("declined", "failed")
@@ -1840,26 +1866,28 @@ class CodexSession:
             fallback = "Codex bir hata bildirdi." if error is nested else None
             await self._emit_terminal({"type": "error", "message": _format_codex_error(error, fallback)})
 
-    async def _emit_user_injected(self, client_id) -> None:
-        """Emit `user_injected` for a steered message, once: whichever of the
-        userMessage echo and the steer response arrives first spends the entry."""
-        if not isinstance(client_id, str):
-            return
-        pending = self._steer_pending.pop(client_id, None)
-        if pending is None:
-            return
-        text, receipt = pending
-        q = self._out_q
-        if receipt:
-            receipt.settle(True, q)
-        if q is not None:
-            await q.put({"type": "user_injected", "client_id": client_id, "text": text})
+    async def _deliver_waiting(self, turn_id):
+        async def send(texts, frame):
+            if (turn_id != self._current_turn_id or self._terminal_sent
+                    or self._cancel_event and self._cancel_event.is_set()):
+                return False
+            key = frame["client_ids"][0] or str(uuid.uuid4())
+            return await self.steer(texts[0], key, frame)
+
+        await turn_input.hand_over(self.conversation_id, send)
+
+    async def _emit_user_injected(self, client_id):
+        if isinstance(client_id, str):
+            frame = self._steer_pending.pop(client_id, None)
+            if frame and self._out_q is not None:
+                self._final_text = ""
+                await self._out_q.put(frame)
 
     def _return_steers(self):
-        for _, receipt in self._steer_pending.values():
-            if receipt and not receipt.deferred:
-                receipt.settle(False, self._out_q)
+        # An interrupt discards even acknowledged steers without a user item.
+        ids = [mid for frame in self._steer_pending.values() for mid in frame["row_ids"]]
         self._steer_pending.clear()
+        turn_input.restore(self.conversation_id, ids)
 
     @staticmethod
     def _item_summary(item: dict) -> str:
@@ -1938,7 +1966,7 @@ class CodexSession:
         logger.info(f"[CodexSession:{self.conversation_id}] tur iptal edildi (cancel_turn)")
 
     # ── Canlı turda kullanıcı mesajı (turn/steer) ────────────────────────
-    async def steer(self, text: str, client_id: str, receipt: Optional[QueueReceipt] = None) -> bool:
+    async def steer(self, text: str, client_id: str, frame=None) -> bool:
         """Deliver `text` into the RUNNING turn without interrupting it. _turn_lock ALMAZ.
 
         False (nothing sent or the server refused: unsupported method, turn
@@ -1947,7 +1975,8 @@ class CodexSession:
         if not (self._started and self.thread_id and turn_id and self._out_q is not None
                 and not self._terminal_sent):
             return False
-        self._steer_pending[client_id] = (text, receipt)
+        self._steer_pending[client_id] = frame or {
+            "type": "user_injected", "row_ids": [], "client_ids": [client_id], "text": text}
         try:
             resp = await self._request("turn/steer", {
                 "threadId": self.thread_id,
@@ -1956,26 +1985,21 @@ class CodexSession:
                 "clientUserMessageId": client_id,
             }, timeout=10)
             if (resp or {}).get("error") or "result" not in (resp or {}):
+                error = (resp or {}).get("error")
+                if isinstance(error, dict) and error.get("code") == -32601:
+                    self._steer_unavailable = True
                 raise RuntimeError("turn/steer refused")
         except (Exception, asyncio.CancelledError) as e:
-            if receipt and isinstance(e, (asyncio.TimeoutError, asyncio.CancelledError)):
-                # The server may have read the request before we stopped
-                # waiting. Its userMessage can still confirm this attempt.
-                receipt.deferred = True
-                if self._terminal_sent:
-                    self._steer_pending.pop(client_id, None)
-                if isinstance(e, asyncio.CancelledError):
-                    raise
+            if frame and isinstance(e, (asyncio.TimeoutError, asyncio.CancelledError)):
+                # The item or terminal notification resolves an uncertain write.
                 return True
-            if self._steer_pending.pop(client_id, None) and receipt:
-                receipt.settle(False, self._out_q)
             if isinstance(e, asyncio.CancelledError):
                 raise
-            logger.warning(f"[CodexSession:{self.conversation_id}] steer hatası: {e}")
-            return bool(receipt and receipt.consumed)
-        # No echo yet means the server may not send one; the response is the ack.
-        await self._emit_user_injected(client_id)
-        return receipt is None or receipt.consumed
+            if self._steer_pending.pop(client_id, None) is None:
+                return True
+            logger.warning("Codex steer refused: %s", e)
+            return False
+        return True
 
     # ── Yerinde sıkıştırma (thread/compact/start) ────────────────────────
     async def compact(self) -> bool:
@@ -2131,7 +2155,6 @@ class CodexSession:
                     # A fast completion can reach the reader before stream() learns the turn id.
                     if self._terminal_sent:
                         self._retired_turn_ids.append(self._current_turn_id)
-                    accept_queued_turn(self.conversation_id)
             except Exception as e:
                 logger.exception(f"[CodexSession:{self.conversation_id}] turn/start hatası")
                 self._out_q = None

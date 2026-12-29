@@ -2,6 +2,7 @@
 or its reply is lost (owner's red line, 7 Nov 2026; blind audits of 31775392 /
 2c6a7c0d). Every client is a fake; no CLI starts."""
 import asyncio
+from tests.test_claude_midturn_inject import _send, _replay
 import json
 from collections import defaultdict
 from types import SimpleNamespace
@@ -336,7 +337,7 @@ def test_a_busy_session_without_background_work_is_still_reset(runner_env):
 def test_an_echo_during_the_streams_context_reading_is_shown_and_stored(monkeypatch):
     saved, splits, frames = [], [], []
     monkeypatch.setattr(cs, "_DB_SAVE_CB", lambda cid, text, model=None: saved.append(text))
-    monkeypatch.setattr(cs, "_INJECT_SAVE_CB", lambda cid, before, text, model=None: splits.append((before, text)))
+    monkeypatch.setattr(cs, "_INJECT_SAVE_CB", lambda cid, before, text, model=None, **kw: splits.append((before, text)))
     listener = lambda cid, f: frames.append(f)  # noqa: E731
     cs.add_inject_listener(listener)
 
@@ -344,12 +345,12 @@ def test_an_echo_during_the_streams_context_reading_is_shown_and_stored(monkeypa
         sess = _session(7001, usage_delay=1.0)
         task, _ = await _open_stream(sess)
         await sess._on_message(_assistant("working"))
-        await sess.inject("change of plan", "c3")
+        await _send(sess, "change of plan", "c3")
         sess._cancel_requested = True       # what cancel_turn does
         await sess._on_message(_result())   # the stopped turn's Result
         await _settle()
         # The stream now waits on its context reading; the CLI runs the message.
-        await sess._on_message(_echo("change of plan"))
+        await _replay(sess, "change of plan")
         await sess._on_message(_assistant("new plan done"))
         await sess._on_message(_result("new plan done"))
         await asyncio.wait_for(task, 3)
@@ -357,55 +358,26 @@ def test_an_echo_during_the_streams_context_reading_is_shown_and_stored(monkeypa
         asyncio.run(main())
     finally:
         cs.remove_inject_listener(listener)
-    assert frames == [{"type": "user_injected", "client_id": "c3", "text": "change of plan"}]
+    assert frames == [{"type": "user_injected", "client_ids": ["c3"], "row_ids": [7], "text": "change of plan"}]
     assert splits == [("", "change of plan")]
     assert saved == ["new plan done"]
 
 
-# ── CC-2: a sent message that is never echoed ──────────────────────────────
-
-def test_a_never_echoed_message_is_dropped_when_its_turn_ends():
-    async def main():
-        sess = _session(7002)
-        task, first = await _open_stream(sess)
-        await sess.inject("A", "cA")
-        await sess._on_message(_result("x"))
-        await sess._on_message(_result("y"))   # the turn ends owing nothing, A unread
-        await asyncio.wait_for(task, 2)
-        assert {"type": "user_injected_dropped", "client_ids": ["cA"]} in first
-        assert sess._pending_injects == []
-
-        task, second = await _open_stream(sess, "second")
-        await sess.inject("B", "cB")
-        await sess._on_message(_echo("second"))
-        await sess._on_message(_echo("B"))
-        await sess._on_message(_assistant("ok"))
-        await sess._on_message(_result("ok"))
-        await asyncio.wait_for(task, 2)
-        assert [e for e in second if e["type"] == "user_injected"] == [
-            {"type": "user_injected", "client_id": "cB", "text": "B"}]
-        assert sess._owed_results == 0
-    asyncio.run(main())
-
-
-def test_an_old_unechoed_head_does_not_block_a_later_echo():
+def test_an_unplayed_head_does_not_block_a_later_uuid():
     async def main():
         sess = _session(7003)
         task, events = await _open_stream(sess)
-        await sess.inject("A", "cA")
-        await sess.inject("B", "cB")
-        sess._pending_injects[0]["at"] -= cs._PENDING_INJECT_MAX_AGE_S + 1
-        await sess._on_message(_echo("B"))
-        await sess._on_message(_result("ok"))   # one Result: A owes nothing any more
+        await _send(sess, "A", "cA")
+        await _send(sess, "B", "cB")
+        await sess._on_user_echo("rewritten", sess._pending_injects[1]["uuid"])
+        assert len(sess._pending_injects) == 1
+        await sess._on_user_echo("A", sess._pending_injects[0]["uuid"])
+        await sess._on_message(_result("ok"))
         await asyncio.wait_for(task, 2)
-        return events
-    events = asyncio.run(main())
-    kinds = [(e["type"], e.get("client_ids") or e.get("client_id")) for e in events
-             if e["type"].startswith("user_injected")]
-    assert kinds == [("user_injected_dropped", ["cA"]), ("user_injected", "cB")]
+        assert [e["client_ids"] for e in events if e["type"] == "user_injected"] == [["cB"], ["cA"]]
+    asyncio.run(main())
 
 
-# ── Stop: never a reset over background work, never twice ──────────────────
 
 def test_stop_whose_interrupt_does_not_end_the_turn_keeps_a_background_bash(monkeypatch):
     real_sleep = asyncio.sleep
@@ -481,6 +453,7 @@ def client(db, monkeypatch):
 
 
 class _Live:
+    _turn_active = True
     def __init__(self):
         self.calls = []
 
@@ -508,13 +481,13 @@ def test_chat_inject_shares_the_chat_rate_limit(db, client, live):
     import time
     cid = db.create_conversation(1, "Yeni Sohbet")
     cr.CHAT_RATE_LIMIT[1] = [time.time()] * cr.CHAT_RATE_LIMIT_MAX
-    r = client.post(f"/chat-inject/{cid}", json={"message": "hi", "client_id": "c1"}, headers=H)
+    r = client.post(f"/conversations/{cid}/queue", json={"message": "hi", "client_id": "c1"}, headers=H)
     assert r.status_code == 429 and live.calls == []
 
 
 def test_chat_inject_caps_the_message_like_the_chat_route(db, client, live):
     cid = db.create_conversation(1, "Yeni Sohbet")
-    r = client.post(f"/chat-inject/{cid}", json={"message": "x" * 200_001, "client_id": "c1"}, headers=H)
+    r = client.post(f"/conversations/{cid}/queue", json={"message": "x" * 200_001, "client_id": "c1"}, headers=H)
     assert r.status_code == 422 and live.calls == []
-    r = client.post(f"/chat-inject/{cid}", json={"message": "x" * 200_000, "client_id": "c1"}, headers=H)
-    assert r.json() == {"status": "injected"}
+    r = client.post(f"/conversations/{cid}/queue", json={"message": "x" * 200_000, "client_id": "c1"}, headers=H)
+    assert r.status_code == 200 and r.json()["state"] == "waiting"

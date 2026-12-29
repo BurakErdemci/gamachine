@@ -323,7 +323,7 @@ def test_claude_sdk_guide_inside_preset_append_once(monkeypatch):
         options.append(kwargs)
         return SimpleNamespace(**kwargs)
     monkeypatch.setitem(sys.modules, "claude_agent_sdk", SimpleNamespace(
-        ClaudeSDKClient=Client, ClaudeAgentOptions=make_options))
+        ClaudeSDKClient=Client, ClaudeAgentOptions=make_options, HookMatcher=SimpleNamespace))
     monkeypatch.setattr(sdk, "claude_ikilisini_coz", lambda: None)
     monkeypatch.setattr(sdk.ClaudeSDKSession, "_reader_loop", AsyncMock())
     async def scenario():
@@ -335,6 +335,7 @@ def test_claude_sdk_guide_inside_preset_append_once(monkeypatch):
             await session.close()
     asyncio.run(scenario())
     assert len(options) == 1
+    assert {"PostToolUse", "PostToolUseFailure"} <= options[0]["hooks"].keys()
     prompt = options[0]["system_prompt"]
     assert prompt["type"] == "preset" and prompt["preset"] == "claude_code"
     assert prompt["append"] == sdk._APP_SYSTEM_APPEND + "\n\n" + GUIDE

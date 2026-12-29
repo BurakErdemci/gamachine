@@ -69,7 +69,8 @@ class TestSteer(unittest.IsolatedAsyncioTestCase):
             "clientUserMessageId": "cid-1",
         })])
         self.assertNotIn("turn/interrupt", transport.methods())
-        self.assertEqual(drain(session._out_q), [{"type": "user_injected", "client_id": "cid-1", "text": "also check X"}])
+        self.assertEqual(drain(session._out_q), [])  # ACK comes before the item
+        self.assertIn("cid-1", session._steer_pending)
 
     async def test_steer_emits_user_injected_exactly_once_with_echo(self):
         session, _ = live_session()
@@ -84,7 +85,7 @@ class TestSteer(unittest.IsolatedAsyncioTestCase):
                                          "content": [{"type": "text", "text": "hello"}]}}})
 
         events = [e for e in drain(session._out_q) if e["type"] == "user_injected"]
-        self.assertEqual(events, [{"type": "user_injected", "client_id": "cid-2", "text": "hello"}])
+        self.assertEqual(events, [{"type": "user_injected", "client_ids": ["cid-2"], "row_ids": [], "text": "hello"}])
 
     async def test_steer_error_returns_false_and_emits_nothing(self):
         for error in ({"code": -32601, "message": "method not found"},

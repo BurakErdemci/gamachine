@@ -50,7 +50,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 
 import httpx
 
-from agentic import turn_runner
+from agentic import turn_input, turn_runner
 from database import HELPER_USER_ORIGIN
 import unity_lanes
 from agentic import scene_ownership
@@ -974,7 +974,7 @@ def _mark_running(row: dict) -> None:
 
 
 def message(parent: int, agent_id: Any, text: Any, *, from_user: bool = False) -> dict:
-    """Queue a message at the child's next turn boundary or resume its session."""
+    """Queue a message at the child's next tool boundary or resume its session."""
     row = _own_row(parent, agent_id)
     if row.get("compacted_at") is not None:
         raise _compacted_error(row)
@@ -1040,6 +1040,7 @@ def message(parent: int, agent_id: Any, text: Any, *, from_user: bool = False) -
             with _LOCK:
                 _OPEN_FAILS.pop(child, None)
             mid = _DB.add_turn_input(child, "user", clean_text, origin)
+            turn_input.changed(child)
             return {
                 "status": "queued", "agent_id": row["id"],
                 **({"message_id": mid} if from_user else {}),
@@ -1088,6 +1089,7 @@ def message(parent: int, agent_id: Any, text: Any, *, from_user: bool = False) -
     receipt = {}
     if from_user:
         receipt["message_id"] = _DB.add_turn_input(child, "user", clean_text, origin)
+        turn_input.changed(child)
     if restart_lane and lane_key is not None and record is not None:
         loop = asyncio.get_running_loop()
         task = loop.create_task(
@@ -1110,7 +1112,7 @@ def message(parent: int, agent_id: Any, text: Any, *, from_user: bool = False) -
     status = (turn_runner.start_pending_turn(child) if from_user
               else turn_runner.start_background_turn(child, clean_text, origin))
     if status == "queued":
-        said = "is running; the message reaches it at its next turn boundary"
+        said = "is running; the message waits for its next tool boundary"
     else:
         said = "continues with the message"
     return {"status": status, "agent_id": row["id"], **receipt,
@@ -1222,7 +1224,8 @@ async def _stop_row(row: dict) -> None:
         pending.cancel()
     scene_ownership.release_chat(child)
     try:
-        _DB.claim_turn_inputs(child)  # queued messages are dropped, not run later
+        if _DB.claim_turn_inputs(child):
+            turn_input.changed(child)
     except Exception:
         logger.exception("[subagents] child %s queued inputs not dropped", child)
     with _LOCK:

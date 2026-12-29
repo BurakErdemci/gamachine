@@ -533,6 +533,9 @@ class TurnTap:
             if content:
                 self._saw_text = True
                 self._ring.text(self.conv_id, content)
+        elif etype == "user_injected":
+            self._ring.append(self.conv_id, etype, **data)
+            self._saw_text = False
         elif etype == "tool_call":
             detail = (data.get("summary") or data.get("arguments")
                       or data.get("input") or data.get("command"))

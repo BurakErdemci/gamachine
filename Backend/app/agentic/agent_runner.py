@@ -73,7 +73,7 @@ import agent_guide
 import harness_notes
 import scene_mode
 from agent_guide import compose as compose_agent_guide, get_addendum
-from providers.cli_base import accept_queued_turn
+from agentic import turn_input
 from providers.unity_script_tools import DISALLOWED_UNITY_TOOLS
 
 logger = logging.getLogger(__name__)
@@ -341,7 +341,7 @@ def _gerekce_sozcukleri(gerekceler: List[str]) -> str:
 # long for the turn lock before giving up without a reset.
 _BUSY_FOLLOW_S = 30.0
 _BUSY_LOCK_WAIT_S = 60.0
-_BUSY_HANDED_DETAIL = "Ajan duruyor, mesajın ona iletildi"
+_BUSY_HANDED_DETAIL = "Ajan duruyor, oturumun yanıtı bekleniyor"
 _BUSY_WAITING_DETAIL = "Ajan duruyor, mesajın sırada"
 _BUSY_GAVE_UP = ("Ajan hâlâ çalışıyor; arka plan işleri korunsun diye oturum sıfırlanmadı. "
                  "Mesajın gönderilmedi, biraz sonra yeniden gönder.")
@@ -1285,14 +1285,12 @@ class _GeminiAdapter(_APIHistory):
             result = await asyncio.to_thread(self.client.models.generate_content,
                                              model=runner.model_name, contents=self.contents,
                                              config=self.config)
-            accept_queued_turn(runner.conversation_id)
             return result
         return await self._stream(runner)
 
     async def _stream(self, runner):
         stream = await self.client.aio.models.generate_content_stream(
             model=runner.model_name, contents=self.contents, config=self.config)
-        accept_queued_turn(runner.conversation_id)
         parts, usage, reason, seen = [], None, None, False
         try:
             async for chunk in stream:
@@ -1475,7 +1473,6 @@ class _AnthropicAdapter(_APIHistory):
             system=self.system, messages=self._marked(), tools=self.tools,
             timeout=_SAGLAYICI_ZAMAN_ASIMI, stream=True,
             **({"extra_body": self.effort} if self.effort else {}))
-        accept_queued_turn(runner.conversation_id)
         if not _is_stream(result):
             return result
         return await self._collect(result)
@@ -1653,7 +1650,6 @@ class _OpenAIAdapter(_APIHistory):
             stream=True, stream_options={"include_usage": True},
             **self.effort.get("request_params", {}),
             **({"extra_body": extra} if extra else {}))
-        accept_queued_turn(runner.conversation_id)
         if not _is_stream(result):
             return result
         return await self._collect(result)
@@ -1813,7 +1809,6 @@ class _OpenAIResponsesAdapter(_APIHistory):
             tools=self.tools, stream=True, store=False,
             include=["reasoning.encrypted_content"], timeout=_SAGLAYICI_ZAMAN_ASIMI,
             **({"reasoning": self.reasoning} if self.reasoning else {}))
-        accept_queued_turn(runner.conversation_id)
         if not _is_stream(result):
             return result
         final = None
@@ -3093,13 +3088,11 @@ class AgentRunner:
                         text, thinking, duration = await asyncio.to_thread(
                             provider.analyze_code_with_thinking, prompt, thinking_level=self.thinking_level, cwd=self.workspace_path
                         )
-                        accept_queued_turn(self.conversation_id)
                         if thinking:
                             yield AgentEvent("thinking", {"text": thinking, "duration_ms": duration})
                     else:
                         logger.info(f"[AgentRunner] Requesting standard analysis from {self.provider_type} at {self.workspace_path}")
                         text = await asyncio.to_thread(provider.analyze_code, prompt, thinking_level=self.thinking_level, cwd=self.workspace_path)
-                        accept_queued_turn(self.conversation_id)
 
                     logger.info(f"[AgentRunner] Response received ({len(text) if text else 0} chars).")
                     yield AgentEvent("response", {"content": text})
@@ -3157,7 +3150,8 @@ class AgentRunner:
             # The agy session sends the guide and the notes its process lacks.
             session.turn_notes = () if _is_slash_command(user_message) else self._turn_notes()
             turn_complete = False
-            session.agent_guide = self._with_subagents(self._agent_guide)
+            session.agent_guide = turn_input.mcp_guide(
+                self.conversation_id, session, self._with_subagents(self._agent_guide))
             try:
                 async with contextlib.aclosing(session.stream(
                     message + attachments, model=self.model_name, cwd=self.workspace_path or ".",
@@ -3246,6 +3240,8 @@ class AgentRunner:
             if agent_guide.script_tool_enabled():
                 _cli_guide = agent_guide.with_script_tool(_cli_guide)
             _cli_guide = self._with_subagents(_cli_guide)
+        sess = get_session(cli_key, self.conversation_id)
+        _cli_guide = turn_input.mcp_guide(self.conversation_id, sess, _cli_guide)
         _note_text = "\n\n".join(text for _, text in self._turn_notes())
         _guide_units = len(((_cli_guide or "") + _note_text).encode("utf-16-le")) // 2
         _prompt_cap = 24000 - _guide_units
@@ -3257,7 +3253,6 @@ class AgentRunner:
 
         provider = _make_provider(self.model_name)
 
-        sess = get_session(cli_key, self.conversation_id)
         sess.auto_approve = (getattr(self, "generation_mode", "auto") == "auto")
         provider.resume_session_id = sess.session_id
         # Only a resumed CLI conversation holds what earlier turns told it; every
@@ -4007,7 +4002,6 @@ class AgentRunner:
         if getattr(self, "side_turn", None) is None and user_message.strip().lower() == "/usage":
             try:
                 text = await session.usage_card_text()
-                accept_queued_turn(self.conversation_id)
             except Exception as e:
                 text = f"Codex kullanım bilgisi alınamadı: {e}"
             yield AgentEvent("text", {"content": text})
@@ -4044,6 +4038,7 @@ class AgentRunner:
             if agent_guide.script_tool_enabled():
                 _session_guide = agent_guide.with_script_tool(_session_guide)
             _session_guide = self._with_subagents(_session_guide)
+            _session_guide = turn_input.mcp_guide(self.conversation_id, session, _session_guide, codex=True)
         # The thread holds the guide from its first turn until a compaction
         # (codex_session forgets it there) or a new thread on a dead app-server.
         _briefing = agent_guide.briefing_of(session)

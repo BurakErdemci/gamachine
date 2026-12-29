@@ -340,3 +340,22 @@ async def kapiyi_gec(
     raise ApprovalDenied(
         f"'{tool_name}' onay gerektiriyor ve onaylanmadı: {sebep}"
     )
+
+
+async def append_waiting(result, cid):
+    if not cid or not os.environ.get("LOCAL_APP_TOKEN") or not isinstance(getattr(result, "content", None), list):
+        return
+    from mcp.types import TextContent
+    try:
+        async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
+            url = f"{_BACKEND_URL}/mcp-waiting/{cid}"
+            headers = _headers()
+            response = await client.post(url, headers=headers)
+            body = response.json() if response.is_success else {}
+            if body.get("frame"):
+                block = TextContent(type="text", text=body["frame"])
+                response = await client.post(url, params={"offer": body["offer"]}, headers=headers)
+                if response.is_success and response.json().get("confirmed"):
+                    result.content.append(block)
+    except (httpx.HTTPError, ValueError):
+        logger.warning("Message handover unavailable for chat %s", cid)
