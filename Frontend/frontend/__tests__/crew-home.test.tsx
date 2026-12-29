@@ -1,7 +1,8 @@
 import React from 'react'
 import axios from 'axios'
 import { cleanup, configure, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { afterAll, afterEach, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { markTourDone } from '../renderer/lib/guide/storage'
 
 // The whole Home tree is loaded and drawn here: on a busy machine that takes longer than the usual second.
 vi.setConfig({ testTimeout: 60_000 })
@@ -72,6 +73,8 @@ async function openHome({ overview = [builder, reviewer], pending = {} }: {
   await screen.findByText('Check the report')
 }
 
+// About three seconds in, the first-launch tour leaves the open chat: a slow machine was still in it.
+beforeEach(() => markTourDone())
 afterEach(() => { cleanup(); vi.clearAllMocks(); vi.unstubAllGlobals() })
 
 it('T1 sends the Stop POST from the crew view of the open chat', async () => {
