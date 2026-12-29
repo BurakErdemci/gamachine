@@ -128,3 +128,36 @@ def test_finishing_an_unprompted_turn_ends_computer_presence(monkeypatch):
 
 def test_presence_stays_while_an_agent_runner_turn_is_registered(monkeypatch):
     assert _finish_unprompted(7, monkeypatch, runner_turn=True) is True
+
+
+def test_unprompted_text_coverage_is_per_block_and_message(monkeypatch):
+    from claude_agent_sdk import AssistantMessage, TextBlock
+    from agentic import turn_events
+
+    cid = 4871
+    saved = []
+    monkeypatch.setattr(css, "_DB_SAVE_CB", lambda c, text, model: saved.append(text))
+
+    async def run():
+        session = css.ClaudeSDKSession(conversation_id=cid, cwd=os.getcwd())
+
+        async def stream(kind, **data):
+            await session._on_stream_event(SimpleNamespace(event={"type": kind, **data}))
+
+        await stream("message_start")
+        await stream("content_block_start", index=0, content_block={"type": "text"})
+        await stream("content_block_delta", index=0, delta={"type": "text_delta", "text": "first"})
+        await stream("content_block_stop", index=0)
+        await stream("content_block_start", index=1, content_block={"type": "text"})
+        await stream("content_block_stop", index=1)
+        await session._on_message(AssistantMessage(
+            content=[TextBlock("first"), TextBlock("second")], model="m"))
+        await stream("message_start")
+        await session._on_message(AssistantMessage(content=[TextBlock("third")], model="m"))
+        await session._finish_turn()
+
+    asyncio.run(run())
+    events = turn_events.since(cid)["events"]
+    text = "".join(e["content"] for e in events if e["kind"] == "text")
+    assert saved == ["first\n\nsecond\n\nthird"]
+    assert text == saved[0]

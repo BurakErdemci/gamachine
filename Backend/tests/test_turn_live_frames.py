@@ -94,7 +94,7 @@ def test_owner_streams_get_turn_live_frames_and_others_do_not():
         # onto the stream's loop.
         turn_events.RING.text(MINE, "hello")
         await _until(desktop, lambda fs: any(f["kind"] == "text" for f in _live(fs)))
-        tap.end("done")
+        tap.end("done", final_message_id=42)
         turn_events.RING.append(MINE, "tool_result", name="Subagent", summary="finished", standalone=True)
         done = lambda fs: any(f["kind"] == "tool_result" for f in _live(fs))
         await _until(desktop, done)
@@ -110,8 +110,16 @@ def test_owner_streams_get_turn_live_frames_and_others_do_not():
         live = _live(frames)
         assert [(f["conversation_id"], f["kind"]) for f in live] == [
             (MINE, "turn_start"), (MINE, "text"), (MINE, "turn_end"), (MINE, "tool_result")]
+        turn_id = live[0]["turn_id"]
+        assert turn_id and all(f["turn_id"] == turn_id for f in live[:3])
         for f in live:
-            assert set(f) == {"type", "conversation_id", "kind", "seq"}
+            expected = {"type", "conversation_id", "kind", "seq"}
+            if f["kind"] != "tool_result":
+                expected.add("turn_id")
+            if f["kind"] == "turn_end":
+                expected.add("final_message_id")
+                assert f["final_message_id"] == 42
+            assert set(f) == expected
             assert isinstance(f["seq"], int)
         assert [f["seq"] for f in live] == sorted(f["seq"] for f in live)
     assert _live(stranger) == []

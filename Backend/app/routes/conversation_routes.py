@@ -254,6 +254,7 @@ class ChatInjectRequest(BaseModel):
 
 
 class StreamChatRequest(ChatRequest):
+    turn_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
     queue_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
     client_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
 
@@ -761,6 +762,7 @@ class _Accepted:
     def __init__(self, early=None, ticketed_wake=False, wake_notices=None, turn_message="",
                  mail_note="", mail_depth=0, mail_rows=None, user_row=None, own_rows=None):
         self.early = early
+        self.turn_id = None
         self.ticketed_wake = ticketed_wake
         self.wake_notices = wake_notices or []
         self.turn_message = turn_message
@@ -1599,6 +1601,7 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
     # asistan metnini kaybetmemek için DB'ye yazma köprüsü (provider→DB tek yönlü).
     def _save_detached_claude_turn(cid, text, model=None):
         row_id = db.add_message(cid, "assistant", text, provider="claude", model=model)
+        turn_events.RING.agent_reply_saved(cid, row_id)
         _end_turn_reply(cid, _turn_reply_detached.pop(cid, None), row_id, "done")
         # A mail wake turn whose stream closed ends here, not in chat-stream.
         entry = _reply_owed.get(cid)
@@ -1622,7 +1625,8 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         """A message sent into a running turn: the assistant text so far, then
         the user message, so a reload shows them in the order they happened."""
         if before and before.strip():
-            db.add_message(cid, "assistant", before, provider=provider, model=model)
+            row_id = db.add_message(cid, "assistant", before, provider=provider, model=model)
+            turn_events.RING.agent_reply_saved(cid, row_id)
         db.add_message(cid, "user", text)
 
     try:
@@ -1825,6 +1829,10 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
                     return
                 frame = {"type": desktop_channel.TURN_LIVE_TYPE, "conversation_id": conv_id,
                          "kind": kind, "seq": event.get("seq")}
+                if event.get("turn_id"):
+                    frame["turn_id"] = event["turn_id"]
+                if "final_message_id" in event:
+                    frame["final_message_id"] = event["final_message_id"]
                 try:
                     loop.call_soon_threadsafe(offer_turn_live, frame)
                 except RuntimeError:
@@ -2568,6 +2576,7 @@ Max 300 kelime. Türkçe yaz.
         if queued:
             check_queue_attempt(conv, request.queue_id)
         accepted = _accept_turn(turn, request if queued else None)
+        accepted.turn_id = request.turn_id
         if queued:
             accepted.receipt = new_receipt(conv, request)
         if accepted.early is not None:
@@ -3101,14 +3110,16 @@ Max 300 kelime. Türkçe yaz.
             # Every provider path runs through `runner.run` below, so this one
             # tap feeds the turn-event ring for all of them.
             tap = turn_events.TurnTap(turn.conversation_id, _turn_agent, model_name,
-                                      "wake" if ticketed_wake else ("user" if turn.http else turn.origin))
+                                      "wake" if ticketed_wake else ("user" if turn.http else turn.origin),
+                                      turn_id=accepted.turn_id if accepted else None)
+            stop_reason = None
             runner_events = None
             receipt_sent = False
             try:
                 tap.start()
                 # Labels the answer being streamed with the agent that runs it,
                 # not with whatever the selector shows later.
-                yield f"data: {json.dumps({'type': 'turn_meta', 'provider': _turn_agent, 'model': model_name})}\n\n"
+                yield f"data: {json.dumps({'type': 'turn_meta', 'turn_id': tap.turn_id, 'provider': _turn_agent, 'model': model_name})}\n\n"
                 if mail_note:
                     # The client drew its own text for this row; this is the
                     # stored one, so the screen shows what the chat really got.
@@ -3140,7 +3151,12 @@ Max 300 kelime. Türkçe yaz.
                             logger.exception("[chat-stream] injected message not stored")
                     entry.add(event)
                     turn_reply.add(event)
-                    tap.feed(event)
+                    # The stream can finish before storage. Publish the ring
+                    # terminal only once the final row is available to readers.
+                    if event.type == "done":
+                        stop_reason = (event.data or {}).get("stop_reason") or "complete"
+                    elif event.type != "error":
+                        tap.feed(event)
                     if event.type == "done" and (event.data or {}).get("stop_reason") == "wake_deferred":
                         # The session was busy: no turn ran and nothing reset it.
                         if not wake_queue.requeue_deferred(turn.conversation_id, wake_notices):
@@ -3149,8 +3165,7 @@ Max 300 kelime. Türkçe yaz.
                     elif ticketed_wake and event.type != "status":
                         wake_queue.wake_ran(turn.conversation_id)
                     if event.type == "done":
-                        ended_normally = ((event.data or {}).get("stop_reason")
-                                          or "complete") == "complete"
+                        ended_normally = stop_reason == "complete"
                         _tr_status = "done" if ended_normally else "stopped"
                     elif event.type == "error":
                         ended_normally = False
@@ -3229,6 +3244,14 @@ Max 300 kelime. Türkçe yaz.
                 if not turn.http and _tr_status in (None, "error"):
                     _bg_error_stored = True
                     _store_background_error(turn)
+
+                if _tr_status == "error" or (full_response and _tr_row is None):
+                    tap.end("error", final_message_id=_tr_row)
+                elif stop_reason:
+                    tap.end("stopped" if stop_reason == "cancelled" else "done",
+                            stop_reason=stop_reason, final_message_id=_tr_row)
+                else:
+                    tap.end("stopped", final_message_id=_tr_row)
 
                 if reply_entry is not None:
                     reply_settled = True

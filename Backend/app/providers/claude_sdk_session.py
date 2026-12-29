@@ -1100,7 +1100,7 @@ class ClaudeSDKSession:
         # Whether `last_reply_text` was reset by a tool call this turn: then an
         # empty one means no answer, not "fall back to the whole text".
         self.turn_had_tool_call = False
-        self._saw_text_delta = False   # partial delta geldiyse blok metnini tekrar basma
+        self._streamed_blocks: set[int] = set()
         self._stream_tail = ""         # last characters streamed this turn (block separator)
         self._saw_thinking_delta = False
         self._txt_buf = ""             # delta birleştirme tamponları (SSE spam azaltma)
@@ -2138,7 +2138,7 @@ class ClaudeSDKSession:
         self._last_result_text = ""
         self.last_reply_text = ""
         self.turn_had_tool_call = False
-        self._saw_text_delta = False
+        self._streamed_blocks = set()
         self._saw_thinking_delta = False
         self._stream_tail = ""
         self._txt_buf = ""
@@ -2512,12 +2512,17 @@ class ClaudeSDKSession:
                                   "detail": f"⚠️ Claude API: {_err_tr} — CLI otomatik yeniden deniyor…",
                                   "tokens": self._turn_tokens})
             self._on_main_reply()
-            for b in msg.content:
+            # The CLI can deliver a complete message or just the latest
+            # block. Delta indices are scoped to one native message.
+            covered, self._streamed_blocks = self._streamed_blocks, set()
+            for index, b in enumerate(msg.content):
                 if isinstance(b, TextBlock):
                     sep = block_break(self._final_text) if b.text else ""
                     self._final_text += sep + b.text
                     self.last_reply_text += b.text
-                    if not self._saw_text_delta:
+                    if b.text and index not in covered and not (len(msg.content) == 1 and covered):
+                        await self._flush_deltas()
+                        self._stream_tail = (sep + b.text)[-2:]
                         await self._emit({"type": "text", "content": sep + b.text})
                 elif isinstance(b, ThinkingBlock):
                     if not self._saw_thinking_delta and b.thinking:
@@ -2647,23 +2652,21 @@ class ClaudeSDKSession:
                     t, self._think_buf = self._think_buf, ""
                     await self._emit({"type": "thinking", "text": t})
             elif dt == "text_delta":
-                self._saw_text_delta = True
                 txt = d.get("text", "")
+                index = e.get("index", 0)
+                if txt and index not in self._streamed_blocks:
+                    self._streamed_blocks.add(index)
+                    txt = block_break(self._stream_tail) + txt
                 self._txt_buf += txt
                 self._stream_tail = (self._stream_tail + txt)[-2:]
                 if len(self._txt_buf) >= _DELTA_FLUSH_CHARS:
                     t, self._txt_buf = self._txt_buf, ""
                     await self._emit({"type": "text", "content": t})
-        elif et == "content_block_start":
-            # A new text block after text already streamed this turn starts a new paragraph.
-            if (e.get("content_block") or {}).get("type") == "text" and self._stream_tail:
-                sep = block_break(self._stream_tail)
-                self._txt_buf += sep
-                self._stream_tail = (self._stream_tail + sep)[-2:]
         elif et in ("content_block_stop", "message_stop"):
             await self._flush_deltas()
         elif et == "message_start":
             self._on_main_reply()
+            self._streamed_blocks.clear()
             self._msg_tokens_seen = 0
         elif et == "message_delta":
             out = ((e.get("usage") or {}).get("output_tokens"))

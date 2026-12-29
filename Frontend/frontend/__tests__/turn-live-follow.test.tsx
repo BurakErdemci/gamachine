@@ -57,10 +57,11 @@ const makeStream = () => {
   }
 }
 
-type Turn = { convId: number; message: string; stream: ReturnType<typeof makeStream> }
+type Turn = { turnId: string; convId: number; message: string; stream: ReturnType<typeof makeStream> }
 let turns: Turn[]
 let stops: number[]
 /** One wake stream per hook instance (= per window); each gets every frame. */
+let disconnect: () => void
 let wakeStreams: Array<(frame: object) => void>
 
 const installFetch = () => {
@@ -72,7 +73,7 @@ const installFetch = () => {
     if (u.endsWith('/chat-stream')) {
       const body = JSON.parse(init.body)
       const stream = makeStream()
-      turns.push({ convId: body.conversation_id, message: body.message, stream })
+      turns.push({ turnId: body.turn_id, convId: body.conversation_id, message: body.message, stream })
       init.signal?.addEventListener('abort', () => {
         const e = new Error('aborted'); (e as any).name = 'AbortError'; stream.fail(e)
       })
@@ -81,6 +82,7 @@ const installFetch = () => {
     if (u.includes('/wake-stream-all')) {
       let waiter: ((v: any) => void) | null = null
       const frames: Uint8Array[] = []
+      disconnect = () => { waiter!({ done: true }) }
       wakeStreams.push((frame: object) => {
         const bytes = enc(frame)
         if (waiter) { const w = waiter; waiter = null; w({ done: false, value: bytes }) } else frames.push(bytes)
@@ -126,7 +128,7 @@ const emit = async (convId: number, kind: string, data: Record<string, unknown> 
   const events = (ring[convId] ??= [])
   const seq = events.length + 1
   events.push({ ...data, seq, kind, ts: 0 })
-  wakeStreams.forEach(push => push({ type: 'turn_live', conversation_id: convId, kind, seq }))
+  wakeStreams.forEach(push => push({ type: 'turn_live', conversation_id: convId, kind, seq, turn_id: data.turn_id }))
   await flush()
 }
 
@@ -310,11 +312,14 @@ describe('turn_live · the renderer running the turn itself', () => {
     await flush()
     expect(turns).toHaveLength(1)
 
-    await emit(5, 'turn_start')
-    await emit(5, 'text', { content: 'Hi' })
+    const turn_id = turns[0].turnId
+    expect(turn_id).toBeTruthy()
+    mockedAxios.get.mockClear() // opening the chat checks for an already running turn
+    await emit(5, 'turn_start', { turn_id })
+    await emit(5, 'text', { turn_id, content: 'Hi' })
     turns[0].stream.push({ type: 'text', content: 'Hi' })
     await flush()
-    await emit(5, 'turn_end', { status: 'done' })
+    await emit(5, 'turn_end', { status: 'done', turn_id })
     expect(turnEventReads()).toEqual([])
     expect(result.current.messages.map((m: any) => [m.role, m.content])).toEqual([
       ['user', 'typed here'], ['assistant', 'Hi'],
@@ -326,4 +331,149 @@ describe('turn_live · the renderer running the turn itself', () => {
     expect(result.current.loading).toBe(false)
     expect(turnEventReads()).toEqual([])
   })
+})
+
+describe('autonomous turns across stream boundaries', () => {
+  const picture = { ...REPLY_ROW, content: 'image' }
+  const final = { ...REPLY_ROW, id: 13, content: 'x'.repeat(2776) }
+  const showImage = async () => {
+    stored[5] = [USER_ROW, picture]
+    wakeStreams.forEach(push => push({ type: 'chat_file', conversation_id: 5, message: picture }))
+    await flush()
+  }
+
+  it('follows an agent start while the earlier local stream still owns loading, twice in order', async () => {
+    const { result } = hook()
+    await open(result, 5)
+    send(result, USER_ROW.content)
+    await flush()
+    expect(result.current.loading).toBe(true)
+    stored[5] = [USER_ROW]
+    await emit(5, 'turn_start', { turn_id: 'a', origin: 'agent' })
+    turns[0].stream.push({ type: 'done', stop_reason: 'complete' })
+    turns[0].stream.close()
+    await flush()
+    await emit(5, 'tool_call', { turn_id: 'a', name: 'show_image' })
+    await showImage()
+    await emit(5, 'tool_result', { turn_id: 'a', name: 'show_image', success: true })
+    await emit(5, 'text', { turn_id: 'a', content: final.content })
+    expect(result.current.messages.map(m => m.content)).toEqual([USER_ROW.content, 'image', final.content])
+    expect(result.current.loading).toBe(true)
+    stored[5] = [USER_ROW, picture, final]
+    await emit(5, 'turn_end', { turn_id: 'a', status: 'done', final_message_id: final.id })
+    await emit(5, 'tool_result', { standalone: true, name: 'Subagent', summary: 'finished', success: true })
+    await emit(5, 'turn_start', { turn_id: 'b', origin: 'agent' })
+    await emit(5, 'text', { turn_id: 'b', content: 'next' })
+    stored[5] = [...stored[5], { ...final, id: 14, content: 'next' }]
+    await emit(5, 'turn_end', { turn_id: 'b', status: 'done', final_message_id: 14 })
+    expect(result.current.messages.map(m => m.content || m.tool_calls?.[0].summary))
+      .toEqual([USER_ROW.content, 'image', final.content, 'finished', 'next'])
+    expect(result.current.loading).toBe(false)
+  })
+
+  it('keeps the text when the first end read sees only the picture and adopts the named row once', async () => {
+    const { result } = hook()
+    stored[5] = [USER_ROW]
+    await open(result, 5)
+    await emit(5, 'turn_start', { turn_id: 'a' })
+    await showImage()
+    await emit(5, 'text', { turn_id: 'a', content: final.content })
+    await emit(5, 'turn_end', { turn_id: 'a', status: 'done', final_message_id: final.id })
+    expect(result.current.messages.map(m => m.content)).toEqual([USER_ROW.content, 'image', final.content])
+    stored[5] = [USER_ROW, picture, final]
+    wakeStreams.forEach(push => push({ type: 'turn_live', conversation_id: 5, kind: 'turn_end', seq: 3, turn_id: 'a' }))
+    await flush()
+    expect(result.current.messages.map(m => m.id)).toEqual([11, 12, 13])
+    expect(result.current.loading).toBe(false)
+  })
+
+  it('opens mid-turn without waiting for another signal and reconciles an evicted start', async () => {
+    stored[5] = [USER_ROW, picture]
+    ring[5] = [{ seq: 1, kind: 'turn_start', turn_id: 'a' }, { seq: 2, kind: 'text', turn_id: 'a', content: 'one' }]
+    const { result } = hook()
+    await open(result, 5)
+    await flush()
+    expect(result.current.messages.map(m => m.content)).toEqual([USER_ROW.content, 'image', 'one'])
+    const base = mockedAxios.get.getMockImplementation() as (url: string) => Promise<unknown>
+    mockedAxios.get.mockImplementation(async (url: string) => url.includes('?since=') ? { data: {
+      gap: true, epoch: 'e1', last_seq: 505,
+      active: { seq: 1, turn_id: 'a', text: 'one two three' },
+      events: [{ seq: 505, kind: 'text', turn_id: 'a', content: ' three' }],
+    } } : base(url))
+    wakeStreams.forEach(push => push({ type: 'turn_live', conversation_id: 5, seq: 505, kind: 'text', turn_id: 'a' }))
+    await flush()
+    expect(result.current.messages.map(m => m.content)).toEqual([USER_ROW.content, 'image', 'one two three'])
+    expect(result.current.loading).toBe(true)
+  })
+
+  it('recovers a missing start and a lost end on reconnect, including a chat with no placeholder', async () => {
+    vi.useFakeTimers()
+    try {
+      stored[5] = [USER_ROW]
+      const { result } = hook()
+      await open(result, 5)
+      await emit(5, 'text', { turn_id: 'a', content: 'partial' })
+      expect(result.current.messages.at(-1)?.content).toBe('partial')
+      disconnect()
+      await flush()
+      stored[5] = [USER_ROW, picture, final]
+      ring[5].push({ seq: 2, turn_id: 'a', kind: 'turn_end', status: 'done', final_message_id: 13 })
+      await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+      expect(result.current.loading).toBe(false)
+      expect(result.current.messages.map(m => m.id)).toEqual([11, 12, 13])
+      disconnect()
+      await flush()
+      stored[5] = [...stored[5], { ...final, id: 14, content: 'missed' }]
+      ring[5].push({ seq: 3, turn_id: 'b', kind: 'turn_end', status: 'done', final_message_id: 14 })
+      await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+      expect(result.current.messages.map(m => m.id)).toEqual([11, 12, 13, 14])
+    } finally { vi.useRealTimers() }
+  })
+})
+
+it('keeps the existing bubble and tools on reconnect while the same turn is still running', async () => {
+  vi.useFakeTimers()
+  try {
+    stored[5] = [USER_ROW]
+    const { result } = hook()
+    await open(result, 5)
+    const start = { seq: 1, kind: 'turn_start', turn_id: 'active' }
+    await emit(5, 'turn_start', start)
+    await emit(5, 'text', { turn_id: 'active', content: 'before' })
+    await emit(5, 'tool_call', { turn_id: 'active', name: 'Read' })
+    const id = result.current.messages.at(-1)!.id
+    disconnect()
+    await flush()
+    const base = mockedAxios.get.getMockImplementation() as any
+    mockedAxios.get.mockImplementation(async (url: string) => {
+      const res = await base(url)
+      if (url.includes('?since=')) res.data.active = start
+      return res
+    })
+    ring[5].push({ seq: 4, kind: 'text', turn_id: 'active', content: ' after' })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    expect(result.current.messages.at(-1)).toMatchObject({ id, content: 'before after', tool_calls: [{ tool: 'Read' }] })
+    expect(result.current.loading).toBe(true)
+  } finally { vi.useRealTimers() }
+})
+
+it('does not spend a failed start read, or advance to a last_seq that was not returned', async () => {
+  const { result } = hook()
+  await open(result, 5)
+  stored[5] = [USER_ROW]
+  const base = mockedAxios.get.getMockImplementation() as any
+  let fail = true
+  mockedAxios.get.mockImplementation(async (url: string) => {
+    if (fail && url.endsWith('/messages')) {
+      fail = false
+      throw new Error('interrupted')
+    }
+    const res = await base(url)
+    if (url.includes('?since=')) res.data.last_seq = 10
+    return res
+  })
+  await emit(5, 'turn_start', { turn_id: 'a' })
+  await emit(5, 'text', { turn_id: 'a', content: 'first' })
+  await emit(5, 'text', { turn_id: 'a', content: ' second' })
+  expect(result.current.messages.map(m => m.content)).toEqual([USER_ROW.content, 'first second'])
 })

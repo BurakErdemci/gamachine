@@ -188,7 +188,7 @@ class _Dropped(Exception):
 
 class _ConvRing:
     __slots__ = ("events", "bytes", "next_seq", "text_parts", "text_bytes", "text_gen",
-                 "flush_handle", "subs")
+                 "flush_handle", "subs", "active", "active_text", "active_bytes", "saved_id")
 
     def __init__(self, size: int = RING_SIZE):
         self.events: deque = deque(maxlen=size)
@@ -199,6 +199,10 @@ class _ConvRing:
         self.text_gen = 0
         self.flush_handle = None
         self.subs: List[Subscription] = []
+        self.active: Optional[dict] = None
+        self.active_text: deque = deque()
+        self.active_bytes = 0
+        self.saved_id: Optional[int] = None
 
 
 class TurnEventRing:
@@ -248,7 +252,31 @@ class TurnEventRing:
     def _push(self, conv_id: int, ring: _ConvRing, kind: str, data: dict) -> int:
         seq = ring.next_seq
         ring.next_seq += 1
+        if kind == "turn_start":
+            if not data.get("turn_id"):
+                data["turn_id"] = secrets.token_hex(16)
+        elif ring.active and not data.get("standalone"):
+            data.setdefault("turn_id", ring.active["turn_id"])
         event = {**data, "seq": seq, "kind": kind, "ts": time.time()}
+        if kind == "turn_start":
+            ring.active = event
+            ring.saved_id = None
+            ring.active_text.clear()
+            ring.active_bytes = 0
+        elif ring.active and event.get("turn_id") == ring.active["turn_id"]:
+            if kind == "text":
+                # Keep a bounded snapshot even when tools evict the start and
+                # early text from the event log. Only gap readers need it.
+                content = event["content"]
+                ring.active_text.append(content)
+                ring.active_bytes += len(_utf8(content))
+                while ring.active_bytes > self.max_bytes and len(ring.active_text) > 1:
+                    ring.active_bytes -= len(_utf8(ring.active_text.popleft()))
+            elif kind == "turn_end":
+                event.setdefault("final_message_id", ring.saved_id)
+                ring.active = None
+                ring.active_text.clear()
+                ring.active_bytes = 0
         if len(ring.events) == ring.events.maxlen:
             ring.bytes -= _event_bytes(ring.events[0])
         ring.events.append(event)
@@ -360,6 +388,14 @@ class TurnEventRing:
         with self._lock:
             self._stops.add(conv_id)
 
+    @_swallow()
+    def agent_reply_saved(self, conv_id: int, row_id: int) -> None:
+        """The autonomous saver runs synchronously just before the SDK closes its tap."""
+        with self._lock:
+            ring = self._rings.get(conv_id)
+            if ring and ring.active and ring.active.get("origin") == "agent":
+                ring.saved_id = row_id
+
     def _take_stop(self, conv_id: int) -> bool:
         with self._lock:
             if conv_id in self._stops:
@@ -379,15 +415,18 @@ class TurnEventRing:
             ring = self._rings.get(conv_id)
             if ring is None:
                 return {"conversation_id": conv_id, "epoch": EPOCH, "events": [],
-                        "gap": seq > 0, "last_seq": 0}
+                        "gap": seq > 0, "last_seq": 0, "active": None}
             last_seq = ring.next_seq - 1
             events = [dict(e) for e in ring.events if e["seq"] > seq]
             first_held = ring.events[0]["seq"] if ring.events else ring.next_seq
             gap = seq > last_seq or (seq + 1 < first_held and last_seq > seq)
             if seq > last_seq:
                 events = [dict(e) for e in ring.events]
+            active = dict(ring.active) if ring.active else None
+            if active and gap:
+                active["text"] = "".join(ring.active_text)
             return {"conversation_id": conv_id, "epoch": EPOCH, "events": events,
-                    "gap": gap, "last_seq": last_seq}
+                    "gap": gap, "last_seq": last_seq, "active": active}
 
     def subscribe(self, conv_id: int) -> Subscription:
         sub = Subscription(self, conv_id)
@@ -413,17 +452,10 @@ class TurnEventRing:
                 ring.subs.remove(sub)
 
     def turn_open(self, conv_id: int) -> bool:
-        """True while the chat's last turn marker in the ring is a turn_start."""
+        """The start marker can be older than the retained events."""
         with self._lock:
             ring = self._rings.get(conv_id)
-            if ring is None:
-                return False
-            for event in reversed(ring.events):
-                if event["kind"] == "turn_end":
-                    return False
-                if event["kind"] == "turn_start":
-                    return True
-            return False
+            return bool(ring and ring.active)
 
     def add_listener(self, listener) -> None:
         with self._lock:
@@ -475,7 +507,8 @@ class TurnTap:
     """
 
     def __init__(self, conv_id: int, provider: str, model: str, origin: str = "user",
-                 ring: Optional[TurnEventRing] = None):
+                 ring: Optional[TurnEventRing] = None, turn_id: Optional[str] = None):
+        self.turn_id = turn_id or secrets.token_hex(16)
         self.conv_id = conv_id
         self.provider = provider
         self.model = model
@@ -488,7 +521,7 @@ class TurnTap:
     @_swallow()
     def start(self) -> None:
         self._ring._clear_stop(self.conv_id)
-        self._ring.append(self.conv_id, "turn_start", provider=self.provider,
+        self._ring.append(self.conv_id, "turn_start", turn_id=self.turn_id, provider=self.provider,
                           model=self.model, origin=self.origin)
 
     @_swallow()
@@ -532,13 +565,16 @@ class TurnTap:
             self.end("error")
 
     @_swallow()
-    def end(self, status: str = "stopped", stop_reason: Optional[str] = None) -> None:
+    def end(self, status: str = "stopped", stop_reason: Optional[str] = None,
+            final_message_id: Optional[int] = None) -> None:
         if self._ended:
             return
         self._ended = True
         if self._ring._take_stop(self.conv_id) and status == "done":
             status = "stopped"
-        data = {"status": status}
+        data = {"status": status, "turn_id": self.turn_id}
+        if final_message_id is not None:
+            data["final_message_id"] = final_message_id
         if stop_reason:
             data["stop_reason"] = stop_reason
         self._ring.append(self.conv_id, "turn_end", **data)

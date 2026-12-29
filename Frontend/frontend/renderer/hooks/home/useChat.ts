@@ -14,7 +14,7 @@ import { streamDraw } from '../../lib/streamDraw';
 import { keepPlaces } from '../../lib/answerFlow';
 import { keepLiveFacts, matchAnswers } from '../../lib/liveFacts';
 import { chatWork, endOf, type WorkEnd } from '../../lib/chatWork';
-import { decisionsOf, forgetDecisions, hasPendingDecision } from '../../lib/decisions';
+import { decisionsOf, forgetDecisions, hasPendingDecision, moveDecisions } from '../../lib/decisions';
 import { isBranchIn, leftTabOf } from '../../lib/convFamily';
 import {
   claimRemoteMessage, deliverEffortRequest, onCardClosed, parseEffortRequest, parseChatModelChanged, parseModeChanged, parseRemoteMessage, phoneDeviceName,
@@ -575,6 +575,8 @@ export const useChat = (
   // writing, so a late chunk of an old turn cannot touch the next turn's cards
   // or loading flag.
   const turnRef = useRef<Map<number, number>>(new Map());
+  // The wake stream can beat even the first byte of the POST response.
+  const ownTurnIds = useRef(new Map<number, string>());
   const drainQueueRef = useRef<(convId: number) => boolean>(() => false);
   const applyReceipt = useCallback((convId: number, frame: any, ordered = false) => {
     if (frame?.conversation_id != null && Number(frame.conversation_id) !== convId) return null;
@@ -827,7 +829,11 @@ export const useChat = (
       // A stored copy can still be empty when a bridge decision has already arrived.
       const waitingForStore = !res.data?.length && current.messages.some(m => decisionsOf(m.id).length);
       if (!current.loading && !current.fileCards.length && !hasPendingDecision(current.messages) && !waitingForStore) {
-        patchConv(convId, r => ({ messages: keepLiveFacts(r.messages, res.data), loaded: true, unsynced: false, clientOnly: false }));
+        const f = followsRef.current.get(convId);
+        patchConv(convId, r => ({
+          messages: f?.helpers.size ? followedRows(f, r.messages, res.data) : keepLiveFacts(r.messages, res.data),
+          loaded: true, unsynced: false, clientOnly: false,
+        }));
       }
       await replayQueue(convId);
       await refreshContextUsage(convId);
@@ -895,7 +901,9 @@ export const useChat = (
     // be a claim about a conversation we have not looked at.
     patchConv(conv.id, () => ({ contextUsage: null, unread: false }));
     await fetchMessages(conv.id);
-  }, [fetchMessages, patchConv, rt, setActiveConvId, setBranchHidden]);
+    // No wake notification is owed for a turn already in progress.
+    if (API) await turnLiveRef.current.pull(conv.id);
+  }, [API, fetchMessages, patchConv, rt, setActiveConvId, setBranchHidden]);
 
   const selectConversation = useCallback(async (conv: Conversation) => {
     if (editingId) return;
@@ -922,6 +930,10 @@ export const useChat = (
         // Clearing the turn first makes a still-running loop stop writing, so
         // the deleted chat's entry is not recreated by a late chunk.
         turnRef.current.delete(id);
+        ownTurnIds.current.delete(id);
+        const follow = followsRef.current.get(id);
+        if (follow?.retry) clearTimeout(follow.retry);
+        followsRef.current.delete(id);
         earlySplits.current.delete(id);
         controllersRef.current.get(id)?.abort();
         controllersRef.current.delete(id);
@@ -1135,7 +1147,9 @@ export const useChat = (
     const chips = fromComposer && !remote ? (queuedChips ?? takeBrowserChips(requested)) : [];
     const slot = rt(keyOf(requested));
     const onPhone = isRemotePage();
+    const turnId = queueKey();
     const requestFields = (convId: number) => ({
+      turn_id: turnId,
       conversation_id: convId, language: lang, user_id: user.id, editor_code: code || '',
       // Older backends derive use_thinking from thinking_level. The full effort goes in effort_level.
       thinking_level: thinkingLevel === 'off' || ['low', 'medium', 'high'].includes(thinkingLevel)
@@ -1380,6 +1394,7 @@ export const useChat = (
       }
       if (onPhone && fromComposer && targetOverride == null && !onDispatch && onScreen()) setChatInput('');
       if (source !== 'crew') onDispatch?.();
+      ownTurnIds.current.set(targetConvId, turnId);
       const response = await fetch(`${API}/chat-stream`, {
         method: 'POST',
         signal: controller.signal,
@@ -1726,9 +1741,11 @@ export const useChat = (
       if (ownsTurn()) {
         turnRef.current.delete(targetConvId);
         controllersRef.current.delete(targetConvId);
+        // The next autonomous start may already have replaced this bubble.
+        const following = followsRef.current.get(targetConvId)?.start != null;
         const visible = onScreen();
         const failed = errored || !finishedCleanly;
-        patchConv(targetConvId, r => ({
+        if (!following) patchConv(targetConvId, r => ({
           loading: false, activity: null, unread: !visible, unsynced: !visible,
           clientOnly: r.clientOnly || lossy,
           // Failed = the backend reported an error, or the stream ended without
@@ -1739,14 +1756,14 @@ export const useChat = (
         }));
         endSentTurn(targetConvId);
         const replay = replayQueue(targetConvId);
-        if (!failed) {
+        if (!following && !failed) {
           // Only a disputed return needs to wait for the ledger. Ordinary
           // queued work takes the next turn synchronously before a wake.
           if (rt(targetConvId).queue.some(q => q.restoredId)) {
             void replay.then(() => drainQueueRef.current(targetConvId));
           } else drainQueueRef.current(targetConvId);
         }
-        if (!visible && finishedCleanly && !lossy) void syncFinished(targetConvId);
+        if (!following && !visible && finishedCleanly && !lossy) void syncFinished(targetConvId);
       }
     }
   }, [API, aiConfig.provider_type, aiConfig.model_name, applyReceipt, createNewConversation, endSentTurn, fetchConversations, markSubmitted, patchConv, replayQueue, rt, suggestFilePath, syncFinished, user, workspacePath]);
@@ -1859,26 +1876,21 @@ export const useChat = (
   // event. The chat then shows the turn as its own: loading, Stop (the
   // ordinary /chat-stop works for any turn), a placeholder the text streams
   // into, and the stored messages once it ends. Per chat: the last ring seq
-  // read, the ring's epoch, one request at a time (`busy`, `again` for a frame
-  // that came meanwhile), `start` = seq of the followed turn's turn_start
-  // (null = not following), `own` = frames of this renderer's own turn were
-  // skipped, so a turn_end with no start is that turn's. `endSeen` = a
-  // turn_end frame came; `fails`/`failSince`/`retry` = the back-off after a
-  // failed ring read; `reread` = the timer that re-reads the messages until
-  // the reply is stored.
+  // applied, the ring's epoch, and one request at a time. Wake frames are
+  // hints only. An interrupted read must leave its events replayable.
   type Follow = {
     seq: number; epoch: string | null; busy: boolean; again: boolean; resync: boolean;
-    start: number | null; aiId: number; own: boolean;
-    endSeen: boolean; fails: number; failSince: number | null;
-    retry: ReturnType<typeof setTimeout> | null; reread: ReturnType<typeof setTimeout> | null;
+    start: number | null; turnId?: string; aiId: number;
+    fails: number; retry: ReturnType<typeof setTimeout> | null;
+    helpers: Map<string, { after: number | undefined; row: Message }>;
   };
   const followsRef = useRef<Map<number, Follow>>(new Map());
   const followOf = (convId: number) => {
     let f = followsRef.current.get(convId);
     if (!f) {
       f = {
-        seq: 0, epoch: null, busy: false, again: false, resync: false, start: null, aiId: 0, own: false,
-        endSeen: false, fails: 0, failSince: null, retry: null, reread: null,
+        seq: 0, epoch: null, busy: false, again: false, resync: false, start: null, aiId: 0,
+        fails: 0, retry: null, helpers: new Map(),
       };
       followsRef.current.set(convId, f);
     }
@@ -1887,22 +1899,25 @@ export const useChat = (
   const getMessages = async (convId: number): Promise<Message[] | null> => {
     try { return (await axios.get(`${API}/conversations/${convId}/messages`)).data; } catch { return null; }
   };
-  const beginFollow = async (convId: number, startSeq: number, text: string, start: { provider?: unknown; model?: unknown; ts?: unknown }) => {
+  // Standalone helper results have no database row. Anchor each to the
+  // preceding stored message and keep its client id across history reads.
+  const followedRows = (f: Follow, before: Message[], stored: Message[]) => {
+    const helperIds = new Set([...f.helpers.values()].map(h => h.row.id));
+    const rows = keepLiveFacts(before, stored.filter(m => !helperIds.has(m.id)));
+    for (const { after, row } of [...f.helpers.values()].reverse()) {
+      const at = rows.findIndex(m => m.id === after);
+      rows.splice(at + 1, 0, row);
+    }
+    return rows;
+  };
+  const beginFollow = (convId: number, start: any, text: string, list: Message[]) => {
     const f = followOf(convId);
-    f.start = startSeq;
-    f.own = false;
-    f.endSeen = false;
     f.aiId = nextClientMsgId();
     // Ring timestamps are in seconds. A clock mismatch falls back to receipt time.
     const receivedAt = Date.now();
     const eventTime = typeof start.ts === 'number' ? start.ts * 1000 : NaN;
     const age = receivedAt - eventTime;
     const startedAt = age >= 0 && age <= 24 * 60 * 60 * 1000 ? eventTime : receivedAt;
-    // Loading first: a message typed here meanwhile waits in the queue.
-    patchConv(convId, () => ({ loading: true, startedAt }));
-    // The backend stores the user's message before the turn starts.
-    const list = await getMessages(convId);
-    if (f.start !== startSeq) return;
     const placeholder: Message = {
       id: f.aiId, role: 'assistant', content: text, smells: [], timestamp: new Date().toISOString(),
       thinking: null, tool_calls: [],
@@ -1911,8 +1926,8 @@ export const useChat = (
       model: typeof start.model === 'string' ? start.model : null,
     };
     patchConv(convId, r => ({
-      messages: [...(list ? keepLiveFacts(r.messages, list) : r.messages), placeholder],
-      ...(list ? { unsynced: false, clientOnly: false } : {}),
+      messages: [...followedRows(f, r.messages, list), placeholder],
+      loading: true, startedAt, loaded: true, unsynced: false, clientOnly: false,
     }));
   };
   const appendFollowed = (convId: number, text: string) => {
@@ -1964,68 +1979,14 @@ export const useChat = (
       return { messages, activity };
     }, !live.some(e => e.kind === 'tool_call' || e.kind === 'tool_result'));
   };
-  // The backend records turn_end just before it stores the reply, so a read
-  // at turn end can miss the reply: the streamed placeholder stays on screen
-  // and the messages are read again until the stored reply replaces it.
-  const REREAD_AT_MS = [800, 1600, 3000, 6000];
-  const rereadReply = (convId: number, aiId: number, attempt = 0) => {
-    if (attempt >= REREAD_AT_MS.length) return;
+  const endFollow = (convId: number, status: string) => {
     const f = followOf(convId);
-    f.reread = setTimeout(async () => {
-      f.reread = null;
-      const list = await getMessages(convId);
-      // A newer turn owns the chat now.
-      if (f.aiId !== aiId || f.start !== null || rt(convId).loading) return;
-      if (list && list[list.length - 1]?.role === 'assistant') {
-        patchConv(convId, r => ({ messages: keepLiveFacts(r.messages, list), unsynced: false, clientOnly: false }));
-      } else rereadReply(convId, aiId, attempt + 1);
-    }, REREAD_AT_MS[attempt] - (attempt ? REREAD_AT_MS[attempt - 1] : 0));
-  };
-  const endFollow = async (convId: number, status: string, following: boolean, keepText = true) => {
-    const f = followOf(convId);
-    f.endSeen = false;
-    f.fails = 0;
-    f.failSince = null;
-    if (f.retry) { clearTimeout(f.retry); f.retry = null; }
-    if (!following) {
-      // This renderer's own turn ends through its own stream.
-      if (f.own) { f.own = false; return; }
-      // A turn whose following was stopped here, or one never shown: the
-      // stored truth replaces the live copy unless that copy holds more.
-      const r = rt(convId);
-      if (r.messages.length > 0 && !hasClientState(r)) await fetchMessagesRef.current(convId);
-      return;
-    }
-    const hadText = !!rt(convId).messages.find(m => m.id === f.aiId)?.content;
-    // turn_end is recorded on the provider's `done`, just before the backend
-    // stores the reply (conversation_routes chat-stream): a read that comes
-    // back without it is tried again a few times.
-    let list: Message[] | null = null;
-    for (let attempt = 0; attempt < 4; attempt++) {
-      list = await getMessages(convId);
-      if (!list || status !== 'done' || !hadText || list[list.length - 1]?.role === 'assistant') break;
-      await new Promise(resolve => setTimeout(resolve, 300));
-    }
-    // The streamed text is all there is until the reply is stored (not after
-    // a lost ring: that turn's end is unknown, the stored list is the truth).
-    const awaitStore = keepText && hadText && list?.[list.length - 1]?.role !== 'assistant';
-    if (awaitStore) rereadReply(convId, f.aiId);
-    if (f.start === null && !rt(convId).loading) {
-      // Stopped here meanwhile: Stop already cleared the turn.
-      if (list && !awaitStore) {
-        const stored = list;
-        patchConv(convId, r => ({ messages: keepLiveFacts(r.messages, stored), unsynced: false, clientOnly: false }));
-      }
-      return;
-    }
     f.start = null;
+    f.turnId = undefined;
     const visible = activeConvIdRef.current === convId;
     const failed = status === 'error';
     patchConv(convId, r => ({
-      ...(list && !awaitStore ? { messages: keepLiveFacts(r.messages, list), unsynced: false, clientOnly: false } : { unsynced: !visible }),
       loading: false, activity: null, unread: !visible,
-      // As after this chat's own turn: a user Stop records no turn end and
-      // pauses the queue; an error pauses it too.
       ...(status === 'stopped'
         ? { queuePaused: r.queuePaused || r.queue.length > 0 }
         : { turnEnd: { seq: ++eventSeqRef.current, failed }, queuePaused: r.queuePaused || (failed && r.queue.length > 0) }),
@@ -2035,107 +1996,149 @@ export const useChat = (
     if (status === 'done') drainQueueRef.current(convId);
     void refreshContextUsage(convId);
   };
-  // One batch of ring events, oldest first. Only the chat's latest turn
-  // matters: an older one in the same batch is already in the stored list.
-  const applyFollowed = async (convId: number, events: any[], wasFollowing: boolean, resync = false) => {
+
+  // Older complete turns in a batch are already stored. Rebuild only the
+  // running turn, keeping the newest terminal pending until its row is read.
+  const applyFollowed = async (convId: number, data: any, resync: boolean) => {
     const f = followOf(convId);
-    let i = -1;
-    events.forEach((e, k) => { if (e?.kind === 'turn_start') i = k; });
-    const tail = (i < 0 ? events : events.slice(i + 1)).filter(e => !e?.standalone);
-    const text = tail.filter(e => e?.kind === 'text').map(e => String(e.content ?? '')).join('');
-    const end = tail.find(e => e?.kind === 'turn_end');
-    if (i >= 0) {
-      const startSeq = Number(events[i].seq);
-      if (f.start === startSeq) { if (text) appendFollowed(convId, text); }
-      else await beginFollow(convId, startSeq, text, events[i]);
-      if (f.start === startSeq) showFollowedLive(convId, tail);
-    } else if (f.start !== null) {
-      if (text) appendFollowed(convId, text);
+    const own = ownTurnIds.current.get(convId);
+    const events: any[] = data.events.filter((e: any) => e.seq > f.seq);
+    const foreign = events.filter(e => !e.standalone && (!own || e.turn_id !== own));
+    const active = data.active;
+    const wasFollowing = f.start !== null && rt(convId).messages.some(m => m.id === f.aiId);
+    const sameTurn = wasFollowing && active && active.turn_id === f.turnId;
+    const start = foreign.findLast(e => e.kind === 'turn_start');
+    const last = foreign.findLast(e => e.kind === 'turn_end');
+    const end = last && (!start || last.seq > start.seq) && (!active || active.turn_id === last.turn_id)
+      ? last : undefined;
+    const tail = foreign.filter(e => (!start || e.seq > start.seq) && (!active || e.turn_id === active.turn_id));
+    const live = tail.find(e => ['text', 'tool_call', 'tool_result', 'status'].includes(e.kind));
+    // An ordinary reconnect continues the existing bubble. Only a gap
+    // needs the snapshot in place of the deltas already displayed.
+    const missing = live && (!wasFollowing || (live.turn_id && live.turn_id !== f.turnId));
+    const resume = active && active.turn_id !== own && !sameTurn ? active : undefined;
+    const opening = !end && (start || resume || (missing && live));
+    const helpers = events.filter(e => e.standalone && e.kind === 'tool_result');
+    const lostEnd = resync && f.start !== null && !opening && !end && active === null;
+    const refresh = opening || end || lostEnd || (resync && !turnRef.current.has(convId));
+    // Reserve the chat while history is in flight, so a send during the
+    // read queues behind this turn and the old stream cannot clear loading.
+    if (opening) {
+      f.start = opening.seq;
+      f.turnId = opening.turn_id;
+      patchConv(convId, () => ({ loading: true }));
+    }
+    const list = refresh ? await getMessages(convId) : null;
+    if (followsRef.current.get(convId) !== f) return true;
+    if (refresh && !list) return false;
+    if ((opening || wasFollowing) && f.start === null && !end) return true; // stopped during the read
+
+    for (const e of helpers) {
+      const key = `${data.epoch}:${e.seq}`;
+      if (f.helpers.has(key)) continue;
+      const preceding = events.findLast(p => p.seq < e.seq && p.final_message_id != null);
+      const after = preceding?.final_message_id ?? rt(convId).messages.findLast(m => m.id < LIVE_ID_MIN)?.id;
+      f.helpers.set(key, { after, row: {
+        id: nextClientMsgId(), role: 'assistant', content: '', smells: [], timestamp: new Date().toISOString(),
+        tool_calls: [{ tool: String(e.name), success: !!e.success, summary: e.summary }],
+      } });
+    }
+
+    const text = tail.filter(e => e.kind === 'text').map(e => String(e.content ?? '')).join('');
+    if (opening && list) {
+      beginFollow(convId, opening, active?.text ?? text, list);
+      showFollowedLive(convId, tail);
+      return true;
+    }
+    if (wasFollowing) {
+      if (sameTurn && typeof active.text === 'string') {
+        patchConv(convId, r => ({
+          messages: r.messages.map(m => m.id === f.aiId ? { ...m, content: active.text } : m),
+        }));
+      } else if (text) appendFollowed(convId, text);
       showFollowedLive(convId, tail);
     }
-    if (end) await endFollow(convId, String(end.status ?? 'done'), f.start !== null || wasFollowing, !resync);
-    // Results between turns have no live placeholder. Keep them separate
-    // from the next turn's calls, even if both arrived in one ring read.
-    const late = events.filter(e => e?.kind === 'tool_result' && e.standalone);
-    if (late.length) {
-      const row: Message = {
-        id: nextClientMsgId(), role: 'assistant', content: '', smells: [], timestamp: new Date().toISOString(),
-        tool_calls: late.map(e => ({ tool: String(e.name), success: !!e.success, summary: e.summary })),
-      };
+    if (list || helpers.length) {
+      const liveRow = rt(convId).messages.find(m => m.id === f.aiId);
+      if (list && end) {
+        // Legacy terminals predate store-before-publish. A named answer,
+        // however, must be present even if an earlier picture is an assistant.
+        const pending = end.final_message_id != null
+          ? !list.some(m => m.id === end.final_message_id)
+          : !('final_message_id' in end) && end.status === 'done' && liveRow?.content && list.at(-1)?.role !== 'assistant';
+        if (pending) {
+          // Keep the live text, but replay only the unacknowledged terminal.
+          f.seq = events.findLast(e => e.seq < end.seq)?.seq ?? f.seq;
+          if (f.start !== null) endFollow(convId, end.status);
+          return false;
+        }
+      }
       patchConv(convId, r => {
-        const at = f.start === null ? -1 : r.messages.findIndex(m => m.id === f.aiId);
-        const messages = [...r.messages];
-        messages.splice(at < 0 ? messages.length : at, 0, row);
-        return { messages, unread: activeConvIdRef.current !== convId };
+        // Pair tools and decisions by the committed id even when the
+        // provider's final wording differs from the streamed draft.
+        let before = r.messages;
+        if (liveRow && end?.final_message_id != null && (!end.turn_id || end.turn_id === f.turnId)) {
+          moveDecisions(liveRow.id, end.final_message_id);
+          before = before.map(m => m === liveRow ? { ...m, id: end.final_message_id } : m);
+        }
+        const messages = followedRows(f, before, list ?? r.messages);
+        if (list && liveRow && wasFollowing && !end && !lostEnd) messages.push(liveRow);
+        return { messages, ...(list ? { loaded: true, unsynced: false, clientOnly: false } : {}),
+          ...(helpers.length ? { unread: activeConvIdRef.current !== convId } : {}) };
       });
     }
-    return i >= 0 || !!end || late.length > 0;
+    if (f.start !== null && (end || lostEnd)) endFollow(convId, end?.status ?? 'stopped');
+    return true;
   };
-  // A failed ring read is tried again with a growing wait while the chat is
-  // followed. After a turn_end frame, or 30 s of failures, the turn is ended
-  // from the stored messages so the chat never stays loading.
-  const retryFollowRead = (convId: number, f: Follow) => {
-    if (f.start === null) return;
-    f.failSince ??= Date.now();
-    if (f.endSeen || Date.now() - f.failSince >= 30000) {
-      void endFollow(convId, 'stopped', true);
-      return;
-    }
-    const wait = [500, 1000, 2000, 4000][f.fails++] ?? 5000;
-    f.retry = setTimeout(() => {
-      f.retry = null;
-      if (f.start !== null) void pullFollowed(convId);
-    }, wait);
-  };
-  const pullFollowed = async (convId: number) => {
+
+  // A failed read (including an incomplete history) leaves the cursor in
+  // place. Any new notification can resume it immediately.
+  const pullFollowed = async (convId: number, reconcile = false) => {
     const f = followOf(convId);
+    f.resync ||= reconcile;
     if (f.busy) { f.again = true; return; }
     f.busy = true;
     try {
       do {
         f.again = false;
-        const since = f.seq;
+        if (f.retry) { clearTimeout(f.retry); f.retry = null; }
         let data: any;
         try {
-          data = (await axios.get(`${API}/conversations/${convId}/turn-events?since=${since}`)).data;
-        } catch { retryFollowRead(convId, f); continue; }
-        f.fails = 0;
-        f.failSince = null;
-        if (f.retry) { clearTimeout(f.retry); f.retry = null; }
-        const reset = !!data?.gap || (f.epoch !== null && data?.epoch !== f.epoch);
-        f.epoch = data?.epoch ?? null;
-        if (reset && since > 0) {
-          // Restarted backend or a hole: read the whole ring again.
-          f.seq = 0;
-          f.resync = true;
-          f.again = true;
+          data = (await axios.get(`${API}/conversations/${convId}/turn-events?since=${f.seq}`)).data;
+        } catch { /* retry below */ }
+        if (followsRef.current.get(convId) !== f) return;
+        if (Array.isArray(data?.events)) {
+          if (f.epoch !== null && data.epoch !== f.epoch) {
+            f.epoch = data.epoch;
+            f.seq = 0;
+            f.resync = true;
+            f.again = true;
+            continue;
+          }
+          f.epoch = data.epoch ?? null;
+          const resync = f.resync || !!data.gap;
+          f.resync = false;
+          if (await applyFollowed(convId, data, resync)) {
+            f.seq = Math.max(f.seq, data.events.at(-1)?.seq ?? 0);
+            f.fails = 0;
+            continue;
+          }
+          f.resync ||= resync;
+        } else if (data != null) {
+          // A backend without a ring.
           continue;
         }
-        const resync = f.resync || reset;
-        f.resync = false;
-        const wasFollowing = f.start !== null;
-        // A resync re-derives the turn from the ring, placeholder included.
-        if (resync) f.start = null;
-        const handled = await applyFollowed(convId, Array.isArray(data?.events) ? data.events : [], resync && wasFollowing, resync);
-        f.seq = Math.max(f.seq, Number(data?.last_seq) || 0);
-        if (resync && !handled) {
-          if (wasFollowing) await endFollow(convId, 'stopped', true, false);
-          else await endFollow(convId, 'done', false);
-        }
+        if (f.fails < 8) {
+          const wait = Math.min(500 * 2 ** f.fails++, 5000);
+          f.retry = setTimeout(() => void pullFollowed(convId), wait);
+        } else if (f.start !== null) endFollow(convId, 'stopped');
       } while (f.again);
     } finally {
       f.busy = false;
     }
   };
-  const onTurnLive = (convId: number, seq: number, kind?: string) => {
-    const f = followOf(convId);
-    // This renderer runs the chat's turn itself and has its stream.
-    if (rt(convId).loading && f.start === null) {
-      f.own = true;
-      if (Number.isSafeInteger(seq)) f.seq = Math.max(f.seq, seq);
-      return;
-    }
-    if (kind === 'turn_end') f.endSeen = true;
+  const onTurnLive = (convId: number, turnId?: string) => {
+    if (turnId && turnId === ownTurnIds.current.get(convId)) return;
     void pullFollowed(convId);
   };
   const turnLiveRef = useRef({ frame: onTurnLive, pull: pullFollowed });
@@ -2205,7 +2208,6 @@ export const useChat = (
   useEffect(() => () => {
     for (const f of followsRef.current.values()) {
       if (f.retry) clearTimeout(f.retry);
-      if (f.reread) clearTimeout(f.reread);
     }
   }, []);
   const userId = user?.id;
@@ -2218,6 +2220,7 @@ export const useChat = (
       const timer = setTimeout(resolve, ms);
       ac.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
     });
+    let connected = false;
     const startWake = async (convId: number, text: string) => {
       // The page's current choices, else the last real send's; with neither,
       // dropping the wake beats starting a turn in a mode nobody chose. A
@@ -2253,9 +2256,13 @@ export const useChat = (
             // ones that ended while the stream was down must not linger.
             clearAllBgTasks();
             for (const id of Object.keys(runtimesRef.current)) void replayQueue(Number(id));
-            // A turn_end sent while the stream was down would leave a
-            // followed chat loading for good: read those chats' rings again.
-            for (const [id, f] of followsRef.current) if (f.start !== null) void turnLiveRef.current.pull(id);
+            // Even a whole turn (including its start) can be missed offline.
+            if (connected) {
+              for (const id of Object.keys(runtimesRef.current).map(Number)) {
+                if (id > 0 && (rt(id).loaded || followsRef.current.has(id))) void turnLiveRef.current.pull(id, true);
+              }
+            }
+            connected = true;
             const decoder = new TextDecoder('utf-8');
             let buffer = '';
             while (!iptal) {
@@ -2295,7 +2302,7 @@ export const useChat = (
                 }
                 if (data?.type === 'turn_live') {
                   const liveId = Number(data.conversation_id);
-                  if (Number.isSafeInteger(liveId) && liveId > 0 && !iptal) turnLiveRef.current.frame(liveId, Number(data.seq), String(data.kind ?? ''));
+                  if (Number.isSafeInteger(liveId) && liveId > 0 && !iptal) turnLiveRef.current.frame(liveId, data.turn_id);
                   continue;
                 }
                 if (data?.type === 'chat_file') {
@@ -2313,9 +2320,11 @@ export const useChat = (
                         id: shown.id, role: 'assistant', content: shown.content, smells: [],
                         timestamp: String(shown.created_at ?? ''),
                       };
-                      // A turn in flight keeps its live bubble last (its id is a client id, not a row number).
-                      const last = r.messages[r.messages.length - 1];
-                      const at = r.loading && last && last.id >= LIVE_ID_MIN ? r.messages.length - 1 : r.messages.length;
+                      // A delayed picture still precedes a newer stored answer.
+                      const last = r.messages.at(-1);
+                      const newer = r.messages.findIndex(m => m.id < LIVE_ID_MIN && m.id > row.id);
+                      const at = newer >= 0 ? newer : r.loading && last && last.id >= LIVE_ID_MIN
+                        ? r.messages.length - 1 : r.messages.length;
                       return { messages: [...r.messages.slice(0, at), row, ...r.messages.slice(at)] };
                     });
                   }

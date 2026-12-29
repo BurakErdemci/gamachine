@@ -406,3 +406,68 @@ def test_turn_events_route_rejects_a_bad_cursor(env, since):
     turn_events.append(cid, "turn_start", provider="claude", model="m", origin="user")
     res = client.get(f"/conversations/{cid}/turn-events?since={since}", headers=H)
     assert res.status_code == 422 and "events" not in res.json()
+
+
+def test_eviction_keeps_running_turn_identity_and_earlier_text():
+    ring = TurnEventRing(size=2)
+    tap = TurnTap(5, "claude", "m", "agent", ring=ring)
+    tap.start()
+    ring.text(5, "before")
+    ring.append(5, "tool_call", name="show_image")
+    ring.text(5, "after")
+    ring.flush(5)
+    backlog = ring.since(5)
+    assert backlog["gap"] and ring.turn_open(5)
+    assert backlog["active"]["turn_id"] == tap.turn_id
+    assert backlog["active"]["text"] == "beforeafter"
+    assert {e["turn_id"] for e in backlog["events"]} == {tap.turn_id}
+    tap.end("done")
+    assert not ring.turn_open(5)
+    assert ring.since(5)["active"] is None
+
+
+def test_end_names_the_committed_answer_at_publication(env):
+    db, client, _ = env
+    db.save_ai_config(1, "subscription", "claude-sonnet-5", "")
+    cid = db.create_conversation(1, "t")
+    observed = []
+
+    def observe(conv, event):
+        if conv == cid and event["kind"] == "turn_end":
+            observed.append((event, db.get_conversation_messages(conv)))
+
+    turn_events.add_listener(observe)
+    try:
+        response = client.post("/chat-stream", headers=H, json={
+            "conversation_id": cid, "message": "start", "user_id": 1, "turn_id": "window-123"})
+    finally:
+        turn_events.remove_listener(observe)
+    assert response.status_code == 200
+    (end, rows), = observed
+    assert rows[-1]["content"] == "Merhaba"
+    assert end["final_message_id"] == rows[-1]["id"]
+    assert {e["turn_id"] for e in turn_events.since(cid)["events"]} == {"window-123"}
+    assert '"window-123"' in response.text
+
+
+def test_autonomous_result_only_end_identifies_the_row_after_a_picture(env):
+    from providers.claude_sdk_session import ClaudeSDKSession
+
+    db, _, _ = env
+    cid = db.create_conversation(1, "t")
+
+    async def run():
+        session = ClaudeSDKSession(conversation_id=cid)
+        session._begin_turn(unprompted=True)
+        db.add_message(cid, "assistant", "picture")
+        session._last_result_text = "result without a delta"
+        await session._finish_turn()
+
+    asyncio.run(run())
+    events = turn_events.since(cid)["events"]
+    assert events[0]["turn_id"] == events[-1]["turn_id"]
+    assert events[-1]["kind"] == "turn_end"
+    picture, final = db.get_conversation_messages(cid)
+    assert picture["content"] == "picture"
+    assert final["content"] == "result without a delta"
+    assert events[-1]["final_message_id"] == final["id"]
