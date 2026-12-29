@@ -102,7 +102,7 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
             item.layer = 30;
             var text = item.AddComponent<TextMesh>();
             text.text = "visible";
-            text.font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+            text.font = UnityEngine.Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
             item.GetComponent<MeshRenderer>().sharedMaterial = text.font.material;
             Assert.That(item.GetComponent<MeshFilter>(), Is.Null);
             Assert.That(Diagnose()["no_effect"], Is.Null);
