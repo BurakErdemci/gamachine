@@ -199,6 +199,46 @@ def test_wait_dialog(project, send, monkeypatch):
     send.assert_not_awaited()
 
 
+@pytest.mark.parametrize("state", ["succeeded", "failed", "cancelled"])
+def test_wait_batch_uses_batch_result_and_children(project, send, state):
+    write_status(project, "succeeded", "build-one")
+    write_status(project, "succeeded")
+    batch = {"job_id": "batch-one", "result": state, "total": 2, "completed": 2,
+             "builds": [{"job_id": "build-one", "result": "succeeded"},
+                        {"job_id": "build-two", "result": state}]}
+    send.side_effect = [
+        {"success": True, "message": "Batch Building.", "data": {**batch, "result": "building", "completed": 1}},
+        {"success": True, "message": f"Batch {state}.", "data": batch},
+    ]
+    result = asyncio.run(mb.manage_build(SimpleNamespace(), action="wait", job_id="batch-one"))
+    assert result["success"] is (state == "succeeded")
+    assert result["data"]["result"] == state
+    assert result["data"]["job_id"] == "batch-one"
+    assert result["data"]["builds"] == batch["builds"]
+    assert [call.args[1] for call in send.await_args_list] == [{"action": "status", "job_id": "batch-one"}] * 2
+
+
+def test_wait_batch_slice_keeps_batch_id_and_progress(project, send, monkeypatch):
+    batch = {"job_id": "batch-one", "result": "building", "completed": 1, "total": 2,
+             "current_build": "build-two", "builds": [{"job_id": "build-one", "result": "succeeded"}]}
+    send.return_value = {"success": True, "message": "Batch Building.", "data": batch}
+    clock = 0
+
+    async def sleep(seconds):
+        nonlocal clock
+        clock += seconds
+        assert clock <= 45
+
+    monkeypatch.setattr(mb, "monotonic", lambda: clock)
+    monkeypatch.setattr(mb, "POLL_INTERVAL_SECONDS", 2)
+    monkeypatch.setattr(mb.asyncio, "sleep", sleep)
+    result = asyncio.run(mb.manage_build(SimpleNamespace(), action="wait", job_id="batch-one", timeout_seconds=90))
+    assert result["success"] and "capped at 45 s" in result["message"]
+    assert result["data"]["elapsed_seconds"] == 45
+    assert result["data"]["current_build"] == "build-two"
+    assert result["data"]["next_call"]["params"] == {"action": "wait", "job_id": "batch-one"}
+
+
 def test_wait_no_file(project, send):
     result = asyncio.run(mb.manage_build(SimpleNamespace(), action="wait"))
     assert result == {"success": False, "message": "No build status file found. Start the build with manage_build action=build first."}

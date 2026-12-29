@@ -149,11 +149,13 @@ def build_status_from_disk(project_path: str, job_id: str | None) -> dict[str, A
     return _status_reply(status) if status is not None else None
 
 
-async def _wait_for_build(ctx: Context, project_path: str, job_id: str | None, requested: int, started: float) -> dict[str, Any]:
+async def _wait_for_build(ctx: Context, project_path: str | None, job_id: str | None, requested: int, started: float) -> dict[str, Any]:
     timeout = min(WAIT_SLICE_SECONDS, requested)
     deadline = started + timeout
     capped = f" Requested {requested} s; each wait is capped at {WAIT_SLICE_SECONDS} s." if requested > timeout else ""
-    status = _read_status_file(project_path, job_id)
+    # Only the children have files. Unity owns the batch state and its results.
+    batch = project_path is None
+    status = _read_status_file(project_path, job_id) if project_path else {}
     if status is None:
         return {"success": False, "message": "No build status file found. Start the build with manage_build action=build first." + capped}
     if job_id is None and _valid_job_id(status.get("job_id")):
@@ -161,8 +163,18 @@ async def _wait_for_build(ctx: Context, project_path: str, job_id: str | None, r
 
     async def poll() -> dict[str, Any] | None:
         nonlocal status
-        project_name = await _target_project_name(ctx) if status.get("state") not in TERMINAL_STATES else None
+        project_name = None if batch else await _target_project_name(ctx)
         while True:
+            if batch:
+                reply = await _send_build_command(ctx, {"action": "status", "job_id": job_id})
+                if not reply.get("success"):
+                    return reply
+                data = reply.get("data")
+                if not isinstance(data, dict) or data.get("job_id") != job_id:
+                    return {"success": False, "message": f"No status for batch {job_id}."}
+                status = {**data, "state": data.get("result")}
+                if status["state"] not in (*TERMINAL_STATES, "pending", "building"):
+                    return {"success": False, "message": f"Unknown status for batch {job_id}.", "data": data}
             if status.get("state") in TERMINAL_STATES:
                 return _status_reply(status)
             if project_name:
@@ -180,9 +192,10 @@ async def _wait_for_build(ctx: Context, project_path: str, job_id: str | None, r
             if remaining <= 0:
                 return None
             await asyncio.sleep(min(POLL_INTERVAL_SECONDS, remaining))
-            current = _read_status_file(project_path, job_id)
-            if current is not None:
-                status = current
+            if project_path:
+                status = _read_status_file(project_path, job_id) or status
+            elif monotonic() >= deadline:
+                return None
 
     result = _status_reply(status) if status.get("state") in TERMINAL_STATES else None
     remaining = deadline - monotonic()
@@ -192,7 +205,7 @@ async def _wait_for_build(ctx: Context, project_path: str, job_id: str | None, r
         except asyncio.TimeoutError:
             pass
     if result is None:
-        current = _read_status_file(project_path, job_id) or status
+        current = (_read_status_file(project_path, job_id) or status) if project_path else status
         if current.get("state") in TERMINAL_STATES:
             result = _status_reply(current)
         else:
@@ -205,7 +218,8 @@ async def _wait_for_build(ctx: Context, project_path: str, job_id: str | None, r
                 "data": {**current, "state": "building", "job_id": job_id,
                          "elapsed_seconds": elapsed, "next_call": next_call},
             }
-    result["message"] += capped
+    if capped:
+        result["message"] = (result.get("message") or result.get("error") or "Build status unavailable.") + capped
     return result
 
 
@@ -273,6 +287,8 @@ async def manage_build(
     if action_lower == "wait":
         requested = WAIT_SLICE_SECONDS if timeout_seconds is None else max(1, timeout_seconds)
         started = monotonic()
+        if job_id and job_id.startswith("batch-"):
+            return await _wait_for_build(ctx, None, job_id, requested, started)
         try:
             project_path = await asyncio.wait_for(_target_project_path(ctx), timeout=min(WAIT_SLICE_SECONDS, requested))
         except asyncio.TimeoutError:
