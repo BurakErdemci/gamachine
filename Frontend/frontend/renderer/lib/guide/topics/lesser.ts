@@ -71,12 +71,12 @@ export const LESSER: GuideTopic[] = [
   {
     id: "queue", group: "lesser", since_version: "baseline", available_when: "always",
     title: T("Mesaj sırası", "The message queue"),
-    summary: T("Ben çalışırken yazdığın mesaj sırada bekler.", "What you send while I work waits in line."),
+    summary: T("Ben çalışırken yaz: bir sonraki adımda okurum.", "Write while I work: I read it at my next step."),
     keywords: T("sıra bekle çalışırken", "queue wait while working"),
     steps: [
       { anchor: "composer-input", side: "above", align: "start", prepare: ["screen:chat"],
         title: T("Ben çalışırken yaz", "Write while I work"),
-        text: T("Bir iş sürerken gönderdiğin mesaj sıraya girer. Sıradakini düzenler, silersin ya da hemen gönderirsin.", "A message you send while I work joins a queue. Edit it, remove it or send it right away."),
+        text: T("Bir iş sürerken yazdığın mesajı bir sonraki adımda okurum, bazı ajanlar iş bitince okur. Yukarı ok geri alır, Esc durdurur, Ctrl+Enter hemen gönderir.", "I read a message you send while I work at my next step; some agents read it when the work ends. The up arrow takes it back, Esc stops me, Ctrl+Enter sends it now."),
       },
     ],
   },
