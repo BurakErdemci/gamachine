@@ -366,6 +366,8 @@ def test_the_forwarded_note_is_marked_and_wakes_the_sender(env, auto, runner):
 # ── a Claude turn whose stream went away ─────────────────────────────────────
 
 class _FakeClaudeSession:
+    is_live = True
+
     def __init__(self, last, cancelled=False, tool_called=False):
         self.last_reply_text = last
         self._cancel_requested = cancelled

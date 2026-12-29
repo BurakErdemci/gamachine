@@ -55,6 +55,7 @@ def test_compact_falls_back_on_error_and_closes_before_return(events, expected):
     db = _conv_db()
     messages = [{"id": i + 1, "role": "user", "content": f"message {i}"} for i in range(8)]
     db.get_conversation_messages.return_value = messages
+    db.pending_turn_input_ids.return_value = []
     db.get_memory.return_value = ""
     ep = _endpoint(routes.create_conversation_router(db, {}), "/conversations/{conv_id}/compact")
     patches = _patched(provider)

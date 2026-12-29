@@ -74,7 +74,7 @@ def test_claude_switch_keeps_busy_session_and_hands_it_the_transcript_once(monke
     messages, closed = _claude_harness(monkeypatch, {"t1": "background subagent"}, 991001)
     runner, _ = _sub_turn("claude-opus-5-5", 991001, "hello")
     assert closed == []
-    assert TRANSCRIPT in messages[0] and messages[0].startswith("hello")
+    assert messages[0].count(TRANSCRIPT) == 1 and messages[0].endswith("\nhello")
     assert "kapatılmadı" in runner.session_defer_notice
     _sub_turn("claude-opus-5-5", 991001, "again")
     assert closed == [] and TRANSCRIPT not in messages[1]
