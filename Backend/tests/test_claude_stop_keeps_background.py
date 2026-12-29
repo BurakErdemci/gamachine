@@ -96,10 +96,11 @@ def test_stop_with_a_background_subagent_stops_only_the_foreground_tool_and_tell
         # No forced reset: the session and its background work stay.
         assert sess._client is not None and sess._started
         assert set(sess._active_tasks) == {"agent1", "fg_bash", "bg_bash", "sub_bash"}
-        # Only the stopped tool counts as the Stop's casualty.
+        # The stopped foreground tool is neither background work that finished
+        # nor background work the Stop took along.
         await sess._on_message(_updated("fg_bash", "killed"))
         await sess._on_message(_updated("agent1", "completed"))
-        assert sess._stop_killed == ["fg_bash"]
+        assert sess._stop_killed == []
         assert sess._done_tasks == ["agent1"]
     asyncio.run(main())
 

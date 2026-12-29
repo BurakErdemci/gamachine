@@ -1,5 +1,5 @@
 import React, { useCallback, useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
-import { useLang } from '../../lib/i18n';
+import { useLang, type TKey } from '../../lib/i18n';
 import { ZoomableImage } from './ZoomableImage';
 import {
   User,
@@ -167,6 +167,22 @@ export const isUndeliveredNote = (msg: Pick<Message, 'role' | 'content'>) =>
 /** Start of the row that ends history imported from a terminal Claude Code session (backend
  *  claude_sessions import). Matched on the base character: the emoji selector may be dropped. */
 export const IMPORT_MARKER = '⌨️';
+const SYSTEM_NOTES: [RegExp, TKey][] = [
+  [/^\[Sistem\] Durdurma şu arka plan işlerini kesti: ([\s\S]*)\. Gerekirse yeniden başlat\.$/, 'chat.systemNote.stopped'],
+  [/^\[Sistem\] Oturum kapatıldı \(.*?\); şu arka plan işleri sonlandırıldı: ([\s\S]*)\. Gerekirse yeniden başlat\.$/, 'chat.systemNote.closed'],
+  [/^Arka planda başlayan tur bir hatayla bitti\.()/, 'chat.systemNote.failed'],
+];
+/** Label and names of a note the backend wrote about ended work; null for a wake row.
+    The stored text is the one the agent got, always in Turkish. */
+export const systemNote = (content: string): { key: TKey; detail: string } | null => {
+  for (const [pattern, key] of SYSTEM_NOTES) {
+    const found = pattern.exec(content);
+    if (found) return { key, detail: found[1] };
+  }
+  return content.startsWith('[Sistem] ') && !content.startsWith('[Sistem] Sen yokken')
+    ? { key: 'chat.systemNote', detail: content.slice(9) } : null;
+};
+
 export const isImportDivider = (msg: Pick<Message, 'role' | 'content'>) =>
   msg.role === 'system' && typeof msg.content === 'string' && msg.content.startsWith('⌨');
 /** A forwarded reply's header tag (backend `mailbox.AUTO_FORWARD_TAG`): the
@@ -601,6 +617,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             else if (prevC === '/context') slashCmd = 'context';
           }
           let wakeText = msg.content;
+          // The backend's notes to the agent about ended background work are not wakes.
+          const note = msg.role === 'system' ? systemNote(msg.content ?? '') : null;
           if (msg.role === 'system') {
             wakeText = msg.content.split(' · ').map((part) => {
               const separator = part.indexOf('|');
@@ -705,8 +723,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                  own. */
               <div className="msg-event" data-role="system">
                 <RefreshCw size={13} className="shrink-0" aria-hidden="true" />
-                <span className="msg-event-k">{t('chat.wakeRow')}</span>
-                <span className="msg-event-v">· {wakeText}</span>
+                <span className="msg-event-k">{t(note ? note.key : 'chat.wakeRow')}</span>
+                {(!note || note.detail) && <span className="msg-event-v">· {note ? note.detail : wakeText}</span>}
               </div>
             ) : msg.role === 'assistant' ? (
               // The author line is the model's nameplate (mockup `.msg-who`): the dot keeps the

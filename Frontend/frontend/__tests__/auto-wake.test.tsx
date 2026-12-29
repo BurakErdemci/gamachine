@@ -109,6 +109,16 @@ describe('AUTO-WAKE row', () => {
     expect(screen.getByText(/derleme/)).toBeTruthy()
   })
 
+  it.each([
+    ['[Sistem] Durdurma şu arka plan işlerini kesti: dev server. Gerekirse yeniden başlat.', 'chat.systemNote.stopped', 'dev server'],
+    ['[Sistem] Oturum kapatıldı (model değişti); şu arka plan işleri sonlandırıldı: build. Gerekirse yeniden başlat.', 'chat.systemNote.closed', 'build'],
+    ['Arka planda başlayan tur bir hatayla bitti. Ayrıntı sunucu loglarında.', 'chat.systemNote.failed', null],
+  ])('a note about ended work is not shown as a finished job: %s', (content, key, name) => {
+    const { container } = renderPanel([{ ...SISTEM_MESAJI, id: 12, content }])
+    const row = container.querySelector('.msg-event')!
+    expect(row.textContent).toBe(cevir(key as 'chat.systemNote') + (name ? `· ${name}` : ''))
+  })
+
   it('system role does NOT render as a USER BUBBLE', () => {
     // Not the rendering itself, its CLAIM is what's being measured: the user's
     // bubble says "the user wrote this". Since the v4 thread the bubble carries

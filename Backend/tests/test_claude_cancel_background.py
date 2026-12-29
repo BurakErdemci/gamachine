@@ -589,9 +589,10 @@ def test_a_stop_that_kills_tasks_tells_the_next_turn_and_wakes_nothing():
         with patch.object(cs, "_TASKS_DONE_GRACE_S", GRACE):
             # The turn's own foreground tools: a background subagent would
             # keep Stop off interrupt (test_claude_stop_keeps_background).
-            for tid, desc in (("a", "audit"), ("b", "dev server")):
+            # Only "b", a background shell, is worth a note when Stop ends both.
+            for tid, desc, background in (("a", "audit", False), ("b", "dev server", True)):
                 msg = _started(tid, desc, "local_bash")
-                msg.data["is_backgrounded"] = False
+                msg.data["is_backgrounded"] = background
                 await sess._on_message(msg)
             events = []
             current = await _start_stream(sess, "go", events)
@@ -610,7 +611,7 @@ def test_a_stop_that_kills_tasks_tells_the_next_turn_and_wakes_nothing():
         assert not sess._active_tasks
         assert wake_queue.pending(sess.conversation_id) == 0
         notice = sess.take_stop_notice()
-        assert notice == "[Sistem] Durdurma şu arka plan işlerini kesti: audit, dev server. Gerekirse yeniden başlat."
+        assert notice == "[Sistem] Durdurma şu arka plan işlerini kesti: dev server. Gerekirse yeniden başlat."
         assert sess.take_stop_notice() == ""
 
     asyncio.run(run())

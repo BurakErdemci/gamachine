@@ -2035,10 +2035,12 @@ class ClaudeSDKSession:
         desc = self._active_tasks.pop(task_id)
         self._ended_tasks[task_id] = desc
         can_wake = self._can_wake(task_id)
-        self._task_meta.pop(task_id, None)
+        foreground = (self._task_meta.pop(task_id, None) or {}).get("foreground")
         if (status != "completed" and task_id in self._cancel_tasks
                 and time.time() - self._cancel_at <= _STOP_KILL_WINDOW_S):
-            self._stop_killed.append(desc)
+            # Cutting the tool the turn waited on is what Stop is for: no note.
+            if not foreground:
+                self._stop_killed.append(desc)
         elif can_wake:
             # Only background work the main agent started can wake the chat;
             # a foreground tool call was reported in its own turn, and a
