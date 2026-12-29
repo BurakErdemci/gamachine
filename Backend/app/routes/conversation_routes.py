@@ -1625,8 +1625,11 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         if not wake_queue.chain_exhausted(conv_id):
             return False
         if subagents.is_child(conv_id):
+            turns = wake_queue.chain(conv_id)
+            if turns < wake_queue.MAX_HELPER_CHAIN:
+                return False
             subagents.background_failed(
-                conv_id, f"stopped after {wake_queue.chain(conv_id)} self-started turns without progress")
+                conv_id, f"stopped after {turns} self-started turns without a commit or a new message")
         return True
 
     def _wake_blocked(conv_id: int) -> Optional[str]:

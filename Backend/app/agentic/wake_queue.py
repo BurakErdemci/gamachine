@@ -34,6 +34,9 @@ MAX_NOTICES = 20
 # The guard rail exists because a wake starts a run, a run can start tasks, and
 # those tasks can wake again — an unattended loop that spends the user's quota.
 MAX_CHAIN = 3
+# A helper waits for builds and tests more often, and its parent hears when it is
+# cut. Its own words never extend this: only a commit or a new message resets it.
+MAX_HELPER_CHAIN = 10
 
 # A stale wake remains claimable for at most 120 seconds.
 WAKE_TICKET_TTL = 120.0

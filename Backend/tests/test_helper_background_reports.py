@@ -89,7 +89,7 @@ async def _claim_wake(env, child):
     return [frame async for frame in response.body_iterator]
 
 
-async def test_helper_progress_allows_more_than_three_wakes(env, monkeypatch, waiting_helper):
+async def test_a_helper_keeps_reporting_past_the_chat_limit(env, monkeypatch, waiting_helper):
     monkeypatch.setattr(sdk, "_TASKS_DONE_GRACE_S", 0)
     parent, child, session = waiting_helper
     task = "build"
@@ -106,14 +106,14 @@ async def test_helper_progress_allows_more_than_three_wakes(env, monkeypatch, wa
 
 
 @pytest.mark.parametrize("ticketed", [True, False])
-async def test_helper_stalled_wakes_report_once_and_new_assignment_resets(env, waiting_helper, ticketed):
+async def test_helper_wakes_end_at_the_cap_whatever_it_says_and_a_new_assignment_resets(env, waiting_helper, ticketed):
     parent, child, session = waiting_helper
-    _Runner.replies[child] = "Build started"
-    for _ in range(wake_queue.MAX_CHAIN):
+    for i in range(wake_queue.MAX_HELPER_CHAIN):
+        _Runner.replies[child] = f"Build {i} started"
         wake_queue.issue_ticket(child, ["tasks_done|build"])
         await _claim_wake(env, child)
         await _idle()
-    assert wake_queue.chain_exhausted(child)
+    assert wake_queue.chain(child) == wake_queue.MAX_HELPER_CHAIN
     await session._on_message(_notified("build"))
     session._cancel_grace()
     await session._grace_fire(0)
@@ -133,7 +133,7 @@ async def test_helper_stalled_wakes_report_once_and_new_assignment_resets(env, w
     await _idle()
     row = env.db.get_subagent_by_child(child)
     assert row["status"] == "error"
-    reason = f"stopped after {wake_queue.MAX_CHAIN} self-started turns without progress"
+    reason = f"stopped after {wake_queue.MAX_HELPER_CHAIN} self-started turns without a commit or a new message"
     assert sum(reason in msg for msg in _results(env.db, parent)) == 1
     assert not wake_queue.task_pending(child)
     subagents.message(parent, row["id"], "New assignment")

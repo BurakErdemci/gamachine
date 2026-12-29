@@ -2321,8 +2321,6 @@ def _child_turn_ended(child: int, reply: str, error: Optional[str], cancelled: b
         body = f"{kind}: {error.strip()}" + (f"\n\n{text}" if text else "")
     elif text:
         status, body = DONE, text
-        if text != row.get("last_result"):
-            wake_queue.reset_chain(child)
     else:
         status, body = IDLE, "(the sub-agent ended its turn without a reply)"
     if following or _background_pending(child):
