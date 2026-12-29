@@ -133,14 +133,15 @@
 
   /* top bar: one row of quiet controls (#11). The bay keeps its switch; its words sit on one centre line. */
   & .topbar { padding-right: 12px; }
-  & .unity { background: none; border-right-color: transparent; gap: 10px; min-width: min(468px, 46cqi); }
+  & .unity { background: none; border-right-color: transparent; --unity-gap: 10px; }
   & .unity[data-unity="off"] .us-leds { opacity: .55; }
-  & .unity-read { grid-template-columns: max-content minmax(0, 1fr) auto; align-items: baseline; column-gap: 6px; row-gap: 0; }
+  & .unity-read { grid-template-columns: max-content max-content minmax(0, auto); align-items: baseline; column-gap: 6px; row-gap: 0; }
   & .unity-k { grid-row: 1; grid-column: 1; font-size: 14px; line-height: 20px; text-transform: none; letter-spacing: 0; color: var(--shell-text); }
   & .unity-word { grid-row: 1; grid-column: 2; font-size: 14px; line-height: 20px; font-weight: 500; }
   & .unity-hint { font-size: 12px; line-height: 16px; color: var(--ink-faint); }
-  & .unity[data-unity="off"] .unity-hint { grid-row: 2; grid-column: 1 / -1; }
-  & .unity[data-unity="off"] .unity-hint::before { content: none; }
+  & .unity:is([data-unity="off"], [data-unity="closed"]) .unity-hint { grid-row: 2; grid-column: 1 / -1; }
+  & .unity:is([data-unity="off"], [data-unity="closed"]) .unity-hint::before { content: none; }
+  & .unity[data-unity="closed"] .unity-hint { max-width: clamp(104px, calc(100cqi - 675px), 220px); }
   /* connected: the project's name follows the word on the same line */
   & .unity[data-unity="on"] .unity-read { grid-template-columns: max-content max-content minmax(0, auto) minmax(0, auto); }
   & .unity[data-unity="on"] .unity-path { grid-row: 1; grid-column: 3; font-family: var(--font-body); font-size: 14px; line-height: 20px; }
@@ -148,11 +149,11 @@
   & .unity[data-unity="on"] .unity-hint { grid-row: 1; grid-column: 4; }
   & .uj-way[data-tone="go"] .uj-knob { color: var(--shell-text); }
   & .unity .unity-why-btn { grid-row: 1; grid-column: 3; margin-left: 4px; }
-  & .unity > button.underline { margin-left: auto; text-decoration: none; padding: 6px 12px; font-size: 13px; line-height: 20px; color: var(--shell-text); background: var(--shell-bg-active); clip-path: var(--clip-sm); }
-  & .unity > button.underline:hover { background: var(--shell-line); }
+  & .unity > .unity-launch { margin-left: auto; text-decoration: none; padding: 6px 12px; font-size: 13px; line-height: 20px; color: var(--shell-text); background: var(--shell-bg-active); clip-path: var(--clip-sm); }
+  & .unity > .unity-launch:hover { background: var(--shell-line); }
   & .topbar .pick { border-color: transparent; background: none; height: 36px; border-radius: 2px; }
   & .topbar .pick:hover, & .topbar .pick[aria-expanded="true"] { background: var(--shell-bg-2); }
-  & .topbar-right { gap: 4px; }
+  & .topbar-right { --topbar-right-gap: 4px; }
   & .model-name { font-size: 14px; line-height: 20px; letter-spacing: 0; }
   & .mode-pick { font-size: 14px; line-height: 20px; color: var(--shell-text-dim); }
 

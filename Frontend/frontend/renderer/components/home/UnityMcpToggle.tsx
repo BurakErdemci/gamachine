@@ -228,6 +228,8 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
   const [pressedAt, setPressedAt] = useState(0);
   useEffect(() => { setPressedAt(Date.now()); setWide(null); setFoldedNeed(null); }, [attempt?.id]);
   const showChip = !!journey && !cardOpen && journey.tone !== 'done' && (!quiet || Date.now() - pressedAt >= QUIET_CHIP_MS);
+  const chipText = showChip && journey ? t(journey.tone === 'need' ? 'uj.chipNeed'
+    : journey.step === 0 ? 'uj.chipGo' : journey.step === 1 ? 'uj.chipOpening' : 'uj.chipLink') : null;
   const switchRef = useRef<HTMLButtonElement>(null);
   const lastFocused = useRef<HTMLElement | null>(null);
   const moveIntoCard = useRef(false);
@@ -361,20 +363,21 @@ export const UnityMcpToggle: React.FC<UnityMcpToggleProps> = ({
       </span>
       {showLaunch && (
         <button
-          className="shrink-0 text-[length:var(--fs-small)] text-[color:var(--shell-text-dim)] underline decoration-dotted underline-offset-[3px] hover:text-[color:var(--shell-text)] disabled:opacity-50"
+          className="unity-launch shrink-0 whitespace-nowrap text-[length:var(--fs-small)] text-[color:var(--shell-text-dim)] underline decoration-dotted underline-offset-[3px] hover:text-[color:var(--shell-text)] disabled:opacity-50"
           type="button"
           data-testid="unity-launch"
+          title={t('unity.launch')}
           disabled={launching}
           onClick={launchUnity}
         >
-          {t('unity.launch')}
+          <span className="unity-launch-word">{t('unity.launch')}</span>
+          <svg className="ic ic-sm unity-launch-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 4.5l8 5.5-8 5.5z" /></svg>
         </button>
       )}
       {showChip && journey && (
         <button type="button" className="uj-chip" data-tone={journey.tone} data-testid="unity-journey-chip"
-          aria-expanded={false} title={t('uj.showAll')} onClick={() => { moveIntoCard.current = true; fold(true); }}>
-          <span className="uj-chip-t">{t(journey.tone === 'need' ? 'uj.chipNeed'
-            : journey.step === 0 ? 'uj.chipGo' : journey.step === 1 ? 'uj.chipOpening' : 'uj.chipLink')}</span>
+          aria-expanded={false} title={`${chipText} · ${t('uj.showAll')}`} onClick={() => { moveIntoCard.current = true; fold(true); }}>
+          <span className="uj-chip-t">{chipText}</span>
           {journey.tone === 'go' && journey.since !== null && <JourneyClock since={journey.since} />}
           <svg className="ic ic-sm" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 7.5L10 12l4.5-4.5" /></svg>
         </button>

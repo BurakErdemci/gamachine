@@ -24,6 +24,7 @@ interface ModeChipProps {
 export const ModeChip: React.FC<ModeChipProps> = ({ value, onOpen }) => {
   const { t } = useLang();
   const current = MODES.find(m => m.id === value) ?? MODES[1];
+  const label = t(current.label);
   return (
     <button
       type="button"
@@ -32,14 +33,14 @@ export const ModeChip: React.FC<ModeChipProps> = ({ value, onOpen }) => {
       data-guide="mode-chip"
       data-mode={current.id}
       data-set-link="onay"
-      title={t(current.desc)}
+      title={`${label} · ${t(current.desc)}`}
       onClick={onOpen}
     >
       <svg className="ic" viewBox="0 0 20 20" aria-hidden="true">
         <path d="M10 2.8l5.6 2.2v4.4c0 3.6-2.4 6.2-5.6 7.6-3.2-1.4-5.6-4-5.6-7.6V5z" />
         <path d="M7.6 10l1.7 1.7 3.2-3.4" />
       </svg>
-      <span>{t(current.label)}</span>
+      <span>{label}</span>
       <svg className="ic ic-sm" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 8l4 4 4-4" /></svg>
     </button>
   );
