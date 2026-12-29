@@ -58,6 +58,8 @@ class ChatRequest(BaseModel):
     videos: Optional[List[dict]] = Field(default=None, max_length=5)
     # User-attached non-image/non-video files: [{"name":..., "path":...} | {"name":..., "data":...}].
     files: Optional[List[dict]] = Field(default=None, max_length=10)
+    # The window's own name for the turn it opens, so it can tell that turn from one started elsewhere.
+    turn_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
 
     @field_validator("files")
     @classmethod

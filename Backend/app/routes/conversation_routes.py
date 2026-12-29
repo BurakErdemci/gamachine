@@ -254,7 +254,6 @@ class ChatInjectRequest(BaseModel):
 
 
 class StreamChatRequest(ChatRequest):
-    turn_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
     queue_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
     client_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
 
