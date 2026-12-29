@@ -64,14 +64,19 @@ export function useTurnQueue(
           return rows.concat(old.filter(i => i.state === 'posting' && !seen.has(i.client_id)));
         });
       } catch { /* Keep the last snapshot until the next notification or reconnect. */ }
+      finally {
+        if (reads.current.get(id) === request) reads.current.delete(id);
+      }
     };
     const forget = (id: number) => { reads.current.delete(id); };
+    // An outstanding snapshot may also contain messages from another client.
+    const invalidate = (id: number) => { if (reads.current.has(id)) void refresh(id); };
     const begin = (id: number, bubble: QueuedView) => update(id, old => [...old, bubble]);
     const settle = (id: number, client: string, result?: { id: number | string; state: string }) => {
       const item = read(id).queue.find(i => i.client_id === client);
       // A wake read, withdrawal or ordered response already resolved the POST.
       if (item?.state !== 'posting') return;
-      forget(id);
+      invalidate(id);
       update(id, old => old.flatMap(i => i !== item ? [i] : result?.state === 'waiting'
         ? [{ ...i, state: 'waiting', id: result.id }] : []));
     };
@@ -79,7 +84,7 @@ export function useTurnQueue(
       const rows = read(id).queue;
       const taken = rowIds.map((row, index) => rows.find(i =>
         i.id != null ? String(i.id) === String(row) : i.client_id === clients[index]));
-      forget(id);
+      invalidate(id);
       update(id, old => old.filter(i => !taken.includes(i)));
       return taken;
     };
@@ -90,7 +95,7 @@ export function useTurnQueue(
         const items: Withdrawn[] = row ? [data.item] : data.items;
         const clients = new Set(items.map(i => i.client_id));
         if (items.length) {
-          forget(id);
+          invalidate(id);
           update(id, old => old.filter(i => !clients.has(i.client_id) && (!row || i.id !== row.id)));
         }
         return items;

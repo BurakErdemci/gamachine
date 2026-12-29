@@ -20,6 +20,7 @@ vi.mock('../renderer/hooks/home/useVoiceInput', () => ({
 
 import axios from 'axios'
 import { useChat } from '../renderer/hooks/home/useChat'
+import { useTurnQueue, type QueuedView } from '../renderer/hooks/home/useTurnQueue'
 import { AnimatedChatInput } from '../renderer/components/ui/animated-ai-chat'
 import { cevir } from '../renderer/lib/i18n'
 
@@ -148,6 +149,27 @@ beforeEach(() => {
 })
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+it.each(['settle', 'consume', 'withdraw'])('keeps another client’s row across %s during a queue read', async action => {
+  const remote = { id: 2, client_id: 'remote', text: 'remote', state: 'waiting' } as const
+  const local = { id: 1, client_id: 'local', text: 'local', state: 'waiting' } as const
+  let state: { queue: QueuedView[] } = { queue: [] }
+  let resolve!: (response: unknown) => void
+  mockedAxios.get.mockReturnValueOnce(new Promise(r => { resolve = r }))
+    .mockResolvedValueOnce({ data: [remote] })
+  if (action === 'withdraw') vi.mocked(axios.delete).mockResolvedValueOnce({ data: { item: local } })
+  const { result } = renderHook(() => useTurnQueue(API, undefined, () => state,
+    (_, change) => { state = change(state) }, vi.fn()))
+  const queue = result.current
+  queue.begin(1, action === 'settle' ? { ...local, state: 'posting' } : local)
+  const read = queue.refresh(1)
+  if (action === 'settle') queue.settle(1, 'local', { id: 1, state: 'started' })
+  if (action === 'consume') queue.consume(1, [1], ['local'])
+  if (action === 'withdraw') await queue.withdraw(1, local)
+  resolve({ data: [local, remote] })
+  await read
+  expect(state.queue.map(row => row.client_id)).toEqual(['remote'])
+})
 
 describe('message queue · enqueue', () => {
   it('a send while the chat runs is queued, not sent, and does not stop the turn', async () => {
