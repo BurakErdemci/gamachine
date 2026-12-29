@@ -1224,7 +1224,8 @@ async def _stop_row(row: dict) -> None:
         pending.cancel()
     scene_ownership.release_chat(child)
     try:
-        if _DB.claim_turn_inputs(child):
+        # Also rows on their way to the agent: put back later, one would start the stopped helper again.
+        if _DB.drop_turn_inputs(child):
             turn_input.changed(child)
     except Exception:
         logger.exception("[subagents] child %s queued inputs not dropped", child)

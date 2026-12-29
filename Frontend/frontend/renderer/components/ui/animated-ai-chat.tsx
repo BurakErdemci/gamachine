@@ -20,7 +20,7 @@ import { useVoiceInput, formatElapsed } from "../../hooks/home/useVoiceInput";
 import type { Conversation } from "../home/types";
 import { mentionQueryAt, mentionTargets, findMentions, mentionLabel } from "../../lib/chatMentions";
 import { chipLabel, dismissBrowserChip, noteNumber, useBrowserChips } from "../../lib/browserNotes";
-import { MessageQueue, type MessageQueueProps, type QueueItemView } from "./message-queue";
+import { isWindowCommand, type Withdrawn } from '../../hooks/home/useTurnQueue';
 import { isRemotePage, UPLOAD_TOTAL_MAX } from "../../lib/remote/transport";
 import { phoneChatSizeError, serializeChatRequest, type PhoneChatSizeError } from "../../lib/chatRequest";
 import type { UserFileAttachment } from "../../hooks/home/useChat";
@@ -104,10 +104,6 @@ type ComposerAttachment = {
 /** A half-written message: the text and the attachments waiting to go with it. */
 export interface ComposerDraft { text: string; attachments: ComposerAttachment[] }
 
-/**
- * Where drafts are kept per chat. Without a provider (the desktop) the box keeps nothing; the phone
- * shell provides one so a draft survives leaving the chat screen for the list and coming back.
- */
 /** Mirrors ChatRequest.videos max_length in Backend/app/schemas.py; a longer send fails with HTTP 422. */
 const MAX_VIDEOS = 5;
 /** Mirrors ChatRequest.files max_length and per-file size limit in Backend/app/schemas.py. */
@@ -167,12 +163,12 @@ export function AnimatedChatInput({
     api = '',
     chats = [],
     currentChatId = null,
-    queue,
+    onTakeBack,
     pickersRef,
 }: {
     value: string;
     setValue: (val: string) => void;
-    onSendMessage: (val: string, images?: string[], videos?: any[], files?: UserFileAttachment[]) => void | Promise<void | false | PhoneChatSizeError>;
+    onSendMessage: (val: string, images?: string[], videos?: any[], files?: UserFileAttachment[], priority?: 'now') => void | Promise<void | false | PhoneChatSizeError>;
     onCommand?: (cmd: string) => boolean;
     onStop?: () => void;
     isLoading: boolean;
@@ -189,20 +185,25 @@ export function AnimatedChatInput({
     api?: string;
     chats?: Conversation[];       // the `@` menu's targets (the user's chats and branches)
     currentChatId?: number | null;
-    // Messages sent while this chat's turn runs; drawn above the text box.
-    queue?: MessageQueueProps;
+    onTakeBack?: () => Promise<Withdrawn[]>;
     /** The attach and video pickers, for the strip's "Add & chat" menu (the video button lives only there). */
     pickersRef?: React.Ref<ComposerPickers>;
 }) {
     // Typing state is INTERNAL — does not propagate to parent on every keystroke.
-    const drafts = useContext(ComposerDraftContext);
+    const localDrafts = useRef(new Map<string, ComposerDraft>());
+    const drafts = useContext(ComposerDraftContext) ?? (onTakeBack ? localDrafts.current : null);
+    const takingBack = useRef(false);
     const draftKey = String(currentChatId ?? 'new');
     // With a draft store the box starts from its chat's own draft: the shared `value` may hold text
     // set from another chat (a mention, a skill, dictation).
     const [internalValue, setInternalValue] = useState(() => drafts ? drafts.get(draftKey)?.text ?? '' : value);
-    // A stored draft may hold more videos than a send accepts; it is cut on the way in.
+    // Restored server drafts can exceed a single send's video limit.
+    const loadAttachments = (key: string) => {
+        const list = drafts?.get(key)?.attachments ?? [];
+        return onTakeBack ? { list, cut: false } : capVideos(list);
+    };
     const initialDraft = useRef<{ list: ComposerAttachment[]; cut: boolean } | null>(null);
-    if (!initialDraft.current) initialDraft.current = capVideos(drafts?.get(draftKey)?.attachments ?? []);
+    if (!initialDraft.current) initialDraft.current = loadAttachments(draftKey);
     const [attachments, setAttachments] = useState<ComposerAttachment[]>(() => initialDraft.current!.list);
     const pendingSends = useRef(new Set<string>());
     const latestDraft = useRef({ draftKey, text: internalValue, attachments });
@@ -478,10 +479,11 @@ export function AnimatedChatInput({
     fileCountRef.current = userFiles.length;
     const phoneFileBytesRef = useRef(0);
     phoneFileBytesRef.current = userFiles.reduce((sum, a) => sum + (a.size ?? 0), 0);
+    const videosOverLimit = videoCountRef.current > MAX_VIDEOS;
     const filesOverLimit = userFiles.length > MAX_FILES;
     const hasPendingRead = attachments.some(a => a.pendingRead);
     const [fileError, setFileError] = useState<FileErrorKey | null>(null);
-    const visibleFileError = filesOverLimit ? 'composer.fileRemoveOverLimit' : fileError;
+    const visibleFileError = videosOverLimit ? 'composer.videoRemoveOverLimit' : filesOverLimit ? 'composer.fileRemoveOverLimit' : fileError;
     useEffect(() => {
         if (fileError === 'composer.fileLimit' && fileCountRef.current < MAX_FILES) {
             setFileError(null);
@@ -669,7 +671,7 @@ export function AnimatedChatInput({
         if (!drafts || loadedKey.current === draftKey) return;
         loadedKey.current = draftKey;
         setInternalValue(drafts.get(draftKey)?.text ?? '');
-        const restored = capVideos(drafts.get(draftKey)?.attachments ?? []);
+        const restored = loadAttachments(draftKey);
         setAttachments(restored.list);
         setVideoCapNotice(restored.cut);
         setFileError(null);
@@ -834,7 +836,7 @@ export function AnimatedChatInput({
                 return;
             }
         }
-        if (dictating) {
+        if (sendBlockedByDictation) {
             // The box belongs to dictation while it runs. Escape drops the
             // recording; everything else is ignored — Enter especially, which
             // would otherwise send a half-transcribed sentence.
@@ -844,6 +846,10 @@ export function AnimatedChatInput({
             }
             return;
         }
+        if (showSkillsGallery) {
+            if (e.key === 'Escape') { e.preventDefault(); setShowSkillsGallery(false); }
+            return;
+        }
         if (showCommandPalette) {
             if (e.key === 'ArrowDown') {
                 e.preventDefault();
@@ -851,12 +857,17 @@ export function AnimatedChatInput({
             } else if (e.key === 'ArrowUp') {
                 e.preventDefault();
                 setActiveSuggestion(prev => prev > 0 ? prev - 1 : filteredSuggestions.length - 1);
-            } else if (e.key === 'Tab' || e.key === 'Enter') {
+            } else if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
                 e.preventDefault();
                 if (activeSuggestion >= 0 && filteredSuggestions[activeSuggestion]) {
                     const selectedCommand = filteredSuggestions[activeSuggestion];
-                    // "/rehber" + Enter opens the guide at once (mockup); Tab still completes it.
-                    if (e.key === 'Enter' && selectedCommand.runs && onCommand?.(selectedCommand.prefix)) {
+                    // An exact command can be submitted even while its suggestion is open.
+                    if (isLoading && e.key === 'Enter' && internalValue.trim() === selectedCommand.prefix) {
+                        setShowCommandPalette(false);
+                        if (!e.repeat) void handleSendMessage(e.ctrlKey || e.metaKey);
+                        return;
+                    }
+                    if (!isLoading && e.key === 'Enter' && selectedCommand.runs && onCommand?.(selectedCommand.prefix)) {
                         setShowCommandPalette(false);
                         setInternalValue('');
                         setValue('');
@@ -870,10 +881,17 @@ export function AnimatedChatInput({
                 e.preventDefault();
                 setShowCommandPalette(false);
             }
+        } else if (e.key === 'ArrowUp' && onTakeBack && !internalValue && !e.shiftKey && !e.ctrlKey
+            && !e.altKey && !e.metaKey && e.currentTarget.selectionStart === 0 && e.currentTarget.selectionEnd === 0) {
+            e.preventDefault();
+            if (e.repeat || takingBack.current) return;
+            takingBack.current = true;
+            void onTakeBack().then(restoreItems).finally(() => { takingBack.current = false; });
         } else if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
-            if (internalValue.trim() || attachments.length > 0 || chips.length > 0) handleSendMessage();
-            else if (!e.repeat) shake();
+            if (e.repeat) return;
+            if (internalValue.trim() || attachments.length > 0 || chips.length > 0) void handleSendMessage(e.ctrlKey || e.metaKey);
+            else shake();
         } else if (e.key === 'Escape' && isLoading && onStop && !showSkillsGallery) {
             // Claude Code's Esc: stops the running turn (menus and dictation took theirs above).
             e.preventDefault();
@@ -890,19 +908,15 @@ export function AnimatedChatInput({
         box.addEventListener('animationend', () => box.classList.remove('is-shaking'), { once: true });
     };
 
-    const handleSendMessage = async () => {
-        if (hasPendingRead || filesOverLimit || pendingSends.current.has(draftKey)) return;
-        // While a turn runs the page queues the message instead of sending it.
+    const handleSendMessage = async (now = false) => {
+        if (hasPendingRead || filesOverLimit || videosOverLimit || pendingSends.current.has(draftKey)) return;
         if (internalValue.trim() || attachments.length > 0 || chips.length > 0) {
             const trimmed = internalValue.trim();
-            if (trimmed.startsWith('/') && onCommand) {
-                const handled = onCommand(trimmed);
-                if (handled) {
-                    setInternalValue('');
-                    setValue('');
-                    adjustHeight(true);
-                    return;
-                }
+            if ((isWindowCommand(trimmed) || (!isLoading && trimmed === '/compact')) && onCommand?.(trimmed)) {
+                setInternalValue('');
+                setValue('');
+                adjustHeight(true);
+                return;
             }
             let finalMsg = internalValue;
             const images = attachments.filter(a => a.type === 'image').map(a => a.data);
@@ -939,7 +953,25 @@ export function AnimatedChatInput({
                 return;
             }
             launch(textareaRef.current);
-            const sent = onSendMessage(finalMsg, images, videos, filesToSend.length > 0 ? filesToSend : undefined);
+            const files = filesToSend.length ? filesToSend : undefined;
+            const sent = isLoading && now ? onSendMessage(finalMsg, images, videos, files, 'now')
+                : onSendMessage(finalMsg, images, videos, files);
+            if (isLoading) {
+                // Let the next message be written even if HTTP is slow. A refusal
+                // restores only this draft, in its own chat, before newer typing.
+                latestDraft.current = { draftKey, text: '', attachments: [] };
+                setInternalValue('');
+                setValue('');
+                setAttachments([]);
+                setFileError(null);
+                adjustHeight(true);
+                const result = await sent;
+                if (result === false || typeof result === 'string') {
+                    restore({ text: internalValue, attachments });
+                    if (typeof result === 'string' && draftKeyRef.current === draftKey) setFileError(result);
+                }
+                return;
+            }
             if (onPhone && sent) {
                 pendingSends.current.add(draftKey);
                 let result: Awaited<typeof sent>;
@@ -970,28 +1002,39 @@ export function AnimatedChatInput({
         }
     };
 
-    // A queued message taken back for editing. Text already in the box is
-    // kept: the message is added after it instead of replacing it.
-    const takeBackQueued = (item: QueueItemView) => {
-        const base = internalValue.trim() ? `${internalValue}\n\n${item.draft}` : item.draft;
-        setInternalValue(base);
-        setValue(base);
-        const restored = [
-            ...(item.images ?? []).map((data, i) => ({ name: `image-${i + 1}`, data, type: 'image' as const })),
-            ...(item.videos ?? []).map((v: any) => ({
-                name: v.name || v.url || v.path || 'video', data: '', type: 'video' as const, path: v.path, url: v.url,
-            })),
-            ...(((item as any).files ?? []) as UserFileAttachment[]).map((f: any) => ({
-                name: f.name, data: f.data ?? '', type: 'file' as const, path: f.path,
-            })),
-        ];
-        if (restored.length > 0) {
-            const merged = capVideos([...attachments, ...restored]);
-            setAttachments(merged.list);
-            if (merged.cut) setVideoCapNotice(true);
+    const restore = (draft: ComposerDraft) => {
+        // These rows have already left the server. Preserve even over-limit
+        // attachments and put any typing during the request after them.
+        const merge = (current: ComposerDraft): ComposerDraft => ({
+            text: [draft.text, current.text].filter(Boolean).join('\n\n'),
+            attachments: [...draft.attachments, ...current.attachments],
+        });
+        if (draftKeyRef.current !== draftKey || !hostRef.current) {
+            drafts?.set(draftKey, merge(drafts.get(draftKey) ?? { text: '', attachments: [] }));
+            return;
         }
+        const next = merge(latestDraft.current);
+        latestDraft.current = { ...next, draftKey };
+        setInternalValue(next.text);
+        setAttachments(next.attachments);
         scheduleDeferred(() => { textareaRef.current?.focus(); adjustHeight(); });
     };
+    const restoreItems = (items: Withdrawn[]) => {
+        if (!items.length) return;
+        restore({
+            text: items.map(item => item.message).filter(Boolean).join('\n\n'),
+            attachments: items.flatMap(item => [
+                ...(item.images ?? []).map((data, i) => ({ name: 'image-' + (i + 1), data, type: 'image' as const })),
+                ...(item.videos ?? []).map(v => ({
+                    name: v.name || v.url || v.path || 'video', data: '', type: 'video' as const, path: v.path, url: v.url,
+                })),
+                ...(item.files ?? []).map(f => ({
+                    ...f, data: 'data' in f ? f.data : '', type: 'file' as const,
+                })),
+            ]),
+        });
+    };
+    const hint = t('queue.addHint', { key: typeof navigator !== 'undefined' && /Mac/.test(navigator.platform) ? 'Cmd' : 'Ctrl' });
     const hasDraft = Boolean(internalValue.trim()) || attachments.length > 0 || chips.length > 0;
 
     return (
@@ -1081,8 +1124,6 @@ export function AnimatedChatInput({
                     />
                 </div>
             )}
-
-            {queue && <MessageQueue {...queue} onEditTake={takeBackQueued} />}
 
             {chips.length > 0 && (
                 <div className="composer-chips" data-testid="browser-chips">
@@ -1248,17 +1289,17 @@ export function AnimatedChatInput({
                 {(!isLoading || hasDraft) && (
                     <button
                         type="button"
-                        onClick={handleSendMessage}
+                        onClick={() => void handleSendMessage()}
                         // `sendBlockedByDictation`, not just `dictating`: the box is
                         // still showing unconfirmed interim text while `transcribing`
                         // too, AND for one more render after an error commits state
                         // back to `idle` but before the restore effect has run — Send
                         // used to stay enabled through both windows (audit findings,
                         // 3 Sep 2026).
-                        disabled={disabled || sendBlockedByDictation || hasPendingRead || filesOverLimit || !hasDraft}
+                        disabled={disabled || sendBlockedByDictation || hasPendingRead || filesOverLimit || videosOverLimit || !hasDraft}
                         data-send-button
                         data-guide="composer-send"
-                        title={isLoading ? t('queue.addHint') : t('composer.sendTitle')}
+                        title={isLoading ? hint : t('composer.sendTitle')}
                         className="send"
                         data-queue={isLoading || undefined}
                     >
@@ -1268,6 +1309,7 @@ export function AnimatedChatInput({
                 )}
             </div>
 
+            {isLoading && onTakeBack && <div className="composer-notes composer-keys">{hint}</div>}
             {(resolvedMentions.length > 0 || voice.state === 'transcribing' || voice.error || videoCapNotice || visibleFileError) && (
                 <div className="composer-notes">
                     {videoCapNotice && (

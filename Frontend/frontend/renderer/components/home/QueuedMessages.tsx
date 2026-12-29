@@ -17,25 +17,18 @@ const ClockIc = () => <svg className="ic" viewBox="0 0 20 20" aria-hidden="true"
 /**
  * Messages waiting for the running turn, drawn where the user wrote them: their own bubble,
  * dimmed, with its place in line and one action, "Remove from queue" (INFO_DESIGN.md C1).
- * No edit and no "send now": to change one, take it back and write it again. When its turn
- * starts it leaves this list and comes back as an ordinary message; that change is the notice.
  */
-export const QueuedMessages = ({ items, onRemove, paused, onResume }: {
+export const QueuedMessages = ({ items, onRemove }: {
   items: QueuedView[];
   onRemove: (item: QueuedView) => void;
-  /** The queue stopped after a failed turn: nothing starts by itself until "Send next". */
-  paused?: boolean;
-  onResume?: () => void;
 }) => {
   const { t, lang } = useLang();
   if (items.length === 0) return null;
-  const waiting = items.filter(i => !i.sent).length;
-  const firstLocal = items.find(i => !i.sent && i.source === 'local');
   return (
     <div className="queued-flow" data-testid="queued-messages">
-      {items.map(item => (
-        <React.Fragment key={item.key}>
-          <article className="msg msg-user is-queued" data-role="user" data-testid="queued-message" data-source={item.source}>
+      {items.map((item, index) => (
+        <React.Fragment key={item.client_id}>
+          <article className="msg msg-user is-queued" data-role="user" data-testid="queued-message">
             <div className="msg-who">{t('msg.you')}</div>
             <div className="msg-body">
               {item.images && item.images.length > 0 && (
@@ -48,23 +41,15 @@ export const QueuedMessages = ({ items, onRemove, paused, onResume }: {
               <div className="msg-user-text"><p>{stripBidi(item.text) || t('queue.attachmentsOnly')}</p></div>
             </div>
           </article>
-          <div className="queued-tag" data-testid="queued-tag" data-queue-sent={item.sent ? '' : undefined}>
+          <div className="queued-tag" data-testid="queued-tag">
             <ClockIc />
-            {item.sent
-              ? <span>{t('queue.sent')}</span>
-              : <span>
-                  <b>{waiting > 1 ? t('queue.queuedN', { n: ordinal(item.place ?? 1, lang) }) : t('queue.title')}</b>
-                  {' — '}{paused && item.source === 'local' ? t('queue.paused') : t('queue.startsAfter')}
-                </span>}
-            {item.note && <span className="queued-note" role="status">{t(item.note === 'started' ? 'queue.alreadyStarted' : 'queue.removeFailed')}</span>}
-            {paused && onResume && item === firstLocal && (
-              <button type="button" className="queued-x" data-testid="queued-resume" onClick={onResume}>{t('queue.sendNext')}</button>
+            <b>{item.state === 'posting' ? t('queue.posting')
+              : items.length > 1 ? t('queue.queuedN', { n: ordinal(index + 1, lang) }) : t('queue.title')}</b>
+            {item.state === 'waiting' && (
+              <button type="button" className="queued-x" data-testid="queued-remove" onClick={() => onRemove(item)}>
+                {t('queue.delete')}
+              </button>
             )}
-            {item.note !== 'started' && (!item.sent || item.turnEnded) && (
-                <button type="button" className="queued-x" data-testid="queued-remove" onClick={() => onRemove(item)}>
-                  {t('queue.delete')}
-                </button>
-              )}
           </div>
         </React.Fragment>
       ))}

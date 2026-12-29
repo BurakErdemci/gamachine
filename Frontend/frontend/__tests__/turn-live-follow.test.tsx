@@ -100,8 +100,9 @@ const installFetch = () => {
     }
     const stop = u.match(/\/chat-stop\/(\d+)$/)
     if (stop) stops.push(Number(stop[1]))
-    if (u.includes('/chat-inject/')) {
-      return Promise.resolve({ ok: true, status: 200, json: async () => ({ status: 'not_running' }) })
+    if (u.endsWith('/queue')) {
+      const { client_id } = JSON.parse(init.body)
+      return Promise.resolve({ ok: true, json: async () => ({ client_id, id: 12, state: 'waiting' }) })
     }
     return Promise.resolve({ ok: true, status: 200, json: async () => ({ status: 'ok' }) })
   }))
@@ -229,7 +230,13 @@ describe('turn_live · a renderer that did not start the turn', () => {
 
     stored[5] = [USER_ROW, REPLY_ROW]
     await emit(5, 'turn_end', { status: 'done' })
-    expect(turns.map(t => [t.convId, t.message])).toEqual([[5, 'typed here']])
+    expect(turns).toEqual([])
+    expect(fetch).toHaveBeenCalledWith(API + '/conversations/5/queue', expect.objectContaining({ method: 'POST' }))
+    stored[5].push({ ...USER_ROW, id: 15, content: 'typed here' })
+    wakeStreams[0]({ type: 'queue_changed', conversation_id: 5 })
+    await emit(5, 'turn_start', { turn_id: 'next' })
+    expect(result.current.queue).toEqual([])
+    expect(result.current.messages.slice(-2).map(m => m.content)).toEqual(['typed here', ''])
   })
 
   it('Stop on a followed turn goes through /chat-stop and clears the loading flag', async () => {

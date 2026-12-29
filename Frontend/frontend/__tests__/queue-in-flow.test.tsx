@@ -1,60 +1,48 @@
-/**
- * Queued messages in the chat flow (4.1.0 design C1): the composer tray is gone; a message that
- * waits for the running turn is a dimmed bubble with its place in line and one action, "Remove
- * from queue". The backend's queue (GET/DELETE /conversations/{id}/queue) and this window's own
- * queue are one ordered list; 409 "claimed" says it already started.
- */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import React from 'react'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { render, screen, cleanup, fireEvent, renderHook, act } from '@testing-library/react'
+import { render, screen, cleanup, fireEvent, renderHook } from '@testing-library/react'
 
 import { QueuedMessages, ordinal } from '../renderer/components/home/QueuedMessages'
 import { useTurnQueue, parseServerQueue, type QueuedView } from '../renderer/hooks/home/useTurnQueue'
-import type { QueuedMessage } from '../renderer/hooks/home/useChat'
 import { aktifDilAyarla } from '../renderer/lib/i18n'
+import axios from 'axios'
 
-const local = (id: number, draft: string, over: Partial<QueuedMessage> = {}) =>
-  ({ id, text: draft, draft, code: '', lang: 'en', genMode: 'auto', thinkingLevel: 'auto', setPendingGenFiles: () => {}, setPendingDelete: () => {}, ultracode: false, ...over }) as unknown as QueuedMessage
-
-const flush = () => act(async () => { await Promise.resolve(); await Promise.resolve() })
+vi.mock('axios', () => ({ default: { get: vi.fn(), delete: vi.fn() } }))
+const row = (id: number, text = 'test'): QueuedView => ({ id, client_id: String(id), text, state: 'waiting' })
 
 beforeEach(() => aktifDilAyarla('en'))
 afterEach(() => { cleanup(); vi.useRealTimers(); aktifDilAyarla('tr') })
 
 describe('the queue in the flow', () => {
   it('draws each waiting message as a dimmed bubble with its place in line', () => {
-    const items: QueuedView[] = [
-      { key: 'l1', source: 'local', id: 1, text: 'Also make the arena floor darker.', place: 1 },
-      { key: 'l2', source: 'local', id: 2, text: 'And put a checkpoint before the boss door.', place: 2 },
-    ]
+    const items = [row(1, 'Also make the arena floor darker.'), row(2, 'And put a checkpoint before the boss door.')]
     render(<QueuedMessages items={items} onRemove={() => {}} />)
     const bubbles = screen.getAllByTestId('queued-message')
     expect(bubbles.map(b => b.className)).toEqual(['msg msg-user is-queued', 'msg msg-user is-queued'])
     const tags = screen.getAllByTestId('queued-tag').map(t => t.textContent)
-    expect(tags[0]).toBe('Queued · 1st — starts when the current turn finishesRemove from queue')
-    expect(tags[1]).toBe('Queued · 2nd — starts when the current turn finishesRemove from queue')
+    expect(tags[0]).toBe('Queued · 1stRemove from queue')
+    expect(tags[1]).toBe('Queued · 2ndRemove from queue')
   })
 
   it('offers no edit and no "send now": withdraw only', () => {
-    render(<QueuedMessages items={[{ key: 'l1', source: 'local', id: 1, text: 'x', place: 1 }]} onRemove={() => {}} />)
+    render(<QueuedMessages items={[row(1, 'x')]} onRemove={() => {}} />)
     expect(screen.getAllByRole('button').map(b => b.textContent)).toEqual(['Remove from queue'])
   })
 
-  it('a message already handed to the running turn has no ordinal and is not withdrawable until its turn ends', () => {
-    const { rerender } = render(<QueuedMessages items={[{ key: 'l1', source: 'local', id: 1, text: 'x', sent: true }]} onRemove={() => {}} />)
-    expect(screen.getByTestId('queued-tag').textContent).toBe('sent, read at the next step')
-    expect(screen.queryByTestId('queued-remove')).toBeNull()
-    rerender(<QueuedMessages items={[{ key: 'l1', source: 'local', id: 1, text: 'x', sent: true, turnEnded: true }]} onRemove={() => {}} />)
-    expect(screen.getByTestId('queued-remove')).toBeTruthy()
+  it('keeps handed messages dim without a delivery claim or a remove button', () => {
+    render(<QueuedMessages items={[{ ...row(1), state: 'handed' }]} onRemove={vi.fn()} />)
+    expect(screen.getByTestId('queued-tag').textContent).toBe('Queued')
+    expect(screen.getByTestId('queued-message').className).toContain('is-queued')
+    expect(screen.queryByRole('button')).toBeNull()
   })
 
-  it('a paused queue says so and offers "Send next"', () => {
-    const resume = vi.fn()
-    render(<QueuedMessages items={[{ key: 'l1', source: 'local', id: 1, text: 'x', place: 1 }]} onRemove={() => {}} paused onResume={resume} />)
-    fireEvent.click(screen.getByTestId('queued-resume'))
-    expect(resume).toHaveBeenCalledTimes(1)
+  it('removes only the selected row even when two messages are identical', () => {
+    const remove = vi.fn()
+    render(<QueuedMessages items={[row(1), row(2)]} onRemove={remove} />)
+    fireEvent.click(screen.getAllByTestId('queued-remove')[1])
+    expect(remove.mock.calls).toEqual([[row(2)]])
   })
 
   it('writes English ordinals and the Turkish "1."', () => {
@@ -66,82 +54,74 @@ describe('the queue in the flow', () => {
     const home = readFileSync(resolve(__dirname, '../renderer/pages/home.tsx'), 'utf8')
     expect(home).not.toMatch(/queue=\{\{/)
     expect(home).not.toContain('sendQueuedNow')
-    expect(home).toContain('queued: turnQueue.items')
+    expect(home).toContain('queued: chat.queue')
   })
 })
 
 describe('useTurnQueue', () => {
-  const API = 'http://x'
-  const mk = (server: any[] = []) => ({
-    get: vi.fn(async () => ({ data: { conversation_id: 12, queue: server } })),
-    delete: vi.fn(async () => ({ data: { status: 'withdrawn' } })),
+  function mount() {
+    const chat = { queue: [] as QueuedView[] }
+    const read = () => chat
+    const patch = (_: number, change: (r: typeof chat) => typeof chat) => Object.assign(chat, change(chat))
+    const toast = vi.fn()
+    const { result } = renderHook(() => useTurnQueue('/api', 'tok', read, patch, toast))
+    return { chat, toast, ...result.current }
+  }
+  const get = vi.mocked(axios.get)
+  const del = vi.mocked(axios.delete)
+
+  it('merges in-flight requests by client id, respecting server order', async () => {
+    const { chat, begin, refresh } = mount()
+    begin(1, { ...row(5), state: 'posting' })
+    begin(1, { ...row(6), state: 'posting' })
+    get.mockResolvedValueOnce({ data: { items: [row(9), row(5)] } })
+    await refresh(1)
+    expect(chat.queue.map(i => [i.id, i.state])).toEqual([[9, 'waiting'], [5, 'waiting'], [6, 'posting']])
   })
 
-  it('reads the backend queue only while a turn runs, server items first, then this window\'s', async () => {
-    const http = mk([{ id: 882, text: 'second', created_at: null, order: 2 }, { id: 881, text: 'first', created_at: null, order: 1 }])
-    const { result, rerender } = renderHook(({ active }) => useTurnQueue({
-      API, conversationId: 12, active, local: [local(5, 'mine')], removeLocal: () => {}, http,
-    }), { initialProps: { active: false } })
-    await flush()
-    expect(http.get).not.toHaveBeenCalled()
-    expect(result.current.items.map(i => i.text)).toEqual(['mine'])
-    rerender({ active: true })
-    await flush()
-    expect(http.get).toHaveBeenCalledWith(`${API}/conversations/12/queue`, undefined)
-    expect(result.current.items.map(i => [i.text, i.place])).toEqual([['first', 1], ['second', 2], ['mine', 3]])
+  it('deletes a single row with credentials and fences stale reads', async () => {
+    const { chat, refresh, withdraw } = mount()
+    chat.queue = [row(1)]
+    let land!: (data: any) => void
+    get.mockImplementationOnce(() => new Promise(resolve => { land = resolve }))
+    const pending = refresh(1)
+    del.mockResolvedValueOnce({ data: { item: row(1) } })
+    await withdraw(1, row(1))
+    expect(del).toHaveBeenCalledWith('/api/conversations/1/queue/1', { headers: { 'X-Session-Token': 'tok' } })
+    land({ data: { items: [row(1)] } })
+    await pending
+    expect(chat.queue).toEqual([])
   })
 
-  it('Remove calls DELETE for a server item and drops it', async () => {
-    const http = mk([{ id: 881, text: 'first', order: 1 }])
-    const { result } = renderHook(() => useTurnQueue({ API, conversationId: 12, active: true, local: [], removeLocal: () => {}, http, token: 'tok' }))
-    await flush()
-    await act(async () => { await result.current.remove(result.current.items[0]) })
-    expect(http.delete).toHaveBeenCalledWith(`${API}/conversations/12/queue/881`, { headers: { 'X-Session-Token': 'tok' } })
-    expect(result.current.items).toEqual([])
+  it('a 409 leaves the row alone without an error or a second remove', async () => {
+    const { chat, toast, withdraw } = mount()
+    chat.queue = [row(1)]
+    get.mockResolvedValueOnce({ data: { items: [{ ...row(1), state: 'handed' }] } })
+    del.mockRejectedValueOnce({ response: { status: 409, data: { code: 'claimed' } } })
+    expect(await withdraw(1, row(1))).toEqual([])
+    expect(chat.queue[0].state).toBe('handed')
+    expect(toast).not.toHaveBeenCalled()
   })
 
-  it('409 "claimed": the message stays and says it already started; no second try is offered', async () => {
-    const http = mk([{ id: 881, text: 'first', order: 1 }])
-    http.delete.mockRejectedValueOnce({ response: { status: 409, data: { detail: { code: 'claimed' } } } })
-    const { result } = renderHook(() => useTurnQueue({ API, conversationId: 12, active: true, local: [], removeLocal: () => {}, http }))
-    await flush()
-    await act(async () => { await result.current.remove(result.current.items[0]) })
-    expect(result.current.items[0].note).toBe('started')
-    render(<QueuedMessages items={result.current.items} onRemove={() => {}} />)
-    expect(screen.getByRole('status').textContent).toBe('Already started, it can no longer be removed')
-    expect(screen.queryByTestId('queued-remove')).toBeNull()
+  it('keeps the row and reports an actual delete failure', async () => {
+    const { chat, toast, withdraw } = mount()
+    chat.queue = [row(1)]
+    del.mockRejectedValueOnce(new Error('offline'))
+    await withdraw(1, row(1))
+    expect(chat.queue).toEqual([row(1)])
+    expect(toast).toHaveBeenCalledWith(expect.any(String), 'error')
   })
 
-  it('a window-local message is withdrawn in the window, with no request', async () => {
-    const http = mk()
-    const removeLocal = vi.fn()
-    const { result } = renderHook(() => useTurnQueue({ API, conversationId: 12, active: false, local: [local(7, 'later')], removeLocal, http }))
-    await act(async () => { await result.current.remove(result.current.items[0]) })
-    expect(removeLocal).toHaveBeenCalledWith(7)
-    expect(http.delete).not.toHaveBeenCalled()
-  })
-
-  it('a queue read that lands after the turn ended does not bring a claimed message back (audit F1)', async () => {
-    let land!: (v: any) => void
-    const http = { get: vi.fn(() => new Promise(res => { land = res })), delete: vi.fn() }
-    const { result, rerender } = renderHook(({ active }) => useTurnQueue({
-      API, conversationId: 12, active, local: [], removeLocal: () => {}, http,
-    }), { initialProps: { active: true } })
-    expect(http.get).toHaveBeenCalledTimes(1)
-    rerender({ active: false })
-    await act(async () => { land({ data: { queue: [{ id: 7, text: 'already claimed', order: 1 }] } }); await Promise.resolve() })
-    expect(result.current.items).toEqual([])
-  })
-
-  it('an older read landing after a newer one does not replace it (audit F1)', async () => {
-    const lands: ((v: any) => void)[] = []
-    const http = { get: vi.fn(() => new Promise(res => { lands.push(res) })), delete: vi.fn() }
-    const { result } = renderHook(() => useTurnQueue({ API, conversationId: 12, active: true, local: [], removeLocal: () => {}, http }))
-    let second!: Promise<void>
-    act(() => { second = result.current.refresh() })
-    await act(async () => { lands[1]({ data: { queue: [] } }); await second })
-    await act(async () => { lands[0]({ data: { queue: [{ id: 7, text: 'old', order: 1 }] } }); await Promise.resolve() })
-    expect(result.current.items).toEqual([])
+  it('ignores an older read landing after a newer one', async () => {
+    const { chat, refresh } = mount()
+    let land!: (data: any) => void
+    get.mockImplementationOnce(() => new Promise(resolve => { land = resolve }))
+    const pending = refresh(1)
+    get.mockResolvedValueOnce({ data: { items: [row(2)] } })
+    await refresh(1)
+    land({ data: { items: [row(1)] } })
+    await pending
+    expect(chat.queue.map(i => i.id)).toEqual([2])
   })
 
   it('accepts the bare list too and drops malformed rows', () => {

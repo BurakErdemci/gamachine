@@ -69,7 +69,6 @@ import { useCrewTree } from '../hooks/home/useCrewTree';
 import { HelperRoom } from '../components/home/HelperRoom';
 import { withCrew } from '../lib/crewTree';
 import { addDecision } from '../lib/decisions';
-import { useTurnQueue } from '../hooks/home/useTurnQueue';
 import { HelperStrip } from '../components/home/HelperStrip';
 import { CrewPill, type RobotsAre } from '../components/crew/CrewPill';
 import { LEAD } from '../components/crew/places';
@@ -189,7 +188,8 @@ export default function Home() {
     showToast as any, 
     fs.refreshFileTree, 
     fs.suggestFilePath,
-    convId => { if (auth.user) ai.showChatModel(auth.user.id, convId); }
+    convId => { if (auth.user) ai.showChatModel(auth.user.id, convId); },
+    handleWindowCommand,
   );
   const autoTitles = useAutoChatTitles(API, auth.user?.id, showToast as any);
   const dictation = useDictationSettings(API, auth.user?.id, showToast as any);
@@ -260,11 +260,6 @@ export default function Home() {
   // Shown once the fuse holds results back; Continue is the backend's to release them.
   // Results held back (the fuse, or a Stop): the notice and Continue show whenever any wait.
   const fuseShown = (helpers.fuse?.held ?? 0) > 0;
-  // The messages waiting for this chat's running turn, drawn in the thread (the tray is gone).
-  const turnQueue = useTurnQueue({
-    API, token: auth.user?.sessionToken, conversationId: chat.activeConvId, active: chat.loading,
-    local: chat.queue, removeLocal: chat.deleteQueued,
-  });
   // The crew, full screen, opened from outside the chat; and whether the chat's robots can be seen.
   const [crewOpen, setCrewOpen] = useState<{ first: string; fromTalk?: boolean } | null>(null);
   const closeCrew = useCallback(() => setCrewOpen(null), []);
@@ -921,11 +916,26 @@ export default function Home() {
     openInPanel(hedef);
   };
 
-  const handleSendMessage = async (msg?: string, images?: string[], videos?: any[], files?: UserFileAttachment[], source?: 'crew') => {
+  function handleWindowCommand(cmd: string) {
+    const guideQuery = parseGuideCommand(cmd);
+    if (guideQuery != null) { guide.openGuide(guideQuery); return true; }
+    const [action, arg] = cmd.split(/\s+/, 2);
+    if (action === '/status') showToast(chat.activity?.detail || t(chat.loading ? 'activity.working' : 'helper.st.idle'), 'info');
+    else if (action === '/model') {
+      if (phone) showToast(ai.aiConfig.model_name, 'info');
+      else ai.setIsModelDropdownOpen(true);
+    } else if (action === '/effort' && !arg) showToast(thinkingLevel, 'info');
+    else if (action === '/effort' && effortCaps?.levels.includes(arg as ThinkingLevel)) chooseEffort(arg as ThinkingLevel);
+    else if (action === '/effort') showToast(t('queue.unsupported'), 'warning');
+    else return false;
+    return true;
+  }
+
+  const handleSendMessage = async (msg?: string, images?: string[], videos?: any[], files?: UserFileAttachment[], source?: 'crew' | 'now') => {
     // `??`, not `||`: an image-only send passes '' and must not pick up the parent's copy, which
     // typing never updates (a card's deleted prompt went out with the image).
     const draft = msg ?? (source === 'crew' ? '' : chat.chatInput);
-    let input = draft.trim();
+    let input = /^[!/]/.test(draft.trimStart()) ? draft : draft.trim();
     if (!input && (!images || images.length === 0) && (!videos || videos.length === 0) && (!files || files.length === 0) && (source === 'crew' || !hasBrowserChips(chat.activeConvId))) return false;
 
     // Send-gate: aktif bulut sağlayıcının API key'i yoksa göndermeyi engelle (net uyarı +
@@ -965,8 +975,11 @@ export default function Home() {
     // dosyayı kendisi okuyabilir; yalnız kaydedilmemiş buffer ayrıca gönderilir.
     const unsavedEditorContext = getUnsavedEditorContext(fs.code, fs.isDirty);
     const dispatch = (onDispatch?: (sizeError?: PhoneChatSizeError) => void) =>
-      chat.sendMessage(input, unsavedEditorContext, lang, chat.generationMode, thinkingLevel, fs.setPendingGenFiles, fs.setPendingDelete, images, ultracode, videos, 'user', undefined, draft, undefined, undefined, files, onDispatch, undefined, source);
-    if (source === 'crew' || isRemotePage()) {
+      chat.sendMessage(input, unsavedEditorContext, lang, chat.generationMode, thinkingLevel,
+        fs.setPendingGenFiles, fs.setPendingDelete, images, ultracode, videos, 'user',
+        chat.loading ? chat.activeConvId ?? undefined : undefined, draft, undefined, undefined, files,
+        onDispatch, source === 'now' ? 'now' : 'next', source === 'crew' ? source : undefined);
+    if (chat.loading || source === 'crew' || isRemotePage()) {
       return new Promise<void | false | PhoneChatSizeError>(resolve => {
         void dispatch(error => resolve(source === 'crew' && error ? false : error))
           .then(() => resolve(false), () => resolve(false));
@@ -1306,8 +1319,7 @@ export default function Home() {
     mcpGate: mcp.activeGate, mcpWorkspaceMismatch: mcp.gateWorkspaceMismatch,
     mcpOpenWorkspacePath: mcp.openWorkspacePath, onMcpResolved: mcp.resolveActiveGate,
     phonePaired,
-    queued: turnQueue.items, onRemoveQueued: turnQueue.remove,
-    queuePaused: chat.queuePaused, onResumeQueue: chat.resumeQueue,
+    queued: chat.queue, onRemoveQueued: chat.deleteQueued,
     helpers: helpers.helpers, askingHelpers: helperAsking, pick: { provider: ai.aiConfig.provider_type, model: ai.aiConfig.model_name }, onOpenHelper: showHelper,
     crew: phone ? null : {
       fetchedAt: helpers.fetchedAt, opened: crewOpen, onClosed: closeCrew, onRobots: setRobots,
@@ -1426,12 +1438,10 @@ export default function Home() {
         currentChatId={chat.activeConvId}
         pickersRef={composerPickers}
         onStop={chat.stopMessage}
+        onTakeBack={chat.takeBackQueued}
         onCommand={(cmd) => {
-          if (cmd === '/compact') { chat.compactConversation(); return true; }
-          // "/rehber telefon": the guide opens searching "telefon"; nothing is sent.
-          const guideQuery = parseGuideCommand(cmd);
-          if (guideQuery != null) { guide.openGuide(guideQuery); return true; }
-          return false;
+          if (!chat.loading && cmd === '/compact') { chat.compactConversation(); return true; }
+          return handleWindowCommand(cmd);
         }}
       />
     </>

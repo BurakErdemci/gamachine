@@ -9,12 +9,12 @@ afterEach(() => {
   delete (window as any).ipc
 })
 
-function Host({ onSendMessage, pickersRef, chatId, queue }: {
-  onSendMessage: (...args: any[]) => void; pickersRef?: React.Ref<ComposerPickers>; chatId?: number | null; queue?: any
+function Host({ onSendMessage, pickersRef, chatId, onTakeBack }: {
+  onSendMessage: (...args: any[]) => void; pickersRef?: React.Ref<ComposerPickers>; chatId?: number | null; onTakeBack?: React.ComponentProps<typeof AnimatedChatInput>['onTakeBack']
 }) {
   const [value, setValue] = useState('')
   return <AnimatedChatInput value={value} setValue={setValue} onSendMessage={onSendMessage} isLoading={false}
-    pickersRef={pickersRef} currentChatId={chatId} queue={queue} />
+    pickersRef={pickersRef} currentChatId={chatId} onTakeBack={onTakeBack} />
 }
 
 function dropFiles(box: HTMLElement, files: File[]) {
@@ -168,20 +168,25 @@ describe('the video limit note and the other ways videos get in', () => {
     expect(onSendMessage.mock.calls[0][0]).toBe('still goes')
   })
 
-  it('cuts videos taken back from the queue to 5 and says so', () => {
-    const item = { id: 1, draft: 'queued', videos: [1, 2, 3, 4, 5].map(i => ({ kind: 'path', path: `C:/q/${i}.mp4`, name: `q${i}.mp4` })) }
-    const queue = { items: [item], paused: false, onEdit: vi.fn(() => item), onDelete: vi.fn(), onSendNow: vi.fn(), onResume: vi.fn() }
+  it('keeps every withdrawn video and blocks sending until five remain', async () => {
+    const item = { client_id: '1', message: 'queued', videos: [1, 2, 3, 4, 5].map(i => ({ kind: 'path', path: `C:/q/${i}.mp4`, name: `q${i}.mp4` })) }
+    const onTakeBack = vi.fn(async () => [item])
     ;(window as any).ipc = { pathForFile: (f: File) => 'C:/v/' + f.name }
     const onSendMessage = vi.fn()
-    const { container } = render(<Host onSendMessage={onSendMessage} queue={queue} />)
+    const { container } = render(<Host onSendMessage={onSendMessage} onTakeBack={onTakeBack} />)
     const box = screen.getByRole('textbox')
     dropFiles(box, clips(3))
     expect(container.querySelector(NOTE)).toBeNull()
-    fireEvent.click(container.querySelector('[data-queue-edit]')!)
-    expect(container.querySelectorAll('.composer-att')).toHaveLength(5)
-    expect(container.querySelector(NOTE)).not.toBeNull()
+    await act(async () => { fireEvent.keyDown(box, { key: 'ArrowUp' }) })
+    expect(onTakeBack).toHaveBeenCalledTimes(1)
+    expect(container.querySelectorAll('.composer-att')).toHaveLength(8)
+    expect(container.querySelector('[data-file-error-note]')).not.toBeNull()
     fireEvent.keyDown(box, { key: 'Enter' })
-    expect(sentVideos(onSendMessage)).toHaveLength(5)
+    expect(onSendMessage).not.toHaveBeenCalled()
+    for (const remove of Array.from(container.querySelectorAll('.composer-att-x')).slice(-3).reverse()) fireEvent.click(remove)
+    expect(container.querySelector('[data-file-error-note]')).toBeNull()
+    fireEvent.keyDown(box, { key: 'Enter' })
+    expect(sentVideos(onSendMessage)).toEqual(item.videos)
   })
 
   it('cuts an over-limit stored draft to 5 on mount and on a chat switch, and a send carries 5', () => {

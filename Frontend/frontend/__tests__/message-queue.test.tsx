@@ -1,12 +1,3 @@
-/**
- * MESSAGE QUEUE. Owner: "a message typed while the agent runs must not stop
- * the turn; it waits in a queue and is sent when the turn ends."
- *
- * The hook tests drive the real `useChat` with hand-fed SSE streams, one per
- * `/chat-stream` request, so a turn ends exactly when the test says so. What
- * is asserted is what went over the wire (which request, in which order, to
- * which chat) and what the hook hands the screen.
- */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import React from 'react'
 import { render, screen, fireEvent, cleanup, renderHook, act } from '@testing-library/react'
@@ -40,9 +31,6 @@ const API = 'http://127.0.0.1:8000'
 const USER = { id: 1, name: 'b', sessionToken: 'tok' } as any
 // `subscription` keeps the `done` branch away from `parseGeneratedFiles`.
 const CONFIG = { provider_type: 'subscription', model_name: 'claude-opus-5' } as any
-// A chat on Antigravity (agy): a message typed mid-turn keeps the plain queue
-// (no inject), and "send now" stops the turn first. Codex injects like Claude
-// (see codex-midturn-inject.test.tsx).
 const AGY = { provider_type: 'subscription', model_name: 'agy-gemini-3-pro' } as any
 
 const enc = (ev: object) => new TextEncoder().encode(`data: ${JSON.stringify(ev)}\n\n`)
@@ -77,15 +65,12 @@ let turns: Turn[]
 let stops: number[]
 let fetchMock: ReturnType<typeof vi.fn>
 let pushWake: (frame: object) => void
-/** Bodies of /chat-inject requests, and what the backend answers them. */
-let injects: Array<{ convId: number; message: string; client_id: string; queue_id: string }>
-let injectStatus: string
+let inputs: any[]
 
 const installFetch = () => {
   turns = []
   stops = []
-  injects = []
-  injectStatus = 'not_running'
+  inputs = []
   let wakeWaiter: ((v: any) => void) | null = null
   const wakeFrames: Uint8Array[] = []
   pushWake = (frame: object) => {
@@ -98,7 +83,6 @@ const installFetch = () => {
     if (u.endsWith('/chat-stream')) {
       const body = JSON.parse(init.body)
       const stream = makeStream()
-      if (body.queue_id) stream.push({ type: 'queued_consumed', queue_id: body.queue_id, client_id: body.client_id })
       turns.push({ convId: body.conversation_id, message: body.message, origin: body.origin, stream })
       init.signal?.addEventListener('abort', () => {
         const e = new Error('aborted'); (e as any).name = 'AbortError'; stream.fail(e)
@@ -117,11 +101,10 @@ const installFetch = () => {
         },
       })
     }
-    const inject = u.match(/\/chat-inject\/(\d+)$/)
-    if (inject) {
-      injects.push({ convId: Number(inject[1]), ...JSON.parse(init.body) })
-      const status = injectStatus
-      return Promise.resolve({ ok: true, status: 200, json: async () => ({ status }) })
+    if (u.endsWith('/queue')) {
+      const item = JSON.parse(init.body)
+      const id = inputs.push(item)
+      return Promise.resolve({ ok: true, json: async () => ({ id, client_id: item.client_id, state: 'waiting' }) })
     }
     const stop = u.match(/\/chat-stop\/(\d+)$/)
     if (stop) stops.push(Number(stop[1]))
@@ -179,268 +162,52 @@ describe('message queue · enqueue', () => {
     expect(turns.length).toBe(1)
     expect(stops).toEqual([])
     expect(result.current.loading).toBe(true)
-    expect(result.current.queue.map((q: any) => q.draft)).toEqual(['second'])
-    expect(result.current.queue[0].text).toBe('second (files inlined)')
-    expect(result.current.chatInput).toBe('')
+    expect(inputs).toMatchObject([{ message: 'second (files inlined)', conversation_id: 1 }])
+    expect(result.current.queue.map(q => q.text)).toEqual(['second'])
   })
-})
 
-describe('message queue · drain', () => {
-  it('after a clean finish the queue goes out in order, one message per turn', async () => {
+  it.each([CONFIG, AGY])('sends every attachment type on %o', async config => {
+    const { result } = hook(config)
+    await open(result, 1)
+    send(result, 'first')
+    const videos = [{ kind: 'url', url: 'https://example.invalid/clip' }]
+    const files = [{ name: 'text.txt', data: 'data:text/plain;base64,YQ==' }]
+    await act(async () => result.current.sendMessage('note', 'edited', 'tr', 'auto', 'high',
+      vi.fn(), vi.fn(), ['picture'], true, videos, 'user', undefined, 'note', undefined, undefined, files))
+    expect(inputs).toMatchObject([{ images: ['picture'], videos, files, editor_code: 'edited', effort_level: 'high' }])
+    expect(stops).toEqual([])
+    await finish(0)
+    expect(userTurns()).toEqual(['first'])
+  })
+
+  it('leaves ordered inputs on the server when a background conversation finishes', async () => {
     const { result } = hook()
     await open(result, 1)
     send(result, 'first')
-    await flush()
     send(result, 'second')
     send(result, 'third')
     await flush()
-    expect(userTurns()).toEqual(['first'])
-
-    await finish(0)
-    expect(userTurns()).toEqual(['first', 'second'])
-    expect(turns[1].convId).toBe(1)
-    expect(result.current.queue.map((q: any) => q.draft)).toEqual(['third'])
-    expect(result.current.loading).toBe(true)
-
-    await finish(1)
-    expect(userTurns()).toEqual(['first', 'second', 'third'])
-    expect(result.current.queue).toEqual([])
-
-    await finish(2)
-    expect(turns.length).toBe(3)
-    expect(result.current.loading).toBe(false)
-  })
-
-  it('a chat in the background drains without touching the composer or the screen', async () => {
-    const { result } = hook()
-    await open(result, 1)
-    send(result, 'A first')
-    await flush()
-    send(result, 'A queued')
-    await flush()
-
     await open(result, 2)
-    act(() => { result.current.setChatInput('draft typed in B') })
+    act(() => result.current.setChatInput('draft in B'))
     await finish(0)
-
-    expect(userTurns()).toEqual(['A first', 'A queued'])
-    expect(turns[1].convId).toBe(1)
-    expect(result.current.activeConvId).toBe(2)
-    expect(result.current.chatInput).toBe('draft typed in B')
-    // The screen shows B, whose composer and loading flag are untouched.
+    expect(inputs.map(i => [i.conversation_id, i.message])).toEqual([[1, 'second'], [1, 'third']])
+    expect(result.current.chatInput).toBe('draft in B')
+    expect(result.current.queue).toEqual([])
     expect(result.current.loading).toBe(false)
+    expect(userTurns()).toEqual(['first'])
   })
-})
 
-describe('message queue · pause', () => {
-  // Claude Code's Stop: "If you have messages queued, Claude Code sends them next".
-  it('Stop sends the queued messages next, once the backend has stopped the turn', async () => {
+  it('Stop asks the server to stop exactly once and leaves all waiting messages in place', async () => {
     const { result } = hook()
     await open(result, 1)
     send(result, 'first')
-    await flush()
     send(result, 'second')
     await flush()
-
-    await act(async () => { await result.current.stopMessage() })
-    await flush()
+    await act(async () => result.current.stopMessage())
     expect(stops).toEqual([1])
-    const stopAt = fetchMock.mock.calls.findIndex(c => String(c[0]).endsWith('/chat-stop/1'))
-    const secondAt = fetchMock.mock.calls.findIndex(
-      c => String(c[0]).endsWith('/chat-stream') && JSON.parse(c[1].body).message === 'second')
-    expect(secondAt).toBeGreaterThan(stopAt)
-    expect(userTurns()).toEqual(['first', 'second'])
-    expect(result.current.queuePaused).toBe(false)
-    expect(result.current.queue).toEqual([])
-  })
-
-  it('an error ending the turn pauses the queue instead of cascading', async () => {
-    const { result } = hook()
-    await open(result, 1)
-    send(result, 'first')
-    await flush()
-    send(result, 'second')
-    await flush()
-
-    turns[0].stream.push({ type: 'error', message: 'boom' })
-    turns[0].stream.close()
-    await flush()
-
+    expect(inputs).toHaveLength(1)
+    expect(result.current.queue.map(i => i.text)).toEqual(['second'])
     expect(userTurns()).toEqual(['first'])
-    expect(result.current.queuePaused).toBe(true)
-    expect(result.current.queue.length).toBe(1)
-
-    act(() => { result.current.resumeQueue() })
-    await flush()
-    expect(userTurns()).toEqual(['first', 'second'])
-  })
-
-  it('a stream that ends without done/response also pauses', async () => {
-    const { result } = hook()
-    await open(result, 1)
-    send(result, 'first')
-    await flush()
-    send(result, 'second')
-    await flush()
-    turns[0].stream.close()
-    await flush()
-    expect(userTurns()).toEqual(['first'])
-    expect(result.current.queuePaused).toBe(true)
-  })
-})
-
-describe('message queue · edit, delete, send now', () => {
-  it('edit hands the message back and removes it; delete removes it', async () => {
-    const { result } = hook()
-    await open(result, 1)
-    send(result, 'first')
-    await flush()
-    send(result, 'second')
-    send(result, 'third')
-    await flush()
-    const [second, third] = result.current.queue
-
-    let taken: any
-    act(() => { taken = result.current.editQueued(second.id) })
-    expect(taken.draft).toBe('second')
-    expect(result.current.queue.map((q: any) => q.id)).toEqual([third.id])
-
-    act(() => { result.current.deleteQueued(third.id) })
-    expect(result.current.queue).toEqual([])
-
-    await finish(0)
-    expect(userTurns()).toEqual(['first'])
-  })
-
-  it('removing the last message of a paused queue clears the pause', async () => {
-    const { result } = hook()
-    await open(result, 1)
-    send(result, 'first')
-    await flush()
-    send(result, 'second')
-    await flush()
-    turns[0].stream.push({ type: 'error', message: 'boom' })
-    turns[0].stream.close()
-    await flush()
-    expect(result.current.queuePaused).toBe(true)
-    act(() => { result.current.deleteQueued(result.current.queue[0].id) })
-    expect(result.current.queuePaused).toBe(false)
-  })
-
-  it('"send now" on an agy chat stops the running turn, then sends that message first', async () => {
-    const { result } = hook(AGY)
-    await open(result, 1)
-    send(result, 'first')
-    await flush()
-    send(result, 'second')
-    send(result, 'third')
-    await flush()
-    const third = result.current.queue[1]
-
-    await act(async () => { await result.current.sendQueuedNow(third.id) })
-    await flush()
-
-    expect(stops).toEqual([1])
-    // Stop was requested before the new turn went out.
-    const stopAt = fetchMock.mock.calls.findIndex(c => String(c[0]).endsWith('/chat-stop/1'))
-    const thirdAt = fetchMock.mock.calls.findIndex(
-      c => String(c[0]).endsWith('/chat-stream') && JSON.parse(c[1].body).message === 'third')
-    expect(stopAt).toBeGreaterThan(-1)
-    expect(thirdAt).toBeGreaterThan(stopAt)
-    expect(userTurns()).toEqual(['first', 'third'])
-    expect(result.current.queuePaused).toBe(false)
-    expect(result.current.queue.map((q: any) => q.draft)).toEqual(['second'])
-
-    // The rest of the queue carries on normally.
-    await finish(1)
-    expect(userTurns()).toEqual(['first', 'third', 'second'])
-  })
-
-  /** Holds every `/chat-stop` answer until the returned release is called. */
-  const holdStops = () => {
-    const original = fetchMock.getMockImplementation() as (url: string, init?: any) => unknown
-    const releases: Array<(value: any) => void> = []
-    fetchMock.mockImplementation((url: string, init?: any) =>
-      String(url).includes('/chat-stop/')
-        ? (stops.push(Number(String(url).split('/').pop())),
-          new Promise(resolve => { releases.push(resolve) }))
-        : original(url, init))
-    return () => releases.splice(0).forEach(release => release({ ok: true }))
-  }
-
-  // Codex queueaudit, 28 Sep 2026: the next queued message went out unasked.
-  it('"send now" on an agy chat whose message is deleted while Stop is pending sends nothing', async () => {
-    const { result } = hook(AGY)
-    await open(result, 1)
-    send(result, 'first')
-    await flush()
-    send(result, 'remove me')
-    send(result, 'keep queued')
-    await flush()
-    const selected = result.current.queue[0]
-    const releaseStops = holdStops()
-
-    let sending: Promise<boolean>
-    act(() => { sending = result.current.sendQueuedNow(selected.id) })
-    act(() => { result.current.deleteQueued(selected.id) })
-    let sent: boolean | undefined
-    await act(async () => { releaseStops(); sent = await sending! })
-    await flush()
-
-    expect(sent).toBe(false)
-    expect(userTurns()).toEqual(['first'])
-    expect(result.current.queue.map((q: any) => q.draft)).toEqual(['keep queued'])
-    expect(result.current.queuePaused).toBe(true)
-  })
-
-  it('"send now" on an agy chat whose message is taken back for editing while Stop is pending sends nothing', async () => {
-    const { result } = hook(AGY)
-    await open(result, 1)
-    send(result, 'first')
-    await flush()
-    send(result, 'keep queued')
-    send(result, 'edit me')
-    await flush()
-    const selected = result.current.queue[1]
-    const releaseStops = holdStops()
-
-    let sending: Promise<boolean>
-    act(() => { sending = result.current.sendQueuedNow(selected.id) })
-    act(() => { result.current.editQueued(selected.id) })
-    await act(async () => { releaseStops(); await sending! })
-    await flush()
-
-    expect(userTurns()).toEqual(['first'])
-    expect(result.current.queue.map((q: any) => q.draft)).toEqual(['keep queued'])
-    expect(result.current.queuePaused).toBe(true)
-  })
-
-  it('a second "send now" on an agy chat click on the same message does not send it before Stop is answered', async () => {
-    const { result } = hook(AGY)
-    await open(result, 1)
-    send(result, 'first')
-    await flush()
-    send(result, 'second')
-    send(result, 'third')
-    await flush()
-    const third = result.current.queue[1]
-    const releaseStops = holdStops()
-
-    let first: Promise<boolean>
-    let second: Promise<boolean>
-    act(() => { first = result.current.sendQueuedNow(third.id) })
-    act(() => { second = result.current.sendQueuedNow(third.id) })
-    await flush()
-    expect(userTurns()).toEqual(['first'])
-
-    let sent: boolean[] = []
-    await act(async () => { releaseStops(); sent = await Promise.all([first!, second!]) })
-    await flush()
-
-    expect(sent).toEqual([true, false])
-    expect(stops).toEqual([1])
-    expect(userTurns()).toEqual(['first', 'third'])
-    expect(result.current.queue.map((q: any) => q.draft)).toEqual(['second'])
   })
 })
 
@@ -455,13 +222,8 @@ describe('message queue · turn ownership', () => {
       await open(result, 1)
       send(result, 'first')
       await flush()
+      act(() => { void result.current.stopMessage() })
       send(result, 'queued')
-      await flush()
-
-      act(() => {
-        void result.current.stopMessage()
-        result.current.resumeQueue()
-      })
       expect(userTurns()).toEqual(['first', 'queued'])
       await flush()
       expect(result.current.loading).toBe(true)
@@ -484,13 +246,8 @@ describe('message queue · turn ownership', () => {
       await flush()
       turns[0].stream.push({ type: 'text', content: 'old answer' })
       await flush()
+      act(() => { void result.current.stopMessage() })
       send(result, 'queued')
-      await flush()
-
-      act(() => {
-        void result.current.stopMessage()
-        result.current.resumeQueue()
-      })
       await flush()
       turns[1].stream.push({ type: 'text', content: 'new answer' })
       await flush()
@@ -518,10 +275,11 @@ describe('message queue · wake turns and busy chats', () => {
     act(() => { pushWake({ type: 'wake', conversation_id: 1, count: 1, notices: ['n'], text: 'wake text' }) })
     await flush()
 
-    expect(turns.map(t => [t.origin, t.message])).toEqual([['user', 'first'], ['user', 'second']])
+    expect(turns.map(t => [t.origin, t.message])).toEqual([['user', 'first']])
+    expect(inputs.map(i => i.message)).toEqual(['second'])
   })
 
-  it('a wake frame while a queue waits paused does not start a turn', async () => {
+  it('a wake frame while a server row still waits after a failure does not start a turn', async () => {
     const { result } = hook()
     await open(result, 1)
     send(result, 'first')
@@ -550,186 +308,16 @@ describe('message queue · wake turns and busy chats', () => {
     expect(turns.map(t => [t.origin, t.message])).toEqual([['user', 'first'], ['wake', 'wake text']])
   })
 
-  it('"send next" on a busy chat keeps the message and sends it at the next turn end', async () => {
-    const { result } = hook()
-    await open(result, 1)
-    send(result, 'first')
-    await flush()
-    send(result, 'queued')
-    await flush()
-    turns[0].stream.push({ type: 'error', message: 'boom' })
-    turns[0].stream.close()
-    await flush()
-
-    // The paused chat is idle, so a new message goes straight out.
-    send(result, 'direct')
-    await flush()
-    expect(userTurns()).toEqual(['first', 'direct'])
-
-    let sent: boolean | undefined
-    act(() => { sent = result.current.resumeQueue() })
-    await flush()
-    expect(sent).toBe(false)
-    expect(result.current.queue.map((q: any) => q.draft)).toEqual(['queued'])
-    expect(result.current.queuePaused).toBe(false)
-
-    await finish(1)
-    expect(userTurns()).toEqual(['first', 'direct', 'queued'])
-  })
-})
-
-describe('message queue · mid-turn send on a Claude chat', () => {
-  it('Enter while the turn runs goes to /chat-inject as "sent" and never stops the turn', async () => {
-    injectStatus = 'injected'
-    const { result } = hook()
-    await open(result, 1)
-    send(result, 'first')
-    await flush()
-    send(result, 'also check the lights')
-    await flush()
-
-    expect(injects.map(i => [i.convId, i.message])).toEqual([[1, 'also check the lights']])
-    expect(stops).toEqual([])
-    expect(fetchMock.mock.calls.some(c => String(c[0]).includes('/chat-stop/'))).toBe(false)
-    expect(result.current.queue.map((q: any) => [q.draft, q.state])).toEqual([['also check the lights', 'sent']])
-    expect(result.current.loading).toBe(true)
-
-    // A 'sent' message never goes out again at the turn end, and cannot be taken back.
-    let taken: any
-    act(() => { taken = result.current.editQueued(result.current.queue[0].id) })
-    expect(taken).toBeNull()
-    await finish(0)
-    expect(userTurns()).toEqual(['first'])
-  })
-
-  it('the ordered receipt moves the message into the thread; the answer after it is a new bubble', async () => {
-    injectStatus = 'injected'
-    const { result } = hook()
-    await open(result, 1)
-    send(result, 'build the scene')
-    await flush()
-    turns[0].stream.push({ type: 'text', content: 'placing the floor' })
-    await flush()
-    send(result, 'use the red cube')
-    await flush()
-    const clientId = injects[0].client_id
-    expect(clientId).toBeTruthy()
-
-    turns[0].stream.push({ type: 'queued_consumed', queue_id: injects[0].queue_id, client_id: clientId })
-    turns[0].stream.push({ type: 'user_injected', client_id: clientId, text: 'use the red cube' })
-    turns[0].stream.push({ type: 'text', content: 'red cube placed' })
-    await flush()
-
-    expect(result.current.queue).toEqual([])
-    expect(result.current.messages.map((m: any) => [m.role, m.content])).toEqual([
-      ['user', 'build the scene'],
-      ['assistant', 'placing the floor'],
-      ['user', 'use the red cube'],
-      ['assistant', 'red cube placed'],
-    ])
-    await finish(0)
-    expect(userTurns()).toEqual(['build the scene'])
-  })
-
-  it('user_injected_dropped puts the message back in the queue as unsent', async () => {
-    injectStatus = 'injected'
-    const { result } = hook()
-    await open(result, 1)
-    send(result, 'first')
-    await flush()
-    send(result, 'second')
-    await flush()
-    turns[0].stream.push({ type: 'user_injected_dropped', client_ids: [injects[0].client_id] })
-    await flush()
-    expect(result.current.queue.map((q: any) => [q.draft, q.state])).toEqual([['second', undefined]])
-    await finish(0)
-    expect(userTurns()).toEqual(['first', 'second'])
-  })
-
-  it('a queued_consumed frame on the wake channel takes the message out of the queue', async () => {
-    injectStatus = 'injected'
-    const { result } = hook()
-    await open(result, 1)
-    send(result, 'first')
-    await flush()
-    send(result, 'after the stop')
-    await flush()
-    act(() => { pushWake({ type: 'queued_consumed', conversation_id: 1,
-      queue_id: injects[0].queue_id, client_id: injects[0].client_id }) })
-    await flush()
-    expect(result.current.queue).toEqual([])
-  })
-
-  it('"send now" on a Claude chat injects the message and does not call /chat-stop', async () => {
-    const { result } = hook()
-    await open(result, 1)
-    send(result, 'first')
-    await flush()
-    send(result, 'second')  // answered not_running: an ordinary queued message
-    await flush()
-    expect(result.current.queue.map((q: any) => q.state)).toEqual([undefined])
-
-    injectStatus = 'injected'
-    let sent: boolean | undefined
-    await act(async () => { sent = await result.current.sendQueuedNow(result.current.queue[0].id) })
-    await flush()
-
-    expect(sent).toBe(true)
-    expect(stops).toEqual([])
-    expect(injects.map(i => i.message)).toEqual(['second', 'second'])
-    expect(userTurns()).toEqual(['first'])
-    expect(result.current.loading).toBe(true)
-    expect(result.current.queue.map((q: any) => q.state)).toEqual(['sent'])
-  })
-
-  it('not_running keeps the message an ordinary queued one, sent at the turn end', async () => {
-    const { result } = hook()
-    await open(result, 1)
-    send(result, 'first')
-    await flush()
-    send(result, 'second')
-    await flush()
-    expect(injects.map(i => i.message)).toEqual(['second'])
-    expect(result.current.queue.map((q: any) => [q.draft, q.state])).toEqual([['second', undefined]])
-    await finish(0)
-    expect(userTurns()).toEqual(['first', 'second'])
-  })
-
-  it('a message with a picture keeps the plain queue', async () => {
-    injectStatus = 'injected'
-    const { result } = hook()
-    await open(result, 1)
-    send(result, 'first')
-    await flush()
-    act(() => {
-      void result.current.sendMessage('see this', '', 'tr', 'auto', 'medium', vi.fn(), vi.fn(),
-        ['data:image/png;base64,AA'], false, undefined, 'user')
-    })
-    await flush()
-    expect(injects).toEqual([])
-    expect(result.current.queue.map((q: any) => q.state)).toEqual([undefined])
-  })
-
-  it('a chat on agy keeps the plain queue', async () => {
-    injectStatus = 'injected'
-    const { result } = hook(AGY)
-    await open(result, 1)
-    send(result, 'first')
-    await flush()
-    send(result, 'second')
-    await flush()
-    expect(injects).toEqual([])
-  })
 })
 
 describe('message queue · composer', () => {
-  const mount = (isLoading: boolean, queue?: any) => {
+  const mount = (isLoading: boolean) => {
     const onSendMessage = vi.fn()
     const onStop = vi.fn()
     render(
       <AnimatedChatInput
         value="" setValue={vi.fn()} onSendMessage={onSendMessage} onStop={onStop}
-        isLoading={isLoading} api="http://127.0.0.1:1" queue={queue}
+        isLoading={isLoading} api="http://127.0.0.1:1"
       />,
     )
     const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
@@ -748,28 +336,6 @@ describe('message queue · composer', () => {
     fireEvent.keyDown(textarea, { key: 'Enter' })
     expect(onSendMessage).toHaveBeenCalledWith('later please', [], [], undefined)
     expect(textarea.value).toBe('')
-  })
-
-  it('draws the queue with edit, delete and send-now; paused shows "send next"', () => {
-    const item = { id: 7, draft: 'queued text', images: ['data:image/png;base64,AA'] }
-    const queue = {
-      items: [item], paused: true,
-      onEdit: vi.fn(() => item), onDelete: vi.fn(), onSendNow: vi.fn(), onResume: vi.fn(),
-    }
-    const { textarea } = mount(true, queue)
-    expect(screen.getByText(cevir('queue.paused'), { exact: false })).toBeTruthy()
-    expect(screen.getByText('queued text', { exact: false })).toBeTruthy()
-
-    fireEvent.click(document.querySelector('[data-queue-resume]')!)
-    expect(queue.onResume).toHaveBeenCalled()
-    fireEvent.click(document.querySelector('[data-queue-send-now]')!)
-    expect(queue.onSendNow).toHaveBeenCalledWith(7)
-    fireEvent.click(document.querySelector('[data-queue-delete]')!)
-    expect(queue.onDelete).toHaveBeenCalledWith(7)
-
-    fireEvent.click(document.querySelector('[data-queue-edit]')!)
-    expect(queue.onEdit).toHaveBeenCalledWith(7)
-    expect(textarea.value).toBe('queued text')
   })
 
   it('Esc while the chat runs is Stop', () => {
@@ -792,20 +358,8 @@ describe('message queue · composer', () => {
     expect(onStop).not.toHaveBeenCalled()
   })
 
-  it('a sent message shows its label and no edit, send-now or delete', () => {
-    const queue = {
-      items: [{ id: 8, draft: 'read it next', state: 'sent' }], paused: false,
-      onEdit: vi.fn(), onDelete: vi.fn(), onSendNow: vi.fn(), onResume: vi.fn(),
-    }
-    mount(true, queue)
-    expect(screen.getByText(cevir('queue.sent'), { exact: false })).toBeTruthy()
-    expect(document.querySelector('[data-queue-edit]')).toBeNull()
-    expect(document.querySelector('[data-queue-send-now]')).toBeNull()
-    expect(document.querySelector('[data-queue-delete]')).toBeNull()
-  })
-
-  it('draws nothing for an empty queue', () => {
-    mount(true, { items: [], paused: false, onEdit: vi.fn(), onDelete: vi.fn(), onSendNow: vi.fn(), onResume: vi.fn() })
+  it('draws no tray during a turn', () => {
+    mount(true)
     expect(document.querySelector('[data-message-queue]')).toBeNull()
   })
 })

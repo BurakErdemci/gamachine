@@ -1,137 +1,107 @@
-/**
- * useTurnQueue — the messages waiting for the running turn, as one ordered list for the chat
- * flow (INFO_DESIGN.md C1: the queue's only place is the thread; withdraw, never edit).
- *
- * Two sources, because a message can wait in two places:
- * - the backend's turn queue (GET /conversations/{id}/queue): inputs that reached the server
- *   while a turn ran (another device, a message the server took in). Withdrawn with DELETE;
- *   409 means the server already handed it to a turn, so it can no longer be taken back.
- * - this window's own queue in useChat (a message typed while the turn runs is held here and
- *   sent when it ends, or handed to the running turn mid-way where the CLI allows it).
- * The server's items run first (they are already in line), then this window's.
- */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef } from 'react';
 import axios from 'axios';
-import type { QueuedMessage } from './useChat';
+import type { RemoteOrigin, UserFileAttachment } from './useChat';
+import { cevir } from '../../lib/i18n';
+import { parseGuideCommand } from '../../lib/guide/command';
 
-export const TURN_QUEUE_POLL_MS = 2000;
+export const isWindowCommand = (line: string) =>
+  /^\/(status|model|effort)(?:\s|$)/.test(line.trim()) || parseGuideCommand(line) != null;
 
-export interface QueuedView {
-  key: string;
-  source: 'server' | 'local';
-  id: number | string;
+export type QueuedView = {
+  id?: number | string;
+  client_id: string;
   text: string;
   images?: string[];
-  createdAt?: string | null;
-  /** Already handed to the running turn (read at its next step): no ordinal, not withdrawable. */
-  sent?: boolean;
-  /** Its turn ended without reading it: it may go now. */
-  turnEnded?: boolean;
-  /** Withdrawing failed because it already started (409), or for another reason. */
-  note?: 'started' | 'failed';
-  /** 1-based place in line among the waiting messages; undefined for a sent one. */
-  place?: number;
-}
+  remote?: RemoteOrigin;
+  state: 'posting' | 'waiting' | 'handed';
+};
 
-type Http = { get: (...a: any[]) => Promise<any>; delete: (...a: any[]) => Promise<any> };
+export type Withdrawn = {
+  client_id: string;
+  message: string;
+  images?: string[];
+  videos?: { name?: string; path?: string; url?: string }[];
+  files?: UserFileAttachment[];
+};
 
-interface ServerItem { id: number | string; text: string; created_at?: string | null; order?: number }
-
-export function parseServerQueue(data: any): ServerItem[] {
-  const rows = Array.isArray(data) ? data : Array.isArray(data?.items) ? data.items : Array.isArray(data?.queue) ? data.queue : [];
-  return rows
-    .filter((r: any) => r && (typeof r.id === 'number' || typeof r.id === 'string') && typeof r.text === 'string')
-    .map((r: any, i: number) => ({ id: r.id, text: r.text, created_at: r.created_at ?? null, order: typeof r.order === 'number' ? r.order : i }))
-    .sort((a: ServerItem, b: ServerItem) => (a.order ?? 0) - (b.order ?? 0));
-}
-
-export function useTurnQueue({ API, token, conversationId, active, local, removeLocal, http = axios as unknown as Http, pollMs = TURN_QUEUE_POLL_MS }: {
-  API?: string;
-  token?: string | null;
-  conversationId: number | null | undefined;
-  /** A turn runs in this chat: only then can anything be waiting on the server. */
-  active: boolean;
-  local: QueuedMessage[];
-  removeLocal: (id: number) => void;
-  http?: Http;
-  pollMs?: number;
-}) {
-  const [server, setServer] = useState<ServerItem[]>([]);
-  const [notes, setNotes] = useState<Record<string, 'started' | 'failed'>>({});
-  const [gone, setGone] = useState<Set<string>>(() => new Set());
-  const convRef = useRef(conversationId);
-  convRef.current = conversationId;
-  // A queue read that lands after the turn ended (or after a withdraw) describes a past state: it
-  // would bring back a removable bubble for a message a turn already claimed, and nothing would
-  // correct it (audit F1). Reads are numbered; only one newer than the last applied read and than
-  // the last fence (turn end, chat switch, withdraw) is applied, and only while a turn runs.
-  const seqRef = useRef(0);
-  const appliedRef = useRef(0);
-  const barrierRef = useRef(0);
-  const activeRef = useRef(active);
-  activeRef.current = active;
-  const fence = () => { barrierRef.current = seqRef.current + 1; };
-  // Only a real token goes on the call: an empty one would override the session header
-  // useAuth puts on axios.defaults (the trap useAIConfig.ts documents).
-  const headers = token ? { headers: { 'X-Session-Token': token } } : undefined;
-
-  const refresh = useCallback(async () => {
-    const id = convRef.current;
-    if (!API || id == null) return;
-    const seq = ++seqRef.current;
-    try {
-      const res = await http.get(`${API}/conversations/${id}/queue`, headers);
-      if (convRef.current !== id || !activeRef.current || seq <= appliedRef.current || seq < barrierRef.current) return;
-      appliedRef.current = seq;
-      setServer(parseServerQueue(res?.data));
-    } catch {
-      // No queue route (older backend) or a blip: this window's own queue still shows.
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [API, http, token]);
-
-  useEffect(() => { fence(); setServer([]); setNotes({}); setGone(new Set()); }, [conversationId]);
-
-  useEffect(() => {
-    // The turn ended: whatever waited on the server is now the next turn's (or still waits for
-    // one, which this list does not show without a running turn). No reconcile read: its answer
-    // could only re-add what the ended turn's successor has already claimed.
-    if (!active) { fence(); setServer([]); return; }
-    void refresh();
-    const id = setInterval(() => { void refresh(); }, pollMs);
-    return () => clearInterval(id);
-  }, [active, conversationId, pollMs, refresh]);
-
-  const items = useMemo<QueuedView[]>(() => {
-    const sent = local.filter(q => q.state === 'sent').map<QueuedView>(q => ({
-      key: `l${q.id}`, source: 'local', id: q.id, text: q.draft || q.text, images: q.images, sent: true, turnEnded: q.turnEnded,
+export function parseServerQueue(data: any): QueuedView[] {
+  const items = Array.isArray(data) ? data : data?.items;
+  if (!Array.isArray(items)) return [];
+  return items.filter(row => row && ['string', 'number'].includes(typeof row.id) && typeof row.text === 'string')
+    .map(({ id, client_id, text, images, state }) => ({
+      id, client_id: client_id || String(id), text, images, state: state === 'handed' ? state : 'waiting',
     }));
-    const waiting: QueuedView[] = [
-      ...server.map<QueuedView>(s => ({ key: `s${s.id}`, source: 'server', id: s.id, text: s.text, createdAt: s.created_at })),
-      ...local.filter(q => q.state !== 'sent').map<QueuedView>(q => ({
-        key: `l${q.id}`, source: 'local', id: q.id, text: q.draft || q.text, images: q.images,
-      })),
-    ].filter(v => !gone.has(v.key));
-    waiting.forEach((v, i) => { v.place = i + 1; });
-    return [...sent, ...waiting].map(v => (notes[v.key] ? { ...v, note: notes[v.key] } : v));
-  }, [local, server, gone, notes]);
+}
 
-  const remove = useCallback(async (item: QueuedView) => {
-    if (item.source === 'local') { removeLocal(item.id as number); return; }
-    const id = convRef.current;
-    if (!API || id == null) return;
-    fence();
-    try {
-      await http.delete(`${API}/conversations/${id}/queue/${item.id}`, headers);
-      setGone(prev => new Set(prev).add(item.key));
-      setServer(prev => prev.filter(s => `s${s.id}` !== item.key));
-    } catch (err: any) {
-      // 409 "claimed": a turn already took it. (409 "not_user" is not the user's message.)
-      const claimed = err?.response?.status === 409 && err?.response?.data?.detail?.code !== 'not_user';
-      setNotes(prev => ({ ...prev, [item.key]: claimed ? 'started' : 'failed' }));
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [API, http, token, removeLocal]);
-
-  return { items, remove, refresh };
+// A projection of GET plus the bubbles of POSTs still in flight. Nothing here
+// owns a request body or starts a turn. A late read must not undo a mutation.
+export function useTurnQueue(
+  api: string | undefined, token: string | undefined,
+  read: (id: number) => { queue: QueuedView[] },
+  patch: (id: number, change: (r: { queue: QueuedView[] }) => { queue: QueuedView[] }) => void,
+  toast: (message: string, type: 'error') => void,
+) {
+  const reads = useRef(new Map<number, symbol>());
+  const error = useRef(toast);
+  error.current = toast;
+  return useMemo(() => {
+    const headers = token ? { headers: { 'X-Session-Token': token } } : undefined;
+    const path = (id: number) => api + '/conversations/' + id + '/queue';
+    const update = (id: number, fn: (items: QueuedView[]) => QueuedView[]) =>
+      patch(id, r => ({ queue: fn(r.queue) }));
+    const refresh = async (id: number) => {
+      if (!api || !id) return;
+      const request = Symbol();
+      reads.current.set(id, request);
+      try {
+        const { data } = await axios.get(path(id), headers);
+        if (reads.current.get(id) !== request) return;
+        const rows = parseServerQueue(data);
+        update(id, old => {
+          const seen = new Set(rows.map(row => row.client_id));
+          const previous = new Map(old.map(row => [row.client_id, row]));
+          for (const row of rows) row.remote = previous.get(row.client_id)?.remote;
+          return rows.concat(old.filter(i => i.state === 'posting' && !seen.has(i.client_id)));
+        });
+      } catch { /* Keep the last snapshot until the next notification or reconnect. */ }
+    };
+    const forget = (id: number) => { reads.current.delete(id); };
+    const begin = (id: number, bubble: QueuedView) => update(id, old => [...old, bubble]);
+    const settle = (id: number, client: string, result?: { id: number | string; state: string }) => {
+      const item = read(id).queue.find(i => i.client_id === client);
+      // A wake read, withdrawal or ordered response already resolved the POST.
+      if (item?.state !== 'posting') return;
+      forget(id);
+      update(id, old => old.flatMap(i => i !== item ? [i] : result?.state === 'waiting'
+        ? [{ ...i, state: 'waiting', id: result.id }] : []));
+    };
+    const consume = (id: number, rowIds: (number | string)[], clients: string[]) => {
+      const rows = read(id).queue;
+      const taken = rowIds.map((row, index) => rows.find(i =>
+        i.id != null ? String(i.id) === String(row) : i.client_id === clients[index]));
+      forget(id);
+      update(id, old => old.filter(i => !taken.includes(i)));
+      return taken;
+    };
+    const withdraw = async (id: number, row?: QueuedView): Promise<Withdrawn[]> => {
+      if (!api || !id || (row && row.id == null)) return [];
+      try {
+        const { data } = await axios.delete(path(id) + (row ? '/' + row.id : ''), headers);
+        const items: Withdrawn[] = row ? [data.item] : data.items;
+        const clients = new Set(items.map(i => i.client_id));
+        if (items.length) {
+          forget(id);
+          update(id, old => old.filter(i => !clients.has(i.client_id) && (!row || i.id !== row.id)));
+        }
+        return items;
+      } catch (err: any) {
+        if (err?.response?.status === 409) {
+          if (row) update(id, old => old.map(i => i.id === row.id ? { ...i, state: 'handed' } : i));
+          void refresh(id);
+        } else error.current(cevir('queue.removeFailed'), 'error');
+        return [];
+      }
+    };
+    return { refresh, begin, settle, consume, withdraw, forget };
+  }, [api, token, patch, read]);
 }

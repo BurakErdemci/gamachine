@@ -24,9 +24,9 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-function Host({ onSendMessage, queue }: Pick<React.ComponentProps<typeof AnimatedChatInput>, 'onSendMessage' | 'queue'>) {
+function Host({ onSendMessage, onTakeBack }: Pick<React.ComponentProps<typeof AnimatedChatInput>, 'onSendMessage' | 'onTakeBack'>) {
   const [value, setValue] = useState('')
-  return <AnimatedChatInput value={value} setValue={setValue} onSendMessage={onSendMessage} isLoading={false} queue={queue} />
+  return <AnimatedChatInput value={value} setValue={setValue} onSendMessage={onSendMessage} isLoading={false} onTakeBack={onTakeBack} />
 }
 
 function makeSizedFile(name: string, size: number, type = 'application/octet-stream'): File {
@@ -166,22 +166,24 @@ describe('composer user file attachments', () => {
     else expect(onSendMessage.mock.calls[0][3]).toEqual([{ name: 'pending', data }])
   })
 
-  it('keeps a restored queued file visible and blocks an eleven-file send until one is removed', () => {
+  it('keeps a restored queued file visible and blocks an eleven-file send until one is removed', async () => {
     ;(window as any).ipc = { pathForFile: (f: File) => `C:\\docs\\${f.name}` }
     const onSendMessage = vi.fn()
-    const queued = { id: 1, draft: 'queued text', files: [{ name: 'queued.txt', path: 'C:\\docs\\queued.txt' }] }
-    const queue = { items: [queued], paused: false, onEdit: () => queued, onDelete: vi.fn(), onSendNow: vi.fn(), onResume: vi.fn() }
-    const { container } = render(<Host onSendMessage={onSendMessage} queue={queue} />)
+    const queued = { client_id: '1', message: 'queued text', files: [{ name: 'queued.txt', path: 'C:\\docs\\queued.txt' }] }
+    const onTakeBack = vi.fn(async () => [queued])
+    const { container } = render(<Host onSendMessage={onSendMessage} onTakeBack={onTakeBack} />)
     const input = container.querySelector('input[type="file"]')!
     fireEvent.change(input, { target: { files: Array.from({ length: 10 }, (_, i) => new File(['x'], `${i}.txt`)) } })
-    fireEvent.click(container.querySelector('[data-queue-edit]')!)
     const box = screen.getByRole('textbox')
+    await act(async () => { fireEvent.keyDown(box, { key: 'ArrowUp' }) })
+    expect(onTakeBack).toHaveBeenCalledTimes(1)
+    expect((box as HTMLTextAreaElement).value).toBe('queued text')
     fireEvent.keyDown(box, { key: 'Enter' })
     expect(onSendMessage).not.toHaveBeenCalled()
     expect(container.querySelector('[data-file-error-note]')).not.toBeNull()
     expect(screen.getByText('queued.txt')).toBeDefined()
 
-    fireEvent.click(container.querySelector('.composer-att-x')!)
+    fireEvent.click(container.querySelectorAll('.composer-att-x')[1])
     fireEvent.keyDown(box, { key: 'Enter' })
     expect(onSendMessage.mock.calls[0][3]).toHaveLength(10)
     expect(onSendMessage.mock.calls[0][3]).toContainEqual(queued.files[0])

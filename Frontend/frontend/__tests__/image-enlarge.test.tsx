@@ -122,7 +122,7 @@ describe('picture thumbnails', () => {
 
   it('enlarges queue pictures without removing the message and restores focus on backdrop close', () => {
     const remove = vi.fn()
-    render(<QueuedMessages items={[{ key: 'l1', source: 'local', id: 1, text: 'queued', images: [src] }]} onRemove={remove} />)
+    render(<QueuedMessages items={[{ client_id: 'one', state: 'waiting', id: 1, text: 'queued', images: [src] }]} onRemove={remove} />)
     const opener = screen.getByRole('button', { name: 'Enlarge image: Image 1' })
     fireEvent.click(opener)
     const dialog = screen.getByRole('dialog', { name: 'Image 1' })

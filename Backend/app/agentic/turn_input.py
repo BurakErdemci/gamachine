@@ -75,7 +75,12 @@ def _attachments(cid, row):
 def frame(rows):
     return {"type": "user_injected", "row_ids": [r["message_id"] for r in rows],
             "client_ids": [(r["request"] or {}).get("client_id") for r in rows],
-            "text": "\n\n".join(r["text"] for r in rows)}
+            "text": "\n\n".join(r["text"] for r in rows),
+            # One entry per message: a window may have dropped the rows from its list already.
+            "items": [{"id": r["message_id"], "client_id": (r["request"] or {}).get("client_id"),
+                       "text": r["text"], "images": (r["request"] or {}).get("images") or [],
+                       "files": [{k: f[k] for k in ("name", "path") if f.get(k)}
+                                 for f in (r["request"] or {}).get("files") or []]} for r in rows]}
 
 
 def restore(cid, ids):

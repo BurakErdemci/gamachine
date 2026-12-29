@@ -1079,6 +1079,11 @@ class DatabaseManager:
                 conn.executemany("DELETE FROM turn_inputs WHERE id=?", [(r["mark_id"],) for r in rows])
             return rows
 
+    def drop_turn_inputs(self, conv_id):
+        """Forget every input of the chat, whatever its state. The messages stay in the history."""
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            return conn.execute("DELETE FROM turn_inputs WHERE conversation_id=?", (conv_id,)).rowcount
+
     def input_state(self, conv_id, ids, state):
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             # A terminal notification can restore a steer before its RPC returns.

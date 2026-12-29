@@ -63,12 +63,14 @@ const makeStream = () => {
 
 type Turn = { convId: number; message: string; origin: string; effort?: string; stream: ReturnType<typeof makeStream> }
 let turns: Turn[]
+let inputs: any[]
 let stops: number[]
 /** One wake stream per hook instance (= per window); each gets every frame. */
 let wakeStreams: Array<(frame: object) => void>
 
 const installFetch = () => {
   turns = []
+  inputs = []
   stops = []
   wakeStreams = []
   vi.stubGlobal('fetch', vi.fn((url: string, init?: any) => {
@@ -76,12 +78,16 @@ const installFetch = () => {
     if (u.endsWith('/chat-stream')) {
       const body = JSON.parse(init.body)
       const stream = makeStream()
-      if (body.queue_id) stream.push({ type: 'queued_consumed', queue_id: body.queue_id, client_id: body.client_id })
       turns.push({ convId: body.conversation_id, message: body.message, origin: body.origin, effort: body.effort_level, stream })
       init.signal?.addEventListener('abort', () => {
         const e = new Error('aborted'); (e as any).name = 'AbortError'; stream.fail(e)
       })
       return Promise.resolve(stream.response)
+    }
+    if (u.endsWith('/queue')) {
+      const body = JSON.parse(init.body)
+      const id = inputs.push(body)
+      return Promise.resolve({ ok: true, json: async () => ({ id, client_id: body.client_id, state: 'waiting' }) })
     }
     if (u.includes('/wake-stream-all')) {
       let waiter: ((v: any) => void) | null = null
@@ -107,7 +113,7 @@ const installFetch = () => {
   }))
 }
 
-const hook = () => renderHook(() => useChat(API, USER, CONFIG, '/ws', vi.fn(), vi.fn(), (n: string) => n))
+const hook = (onCommand?: (cmd: string) => void) => renderHook(() => useChat(API, USER, CONFIG, '/ws', vi.fn(), vi.fn(), (n: string) => n, undefined, onCommand))
 const flush = async () => { await act(async () => { for (let i = 0; i < 20; i++) await Promise.resolve() }) }
 const defaults = (result: any) => act(() => {
   result.current.setWakeDefaults({
@@ -183,7 +189,7 @@ describe('phone message · idle chat', () => {
 })
 
 describe('phone message · running chat', () => {
-  it('is queued, does not stop the turn, and goes out when the turn ends', async () => {
+  it('goes to the server list once, without stopping the turn, and keeps the device label', async () => {
     const { result } = hook()
     defaults(result)
     await open(result, 1)
@@ -196,12 +202,27 @@ describe('phone message · running chat', () => {
     expect(stops).toEqual([])
     expect(result.current.queue.map((q: any) => [q.text, q.remote])).toEqual([['phone second', { device: 'iPhone' }]])
 
+    expect(inputs).toEqual([expect.objectContaining({ conversation_id: 1, message: 'phone second', when: 'next' })])
+    turns[0].stream.push({ type: 'user_injected', row_ids: [1], client_ids: [inputs[0].client_id], text: 'phone second' })
     await finish(0)
-    expect(turns.map(t => t.message)).toEqual(['typed first', 'phone second'])
-    expect(turns[1].convId).toBe(1)
+    expect(turns.map(t => t.message)).toEqual(['typed first'])
+    expect(result.current.queue).toEqual([])
     const bubble = result.current.messages.filter((m: any) => m.role === 'user')[1]
     expect(bubble).toMatchObject({ source: 'phone', sourceDevice: 'iPhone' })
   })
+})
+
+it('defers phone /compact in the addressed running chat', async () => {
+  const { result } = hook()
+  defaults(result)
+  await open(result, 1)
+  send(result, 'busy')
+  await flush()
+  const command = frame(1, '/compact')
+  pushAll(command)
+  await flush()
+  expect(inputs).toEqual([expect.objectContaining({ client_id: command.request_id, kind: 'command', message: '/compact' })])
+  expect(mockedAxios.post).not.toHaveBeenCalled()
 })
 
 describe('phone message · exactly once', () => {
@@ -273,9 +294,10 @@ describe('phone message - effort', () => {
     await flush()
     pushAll(frame(1, 'phone second', { effort: 'max' }))
     await flush()
-    expect(result.current.queue.map((q: any) => [q.text, q.thinkingLevel])).toEqual([['phone second', 'max']])
+    expect(inputs.map(i => [i.message, i.effort_level])).toEqual([['phone second', 'max']])
     await finish(0)
-    expect(turns.map(t => [t.message, t.effort])).toEqual([['typed first', 'medium'], ['phone second', 'max']])
+    expect(turns.map(t => [t.message, t.effort])).toEqual([['typed first', 'medium']])
+    expect(inputs).toHaveLength(1)
   })
 
   it('every level the registry can return goes through, auto, off and none included', () => {
@@ -384,13 +406,25 @@ describe('phone message \u00b7 slash commands', () => {
     expect(answer).toMatchObject({ role: 'assistant', slashCommand: 'usage' })
   })
 
-  it('/model and other CLI commands go out as they are', async () => {
-    const { result } = hook()
+  it('handles window commands locally and passes unknown CLI commands through', async () => {
+    const onCommand = vi.fn()
+    const { result } = hook(onCommand)
     defaults(result)
     await open(result, 1)
     pushAll(frame(1, '/model sonnet'))
     await flush()
-    expect(turns.map(t => [t.convId, t.message])).toEqual([[1, '/model sonnet']])
+    expect(onCommand.mock.calls).toEqual([['/model sonnet']])
+    expect(turns).toHaveLength(0)
+    pushAll(frame(1, '/unknown sonnet'))
+    await flush()
+    expect(turns.map(t => [t.convId, t.message])).toEqual([[1, '/unknown sonnet']])
+    pushAll(frame(1, '/guide topic'))
+    await flush()
+    expect(onCommand.mock.calls).toEqual([['/model sonnet'], ['/guide topic']])
+    expect(inputs).toEqual([])
+    pushAll(frame(1, '/fast'))
+    await flush()
+    expect(inputs).toMatchObject([{ message: '/fast', kind: 'command', when: 'next' }])
     expect(compactCalls()).toEqual([])
   })
 })

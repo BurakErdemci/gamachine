@@ -63,8 +63,10 @@ beforeEach(() => {
   resetCrewLogsForTests()
   localStorage.clear()
   vi.mocked(axios.get).mockReset().mockResolvedValue({ data: [] })
-  fetchMock.mockReset().mockImplementation(async (url: string) => ({
-    ok: true, status: 200, json: async () => ({ status: 'ok' }),
+  fetchMock.mockReset().mockImplementation(async (url: string, init?: RequestInit) => ({
+    ok: true, status: 200, json: async () => url.endsWith('/queue')
+      ? { id: 31, client_id: JSON.parse(String(init?.body)).client_id, state: 'waiting' }
+      : { status: 'ok' },
     ...(url.endsWith('/chat-stream') || url.includes('/wake-stream')
       ? { body: { getReader: () => ({ read: () => new Promise(() => {}) }) } } : {}),
   }))
@@ -126,7 +128,12 @@ it('P1b keeps unsent composer text and chips when the crew message queues', asyn
   expect(hook.result.current.queue).toHaveLength(1)
   expect(hook.result.current.queue[0].text).toContain('Ask for a second pass')
   expect(hook.result.current.chatInput).toBe(draft)
-  expect(hook.result.current.queue[0].chips ?? []).toHaveLength(0)
+  const queued = fetchMock.mock.calls.filter(([url]) => url.endsWith('/queue'))
+  expect(queued).toHaveLength(1)
+  const body = JSON.parse(queued[0][1].body)
+  expect(body.message).toContain('Ask for a second pass')
+  expect(body.message).not.toContain('composer-only note')
+  expect(hook.result.current.queue[0]).toMatchObject({ id: 31, client_id: body.client_id, state: 'waiting' })
   expect(takeBrowserChips(chatId)).toHaveLength(1)
 })
 

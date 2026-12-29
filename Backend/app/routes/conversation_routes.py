@@ -1567,8 +1567,9 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
             turn_events.RING.agent_reply_saved(cid, row_id)
         if not row_ids:
             db.add_message(cid, "user", text)
-        if subagents.on_user_message(cid):
-            turn_runner.kick(cid)
+            # A row of the list was counted when the user wrote it.
+            if subagents.on_user_message(cid):
+                turn_runner.kick(cid)
 
     def _unheard_turn_end(cid, reply="", error=None, cancelled=False, unprompted=False):
         try:
@@ -1917,6 +1918,10 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         mid, fresh = db.enqueue_request(conv_id, request, lambda: _check_chat_rate_limit(owner))
         state = "waiting"
         if fresh:
+            # Writing lifts an earlier Stop. A message that already waited when Stop was pressed
+            # starts its turn too, but must not lift it, so this is not done where a row is opened.
+            _computer_halted.discard(conv_id)
+            subagents.on_user_message(conv_id)
             turn_input.changed(conv_id)
             from providers.claude_sdk_session import peek_session
             session = peek_session(conv_id)
@@ -1929,7 +1934,8 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
                 if live:
                     await session.deliver_waiting("now")
                 else:
-                    await stop_chat(conv_id)
+                    # Only this turn gives way: helpers, held results and computer control stay as they are.
+                    await _cut_turn(conv_id)
         elif mid not in db.pending_turn_input_ids(conv_id):
             state = "started"
         return {"id": mid, "client_id": body.client_id, "state": state}
@@ -2946,8 +2952,6 @@ Max 300 kelime. Türkçe yaz.
                 _remember_turn_settings(turn)
                 wake_queue.drop_mail_notices(conv)
                 wake_queue.reset_chain(conv)
-                _computer_halted.discard(conv)
-                subagents.on_user_message(conv)
                 turn_message = _with_mentions(conv, user_id, turn_message)
                 if body.get("browser_context"):
                     turn_message += "\n\n" + json.dumps(body["browser_context"], ensure_ascii=False)
@@ -3429,6 +3433,30 @@ Max 300 kelime. Türkçe yaz.
         except Exception:
             return None
 
+    async def _cut_turn(conversation_id: int) -> bool:
+        """End the chat's running provider turn, nothing else."""
+        from providers.claude_sdk_session import _SESSIONS as _CLAUDE_SESSIONS
+        from providers.codex_session import _SESSIONS as _CODEX_SESSIONS
+        from providers.oneshot_cli import close_conversation_sessions
+        from providers.agy_session import (
+            _SESSIONS as _AGY_SESSIONS,
+            close_session as close_agy_session,
+        )
+        stopped = False
+        sess = _CLAUDE_SESSIONS.get(conversation_id)
+        codex = _CODEX_SESSIONS.get(conversation_id)
+        if codex and (not sess or codex.turn_live):
+            sess = codex
+        if sess is not None:
+            await sess.cancel_turn()
+            stopped = True
+        if await close_conversation_sessions(conversation_id):
+            stopped = True
+        if conversation_id in _AGY_SESSIONS:
+            await close_agy_session(conversation_id)
+            stopped = True
+        return stopped
+
     async def stop_chat(conversation_id: int) -> dict:
         """The desktop Stop, shared with the phone's `stop` (remote bridge)."""
         turn_events.note_stop(conversation_id)
@@ -3454,26 +3482,7 @@ Max 300 kelime. Türkçe yaz.
         if _owed is not None:
             _owed["stopped"] = True
         try:
-            from providers.claude_sdk_session import _SESSIONS as _CLAUDE_SESSIONS
-            from providers.codex_session import _SESSIONS as _CODEX_SESSIONS
-            from providers.oneshot_cli import close_conversation_sessions
-            from providers.agy_session import (
-                _SESSIONS as _AGY_SESSIONS,
-                close_session as close_agy_session,
-            )
-            stopped = False
-            sess = _CLAUDE_SESSIONS.get(conversation_id)
-            codex = _CODEX_SESSIONS.get(conversation_id)
-            if codex and (not sess or codex.turn_live):
-                sess = codex
-            if sess is not None:
-                await sess.cancel_turn()
-                stopped = True
-            if await close_conversation_sessions(conversation_id):
-                stopped = True
-            if conversation_id in _AGY_SESSIONS:
-                await close_agy_session(conversation_id)
-                stopped = True
+            stopped = await _cut_turn(conversation_id)
             # A side chat's cards are refused before they exist, so its Stop
             # has none to deny; the Stop-style denial of UNOWNED cards would
             # hit the main chat's. A chat with no row (a swept side chat, a

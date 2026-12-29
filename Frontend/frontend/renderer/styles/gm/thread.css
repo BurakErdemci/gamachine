@@ -1012,7 +1012,7 @@
 .tray-dock { background: var(--paper-bg-2); color: var(--ink); border-top: var(--line-w) solid var(--paper-line-strong); }
 
 /* ---------- composer: app glue ---------- */
-/* the menus, queue and attachments hang off the box; popovers open upwards */
+/* the menus and attachments hang off the box; popovers open upwards */
 .composer-host { position: relative; display: flex; flex-direction: column; gap: 6px; }
 .paper .icon-btn:hover, .stage .icon-btn:hover { background: var(--paper-sunk); }
 .composer .icon-btn { flex: none; color: var(--ink-dim); }
@@ -1080,20 +1080,6 @@
 .composer-pop-tag { flex: none; padding: 0 6px; border-radius: var(--radius-sm); background: var(--paper-sunk); color: var(--ink-dim); font-size: var(--fs-meta); }
 .composer-pop-key { margin-left: auto; flex: none; font-family: var(--font-mono); font-size: var(--fs-meta); color: var(--ink-faint); }
 .composer-pop-key.is-lead { margin-left: 0; width: 44px; }
-/* the queue of messages sent while the turn runs */
-.queue { padding: 6px 8px 4px; border-radius: var(--radius-md); background: var(--paper-bg-2); border: var(--line-w) solid var(--paper-line); }
-.queue-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 2px; }
-.queue-k {
-  color: var(--ink-faint); font-family: var(--font-label); font-size: var(--fs-meta); font-weight: var(--label-weight);
-  text-transform: var(--label-case); letter-spacing: var(--label-track);
-}
-.queue-resume { gap: 6px; }
-.queue-list { max-height: 96px; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }
-.queue-item { display: flex; align-items: center; gap: 6px; font-size: var(--fs-small); color: var(--ink-dim); }
-.queue-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.queue-extra { color: var(--ink-faint); }
-.stage .queue-btn { width: 26px; height: 26px; color: var(--ink-faint); }
-
 /* ---------- status strip: app glue ---------- */
 /* wrap is the last resort: a piece moves to a second line rather than being cut mid-word */
 .strip { position: relative; flex-wrap: wrap; row-gap: 2px; }
@@ -1545,14 +1531,14 @@ details.script-code .code-body { margin-top: 6px; padding: 10px 12px; border-rad
 
 /* ---------- C. queued messages in the flow, turns that started on their own ---------- */
 .queued-flow { display: flex; flex-direction: column; gap: 6px; }
-.msg-user.is-queued { opacity: .62; }
+.msg-user.is-queued { opacity: .76; }
 .queued-tag { align-self: flex-end; display: inline-flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; margin: -2px 0 6px;
   font-size: var(--fs-meta); color: var(--ink-faint); }
 .queued-tag .ic { width: 13px; height: 13px; flex: none; }
 .queued-tag b { color: var(--ink-dim); font-weight: 600; }
 .queued-x { margin-left: 6px; padding: 0 6px; border-radius: var(--radius-sm); color: var(--ink-dim); text-decoration: underline; text-decoration-color: var(--paper-line-strong); text-underline-offset: 3px; }
 .queued-x:hover { color: var(--ink); background: var(--paper-sunk); }
-.queued-note { color: var(--ink-dim); }
+.composer-keys { color: var(--ink-dim); }
 .msg-event.is-wake { padding: 2px 0; }
 .msg-event.is-wake .msg-event-v { color: var(--ink-faint); }
 

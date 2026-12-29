@@ -48,7 +48,7 @@ import { McpApprovalCards } from './McpApprovalCards';
 import { MessageNotices } from './MessageNotices';
 import { modelFamily } from '../../lib/modelFamily';
 import { invokeVia } from '../../hooks/home/useFileSystem';
-import { useBgTasks, type BgTask } from '../../hooks/home/useChat';
+import { useBgTasks, type BgTask, type ChatMessage } from '../../hooks/home/useChat';
 import type { QueuedView } from '../../hooks/home/useTurnQueue';
 import type { Helper, SayHelper } from '../../hooks/home/useHelpers';
 import { QueuedMessages } from './QueuedMessages';
@@ -195,7 +195,7 @@ export const isChatEmpty = (
 ): boolean => !hasMcpCard && (!activeConvId || (messageCount === 0 && !loading));
 
 interface ChatPanelProps {
-  messages: Message[];
+  messages: ChatMessage[];
   modelCatalog?: MessageModelCatalog;
   activeConvId: number | null;
   user: UserData | null;
@@ -253,9 +253,6 @@ interface ChatPanelProps {
   /** Messages waiting for the running turn, drawn in the flow (INFO_DESIGN.md C1). */
   queued?: QueuedView[];
   onRemoveQueued?: (item: QueuedView) => void;
-  /** The queue stopped after a failed turn: "Send next" starts it again. */
-  queuePaused?: boolean;
-  onResumeQueue?: () => void;
   /** The chat's helpers, for the result cards' model and time. */
   helpers?: Helper[];
   /** The chat's current model, for the moment before a new turn says which one runs it. */
@@ -343,8 +340,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   phonePaired,
   queued,
   onRemoveQueued,
-  queuePaused,
-  onResumeQueue,
   helpers,
   pick,
   askingHelpers,
@@ -951,6 +946,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                         diye açıklaması olmayan bir davranış doğardı. */}
                     <MarkdownRenderer content={parseBrowserContext(msg.content).text} onOpenFile={openFile} mentionTitles={mentionTitles} />
                   </div>
+                  {msg.files && msg.files.length > 0 && (
+                    <div className="msg-browser-chips">
+                      {msg.files.map((file, i) => <span className="msg-browser-chip" key={i}>{stripBidi(file.name)}</span>)}
+                    </div>
+                  )}
                   <UserBrowserChips content={msg.content} />
                 </div>
               </article>
@@ -965,7 +965,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         {!loading && bgTasks.length > 0 && <BgTasksRow tasks={bgTasks} />}
 
         {/* The queue's only place is the flow: dimmed bubbles, withdraw only (INFO_DESIGN.md C1). */}
-        {queued && queued.length > 0 && <QueuedMessages items={queued} onRemove={item => onRemoveQueued?.(item)} paused={!loading && queuePaused} onResume={onResumeQueue} />}
+        {queued && queued.length > 0 && <QueuedMessages items={queued} onRemove={item => onRemoveQueued?.(item)} />}
 
         {fuse && <FuseNotice onContinue={fuse.onContinue} tripped={fuse.tripped} held={fuse.held} />}
 

@@ -135,7 +135,8 @@ async def test_claude_parallel_tools_and_failure_hook(env, autonomous, monkeypat
     else:
         await task
         assert [e for e in events if e["type"] == "user_injected"] == [
-            {"type": "user_injected", "client_ids": ["a"], "row_ids": [sent["id"]], "text": "same"}]
+            {"type": "user_injected", "client_ids": ["a"], "row_ids": [sent["id"]], "text": "same",
+             "items": [{"id": sent["id"], "client_id": "a", "text": "same", "images": [], "files": []}]}]
 
 
 @pytest.mark.parametrize("item", [True, False])
@@ -473,3 +474,83 @@ async def test_user_has_priority_over_an_already_waiting_wake(env):
     await _idle(cid)
     assert _Runner.of(cid)[:2] == ["first", "user first"]
     assert len(_Runner.of(cid)) == 3
+
+
+def test_the_handed_over_event_names_every_message_and_keeps_pictures_out_of_the_ring():
+    from types import SimpleNamespace
+    from agentic import turn_events, turn_input
+
+    rows = [{"message_id": 7, "text": "same", "request": {"client_id": "a", "images": ["data:image/png;base64,AAAA"],
+                                                          "files": [{"name": "n.txt", "data": "QUJD"}]}},
+            {"message_id": 8, "text": "same", "request": {"client_id": "b"}}]
+    event = turn_input.frame(rows)
+    assert [(i["id"], i["client_id"], i["text"]) for i in event["items"]] == [(7, "a", "same"), (8, "b", "same")]
+    assert event["items"][0]["images"] == ["data:image/png;base64,AAAA"]
+    assert event["items"][0]["files"] == [{"name": "n.txt"}]
+
+    ring = turn_events.TurnEventRing()
+    tap = turn_events.TurnTap(5, "claude", "", "user", ring=ring)
+    tap.start()
+    tap.feed(SimpleNamespace(type="text", data={"content": "before"}))
+    tap.feed(SimpleNamespace(type="user_injected", data={k: v for k, v in event.items() if k != "type"}))
+    tap.feed(SimpleNamespace(type="text", data={"content": "after"}))
+    ring.flush(5)
+    assert ring.since(5, 99)["active"]["text"] == "after"
+    stored = [e for e in ring.since(5)["events"] if e["kind"] == "user_injected"]
+    assert stored[0]["row_ids"] == [7, 8]
+    assert all("images" not in item for item in stored[0]["items"])
+
+
+def _halted(env):
+    return _ep(env.router, "/computer-use/settings", "GET")
+
+
+async def _halted_chats(env):
+    answer = _halted(env)(x_session_token="") if not asyncio.iscoroutinefunction(_halted(env)) else await _halted(env)(x_session_token="")
+    return answer["halted"]
+
+
+async def test_a_message_from_before_the_stop_runs_but_does_not_lift_it(env):
+    from agentic import subagents
+    cid = _main(env)
+    task = await hold(env, cid)
+    await post(env, cid, "early", "written before the stop")
+    await env.router.stop_chat(cid)
+    await release(cid, task)
+    assert "written before the stop" in _Runner.of(cid)
+    assert cid in await _halted_chats(env) and subagents.fuse_state(cid)["paused"]
+    await post(env, cid, "late", "written after the stop")
+    await _idle(cid)
+    assert cid not in await _halted_chats(env) and not subagents.fuse_state(cid)["paused"]
+
+
+async def test_send_now_cuts_the_turn_but_keeps_helpers_and_computer_control(env, monkeypatch):
+    from agentic import subagents
+    stopped = []
+
+    async def stop_children(conv):
+        stopped.append(conv)
+        return False
+
+    monkeypatch.setattr(subagents, "stop_children", stop_children)
+    cid = _main(env)
+    task = await hold(env, cid)
+    await post(env, cid, "now", "read this", when="now")
+    assert stopped == [] and cid not in await _halted_chats(env)
+    assert not subagents.fuse_state(cid)["paused"]
+    await release(cid, task)
+    assert _Runner.of(cid)[-1] == "read this"
+
+
+async def test_a_message_on_its_way_cannot_restart_a_stopped_helper(env):
+    from agentic import subagents
+    parent = _main(env)
+    row = await _start(env, parent, name="helper")
+    child = row["chat_id"]
+    await _idle(child)
+    env.db.add_turn_input(child, "user", "half delivered", "user")
+    claimed = env.db.claim_turn_inputs(child, boundary=lambda r: True)
+    assert claimed
+    await subagents._stop_row(env.db.get_subagent_by_child(child))
+    turn_input.restore(child, [r["message_id"] for r in claimed])
+    assert env.db.count_turn_inputs(child) == 0

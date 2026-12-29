@@ -106,7 +106,7 @@ describe('the conversation of a helper in the middle', () => {
     expect(onBack).toHaveBeenCalledTimes(2)
     fireEvent.click(screen.getByTestId('helper-room-stop')); expect(onStop).toHaveBeenCalledWith('1')
     fireEvent.click(screen.getByTestId('helper-room-write')); expect(onWrite).toHaveBeenCalled()
-    expect(screen.getByText(/Elindeki işi bitirince okur/)).toBeTruthy()
+    expect(screen.getByText(/Sonraki adımda okur/)).toBeTruthy()
     expect(screen.getByRole('textbox')).toBeTruthy()
   })
   it('a finished helper offers to continue from its last turn', () => {

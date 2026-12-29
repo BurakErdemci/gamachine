@@ -1111,9 +1111,18 @@ describe('sendMessage with browser chips', () => {
 
   describe('while a turn runs', () => {
     let finish!: () => void
+    let stored: { client_id: string; message: string; images: string[] }
     beforeEach(() => {
       const gate = new Promise<void>(r => { finish = r })
-      ;(fetch as any).mockImplementation((url: string) => (String(url).includes('/wake-stream') ? new Promise(() => {}) : gate.then(sseDone)))
+      ;(fetch as any).mockImplementation((url: string, init: RequestInit) => {
+        if (url.includes('/wake-stream')) return new Promise(() => {})
+        if (!url.endsWith('/queue')) return gate.then(sseDone)
+        stored = JSON.parse(String(init.body))
+        return Promise.resolve({ ok: true, json: async () => ({ id: 23, client_id: stored.client_id, state: 'waiting' }) })
+      })
+      mockedAxios.delete.mockImplementation(async (url: string) => ({
+        data: url.endsWith('/queue') ? { items: [stored] } : { item: stored },
+      }))
     })
     const startBusy = async (result: any) => {
       await act(async () => { void result.current.sendMessage('first', '', 'tr', 'auto', 'medium', vi.fn(), vi.fn()) })
@@ -1125,55 +1134,72 @@ describe('sendMessage with browser chips', () => {
       await act(async () => { await result.current.sendMessage(text, '', 'tr', 'auto', 'medium', vi.fn(), vi.fn(), undefined, undefined, undefined, 'user', 5, text) })
     }
 
-    it('queues the notes as data, leaves the pins, and at drain selects the tab, releases, captures and clears those pins', async () => {
+    it('selects, releases and captures before posting the complete request and clears only accepted pins', async () => {
       const { result } = hook()
       await startBusy(result)
       await queueWithNotes(result)
-      const item: any = result.current.queue[0]
-      expect(item.text).toBe('second')
-      expect(item.draft).toBe('second')
-      expect(item.chips.map((c: any) => c.key)).toEqual(['7:n1'])
+      expect(result.current.loading).toBe(true)
+      expect(result.current.queue[0]).toMatchObject({ id: 23, text: 'second', state: 'waiting', client_id: stored.client_id })
+      expect(stored.message).toContain('second\n\n[Tarayıcı notları — sekme 7]')
+      expect(stored.images).toEqual([SHOT])
       expect(getBrowserChips(5)).toHaveLength(0)
-      expect(ops()).toEqual([])
-      await act(async () => { finish(); await new Promise(r => setTimeout(r, 50)) })
-      await waitFor(() => expect(ops()).toContain('clear-notes'))
+      expect(ops().indexOf('release')).toBeLessThan(ops().indexOf('capture-notes'))
+      expect(ops().indexOf('capture-notes')).toBeLessThan(ops().indexOf('clear-notes'))
       expect(ops().indexOf('select')).toBeLessThan(ops().indexOf('release'))
       expect(invoke).toHaveBeenCalledWith('browser-live', { op: 'select', conversationId: 5, tabId: 7 })
       expect(invoke).toHaveBeenCalledWith('browser-live', { op: 'capture-notes', conversationId: 5, tabId: 7 })
       expect(invoke).toHaveBeenCalledWith('browser-live', { op: 'clear-notes', conversationId: 5, tabId: 7, ids: ['n1'] })
-      await waitFor(() => expect((fetch as any).mock.calls.filter((c: any[]) => String(c[1]?.body).includes('conversation_id')).length).toBe(2))
+      await act(async () => { finish() })
+      expect((fetch as any).mock.calls.filter((c: any[]) => String(c[1]?.body).includes('conversation_id'))).toHaveLength(2)
       const sent = (fetch as any).mock.calls.map((c: any[]) => String(c[1]?.body)).filter((b: string) => b.includes('page_data'))
       expect(sent).toHaveLength(1)
       expect(JSON.parse(sent[0]).images).toEqual([SHOT])
     })
 
-    it('taking a queued message back for editing puts its notes back into the composer', async () => {
+    it('takes the complete browser context and shot back from the server without duplicating pins', async () => {
       const { result } = hook()
       await startBusy(result)
       await queueWithNotes(result)
-      const id = (result.current.queue[0] as any).id
-      let taken: any
-      act(() => { taken = result.current.editQueued(id) })
-      expect(taken.draft).toBe('second')
-      expect(getBrowserChips(5).map(c => c.key)).toEqual(['7:n1'])
+      await act(async () => {
+        const taken = await result.current.takeBackQueued()
+        expect(taken).toEqual([stored])
+        expect(taken[0].message).toContain('Bunu değiştir')
+        expect(taken[0].images).toEqual([SHOT])
+      })
+      expect(mockedAxios.delete.mock.calls[0][0]).toMatch(/\/conversations\/5\/queue$/)
+      expect(getBrowserChips(5)).toHaveLength(0)
       expect(result.current.queue).toHaveLength(0)
+      expect(ops().filter(op => op === 'clear-notes')).toHaveLength(1)
+    })
+
+    it('returns the note to the composer and keeps the pin when the server refuses it', async () => {
+      const { result } = hook()
+      await startBusy(result)
+      ;(fetch as any).mockResolvedValueOnce({ ok: false, status: 503 })
+      await queueWithNotes(result)
+      expect(result.current.queue).toHaveLength(0)
+      expect(getBrowserChips(5).map(c => c.key)).toEqual(['7:n1'])
       expect(ops()).not.toContain('clear-notes')
+      takeBrowserChips(5)
     })
 
     it('a chips-only message can be queued and keeps its notes', async () => {
       const { result } = hook()
       await startBusy(result)
       await queueWithNotes(result, '')
-      const item: any = result.current.queue[0]
-      expect(item.text).toBe('')
-      expect(item.chips).toHaveLength(1)
+      expect(result.current.queue[0].text).toBe('')
+      expect(stored.message).toMatch(/^\[Tarayıcı notları — sekme 7\]/)
+      expect(stored.images).toEqual([SHOT])
     })
 
-    it('deleting a queued message clears the pins of its notes', async () => {
+    it('removing one row deletes only that request and does not clear pins twice', async () => {
       const { result } = hook()
       await startBusy(result)
       await queueWithNotes(result)
-      act(() => { result.current.deleteQueued((result.current.queue[0] as any).id) })
+      await act(async () => { result.current.deleteQueued(result.current.queue[0]) })
+      expect(mockedAxios.delete.mock.calls[0][0]).toMatch(/\/conversations\/5\/queue\/23$/)
+      expect(result.current.queue).toHaveLength(0)
+      expect(ops().filter(op => op === 'clear-notes')).toHaveLength(1)
       expect(invoke).toHaveBeenCalledWith('browser-live', { op: 'clear-notes', conversationId: 5, tabId: 7, ids: ['n1'] })
     })
   })

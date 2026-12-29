@@ -40,8 +40,8 @@ DROPPED_TTL_S = 600.0
 # Enough for a tool call line on a phone; a write_file body is not a summary.
 SUMMARY_CHARS = 200
 
-KINDS = ("turn_start", "text", "tool_call", "tool_result", "status", "card_opened",
-         "card_closed", "turn_end")
+KINDS = ("turn_start", "text", "tool_call", "tool_result", "user_injected", "status",
+         "card_opened", "card_closed", "turn_end")
 # Heartbeats arrive every few hundred ms; a follower needs the token count and
 # the step label, not every tick, and each one would take a ring slot.
 STATUS_MIN_INTERVAL_S = 2.0
@@ -272,6 +272,10 @@ class TurnEventRing:
                 ring.active_bytes += len(_utf8(content))
                 while ring.active_bytes > self.max_bytes and len(ring.active_text) > 1:
                     ring.active_bytes -= len(_utf8(ring.active_text.popleft()))
+            elif kind == "user_injected":
+                # The text so far is stored as its own row; the snapshot is the part after the message.
+                ring.active_text.clear()
+                ring.active_bytes = 0
             elif kind == "turn_end":
                 event.setdefault("final_message_id", ring.saved_id)
                 ring.active = None
@@ -534,7 +538,9 @@ class TurnTap:
                 self._saw_text = True
                 self._ring.text(self.conv_id, content)
         elif etype == "user_injected":
-            self._ring.append(self.conv_id, etype, **data)
+            # Picture data would push the turn's own events out of the ring.
+            items = [{k: v for k, v in item.items() if k != "images"} for item in data.get("items") or ()]
+            self._ring.append(self.conv_id, etype, **{**data, "items": items})
             self._saw_text = False
         elif etype == "tool_call":
             detail = (data.get("summary") or data.get("arguments")
