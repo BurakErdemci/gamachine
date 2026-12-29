@@ -879,7 +879,16 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
     _computer_halted: set[int] = set()
     # chat -> its newest message when Stop or the halt was pressed. Only a message written after
     # that lifts it, and only once the agent reads it: until then the stopped turn may still be ending.
-    _stop_marks: dict[int, int] = {}
+    _stop_marks: dict[int, float] = {}
+
+    def _mark_stop(conv_id: int) -> None:
+        """Never let a failed lookup end a Stop halfway. Without the newest id no waiting
+        message can lift it; the next one sent straight from the message box still does."""
+        try:
+            _stop_marks[conv_id] = db.last_message_id(conv_id)
+        except Exception:
+            logger.exception("[chat-stop] conv=%s newest message not read", conv_id)
+            _stop_marks[conv_id] = float("inf")
 
     def _lift_stop(conv_id: int, row_ids) -> int:
         """The user's own rows reached the agent. Returns the helper results this released."""
@@ -3587,7 +3596,7 @@ Max 300 kelime. Türkçe yaz.
 
     async def stop_chat(conversation_id: int) -> dict:
         """The desktop Stop, shared with the phone's `stop` (remote bridge)."""
-        _stop_marks[conversation_id] = db.last_message_id(conversation_id)
+        _mark_stop(conversation_id)
         scene_ownership.release_play(conversation_id)
         # Sub-agent results queued for this chat must not start a turn after
         # a Stop: they wait for the user's next message.
@@ -4485,7 +4494,7 @@ Max 300 kelime. Türkçe yaz.
         # Only a definitely non-ordinary id (side, deleted, unknown) is skipped: it could never be un-halted by a
         # user message. A failed lookup fails closed.
         if _is_ordinary_chat(conversation_id) is not False:
-            _stop_marks[conversation_id] = db.last_message_id(conversation_id)
+            _mark_stop(conversation_id)
             _computer_halted.add(conversation_id)
         computer_activity.end(conversation_id)
         _reject_computer_use_pending(conversation_id, computer_gate.HALTED_REASON, "computer_halt")

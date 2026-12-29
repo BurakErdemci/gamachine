@@ -224,6 +224,18 @@ def test_a_failed_chat_lookup_still_halts(env):
     assert halted(env) == [1]
 
 
+@pytest.mark.parametrize("press", ["halt", "stop"])
+def test_an_unreadable_database_does_not_end_the_stop_halfway(env, press):
+    env.db.last_message_id.side_effect = OSError("disk I/O error")
+    request(env)
+    if press == "halt":
+        assert halt(env).status_code == 200
+    else:
+        assert env.client.post("/chat-stop/1").status_code == 200
+    assert halted(env) == [1]
+    assert not cards.list_pending(1)
+
+
 def test_batch_step_for_a_deleted_chat_is_halted(env):
     env.db.get_conversation_owner.side_effect = lambda cid: None if cid == 7 else 1
     assert _batch(env, 7) == "halted"
