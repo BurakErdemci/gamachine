@@ -7,9 +7,9 @@ Bu dosya kullanıcıya görünen değişiklikleri taşır. Tam geçmiş için `g
 > kullanıcının indirme anında gördüğü sayfa. Eski girdiler olduğu gibi bırakıldı —
 > geçmişi yarım çevirmek, tek dilde bırakmaktan da iki dilde bırakmaktan da kötü.
 
-## v4.3.0 — unreleased
+## v4.3.0 — 30 December 2026
 
-Agents can now build a good-looking place in Unity by writing the program that makes it, look at it from many sides in the same call, and keep what you changed by hand. The chat shows the agent and its helpers at work, live. You can open the whole crew full screen, write to any helper, and see at a glance what a chat changed in your project. Long chats stay fast, and the window opens while the rest is still starting.
+Agents can now build a good-looking place in Unity by writing the program that makes it, look at it from many sides in the same call, and keep what you changed by hand. The chat shows the agent and its helpers at work, live. Write while an agent works and it reads you at its next step. You can open the whole crew full screen, write to any helper, and see at a glance what a chat changed in your project. Long chats stay fast, and the window opens while the rest is still starting.
 
 ### Making scenes in Unity
 - **Compile, run and look in one step.** An agent can hand Unity a piece of code and get back the compile result, the outcome and pictures of the scene. Long builds of up to about four minutes return their result instead of losing the connection.
@@ -34,11 +34,20 @@ Agents can now build a good-looking place in Unity by writing the program that m
 - **More CLIs show their steps.** Copilot, Cursor, OpenCode and Kimi Code report what they do step by step, like Claude Code and Codex.
 - **A Codex turn that ends without an answer says why.**
 
+### Writing while the agent works
+- **Your message reaches the agent during its work.** Press Enter while it is busy and it reads your words at its next step, in the same turn. A command that is running is not cut.
+- **Take it back, stop or go first.** The up arrow puts waiting messages back in the box, Esc stops the agent and runs what is waiting, and Ctrl+Enter sends now. On Claude Code, sending now lets a running command continue in the background; on the other agents it ends the current turn.
+- **Messages survive a restart.** What was waiting when Gamachine closed runs once it is back, and the agent is told that interrupted work was already tried, so that it does not start it again by itself.
+- **It shows where it was read.** A message that waited appears at the point where the agent got it, on the computer and on the phone.
+- **Work the agent starts by itself is visible.** When a chat continues on its own, its text and memory gauge move live, without reopening the chat.
+
 ### The crew
 - **Every agent has a small robot** that acts out what it is really doing: reading, writing, playing your game, waiting for you. Helpers stand beside the agent that called them and hand over their result when they are done.
 - **Helpers are branches of their chat.** The chat list shows them under the chat that started them. Press one to read its whole conversation in the middle of the window.
 - **The whole crew, full screen.** Press a robot to see everybody at once: what each was asked, what it is doing, the last picture it saw, the card that waits for you, and Stop for one or for all.
-- **Write to a helper yourself.** A helper's conversation and the crew screen have a message box. The helper reads your words when it finishes its current turn, and the main agent is told what you wrote.
+- **Write to a helper yourself.** A helper's conversation and the crew screen have a message box. The helper reads your words at its next step, and the main agent is told what you wrote.
+- **See how full each helper's memory is**, and what it is waiting for. Antigravity, Kimi, Cursor and Copilot do not report this, so their helpers show no gauge.
+- **Long helper work is not cut off.** A helper that waits for a build or a test in the background says so and reports when it is really done. If that work is lost, the main agent is told instead of waiting forever.
 - **Old helpers clear themselves away.** Finished helpers leave the list after a while. Their steps are deleted after 30 days, their results stay. Settings → General changes the time or turns it off.
 
 ### The side panels
@@ -52,10 +61,13 @@ Agents can now build a good-looking place in Unity by writing the program that m
 ### When an agent uses your computer
 - **A light shows where it works.** It runs around the one window the agent uses in the background, and around the whole screen while the agent has your mouse or keyboard. You can turn it off in Settings → Computer.
 - **A small plate at the top of the screen** says which agent it is, what it is doing and who has the mouse, with a Stop button that is always there.
+- **Agents can work in any Unity window**, including dialogs and tool windows, under the same confirmation rules for risky steps.
 
 ### Connecting to Unity
 - **One press connects.** If Unity is closed, the switch opens your project and links up by itself. A card under the switch says where it is, and folds into one line while you keep working.
 - **A project you left connected connects again by itself** when you open it. Gamachine never opens a closed Unity for this.
+- **Unity stays in the background while an agent plays (Windows).** You can keep typing in another window; Unity no longer takes the keyboard when a play test starts or runs.
+- **Agents take turns in the shared editor in order**, and get their scenes back afterwards. A place held by an agent that is gone is freed.
 - **It says what it does to your project.** The first time, Gamachine names the package it adds and where it lives.
 - **Every hold-up comes with its one button**: a Unity window waiting for an answer, another project open, a missing Unity version, a script error in the project. Giving up is always possible and never closes your Unity.
 
@@ -69,6 +81,18 @@ Agents can now build a good-looking place in Unity by writing the program that m
 ### For the agents
 - **Shorter, corrected instructions.** The text every agent reads from the Unity server is a third of its old length, and statements that no longer matched the tools are fixed.
 - **A way back after a crash.** Agents know how to reopen a Unity editor that crashed, without starting a second one on the same project.
+
+### Also in this release
+- **New installs start on Claude Opus 5.6.** If you already picked a model, nothing changes.
+- **Codex can read the files you attach on Windows.**
+- **A stopped turn says it was stopped** on every agent, and a Codex start that gets no answer names the step that failed.
+- **The top bar keeps the model, the Unity state and the approval mode readable** in a narrow window.
+
+### Known, not fixed
+- Agents other than Claude Code and Codex read a message during their work only when they use one of Gamachine's own tools. Otherwise they read it when the turn ends.
+- A message handed to the agent at the very moment Gamachine closes can reach it twice after the restart.
+- Stop pressed while an agent is still starting on a waiting message can have no effect. Press it again once the agent is running.
+- Keeping Unity in the background works on Windows only.
 
 ## v4.2.1 — 21 December 2026
 
