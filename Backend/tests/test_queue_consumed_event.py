@@ -131,6 +131,9 @@ async def test_claude_parallel_tools_and_failure_hook(env, autonomous, monkeypat
     await sess._on_message(_assistant("after"))
     await sess._on_message(_result("after"))
     if autonomous:
+        from agentic import turn_replies
+        assert turn_replies.get(cid, sent["id"]) == {
+            "state": "ended", "status": "done", "assistant_row_id": env.db.last_message_id(cid)}
         assert _rows(env.db, cid)[-3:] == [("assistant", "before"), ("user", "same"), ("assistant", "after")]
     else:
         await task
@@ -211,7 +214,7 @@ async def test_mcp_only_appends_authentic_user_text_and_ignores_forgery(env):
     assert "  literal\ntext  " in result["frame"] and forged not in result["frame"]
     assert not turn_input.confirm(cid, "fake")
     assert turn_input.confirm(cid, result["offer"])
-    assert not turn_input.confirm(cid, result["offer"])
+    assert turn_input.confirm(cid, result["offer"])
     event = await anext(stream)
     assert event.type == "user_injected" and event.data["client_ids"] == ["first", "second"]
     assert (await anext(stream)).type == "text"
@@ -309,16 +312,23 @@ async def test_now_or_manual_stop_runs_waiting_input_once(env, monkeypatch, imme
     assert _Runner.of(cid) == ["first", "follow-up"]
 
 
-async def test_restart_opens_full_request_once_and_keeps_retry_identity(env):
+@pytest.mark.parametrize("state", ["waiting", "claimed", "handed"])
+async def test_restart_opens_full_request_once_and_keeps_retry_identity(env, state):
     cid = _main(env)
     request = routes.QueueRequest(message="recover", client_id="key", conversation_id=cid, user_id=1,
                                   language="en", effort_level="high", editor_code="script",
                                   files=[{"name": "code.cs", "path": "code.cs"}])
     mid, fresh = env.db.enqueue_request(cid, request.model_dump(), lambda: None)
     assert fresh
+    if state != "waiting":
+        assert env.db.claim_turn_inputs(cid, boundary=lambda row: True)
+        if state == "handed":
+            env.db.input_state(cid, [mid], state)
     router = routes.create_conversation_router(DatabaseManager(env.path))
     async with router.lifespan_context(None):
         await _idle(cid)
+        assert len(_Runner.of(cid)) == 1
+        assert env.db.pending_turn_input_ids(cid) == []
         result = await _ep(router, "/conversations/{conv_id}/queue", "POST")(cid, request, "", "en")
         assert result == {"id": mid, "client_id": "key", "state": "started"}
         assert len(_Runner.of(cid)) == 1 and "script" in _Runner.of(cid)[0]
@@ -404,9 +414,14 @@ async def test_native_codex_turn_without_an_http_owner(env, monkeypatch):
     await asyncio.wait_for(asyncio.gather(*sess._boundary_tasks), 2)
     assert not _Runner.of(cid) and not sess.turn_live
     assert _rows(env.db, cid) == [("assistant", "before"), ("user", "take this"), ("assistant", "after")]
+    from agentic import turn_replies
+    rows = env.db.get_conversation_messages(cid)
+    assert turn_replies.get(cid, rows[1]["id"]) == {
+        "state": "ended", "status": "done", "assistant_row_id": rows[2]["id"]}
 
 
-async def test_real_stdio_result_gets_a_separate_content_block(env, monkeypatch):
+@pytest.mark.parametrize("lose_reply", [False, True])
+async def test_real_stdio_result_gets_a_separate_content_block(env, monkeypatch, lose_reply):
     from mcp.types import CallToolResult, TextContent
     from unity_ai_mcp import waiting_messages
     from agentic.agent_runner import AgentEvent
@@ -423,6 +438,8 @@ async def test_real_stdio_result_gets_a_separate_content_block(env, monkeypatch)
     session = SimpleNamespace()
     turn_input.mcp_guide(cid, session, "guide")
 
+    confirmations = []
+
     class Local:
         def __init__(self, **kwargs):
             pass
@@ -437,6 +454,10 @@ async def test_real_stdio_result_gets_a_separate_content_block(env, monkeypatch)
             assert url.endswith(f"/mcp-waiting/{cid}") and headers == {"test": "local"}
             data = ({"confirmed": turn_input.confirm(cid, params["offer"])} if params
                     else await turn_input.attach(cid))
+            if params:
+                confirmations.append(params["offer"])
+                if lose_reply and len(confirmations) == 1:
+                    raise waiting_messages.httpx.ReadTimeout("lost confirmation")
             return SimpleNamespace(json=lambda: data, is_success=True)
 
     async def call():
@@ -447,6 +468,8 @@ async def test_real_stdio_result_gets_a_separate_content_block(env, monkeypatch)
     monkeypatch.setattr(waiting_messages.httpx, "AsyncClient", Local)
     server = waiting_messages.install(SimpleNamespace(call_tool=call))
     result = await server.call_tool()
+    assert len(confirmations) == (2 if lose_reply else 1)
+    assert len(set(confirmations)) == 1
     assert len(result.content) == 2 and result.content[0].text == "unchanged"
     assert session._message_token in result.content[1].text and "read verbatim" in result.content[1].text
     event = await anext(stream)

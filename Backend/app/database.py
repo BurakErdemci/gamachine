@@ -768,7 +768,9 @@ class DatabaseManager:
             # Bounding the copy by fork_at makes the recorded fork point exact
             # even if another connection appends to the source meanwhile.
             fork_at = conn.execute(
-                'SELECT MAX(id) FROM messages WHERE conversation_id = ?', (source_id,)
+                'SELECT MAX(id) FROM messages WHERE conversation_id = ? '
+                'AND id NOT IN (SELECT message_id FROM turn_inputs WHERE conversation_id = ?)',
+                (source_id, source_id)
             ).fetchone()[0]
             cur = conn.execute(
                 'INSERT INTO conversations (user_id, title, created_at, updated_at, memory_summary, '
@@ -783,8 +785,10 @@ class DatabaseManager:
                     'INSERT INTO messages (conversation_id, role, content, smells_json, timestamp, '
                     'provider, model) '
                     'SELECT ?, role, content, smells_json, timestamp, provider, model FROM messages '
-                    'WHERE conversation_id = ? AND id <= ? ORDER BY COALESCE(history_after,id), history_rank',
-                    (new_id, source_id, fork_at)
+                    'WHERE conversation_id = ? AND id <= ? '
+                    'AND id NOT IN (SELECT message_id FROM turn_inputs WHERE conversation_id = ?) '
+                    'ORDER BY COALESCE(history_after,id), history_rank',
+                    (new_id, source_id, fork_at, source_id)
                 )
                 conn.execute(
                     'UPDATE conversations SET copied_until = '
@@ -1021,9 +1025,12 @@ class DatabaseManager:
 
     def restart_inputs(self):
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
-            conn.execute("UPDATE turn_inputs SET state='waiting' WHERE state='claimed'")
-            return [r[0] for r in conn.execute("SELECT DISTINCT conversation_id FROM turn_inputs "
-                                                "WHERE state='waiting' AND request IS NOT NULL")]
+            conn.execute("BEGIN IMMEDIATE")
+            chats = [r[0] for r in conn.execute(
+                "SELECT DISTINCT conversation_id FROM turn_inputs WHERE state IN ('claimed','handed') "
+                "OR (state='waiting' AND request IS NOT NULL)")]
+            conn.execute("UPDATE turn_inputs SET state='waiting' WHERE state IN ('claimed','handed')")
+            return chats
 
     def enqueue_request(self, conv_id, request, check_limit):
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
@@ -2019,8 +2026,8 @@ class DatabaseManager:
             # Kaydedilemezse sonraki tur transcript enjeksiyonuna düşer (eski davranış).
             logger.warning(f"[cli_sessions] kimlik saklanamadı: {e}")
 
-    def clear_cli_session(self, conv_id: int) -> None:
-        """Bir sohbetin TÜM CLI oturum kimliklerini düşürür (compact'in yarısı).
+    def clear_cli_session(self, conv_id: int, provider: Optional[str] = None) -> None:
+        """Drop one provider's stale handoff id, or all ids for compaction.
 
         ⚠️ Compact'ten sonra çağrılmak ZORUNDA. Kimlik kalırsa sonraki tur
         `resume=` ile açılır ve CLI kendi diskindeki TAM transcript'i geri
@@ -2036,8 +2043,8 @@ class DatabaseManager:
             return
         try:
             with closing(sqlite3.connect(self.db_path)) as conn, conn:
-                conn.execute('DELETE FROM cli_sessions WHERE conversation_id = ?',
-                             (conv_id,))
+                conn.execute('DELETE FROM cli_sessions WHERE conversation_id = ? '
+                             'AND (? IS NULL OR provider = ?)', (conv_id, provider, provider))
         except sqlite3.Error as e:
             # Fail-soft değil ama ölümcül de değil: silinemezse compact eksik
             # kalır, o yüzden sessiz geçilmiyor — uyarı seviyesinde loglanıyor.

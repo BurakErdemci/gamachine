@@ -680,7 +680,7 @@ def _done_event(iterations: int, stop_reason: str = "complete", **extra) -> "Age
     })
 
 
-def _normalize_session_event(etype: str, payload: dict) -> "AgentEvent":
+def _normalize_session_event(etype: str, payload: dict, *, defer_history=False) -> "AgentEvent":
     """Brings CLI/SDK session events in line with the `done` contract.
 
     It only does work for `done`. Those events are produced under `providers/`
@@ -691,6 +691,9 @@ def _normalize_session_event(etype: str, payload: dict) -> "AgentEvent":
     if etype != "done":
         return AgentEvent(etype, payload)
     data = dict(payload)
+    if defer_history:
+        # Only the live session remembers it still owes the transcript.
+        data.pop("session_id", None)
     return _done_event(data.pop("iterations", 1),
                        data.pop("stop_reason", "complete"), **data)
 
@@ -3487,7 +3490,7 @@ class AgentRunner:
         if not final_text:
             final_text = f"⚠️ {cli_key} bu tur için bir yanıt üretmedi."
         yield AgentEvent("response", {"content": final_text})
-        yield _done_event(1, session_id=sess.session_id)
+        yield _done_event(1, session_id=sess.session_id if sess.ctx_injected else None)
 
     # ═══════════════════════════════════════════════
     # CLAUDE KALICI SESSION (claude-agent-sdk, native onay)
@@ -3742,7 +3745,7 @@ class AgentRunner:
                 # session's model hears it in this turn, never after a delay.
                 # A slash command takes and carries no note: the reset notice stays
                 # queued for the next ordinary message.
-                if not _is_slash_command(user_message):
+                if not _is_slash_command(user_message) and not user_message.lstrip().startswith("!"):
                     _reset_notice = take_reset_notice(self.conversation_id)
                     if _reset_notice:
                         self.session_reset_notice = "\n".join(filter(None, (self.session_reset_notice, _reset_notice)))
@@ -3758,11 +3761,12 @@ class AgentRunner:
                 _yielded = 0
                 try:
                     _errored = False
-                    async for ev in session.stream(message):
-                        _yielded += 1
-                        etype = ev.pop("type", "text")
-                        _errored = _errored or etype == "error"
-                        yield _normalize_session_event(etype, ev)
+                    async with contextlib.aclosing(session.stream(message)) as events:
+                        async for ev in events:
+                            _yielded += 1
+                            etype = ev.pop("type", "text")
+                            _errored = _errored or etype == "error"
+                            yield _normalize_session_event(etype, ev, defer_history=deferred)
                     if _errored:
                         agent_guide.briefing_of(session).forget()
                         session._handoff_pending = _handoff or deferred
@@ -3843,9 +3847,10 @@ class AgentRunner:
             return
         yield AgentEvent("status", {"detail": _BUSY_WAITING_DETAIL})
         try:
-            async for ev in session.stream(message, lock_timeout=_BUSY_LOCK_WAIT_S):
-                etype = ev.pop("type", "text")
-                yield _normalize_session_event(etype, ev)
+            async with contextlib.aclosing(session.stream(message, lock_timeout=_BUSY_LOCK_WAIT_S)) as events:
+                async for ev in events:
+                    etype = ev.pop("type", "text")
+                    yield _normalize_session_event(etype, ev, defer_history=getattr(session, '_handoff_pending', False))
         except SessionBusyError:
             logger.warning("[ClaudeSession] still busy with background tasks; no reset")
             yield AgentEvent("error", {"message": _BUSY_GAVE_UP})
@@ -4037,7 +4042,7 @@ class AgentRunner:
                 text = f"Codex kullanım bilgisi alınamadı: {e}"
             yield AgentEvent("text", {"content": text})
             yield AgentEvent("response", {"content": text})
-            yield _done_event(1, session_id=session.thread_id)
+            yield _done_event(1, session_id=None if getattr(session, "_handoff_pending", False) else session.thread_id)
             return
 
         # İlk turda proje bağlamını ekle; sonraki turlarda thread zaten hatırlıyor.
@@ -4056,7 +4061,7 @@ class AgentRunner:
         history = self.context if include_history else None
         deferred = _defer_history(history, message)
         session._ctx_injected = not deferred
-        session._handoff_pending = _handoff and deferred
+        session._handoff_pending = deferred
         _session_guide = self._agent_guide
         if _session_guide:
             if desired_computer_use:
@@ -4107,27 +4112,28 @@ class AgentRunner:
             _turn_ok = False
             _failed = False
             try:
-                async for ev in session.stream(message, image_paths=image_paths):
-                    etype = ev.pop("type", "text")
-                    if etype == "error":
-                        _briefing.forget()
-                        _failed = True
-                        _msg = str(ev.get("message", ""))
-                        if CODEX_PLAN_ERROR_RE.search(_msg):
-                            # Codex'in account/plan sinyali tutarsız: hatayı açıkla fakat
-                            # modeli kalıcı olarak kilitleme; sonraki turda yeniden denenebilir.
-                            ev["message"] = (
-                                f"Codex bu turda **{self.model_name}** modelini hesabın için "
-                                f"kabul etmedi. Başka bir Codex modeli deneyebilir veya erişim "
-                                f"yenilendiğinde bu modeli tekrar seçebilirsin.\n\n{_msg[:200]}")
-                        elif QUOTA_ERROR_RE.search(_msg):
-                            ev["message"] = (
-                                "⏳ Codex kullanım hakkın dolmuş görünüyor (plan kotası). "
-                                "Kota yenilenene kadar başka bir sağlayıcı seçebilirsin "
-                                "(örn. NVIDIA ücretsiz havuzu veya OpenCode).\n\n" + _msg[:200])
-                    if etype == "done" and ev.get("stop_reason") == "cancelled":
-                        _failed = True
-                    yield _normalize_session_event(etype, ev)
+                async with contextlib.aclosing(session.stream(message, image_paths=image_paths)) as events:
+                    async for ev in events:
+                        etype = ev.pop("type", "text")
+                        if etype == "error":
+                            _briefing.forget()
+                            _failed = True
+                            _msg = str(ev.get("message", ""))
+                            if CODEX_PLAN_ERROR_RE.search(_msg):
+                                # Codex'in account/plan sinyali tutarsız: hatayı açıkla fakat
+                                # modeli kalıcı olarak kilitleme; sonraki turda yeniden denenebilir.
+                                ev["message"] = (
+                                    f"Codex bu turda **{self.model_name}** modelini hesabın için "
+                                    f"kabul etmedi. Başka bir Codex modeli deneyebilir veya erişim "
+                                    f"yenilendiğinde bu modeli tekrar seçebilirsin.\n\n{_msg[:200]}")
+                            elif QUOTA_ERROR_RE.search(_msg):
+                                ev["message"] = (
+                                    "⏳ Codex kullanım hakkın dolmuş görünüyor (plan kotası). "
+                                    "Kota yenilenene kadar başka bir sağlayıcı seçebilirsin "
+                                    "(örn. NVIDIA ücretsiz havuzu veya OpenCode).\n\n" + _msg[:200])
+                        if etype == "done" and ev.get("stop_reason") == "cancelled":
+                            _failed = True
+                        yield _normalize_session_event(etype, ev, defer_history=deferred)
                 _turn_ok = not _failed
             except asyncio.TimeoutError as exc:
                 step = getattr(exc, "startup_step", "initialize")

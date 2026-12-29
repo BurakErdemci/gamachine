@@ -88,6 +88,8 @@ def test_command_defers_history_until_one_ordinary_message(monkeypatch, provider
     else:
         prompts = _oneshot_prompts(f"{provider}-auto", provider, turns, context=history)
     assert [p.count(history) for p in prompts] == [0, 1, 0]
+    if provider == "claude":
+        assert prompts[0] == command
     assert all(p.endswith(text) for p, text in zip(prompts, turns))
 
 

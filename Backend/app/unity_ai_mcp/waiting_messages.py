@@ -24,10 +24,15 @@ def install(server):
                     body = response.json() if response.is_success else {}
                     if body.get("frame"):
                         block = TextContent(type="text", text=body["frame"])
-                        response = await client.post(url, params={"offer": body["offer"]}, headers=headers)
+                        params = {"offer": body["offer"]}
+                        try:
+                            response = await client.post(url, params=params, headers=headers)
+                        except (httpx.TransportError, TimeoutError):
+                            # The backend may already have committed the first request.
+                            response = await client.post(url, params=params, headers=headers)
                         if response.is_success and response.json().get("confirmed"):
                             result.content.append(block)
-            except (httpx.HTTPError, ValueError):
+            except (httpx.HTTPError, TimeoutError, ValueError):
                 logging.getLogger(__name__).warning("Message handover unavailable for chat %s", cid)
         return result
 

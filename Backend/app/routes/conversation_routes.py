@@ -1500,7 +1500,7 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
     # running in its session and stores its reply through
     # `_save_detached_claude_turn`; its user row id waits here until then, or
     # until the chat's next turn or its sessions close (agentic/turn_replies).
-    _turn_reply_detached: Dict[int, int] = {}
+    _turn_reply_detached: Dict[int, List[int]] = {}
 
     # chat -> input rows of its turns accepted and not finished (waiting or
     # running): an earlier turn opening first must not read them as already
@@ -1537,15 +1537,21 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         except Exception:
             logger.exception("[turn-replies] conv=%s end not recorded", conv_id)
 
+    def _finish_detached(conv_id: int, row=None, status="stopped") -> None:
+        for mid in _turn_reply_detached.pop(conv_id, []):
+            _end_turn_reply(conv_id, mid, row, status)
+
     def _abandon_detached_turn_reply(conv_id: int) -> None:
-        _end_turn_reply(conv_id, _turn_reply_detached.pop(conv_id, None), None, "stopped")
+        _finish_detached(conv_id)
 
     # Claude session'ı: SSE koptuktan sonra (Durdur / pencere kapatma) biten turun
     # asistan metnini kaybetmemek için DB'ye yazma köprüsü (provider→DB tek yönlü).
     def _save_detached_claude_turn(cid, text, model=None):
         row_id = db.add_message(cid, "assistant", text, provider="claude", model=model)
         turn_events.RING.agent_reply_saved(cid, row_id)
-        _end_turn_reply(cid, _turn_reply_detached.pop(cid, None), row_id, "done")
+        from providers.claude_sdk_session import peek_session
+        stopped = getattr(peek_session(cid), "_cancel_requested", False)
+        _finish_detached(cid, row_id, "stopped" if stopped else "done")
         # A mail wake turn whose stream closed ends here, not in chat-stream.
         entry = _reply_owed.get(cid)
         if entry is None or entry.get("agent") != "claude":
@@ -1564,11 +1570,17 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
         except Exception:
             logger.exception("[mailbox] conv=%s detached reply not forwarded", cid)
 
-    def _save_injected_split(cid, before, text, model=None, provider="claude", row_ids=None):
+    def _save_injected_split(cid, before, text, model=None, provider="claude", row_ids=None,
+                             reply_rows=None):
         """A message sent into a running turn: the assistant text so far, then
         the user message, so a reload shows them in the order they happened."""
         if row_ids:
             row_id = db.record_injection(cid, row_ids, before or "", provider, model)
+            if reply_rows is None:
+                reply_rows = _turn_reply_detached.setdefault(cid, [])
+            for mid in row_ids:
+                _begin_turn_reply(cid, mid)
+                reply_rows.append(mid)
             if row_id:
                 turn_events.RING.agent_reply_saved(cid, row_id)
             turn_input.changed(cid)
@@ -1591,6 +1603,7 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
             if subagents.is_child(cid):
                 subagents.background_failed(cid, "background work was lost when the session closed")
             return
+        _finish_detached(cid, status="error" if error else "stopped" if cancelled else "done")
         try:
             if subagents.is_child(cid):
                 subagents.unheard_turn_ended(cid, reply, error, cancelled, unprompted)
@@ -1959,7 +1972,6 @@ def create_conversation_router(db, progress_store=None):  # Kept only for call c
                     await session.deliver_waiting("now")
                 else:
                     # Only this turn gives way: helpers, held results and computer control stay as they are.
-                    turn_events.note_stop(conv_id)
                     await _cut_turn(conv_id)
                     # A card of the turn that is gone must not be approved into the next one.
                     _abort_pending_mcp_approvals(conv_id)
@@ -3124,6 +3136,17 @@ Max 300 kelime. Türkçe yaz.
             # This turn's turn_replies record: its outcome, and whether it ended.
             _tr_status: Optional[str] = None
             _tr_ended = False
+            reply_rows = [_turn_user_row] if _turn_user_row is not None else []
+
+            def record_injection(data):
+                _save_injected_split(conv, entry.split(), data.get("text") or "",
+                                     model=model_name, provider=_turn_agent,
+                                     row_ids=data.get("row_ids"), reply_rows=reply_rows)
+
+            def finish_replies(row, status):
+                for mid in reply_rows:
+                    _end_turn_reply(conv, mid, row, status)
+
             _bg_error_stored = False
             # The body ran to its end (normally or into `except`), as opposed
             # to its stream being closed under it.
@@ -3136,11 +3159,14 @@ Max 300 kelime. Türkçe yaz.
                                       ((claimed[0].get("request") or {}).get("turn_id") if claimed else None))
             stop_reason = None
             runner_events = None
+            api = _turn_agent.startswith("api-")
             check_commit = None
             try:
                 check_commit = await subagents.watch_commits(
                     conv, workspace_path, can_continue=_turn_agent == "claude")
                 tap.start()
+                if api:
+                    _api_turns[conv] = None
                 # Labels the answer being streamed with the agent that runs it,
                 # not with whatever the selector shows later.
                 yield f"data: {json.dumps({'type': 'turn_meta', 'turn_id': tap.turn_id, 'provider': _turn_agent, 'model': model_name})}\n\n"
@@ -3149,8 +3175,11 @@ Max 300 kelime. Türkçe yaz.
                     # stored one, so the screen shows what the chat really got.
                     yield f"data: {json.dumps({'type': 'wake_message', 'content': mail_note})}\n\n"
                 runner_events = runner.run(_msg)
-                mcp = _turn_agent != "claude" and not _turn_agent.startswith("api-")
-                runner_events = turn_input.with_boundaries(conv, runner_events, mcp=mcp)
+                if api:
+                    runner_events = _interruptible_api(conv, runner_events)
+                else:
+                    runner_events = turn_input.with_boundaries(
+                        conv, runner_events, mcp=_turn_agent != "claude", on_close=record_injection)
                 async for event in runner_events:
                     if event.type in ("done", "error") and tap.stop_requested():
                         if event.type == "error":
@@ -3160,10 +3189,7 @@ Max 300 kelime. Türkçe yaz.
                         # A message sent into this turn reached the agent:
                         # the text so far, then that message, then the rest.
                         try:
-                            _save_injected_split(turn.conversation_id, entry.split(),
-                                                 (event.data or {}).get("text") or "",
-                                                 model=model_name, provider=_turn_agent,
-                                                 row_ids=event.data.get("row_ids"))
+                            record_injection(event.data)
                         except Exception:
                             logger.exception("[chat-stream] injected message not stored")
                     entry.add(event)
@@ -3205,6 +3231,9 @@ Max 300 kelime. Türkçe yaz.
                         if _sid:
                             db.save_cli_session(turn.conversation_id, _oturum_anahtari,
                                                 _sid, workspace_path)
+                        elif command and _resume_id and context_summary:
+                            # A previous id must not bypass a pending handoff.
+                            db.clear_cli_session(conv, _oturum_anahtari)
                     if event.type in ("done", "error"):
                         terminal_gitti = True
                     yield event.to_sse()
@@ -3261,8 +3290,7 @@ Max 300 kelime. Türkçe yaz.
                         yield f"data: {json.dumps(_w)}\n\n"
 
                 _tr_ended = True
-                _end_turn_reply(turn.conversation_id, _turn_user_row, _tr_row,
-                                _tr_status or "error")
+                finish_replies(_tr_row, _tr_status or "error")
                 if not turn.http and _tr_status in (None, "error"):
                     _bg_error_stored = True
                     _store_background_error(turn)
@@ -3303,7 +3331,7 @@ Max 300 kelime. Türkçe yaz.
                     _store_background_error(turn)
                 if not _tr_ended:
                     _tr_ended = True
-                    _end_turn_reply(turn.conversation_id, _turn_user_row, None, "error")
+                    finish_replies(None, "error")
                 # json.dumps şart: elle kurulan JSON'da hata metnindeki bir tırnak
                 # ya da satır sonu SSE event framing'ini bozuyor ve istemci akışın
                 # geri kalanını kaybediyordu (3 satır yukarıdaki kalıpla aynı).
@@ -3330,8 +3358,16 @@ Max 300 kelime. Türkçe yaz.
                 except Exception:
                     logger.exception("Context usage hesaplanamadı (hata yolu)")
             finally:
-                # No terminal event: the stream closed under the turn.
-                tap.end("stopped")
+                # The client may close the stream before the API cut reaches
+                # its terminal event. Keep the same partial answer in that case.
+                partial = None
+                if api and not _tr_ended and entry.value():
+                    try:
+                        partial = db.add_message(conv, "assistant", entry.value(),
+                                                 provider=_turn_agent, model=model_name)
+                    except Exception:
+                        logger.exception("Could not store partial API answer for chat %s", conv)
+                tap.end("stopped", final_message_id=partial)
                 # A closed window's Claude turn runs on in its SDK session:
                 # the chat's gate waits for it (turn_runner.end_detached).
                 turn.detached = (not _body_done and not terminal_gitti
@@ -3345,13 +3381,22 @@ Max 300 kelime. Türkçe yaz.
                     _drop_owed_reply(turn.conversation_id, reply_entry)
                 # The same split for this turn's record: a detached Claude turn
                 # ends when `_save_detached_claude_turn` stores its reply.
-                if not _tr_ended and _turn_user_row is not None:
-                    if terminal_gitti or _turn_agent != "claude":
-                        _end_turn_reply(turn.conversation_id, _turn_user_row, None, "stopped")
-                    else:
-                        _turn_reply_detached[turn.conversation_id] = _turn_user_row
-                if runner_events is not None:
-                    await runner_events.aclose()
+                _api_turns.pop(conv, None)
+                if turn.detached:
+                    _turn_reply_detached[conv] = reply_rows
+                try:
+                    if runner_events is not None:
+                        await runner_events.aclose()
+                finally:
+                    if turn.detached:
+                        # The reader can finish and queue its terminal just as
+                        # the client leaves. No later detached callback is due.
+                        from providers.claude_sdk_session import peek_session
+                        if getattr(peek_session(conv), "_turn_active", None) is False:
+                            turn.detached = False
+                            _finish_detached(conv)
+                    elif not _tr_ended:
+                        finish_replies(partial, "stopped")
                 if not turn.detached:
                     turn_input.cleanup(conv)
                 if check_commit and not turn.detached:
@@ -3476,6 +3521,33 @@ Max 300 kelime. Türkçe yaz.
         for gate_id in [g for g in (*_APPROVAL_GATES, *_QUESTION_GATES) if _GATE_OWNERS.get(g) == conv_id]:
             _release_gate(gate_id, wake=True)
 
+    # A deadline exists only while the runner owns the task. Between SSE
+    # frames a cut removes the entry so the next read closes the runner.
+    _api_turns = {}
+
+    async def _interruptible_api(cid, events):
+        try:
+            while cid in _api_turns:
+                async with asyncio.timeout(None) as deadline:
+                    _api_turns[cid] = deadline
+                    event = await anext(events, None)
+                if event is None:
+                    return
+                if event.type in ("done", "error"):
+                    _api_turns.pop(cid, None)
+                    yield event
+                    return
+                if cid in _api_turns:
+                    _api_turns[cid] = None
+                yield event
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+        finally:
+            _api_turns.pop(cid, None)
+            await events.aclose()
+        yield AgentEvent("done", {"iterations": 1, "stop_reason": "cancelled", "max_reached": True})
+
     async def _cut_turn(conversation_id: int) -> bool:
         """End the chat's running provider turn, nothing else."""
         from providers.claude_sdk_session import _SESSIONS as _CLAUDE_SESSIONS
@@ -3485,24 +3557,31 @@ Max 300 kelime. Türkçe yaz.
             _SESSIONS as _AGY_SESSIONS,
             close_session as close_agy_session,
         )
+        if conversation_id in _api_turns:
+            deadline = _api_turns.pop(conversation_id)
+            if deadline is not None:
+                deadline.reschedule(0)
+            return True
         stopped = False
         sess = _CLAUDE_SESSIONS.get(conversation_id)
         codex = _CODEX_SESSIONS.get(conversation_id)
         if codex and (not sess or codex.turn_live):
             sess = codex
-        if sess is not None:
+        if sess is not None and (codex.turn_live if sess is codex else getattr(sess, "_turn_active", True)):
+            turn_events.note_stop(conversation_id)
             await sess.cancel_turn()
             stopped = True
         if await close_conversation_sessions(conversation_id):
+            turn_events.note_stop(conversation_id)
             stopped = True
         if conversation_id in _AGY_SESSIONS:
+            turn_events.note_stop(conversation_id)
             await close_agy_session(conversation_id)
             stopped = True
         return stopped
 
     async def stop_chat(conversation_id: int) -> dict:
         """The desktop Stop, shared with the phone's `stop` (remote bridge)."""
-        turn_events.note_stop(conversation_id)
         _stop_marks[conversation_id] = db.last_message_id(conversation_id)
         scene_ownership.release_play(conversation_id)
         # Sub-agent results queued for this chat must not start a turn after

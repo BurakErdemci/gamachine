@@ -122,7 +122,7 @@ class _Runner:
                 await asyncio.Event().wait()
             if isinstance(step, Exception):
                 raise step
-            yield ar.AgentEvent(*step)
+            yield ar.AgentEvent(step[0], dict(step[1]))
 
     @classmethod
     def of(cls, cid):

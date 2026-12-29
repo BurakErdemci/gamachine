@@ -1030,7 +1030,7 @@ class AgyStreamSession(SaglayiciSahipligi):
     def _remember_id(self, session_id) -> None:
         if isinstance(session_id, str) and session_id:
             self.session_id = session_id
-            if self.conversation_id >= 0:
+            if self.conversation_id >= 0 and self._resume_key not in self._pending_history:
                 _RESUME_IDS[self._resume_key] = session_id
 
     async def _drain_stderr(self, process) -> None:
@@ -1684,7 +1684,7 @@ class AgyStreamSession(SaglayiciSahipligi):
                 _QUOTA_FAILURES.pop(replay_key, None)
             yield _redact_event({"type": "response", "content": stored_answer})
             yield _redact_event({"type": "done", "iterations": 1,
-                                 "session_id": self.session_id})
+                                 "session_id": None if self._resume_key in self._pending_history else self.session_id})
         except (asyncio.CancelledError, GeneratorExit):
             if not completed:
                 await self._close_safely(preserve_resume=True)

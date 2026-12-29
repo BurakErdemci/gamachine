@@ -2797,6 +2797,8 @@ class ClaudeSDKSession:
             # events the stream never yielded to the route's tap.
             while not out_q.empty():
                 pending = out_q.get_nowait()
+                if pending and pending.get("type") == "user_injected":
+                    turn_input.recover_unread(self.conversation_id, pending, "claude", self.model)
                 if pending and pending.get("type") == "tool_result" and "task_id" in pending:
                     self._publish_idle_result(pending)
             try:

@@ -149,8 +149,10 @@ def recent_messages(db, conv_id: int, limit: int = MESSAGES_LIMIT) -> List[dict]
     with closing(sqlite3.connect(db.db_path)) as conn:
         rows = conn.execute(
             "SELECT role, content, timestamp, provider, model FROM messages "
-            "WHERE conversation_id = ? ORDER BY COALESCE(history_after,id) DESC, history_rank DESC "
-            "LIMIT ?", (conv_id, limit)).fetchall()
+            "WHERE conversation_id = ? AND id NOT IN "
+            "(SELECT message_id FROM turn_inputs WHERE conversation_id = ?) "
+            "ORDER BY COALESCE(history_after,id) DESC, history_rank DESC LIMIT ?",
+            (conv_id, conv_id, limit)).fetchall()
     out = []
     for role, content, stamp, provider, model in reversed(rows):
         text = content or ""

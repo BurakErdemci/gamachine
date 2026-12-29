@@ -34,6 +34,9 @@ def env(tmp_path, monkeypatch):
     app.include_router(cr.create_conversation_router(db))
     with TestClient(app) as client:
         yield db, client
+    # Deleting a branch suppresses late events for its id. The next test
+    # has an independent database that can allocate the same id again.
+    cr.turn_events.RING.reset()
 
 
 def _seed(db, n=4, title="Asıl sohbet"):
@@ -77,6 +80,29 @@ def test_branch_copies_messages_and_memory_summary(env):
     # Independent afterwards: writing to the branch leaves the source alone.
     db.add_message(b["id"], "user", "yalnız dalda")
     assert len(db.get_conversation_messages(src)) == len(src_msgs)
+
+
+def test_branch_copies_delivered_rows_in_delivery_order(env):
+    db, client = env
+    src = _seed(db, n=1)
+
+    def enqueue(text):
+        return db.enqueue_request(src, dict(message=text, client_id=text, user_id=1), lambda: None)[0]
+
+    delayed = enqueue("second")
+    answer = db.add_message(src, "assistant", "answer")
+    assert delayed < answer
+    db.claim_turn_inputs(src, opening=True)
+    handed = enqueue("handed")
+    enqueue("claimed")
+    db.claim_turn_inputs(src, boundary=lambda _: True)
+    db.input_state(src, [handed], "handed")
+    enqueue("waiting")
+
+    branch = client.post(f"/conversations/{src}/branch", headers=H).json()
+    rows = db.get_conversation_messages(branch["id"])
+    assert [row["content"] for row in rows] == ["m0", "answer", "second"]
+    assert len(db.pending_turn_input_ids(src)) == 3
 
 
 def test_branch_of_empty_chat_has_null_fork(env):

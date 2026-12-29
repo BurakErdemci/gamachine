@@ -3,10 +3,14 @@ import asyncio
 import logging
 import secrets
 
+from agentic import turn_replies
+
 log = logging.getLogger(__name__)
 _db = None
 _publish = None
 _locks = {}
+_writes = set()
+_pending = {}
 _mcp = {}
 _staged = {}
 
@@ -15,6 +19,7 @@ def configure(db, publish):
     global _db, _publish
     _db, _publish = db, publish
     _locks.clear()
+    _pending.clear()
     _mcp.clear()
 
 
@@ -94,7 +99,21 @@ async def hand_over(cid, send, *, batch=False, codex=False):
     """Commit each successful write separately. Only the unsent suffix rolls back."""
     if not _db:
         return False
-    async with _locks.setdefault(cid, asyncio.Lock()):
+    lock = _locks.setdefault(cid, asyncio.Lock())
+    await lock.acquire()
+    if batch:
+        # An MCP offer has no transport write here.
+        return await _deliver(cid, send, batch, codex, lock)
+    # A cancelled hook cannot tell whether a native write reached the CLI.
+    # Keep the lock and the state transitions with the write until it settles.
+    task = asyncio.create_task(_deliver(cid, send, batch, codex, lock))
+    _writes.add(task)
+    task.add_done_callback(_writes.discard)
+    return await asyncio.shield(task)
+
+
+async def _deliver(cid, send, batch, codex, lock):
+    try:
         rows = _db.claim_turn_inputs(cid, boundary=_wire)
         if not rows:
             return False
@@ -123,6 +142,8 @@ async def hand_over(cid, send, *, batch=False, codex=False):
                 # The reader can observe the end of a turn during a failed write.
                 from agentic import turn_runner
                 turn_runner.kick(cid)
+    finally:
+        lock.release()
 
 
 def mcp_guide(cid, session, guide, *, codex=False):
@@ -169,38 +190,75 @@ async def attach(cid):
 def confirm(cid, offer):
     """The server built the final content block before confirming its inclusion."""
     target = _mcp.get(cid)
+    if target and offer in target["confirmed"]:
+        return True
     if not target or not target.get("offer") or target["offer"][0] != offer:
         return False
     event = target["offer"][1]
     _db.input_state(cid, event["row_ids"], "handed")
     target.pop("offer")
+    target["confirmed"].add(offer)
     target["events"].append(event)
     changed(cid)
     return True
 
 
-async def with_boundaries(cid, events, *, mcp=True):
+def recover_unread(cid, frame, provider, model):
+    """The provider saw a user item but its stream closed before yielding it."""
+    if cid in _pending:
+        _pending[cid](frame)
+    else:
+        _record_closed(cid, frame, "", provider, model)
+
+
+def _record_closed(cid, data, before, provider, model):
+    ids = data.get("row_ids")
+    if ids and _db:
+        _db.record_injection(cid, ids, before, provider, model)
+        for mid in ids:
+            turn_replies.end(cid, mid, None, "stopped")
+        changed(cid)
+
+
+async def with_boundaries(cid, events, *, mcp=True, on_close=None):
     """Keep handed rows visible until there is evidence of a reply."""
     from agentic.agent_runner import AgentEvent
     pending = []
-    target = {"events": pending}
+    streamed = prefix = ""
+
+    def flush(unread=None):
+        # Detaching Claude's queue can await a context reading while its
+        # reader finishes the turn. Save the splits before that wait.
+        nonlocal streamed
+        if unread:
+            pending.append(unread)
+        while pending:
+            data = pending.pop(0)
+            if on_close:
+                on_close(data)
+            else:
+                _record_closed(cid, data, streamed, None, None)
+                streamed = ""
+
+    _pending[cid] = flush
+    target = {"events": pending, "confirmed": set()}
     if mcp:
         _mcp[cid] = target
-    streamed = prefix = ""
     try:
         async for event in events:
             if event.type == "user_injected":
                 pending.append(event.data)
                 continue
             if event.type in ("text", "thinking", "tool_call", "response", "done", "error"):
-                if mcp and pending and "codex" not in target:
-                    prefix += streamed
+                if pending:
+                    if mcp and "codex" not in target:
+                        prefix += streamed
                     streamed = ""
                 while pending:
                     data = pending.pop(0)
                     yield AgentEvent("user_injected", {k: v for k, v in data.items() if k != "type"})
             # Some providers repeat every streamed block in their final response.
-            if mcp and event.type == "text" and "codex" not in target:
+            if event.type == "text" and (not on_close or (mcp and "codex" not in target)):
                 streamed += event.data.get("content", "")
             if mcp and prefix and event.type == "response":
                 content = event.data.get("content") or ""
@@ -213,7 +271,14 @@ async def with_boundaries(cid, events, *, mcp=True):
                 _mcp.pop(cid)
             if target.get("offer"):
                 restore(cid, target["offer"][1]["row_ids"])
-        await events.aclose()
+        try:
+            flush()
+        finally:
+            try:
+                await events.aclose()
+            finally:
+                if _pending.get(cid) is flush:
+                    _pending.pop(cid)
 
 
 async def follow_codex(cid, model, queue):
@@ -228,23 +293,39 @@ async def follow_codex(cid, model, queue):
     tap = turn_events.TurnTap(cid, "codex", model or "", "agent")
     tap.start()
     text = ""
+    injected = []
+
+    def record(data):
+        nonlocal text
+        ids = data["row_ids"]
+        _db.record_injection(cid, ids, text, "codex", model)
+        for mid in ids:
+            turn_replies.begin(cid, mid)
+            injected.append(mid)
+        changed(cid)
+        text = ""
+
     try:
-        async for event in with_boundaries(cid, events(), mcp=False):
+        async for event in with_boundaries(cid, events(), mcp=False, on_close=record):
             if event.type == "user_injected":
-                _db.record_injection(cid, event.data["row_ids"], text, "codex", model)
-                changed(cid)
+                record(event.data)
                 _publish(cid, {"type": event.type, **event.data})
-                text = ""
             elif event.type == "text":
                 text += event.data["content"]
             elif event.type == "response":
                 text = event.data.get("content") or text
             if event.type in ("done", "error"):
                 row = _db.add_message(cid, "assistant", text, provider="codex", model=model) if text else None
-                tap.end(event.type, stop_reason=event.data.get("stop_reason"), final_message_id=row)
+                reason = event.data.get("stop_reason")
+                for mid in injected:
+                    turn_replies.end(cid, mid, row, "stopped" if reason == "cancelled" else event.type)
+                injected.clear()
+                tap.end(event.type, stop_reason=reason, final_message_id=row)
             else:
                 tap.feed(event)
     finally:
         tap.end("stopped")
+        for mid in injected:
+            turn_replies.end(cid, mid, None, "stopped")
         cleanup(cid)
         turn_runner.kick(cid)

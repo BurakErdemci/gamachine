@@ -2178,6 +2178,10 @@ class CodexSession:
                     yield ev
             finally:
                 self._out_q = None
+                while not out_q.empty():
+                    pending = out_q.get_nowait()
+                    if pending and pending.get("type") == "user_injected":
+                        turn_input.recover_unread(self.conversation_id, pending, "codex", self.model)
                 self._cancel_event = None
                 self._active_gate_ids.clear()
                 self._last_cli_msg_at = time.time()
@@ -2206,7 +2210,7 @@ async def release_idle_session(conversation_id: int, idle_s: float = 0.0, *, tre
         return False
     # Keep only the thread identity, never the transport or the old policy.
     _SESSIONS.pop(conversation_id)
-    if session.thread_id:
+    if session.thread_id and not getattr(session, "_handoff_pending", False):
         _RESUME_IDS[conversation_id] = (session.thread_id, session.cwd)
     process = session._proc
     if process.returncode is not None and session._job is not None:
