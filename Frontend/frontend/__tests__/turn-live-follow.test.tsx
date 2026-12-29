@@ -514,6 +514,17 @@ describe('a window request overlapping a followed turn', () => {
     expect(result.current.loading).toBe(false)
   })
 
+  it('places our rows by stored order when a delayed question has a lower id than the answer before it', async () => {
+    const result = await begin()
+    await finishOther()
+    await writeOwn()
+    // The question was accepted first and opened its turn after the other answer.
+    stored[5] = [REPLY_ROW, answer, question]
+    await emit(5, 'turn_start', { turn_id: 'next', origin: 'agent' })
+    expect(result.current.messages.map(m => m.content)).toEqual([REPLY_ROW.content, answer.content, 'mine', 'MY REPLY', ''])
+    await closeOwn()
+  })
+
   it('stops the running foreign turn without aborting the waiting request', async () => {
     const result = await begin()
     await act(async () => { await result.current.stopMessage() })

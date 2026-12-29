@@ -1689,7 +1689,11 @@ export const useChat = (
     if (prior) return [...rows, ...own];
     // A later turn may have started before the POST reader saw its EOF.
     const anchor = local.finalId ?? local.storedUser?.id ?? local.afterId;
-    const next = rows.findIndex(m => m === live || (m.id < LIVE_ID_MIN && m.id > anchor));
+    // The list is in delivery order: a question that waited keeps its lower id.
+    const at = list.findIndex(m => m.id === anchor);
+    const later = new Set(list.slice(at + 1).map(m => m.id));
+    const next = rows.findIndex(m => m === live
+      || (at < 0 ? m.id < LIVE_ID_MIN && m.id > anchor : later.has(m.id)));
     rows.splice(next < 0 ? rows.length : next, 0, ...own);
     return rows;
   };
