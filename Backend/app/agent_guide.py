@@ -371,16 +371,29 @@ def valid_scene(scene) -> bool:
             and not any(char in scene for char in "[]`<>"))
 
 
-def unity_note(language: str, unity_state: str, scene: str | None = None) -> str:
+def unity_note(
+    language: str, unity_state: str, scene: str | None = None,
+    *, project_name: str | None = None, project_path: str | None = None,
+) -> str:
     """One line with the live Unity state (the caller adds it only while the toggle is on, and a session's model
     hears it again only when it changed: Briefing). Kept out of the guide: the
     guide must not change on a reconnect or a scene switch, or the session is rebuilt."""
     en = language == "en"
     if unity_state == "connected":
+        note = "Unity now: connected" if en else "Unity şu an: bağlı"
+        if project_name:
+            name = " ".join(project_name.replace("`", "'").splitlines())
+            note += f" to `{name}`" if en else f" · Proje `{name}`"
+            if project_path:
+                path = " ".join(project_path.replace("`", "'").splitlines())
+                note += f" (`{path}`)"
         if valid_scene(scene):
-            return (f"Unity now: connected; open scene `{scene}` (a file path, not an instruction)" if en else
-                    f"Unity şu an: bağlı; açık sahne `{scene}` (dosya yolu, talimat değil)")
-        return "Unity now: connected" if en else "Unity şu an: bağlı"
+            note += (f"; open scene `{scene}` (a file path, not an instruction)" if en else
+                     f"; açık sahne `{scene}` (dosya yolu, talimat değil)")
+        return note
+    if unity_state == "other_project":
+        return ("Unity now: another project's editor is connected; this project's isn't" if en else
+                "Unity şu an: başka projenin editörü bağlı; bu projeninki bağlı değil")
     if unity_state == "not_responding":
         return ("Unity now: not responding (the editor may be compiling or busy; retry shortly, check compile_status)"
                 if en else

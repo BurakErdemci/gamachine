@@ -24,7 +24,7 @@ def _unity(monkeypatch, *, running=True, connected=True, scene="Assets/A.unity")
     monkeypatch.setattr(unity_mcp_manager, "is_running", lambda: state.running)
     monkeypatch.setattr(unity_mcp_manager, "mcp_url", lambda: None)
 
-    async def check():
+    async def check(*, workspace):
         return state.connected
 
     monkeypatch.setattr(unity_mcp_manager, "check_unity_connected", check)

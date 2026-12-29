@@ -712,11 +712,13 @@ def create_mcp_server(project_scoped_tools: bool) -> FastMCP:
                 return auth_error
             try:
                 sessions = await PluginHub.get_sessions()
+                project_paths = await PluginHub.session_project_paths()
                 instances = []
                 for session_id, details in sessions.sessions.items():
                     instances.append({
                         "session_id": session_id,
                         "project": details.project,
+                        "project_path": project_paths.get(session_id) or None,
                         "hash": details.hash,
                         "unity_version": details.unity_version,
                         "connected_at": details.connected_at,

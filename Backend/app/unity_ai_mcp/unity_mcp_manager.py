@@ -18,7 +18,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from git_exclude import (
     Refused as _Refused,
@@ -406,6 +406,14 @@ class UnityMCPStatus:
     # kullanıcı "kapalı" görünce toggle'a basıyor, başlatma reddediliyor ve
     # sebep hiçbir yerde görünmüyordu. Bu durum kullanıcı eylemi gerektiriyor.
     BLOCKED = "blocked"
+
+
+class UnityProjectConnection(NamedTuple):
+    """Connection scoped to a chat's project. No path means another project is connected."""
+
+    project_path: str | None
+    project_name: str | None = None
+    multiple_editors: bool = False
 
 
 class UnityMCPManager:
@@ -1266,11 +1274,13 @@ class UnityMCPManager:
                        consecutive_failures=self._diag_health_fails, timeout_s=timeout)
         return healthy
 
-    async def check_unity_connected(self) -> bool:
-        """Unity Editor'ün (plugin) sunucuya bağlı olup olmadığını kontrol eder."""
+    async def check_unity_connected(
+        self, *, workspace: str | None = None
+    ) -> bool | UnityProjectConnection:
+        """Scope the link to a workspace when roots are available, else return the server-wide flag."""
         if unity_mcp_disabled():
             return False
-        connected = False
+        instances = []
         error = None
         try:
             async with httpx.AsyncClient() as client:
@@ -1279,8 +1289,7 @@ class UnityMCPManager:
                     headers=self.api_headers(), timeout=2.0
                 )
                 if res.status_code == 200:
-                    data = res.json()
-                    connected = bool(data.get("instances"))
+                    instances = res.json().get("instances") or []
                 else:
                     error = f"http_{res.status_code}"
         except httpx.ConnectError:
@@ -1289,8 +1298,23 @@ class UnityMCPManager:
             error = "timeout"
         except Exception:
             error = "other"
+        connected = bool(instances)
         self._note_unity_link(connected, error)
-        return connected
+        if workspace is None or not isinstance(instances, list):
+            return connected
+
+        all_named = True
+        for instance in instances:
+            path = instance.get("project_path") if isinstance(instance, dict) else None
+            if not isinstance(path, str) or not path.strip():
+                all_named = False  # an older bridge: it may be this very project
+                continue
+            if workspace and unity_project_presence._same_dir(path, workspace):
+                name = instance.get("project")
+                if not isinstance(name, str) or not name.strip():
+                    name = os.path.basename(os.path.normpath(path)) or path
+                return UnityProjectConnection(path, name, len(instances) > 1)
+        return UnityProjectConnection(None) if instances and all_named else connected
 
     def _note_unity_link(self, connected: bool, error: Optional[str]) -> None:
         """Log the editor link to the diag file only when it changes."""

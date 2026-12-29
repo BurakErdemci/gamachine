@@ -240,7 +240,7 @@ def test_unity_mapping_checks_once_with_two_second_overall_timeout(monkeypatch, 
 def test_unity_timeout_actually_cancels_a_stalled_check(monkeypatch):
     async def scenario():
         cancelled = asyncio.Event()
-        async def check():
+        async def check(*, workspace):
             try:
                 await asyncio.Event().wait()
             finally:

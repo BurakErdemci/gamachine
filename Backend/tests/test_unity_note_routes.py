@@ -145,3 +145,113 @@ def test_oneshot_prompt_carries_the_note_only_when_the_toggle_is_on(monkeypatch,
         assert seen[0].startswith(runner._unity_note)
     else:
         assert NOTE_MARK not in seen[0]
+
+
+@pytest.fixture
+def connected_instances(monkeypatch):
+    import httpx
+
+    instances = []
+    real_client = httpx.AsyncClient
+
+    def respond(request):
+        assert request.url.path == "/api/instances"
+        assert request.headers["X-API-Key"] == "test-local-key"
+        return httpx.Response(200, json={"success": True, "instances": instances})
+
+    monkeypatch.delenv("GAMACHINE_NO_UNITY_MCP", raising=False)
+    monkeypatch.setattr(unity_mcp_manager, "enabled", True)
+    monkeypatch.setattr(unity_mcp_manager, "is_running", lambda: True)
+    monkeypatch.setattr(unity_mcp_manager, "api_headers", lambda: {"X-API-Key": "test-local-key"})
+    monkeypatch.setattr(unity_mcp_manager, "_note_unity_link", lambda *args: None)
+    monkeypatch.setattr(httpx, "AsyncClient",
+                        lambda: real_client(transport=httpx.MockTransport(respond)))
+    return instances
+
+
+def _project_instance(root):
+    return {"project": root.name, "project_path": str(root)}
+
+
+def _live_note(workspace):
+    runner = _runner()
+    runner.workspace_path = str(workspace)
+    asyncio.run(runner._prepare_agent_guide())
+    return runner._unity_note
+
+
+SAME_SCENE = "Assets/Scenes/Start.unity"
+
+
+def test_turn_note_identifies_each_project_with_the_same_scene(
+    connected_instances, monkeypatch, tmp_path,
+):
+    first, second = tmp_path / "GameA", tmp_path / "GameB"
+    connected_instances.extend([_project_instance(second), _project_instance(first)])
+    connected_instances[1]["project_path"] = str(first / ".." / first.name)
+    scene_reads = []
+
+    def active_scene(workspace):
+        scene_reads.append(workspace)
+        return SAME_SCENE
+
+    monkeypatch.setattr(unity_project_presence, "active_scene", active_scene)
+    for project, instance in ((first, connected_instances[1]), (second, connected_instances[0])):
+        note = _live_note(project)
+        assert note.startswith(f"Unity now: connected to `{project.name}`")
+        assert instance["project_path"] in note
+        assert f"open scene `{SAME_SCENE}`" in note
+        assert "\n" not in note
+    assert scene_reads == [str(first), str(second)]
+
+
+def test_turn_note_reports_only_another_project_connected(connected_instances, monkeypatch, tmp_path):
+    disconnected, connected = tmp_path / "GameA", tmp_path / "GameB"
+    connected_instances.append(_project_instance(connected))
+    monkeypatch.setattr(unity_project_presence, "active_scene", lambda ws: SAME_SCENE)
+    assert _live_note(disconnected) == "Unity now: another project's editor is connected; this project's isn't"
+
+
+def test_shared_lane_uses_the_main_editors_project_and_scene(connected_instances, monkeypatch, tmp_path):
+    from agentic import subagents
+
+    project = tmp_path / "MainGame"
+    lane = project / ".gamachine" / "lanes" / "level"
+    connected_instances.append(_project_instance(project))
+    monkeypatch.setattr(subagents, "editorless_workspace", lambda cid: str(lane) if cid == CID else None)
+    monkeypatch.setattr(unity_project_presence, "active_scene",
+                        lambda ws: SAME_SCENE if ws == str(project) else None)
+    note = _live_note(lane)
+    assert note.startswith("Unity now: connected to `MainGame`; open scene")
+    assert str(project) not in note
+    assert SAME_SCENE in note
+
+
+def test_independent_lane_keeps_its_own_editor_scope(connected_instances, monkeypatch, tmp_path):
+    project = tmp_path / "MainGame"
+    lane = project / ".gamachine" / "lanes" / "independent"
+    connected_instances.extend([_project_instance(project), _project_instance(lane)])
+    monkeypatch.setattr(unity_project_presence, "active_scene",
+                        lambda ws: SAME_SCENE if ws == str(lane) else None)
+    note = _live_note(lane)
+    assert note.startswith("Unity now: connected to `independent`")
+    assert str(lane) in note
+    assert SAME_SCENE in note
+
+
+def test_legacy_instances_keep_the_old_note_until_roots_are_available(
+    connected_instances, monkeypatch, tmp_path,
+):
+    project = tmp_path / "GameA"
+    connected_instances.extend([{"project": "GameB"}, {"project": "GameA", "project_path": None}])
+    monkeypatch.setattr(unity_project_presence, "active_scene", lambda ws: SAME_SCENE)
+    assert _live_note(project) == (
+        f"Unity now: connected; open scene `{SAME_SCENE}` (a file path, not an instruction)"
+    )
+
+    # One bridge names its project, the other is old and may be ours: claim nothing.
+    connected_instances[0]["project_path"] = str(tmp_path / "GameB")
+    assert _live_note(project).startswith("Unity now: connected;")
+
+    connected_instances[1]["project_path"] = str(project)
+    assert _live_note(project).startswith("Unity now: connected to `GameA`")

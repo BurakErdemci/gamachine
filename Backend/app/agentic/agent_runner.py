@@ -1959,19 +1959,46 @@ class AgentRunner:
         self._ctx_used = 0
 
     async def _prepare_agent_guide(self) -> None:
-        from unity_ai_mcp.unity_mcp_manager import unity_mcp_manager
+        from agentic import subagents
         from unity_ai_mcp import unity_project_presence
+        from unity_ai_mcp.unity_mcp_manager import UnityProjectConnection, unity_mcp_manager
 
         # The guide follows the Unity MCP toggle (`enabled`), never the live
         # state: the server dying or restarting, a dropped bridge or the open
         # scene change mid-work, and a changed guide rebuilds the CLI session.
         # The live state goes out as a per-turn note instead.
         toggle_on = bool(unity_mcp_manager.enabled)
+        workspace_path = getattr(self, "workspace_path", None)
+        scene_workspace = workspace_path
         unity_state = "off"
-        if unity_mcp_manager.is_running():
+        project_name = project_path = None
+        if toggle_on and unity_mcp_manager.is_running():
             unity_state = "not_responding"
+            editor_workspace = workspace_path
+            main_project = scene_mode.project_of(workspace_path)
+            if main_project != workspace_path:
+                try:
+                    lane = subagents.editorless_workspace(getattr(self, "conversation_id", None))
+                    if lane and unity_project_presence._same_dir(lane, workspace_path):
+                        editor_workspace = main_project
+                except Exception as exc:
+                    logger.debug("Unity lane scope could not be read: %s", exc)
+
             try:
-                if await asyncio.wait_for(unity_mcp_manager.check_unity_connected(), timeout=2.0):
+                connection = await asyncio.wait_for(
+                    unity_mcp_manager.check_unity_connected(workspace=editor_workspace or ""),
+                    timeout=2.0,
+                )
+                if isinstance(connection, UnityProjectConnection):
+                    if connection.project_path is None:
+                        unity_state = "other_project"
+                    else:
+                        unity_state = "connected"
+                        scene_workspace = editor_workspace
+                        project_name = connection.project_name
+                        if connection.multiple_editors:
+                            project_path = connection.project_path
+                elif connection:
                     unity_state = "connected"
             except Exception:
                 pass
@@ -1981,13 +2008,16 @@ class AgentRunner:
             logger.warning("Agent guide addendum could not be read: %s", exc)
             addendum = None
         scene = None
-        if getattr(self, "workspace_path", None):
+        if unity_state == "connected" and scene_workspace:
             try:
-                scene = await asyncio.to_thread(unity_project_presence.active_scene, self.workspace_path)
+                scene = await asyncio.to_thread(unity_project_presence.active_scene, scene_workspace)
             except Exception as exc:
                 logger.debug("Unity active scene could not be read: %s", exc)
         language = getattr(self, "language", "tr")
-        self._unity_note = agent_guide.unity_note(language, unity_state, scene) if toggle_on else ""
+        self._unity_note = (
+            agent_guide.unity_note(language, unity_state, scene, project_name=project_name, project_path=project_path)
+            if toggle_on else ""
+        )
         mode = getattr(self, "generation_mode", None)
         if mode not in ("auto", "balanced"):
             try:
@@ -1996,7 +2026,6 @@ class AgentRunner:
             except Exception:
                 mode = "balanced"
         self._mode_note = agent_guide.mode_note(language, mode, toggle_on)
-        workspace_path = getattr(self, "workspace_path", None)
         current_scene_mode = None
         if workspace_path:
             try:

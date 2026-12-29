@@ -104,3 +104,21 @@ def test_a_project_open_nowhere_is_refused_and_nothing_is_sent(route):
     assert response.status_code == 409
     assert response.json()["error"] == "Unity'de bu proje açık değil: GameA."
     assert sent == []
+
+
+def test_instances_report_registered_paths_and_allow_an_older_bridge(route):
+    client, registry, _ = route
+    _register(registry, ("sB", "GameB", "/projects/GameB"), ("sA", "GameA", "/projects/GameA"),
+              ("sOld", "Legacy", None))
+    response = client.get("/api/instances", headers=HEADERS)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["success"] is True
+    by_id = {instance["session_id"]: instance for instance in body["instances"]}
+    assert {sid: instance.get("project_path") for sid, instance in by_id.items()} == {
+        "sA": "/projects/GameA",
+        "sB": "/projects/GameB",
+        "sOld": None,
+    }
+    assert by_id["sA"]["project"] == "GameA"
+    assert by_id["sA"]["hash"] == "hashGameA"
