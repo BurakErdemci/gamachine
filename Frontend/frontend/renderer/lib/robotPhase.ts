@@ -1,4 +1,4 @@
-import type { Helper, HelperLastStep } from '../hooks/home/useHelpers';
+import type { Helper, HelperLastStep, HelperWait } from '../hooks/home/useHelpers';
 import type { ToolCallEntry } from '../components/home/types';
 import type { TKey } from './i18n';
 import { CLI_GROUPS } from '../components/home/providerGroups';
@@ -152,6 +152,33 @@ export function leadPhase({ waiting, playing, writing, detail, running }: {
 /** Silent for this long outside a step: "thinking" would be a guess. */
 export const SILENT_S = 90;
 
+const WAIT_WORD: Record<HelperWait['for'], TKey> = {
+  play: 'helper.wait.play',
+  scene_visit: 'helper.wait.scene',
+  memory: 'helper.wait.memory',
+};
+
+/** The holder's time is the elapsed editor use reported by the backend. */
+export function helperWaitText(wait: HelperWait | null | undefined, t: (key: TKey, values?: Doing['values']) => string): string | null {
+  if (!wait) return null;
+  const kind = wait.for;
+  if (kind === 'memory') return t(WAIT_WORD.memory);
+  if (kind !== 'play' && kind !== 'scene_visit') return null;
+
+  const position = wait.position ?? 0;
+  const key = position <= 0 ? WAIT_WORD[kind] : kind === 'play' ? 'helper.wait.playQueue' : 'helper.wait.sceneQueue';
+  const parts = [t(key, { n: position })];
+  const holder = stripBidi(wait.holder ?? '').trim();
+  if (holder) {
+    parts.push(t('helper.wait.holder', { name: holder }));
+    if (typeof wait.held_s === 'number' && wait.held_s >= 0) {
+      parts.push(wait.held_s < 60 ? t('helper.wait.seconds', { n: Math.floor(wait.held_s) })
+        : t('time.m', { m: Math.floor(wait.held_s / 60) }));
+    }
+  }
+  return parts.join(' · ');
+}
+
 /** One helper, from the record the backend keeps of it. */
 export function helperDoing(h: Pick<Helper, 'status' | 'chat_id' | 'progress' | 'stale'>, asking?: ReadonlySet<number>): Doing {
   if (h.stale) return { phase: 'idle', key: 'helper.st.stale' };
@@ -162,6 +189,10 @@ export function helperDoing(h: Pick<Helper, 'status' | 'chat_id' | 'progress' | 
   const p = h.progress;
   if (asking?.has(h.chat_id) || p?.phase === 'waiting_approval') return { phase: 'ask', key: 'crew.asks' };
   if (h.status === 'idle') return p?.phase === 'queued' ? { phase: 'wait', key: 'crew.queued' } : { phase: 'idle', key: 'helper.st.idle' };
+  const resource = p?.wait?.for;
+  if (resource === 'play' || resource === 'scene_visit' || resource === 'memory') {
+    return { phase: 'wait', key: WAIT_WORD[resource] };
+  }
   switch (p?.phase) {
     case 'queued': return { phase: 'wait', key: 'crew.queued' };
     case 'waiting_background': return { phase: 'wait', key: 'helper.doing.background' };

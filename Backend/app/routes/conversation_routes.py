@@ -376,6 +376,28 @@ def _live_context_reading(conv_id: int, family: str | None, provider_type: str |
         return None
 
 
+def _helper_context_reading(db, row: dict) -> dict | None:
+    child = row["child_conv"]
+    from agentic.agent_runner import api_context_reading
+
+    # Rows keep the model chosen at spawn. Only read the child's current choice
+    # from the DB when a provider has a reading that could actually be displayed.
+    if api_context_reading(child) is None and not any(
+            _live_context_reading(child, family) is not None
+            for family in ("claude", "codex", "opencode")):
+        return None
+
+    try:
+        pair = db.get_conversation_model(child)
+    except Exception:
+        logger.debug("[subagents] context model of chat %s unavailable", child, exc_info=True)
+        return None
+    if pair is None:
+        return None
+    provider, model = pair
+    return _live_context_reading(child, chat_model.cli_family(provider, model), provider, model)
+
+
 def _current_pair(db, user_id, conv_id: int) -> tuple:
     """The chat's current (provider_type, model_name), (None, None) when unresolved."""
     try:
@@ -412,7 +434,7 @@ def _context_usage_payload(db, conv_id: int, last_usage: dict | None = None,
         "percent": percent,
         "total_chars": total_chars,
         "max_chars": _MAX_CONTEXT_CHARS,
-        "should_compact": percent >= 85,
+        "should_compact": percent >= subagents.CONTEXT_WARNING_PERCENT,
         "message_count": len(all_msgs),
         "estimated": True,
     }
@@ -426,7 +448,7 @@ def _context_usage_payload(db, conv_id: int, last_usage: dict | None = None,
         percent = min(100, round(reading["percent"]))
         payload.update({
             "percent": percent,
-            "should_compact": percent >= 85,
+            "should_compact": percent >= subagents.CONTEXT_WARNING_PERCENT,
             "estimated": False,
             "real": {
                 "used": _fmt_tokens(reading["used"]),
@@ -3608,7 +3630,8 @@ Max 300 kelime. Türkçe yaz.
         return await manager.release_idle_session(child_id, idle_s, blocked)
 
     subagents.configure(db, stop_child=_stop_subagent_chat, resume_child=_resume_subagent_chat,
-                        release_child=_release_subagent_chat)
+                        release_child=_release_subagent_chat,
+                        read_context=lambda row: _helper_context_reading(db, row))
 
     async def list_slash_commands(provider: str = "claude") -> dict:
         """Chat'te '/' autocomplete + Skills galerisi için komut/skill kataloğu.

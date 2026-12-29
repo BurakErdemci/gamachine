@@ -319,3 +319,18 @@ describe('the way to the robots', () => {
     expect(screen.getByTestId('crew-pill').dataset.attn).toBe('1')
   })
 })
+
+it('shows measured memory and resource waits for each crew member', () => {
+  render(<CrewScreen {...props({ helpers: [
+    helper(1, { context: { percent: 62, used: 6200, window: 10000 },
+      progress: { phase: 'running_tool', idle_s: 160, wait: { for: 'play', holder: 'Ada', position: 2, held_s: 40 } } }),
+    helper(2, { context: null, progress: { phase: 'lane_starting', wait: { for: 'memory', remaining_s: 300 } } }),
+  ] })} />)
+  expect(within(place('1')).getByTestId('helper-context').textContent).toBe('Hafıza%62')
+  expect(within(place('1')).queryByTestId('helper-context')?.querySelector('[data-should-compact]')).toBeNull()
+  expect(within(place('2')).queryByTestId('helper-context')).toBeNull()
+  expect(screen.getByRole('heading', { level: 2 }).textContent).toBe('Unity sırası 2. · Ada kullanıyor · 40 sn')
+  fireEvent.click(place('2').querySelector('button')!)
+  expect(screen.getByRole('heading', { level: 2 }).textContent).toBe('Bellek boşalmasını bekliyor')
+  expect(place('2').dataset.phase).toBe('wait')
+})

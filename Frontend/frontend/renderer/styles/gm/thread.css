@@ -1578,13 +1578,17 @@ details.script-code .code-body { margin-top: 6px; padding: 10px 12px; border-rad
 .crew-chip.is-open { box-shadow: inset 0 0 0 var(--line-w) var(--paper-line-strong); }
 .crew-chip[data-s="asks"] { box-shadow: inset 0 0 0 var(--line-w) var(--accent); }
 .crew-chip-top { display: flex; align-items: center; gap: 7px; min-height: 20px; padding-right: 4px; color: inherit; text-align: left; }
-.crew-chip > .crew-doing { grid-column: 1 / -1; }
+.crew-chip > :is(.crew-doing, .helper-context) { grid-column: 1 / -1; }
+.helper-context.strip-item { gap: 5px; padding: 0; font-size: 11.5px; background: none; }
+.crew-chip > .helper-context { justify-self: start; margin-left: 23px; }
+.helper-context .strip-alert { width: 4px; height: 4px; }
 .crew-chip .nm { font-weight: 600; }
 .crew-x { width: 20px; height: 20px; display: inline-grid; place-items: center; border-radius: var(--radius-sm); color: var(--ink-faint); flex: none; }
 .crew-x:hover { background: var(--paper-line); color: var(--ink); }
 .crew-x .ic { width: 12px; height: 12px; fill: currentColor; stroke: none; }
 .crew-doing { display: inline-flex; align-items: center; gap: 5px; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: 11.5px; line-height: 1.4; color: var(--ink-faint); padding-left: 23px; }
+.crew-doing[data-wait] { white-space: normal; overflow-wrap: anywhere; }
 .crew-doing .ic { width: 12px; height: 12px; flex: none; }
 .crew-doing[data-tone="stale"] { color: var(--ink-dim); }
 .crew-doing[data-tone="stale"] .ic { color: var(--accent-text); }
@@ -1632,9 +1636,10 @@ details.script-code .code-body { margin-top: 6px; padding: 10px 12px; border-rad
 .crew-list .nm-cell .nm { color: var(--ink); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .crew-list .md { color: var(--ink-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
 .crew-list .acts { justify-content: flex-end; gap: 2px; }
-.crew-list > div > span.doing-row { grid-column: 1 / -1; display: flex; gap: 10px; min-width: 0; padding: 0 0 6px 23px; border-bottom: var(--line-w) solid var(--paper-line); }
+.crew-list > div > span.doing-row { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 2px 10px; min-width: 0; padding: 0 0 6px 23px; border-bottom: var(--line-w) solid var(--paper-line); }
 .crew-list > div:last-child > span.doing-row { border-bottom: 0; }
 .doing-row .crew-doing { padding-left: 0; max-width: none; flex: none; }
+.doing-row .crew-doing[data-wait] { max-width: 100%; }
 .crew-said { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--ink-faint); font-style: italic; }
 .crew-act { padding: 1px 7px; border-radius: var(--radius-sm); color: var(--ink-dim); }
 .crew-act:hover { background: var(--paper-sunk); color: var(--ink); }

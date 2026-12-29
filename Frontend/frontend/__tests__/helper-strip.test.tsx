@@ -10,6 +10,7 @@ import { render, screen, cleanup, fireEvent, renderHook, act } from '@testing-li
 import { HelperStrip, STRIP_OPEN_KEY, doingLine } from '../renderer/components/home/HelperStrip'
 import { parseHelperList, useHelpers, type Helper } from '../renderer/hooks/home/useHelpers'
 import { aktifDilAyarla, cevir } from '../renderer/lib/i18n'
+import { helperWaitText } from '../renderer/lib/robotPhase'
 
 const NOW = 1_764_090_000_000
 
@@ -240,4 +241,42 @@ describe('helper list from the backend', () => {
     await act(async () => { vi.advanceTimersByTime(20000); await Promise.resolve() })
     expect(http.get.mock.calls.length).toBe(mounted + 2)
   })
+})
+
+describe('helper memory and resource waits', () => {
+  it('shows measured memory only and warns at 85%', () => {
+    const rows = parseHelperList({ agents: [
+      helper({ name: 'Ada', context: { percent: 85, used: 8500, window: 10000 } }),
+      helper({ name: 'Ece', context: null }),
+      helper({ name: 'Can' }),
+    ] }).helpers
+    strip(rows)
+    const gauge = screen.getByTestId('helper-context')
+    expect(gauge.textContent).toBe('Memory85%')
+    expect(gauge.querySelector('[data-should-compact]')).not.toBeNull()
+    expect(screen.getByTestId('helper-chip-Ece').querySelector('[data-testid="helper-context"]')).toBeNull()
+    expect(screen.getByTestId('helper-chip-Can').querySelector('[data-testid="helper-context"]')).toBeNull()
+  })
+
+  it.each([
+    ['play', 'Unity queue #2 · Ada is using it · 40 s', 'Unity sırası 2. · Ada kullanıyor · 40 sn'],
+    ['scene_visit', 'Waiting to visit the scene · queue #2 · Ada is using it · 40 s', 'Sahne ziyareti bekliyor · sıra 2. · Ada kullanıyor · 40 sn'],
+    ['memory', 'Waiting for memory to free up', 'Bellek boşalmasını bekliyor'],
+  ] as const)('names a %s wait in both languages without an idle warning', (kind, en, tr) => {
+    const h = helper({ name: 'Bekleyen', progress: { phase: 'running_tool', idle_s: 180,
+      wait: { for: kind, position: 2, holder: 'Ada', held_s: 40, remaining_s: 300 } } })
+    const view = strip([h])
+    expect(screen.getByTestId('helper-doing').textContent).toBe(en)
+    expect(screen.getByTestId('helper-doing').dataset.tone).toBeUndefined()
+    view.unmount()
+    aktifDilAyarla('tr')
+    strip([h])
+    expect(screen.getByTestId('helper-doing').textContent).toBe(tr)
+  })
+})
+
+it('counts a long hold of the editor in minutes', () => {
+  const words = (key: string, v?: Record<string, unknown>) => `${key}${v ? JSON.stringify(v) : ''}`
+  expect(helperWaitText({ for: 'play', position: 1, holder: 'Ada', held_s: 245 }, words as never)).toContain('time.m{"m":4}')
+  expect(helperWaitText({ for: 'play', position: 1, holder: 'Ada', held_s: 59 }, words as never)).toContain('helper.wait.seconds{"n":59}')
 })

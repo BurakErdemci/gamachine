@@ -4,7 +4,8 @@ import { stripBidi } from '../../lib/modelText';
 import { modelFamily } from '../../lib/modelFamily';
 import { ModelLogo } from '../ui/ModelLogos';
 import { isScriptTool } from '../../lib/scriptReply';
-import type { FuseState, Helper } from '../../hooks/home/useHelpers';
+import { helperWaitText } from '../../lib/robotPhase';
+import type { FuseState, Helper, HelperContext } from '../../hooks/home/useHelpers';
 
 type T = (key: any, values?: Record<string, string | number>) => string;
 
@@ -53,7 +54,34 @@ export const StatusLamp = ({ status, t }: { status: HelperShown; t: T }) => (
   <span className="st" data-s={status} data-testid="helper-status"><span className="st-l" aria-hidden="true" />{t(STATUS_WORD[status])}</span>
 );
 
-export interface DoingLine { text: string; tone?: 'asks' | 'stale' | 'bad'; stale?: boolean }
+// This is the same compaction threshold used by the context usage endpoint.
+const CONTEXT_WARNING_PERCENT = 85;
+
+export const HelperContextGauge = ({ context }: { context?: HelperContext | null }) => {
+  const { t, lang } = useLang();
+  if (!context || !Number.isFinite(context.percent) || context.percent < 0 || context.percent > 100
+      || !Number.isInteger(context.used) || context.used < 0 || !Number.isInteger(context.window) || context.window <= 0) return null;
+
+  const { percent, used, window } = context;
+  const warning = percent >= CONTEXT_WARNING_PERCENT;
+  const energy = Math.round(percent / 20);
+  const label = t('strip.memory');
+  const fullness = t('strip.pct', { yuzde: percent });
+  const title = `${label} ${fullness} · ${used.toLocaleString(lang)}/${window.toLocaleString(lang)}`;
+  return (
+    <span className="strip-item strip-memory helper-context" data-level={warning ? 'full' : 'ok'}
+      data-testid="helper-context" title={title}>
+      <span className="helper-context-label">{label}</span>
+      <span className="energy" aria-hidden="true">
+        {Array.from({ length: 5 }, (_, i) => <i key={i} className={i < energy ? 'on' : undefined} />)}
+      </span>
+      <b className="num">{fullness}</b>
+      {warning && <span className="strip-alert" data-should-compact aria-hidden="true" />}
+    </span>
+  );
+};
+
+export interface DoingLine { text: string; tone?: 'asks' | 'stale' | 'bad'; stale?: boolean; waiting?: boolean }
 
 /**
  * The "what is it doing" line (INFO_DESIGN.md D6). `drift` is the seconds since the record was
@@ -71,6 +99,8 @@ export function doingLine(h: Helper, t: T, drift = 0, asking?: ReadonlySet<numbe
     return { text: `${t('helper.doing.asks')} · ${clock(waited)}`, tone: 'asks' };
   }
   if (h.status === 'running' || (h.status === 'idle' && p?.phase === 'queued')) {
+    const wait = helperWaitText(p?.wait, t);
+    if (wait) return { text: wait, waiting: true };
     if (p?.phase === 'waiting_background') return { text: t('helper.doing.background') };
     if (p?.phase === 'queued') return { text: t('helper.doing.queued') };
     if (p?.phase === 'lane_failed') {
@@ -134,7 +164,7 @@ const saveOpen = (open: boolean) => {
 };
 
 export const Doing = ({ line }: { line: DoingLine }) => (
-  <span className="crew-doing" data-tone={line.tone} data-testid="helper-doing">
+  <span className="crew-doing" data-tone={line.tone} data-wait={line.waiting || undefined} data-testid="helper-doing">
     {line.stale && <ClockIc />}{line.text}
   </span>
 );
@@ -172,7 +202,7 @@ const HelperPop = ({ h, t, drift, asking, onOpen, onStop }: {
         <span className="crew-pop-v num">{clock(p.elapsed_s + (h.status === 'running' ? drift : 0))}</span>
       </>}
       {p?.last_said && <><span className="crew-pop-k">{t('helper.pop.said')}</span><span className="crew-pop-v">“{stripBidi(p.last_said)}”</span></>}
-      {idle != null && <>
+      {idle != null && !p?.wait && <>
         <span className="crew-pop-k">{t('helper.pop.activity')}</span>
         <span className="crew-pop-v num" data-tone={idle >= IDLE_WARN_S ? 'stale' : undefined}>
           {idle < 5 ? t('helper.pop.justNow') : t('helper.pop.ago', { t: idle < 60 ? `${Math.floor(idle)} s` : `${Math.round(idle / 60)} min` })}
@@ -210,6 +240,7 @@ const Chip = ({ h, t, drift, asking, open, onOpen, onStop }: {
           onClick={onStop}><StopIc /></button>
       )}
       {line && <Doing line={line} />}
+      <HelperContextGauge context={h.context} />
       {pop && <HelperPop h={h} t={t} drift={drift} asking={asking} onOpen={onOpen} onStop={onStop} />}
     </span>
   );
@@ -345,8 +376,9 @@ export const HelperStrip = ({ helpers, fetchedAt, fuse, asking, openAgentId, onO
                       onClick={() => onStop(h.agent_id)}><StopIc /></button>
                   )}
                 </span>
-                {(line || said) && (
+                {(line || said || h.context) && (
                   <span className="doing-row">
+                    <HelperContextGauge context={h.context} />
                     {line && <Doing line={line} />}
                     {said && <span className="crew-said">“{stripBidi(said)}”</span>}
                   </span>

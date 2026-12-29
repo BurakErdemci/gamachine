@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import math
 import re
 import logging
 import os
@@ -127,6 +128,12 @@ _STOP_CHILD: Optional[Callable[[int], Awaitable[None]]] = None
 ReleaseAttempt = bool | asyncio.Task[bool]
 _RELEASE_CHILD: Optional[Callable[[int, float], Awaitable[ReleaseAttempt]]] = None
 _RESUME_CHILD: Optional[Callable[[int], None]] = None
+_READ_CONTEXT: Optional[Callable[[dict], Optional[dict]]] = None
+CONTEXT_WARNING_PERCENT = 85
+_CONTEXT_WARNING = ("This helper's memory is nearly full: for further work, start a fresh helper "
+                    "with a handover brief covering completed work, open work, files and decisions.")
+# Child -> whether its current high reading has been reported to the parent.
+_CONTEXT_ALERTS: Dict[int, bool] = {}
 _LOCK = threading.Lock()
 # Automatic parent turns started by results since the last progress.
 _FUSE: Dict[int, int] = {}
@@ -214,6 +221,7 @@ def _clear_state_locked() -> None:
     _FUSE_NOTED.clear()
     _PAUSED.clear()
     _OPEN_FAILS.clear()
+    _CONTEXT_ALERTS.clear()
     _PROGRESS.clear()
     for pending in _TURN_END_TASKS.values():
         if not pending.done() and not pending.get_loop().is_closed():
@@ -251,12 +259,14 @@ def _merging_error(lane_name: str) -> SubagentError:
 
 def configure(db: Any, *, stop_child: Optional[Callable[[int], Awaitable[None]]] = None,
               resume_child: Optional[Callable[[int], None]] = None,
-              release_child: Optional[Callable[[int, float], Awaitable[ReleaseAttempt]]] = None) -> None:
+              release_child: Optional[Callable[[int, float], Awaitable[ReleaseAttempt]]] = None,
+              read_context: Optional[Callable[[dict], Optional[dict]]] = None) -> None:
     """Bind the database and the router's hooks (at router creation, once per
     process in the app). Sub-agents left `running` by a previous run are
     marked `interrupted`: nothing reruns them by itself."""
-    global _DB, _STOP_CHILD, _RESUME_CHILD, _RELEASE_CHILD
+    global _DB, _STOP_CHILD, _RESUME_CHILD, _RELEASE_CHILD, _READ_CONTEXT
     _DB, _STOP_CHILD, _RESUME_CHILD, _RELEASE_CHILD = db, stop_child, resume_child, release_child
+    _READ_CONTEXT = read_context
     with _LOCK:
         _clear_state_locked()
     from agentic import cards
@@ -1713,6 +1723,27 @@ def row_pictures(row: dict) -> list:
         return [dict(p) for p in rec["pictures"]] if rec is not None else []
 
 
+def row_context(row: dict) -> Optional[dict]:
+    """Read the helper's measured token window without opening a session."""
+    if _READ_CONTEXT is None:
+        return None
+    child = row["child_conv"]
+    reading = _READ_CONTEXT(row)
+    if not isinstance(reading, dict):
+        return None
+    percent, used, window = (reading.get(key) for key in ("percent", "used", "window"))
+    if (type(percent) not in (float, int) or not math.isfinite(percent) or percent < 0
+            or type(used) is not int or used < 0 or type(window) is not int or window <= 0):
+        return None
+    percent = min(100, round(percent))
+    with _LOCK:
+        if percent < CONTEXT_WARNING_PERCENT:
+            _CONTEXT_ALERTS.pop(child, None)
+        else:
+            _CONTEXT_ALERTS.setdefault(child, False)
+    return {"percent": percent, "used": used, "window": window}
+
+
 def list_text(parent: int, rows: Optional[list] = None) -> str:
     if rows is None:
         rows = _DB.list_subagents(parent)
@@ -1732,6 +1763,9 @@ def list_text(parent: int, rows: Optional[list] = None) -> str:
                 line += " - released; agent_message continues it"
             elif manager.has_live_session(cid):
                 line += " - session open; agent_close frees it"
+        context = r["context"] if "context" in r else row_context(r)
+        if context is not None:
+            line += f" - memory {context['percent']} %"
         if r.get("last_result"):
             line += f" - {_preview(r['last_result'])}"
         lines.append(line)
@@ -1743,7 +1777,7 @@ def list_text(parent: int, rows: Optional[list] = None) -> str:
 
 def result(parent: int, agent_id: Any) -> dict:
     row = _own_row(parent, agent_id)
-    summary = {**row, "chat_id": row["child_conv"]}
+    summary = {**row, "chat_id": row["child_conv"], "context": row_context(row)}
     head = f"Sub-agent #{row['id']} \"{row['name']}\" ({row['model_name']}), {row['status']}:\n"
     op = _DB.lane_operation(row["child_conv"])
     if op and op["receipt"] is None:
@@ -1895,6 +1929,7 @@ def forget_progress(conv: int) -> None:
     forget_released(conv)
     with _LOCK:
         _PROGRESS.pop(conv, None)
+        _CONTEXT_ALERTS.pop(conv, None)
         _LANE_STARTED.pop(conv, None)
         _LANE_FAILED.pop(conv, None)
 
@@ -2419,9 +2454,12 @@ def _deliver(row: dict, body: str, note: str = "", *, first: bool = False) -> bo
         quotes = ", ".join(json.dumps(_one_line(words, USER_QUOTE_CHARS), ensure_ascii=False)
                            for _, words in reversed(excerpts))
         user_note = f"\nThe user wrote to this helper directly: {quotes}"
-    text = format_result(row, body, note, user_note)
+    row_context(row)
     pending_before = _DB.count_turn_inputs(parent) > 0
     with _LOCK:
+        warn = _CONTEXT_ALERTS.get(child) is False
+        context_note = f"\n{_CONTEXT_WARNING}" if warn else ""
+        text = format_result(row, body, note, user_note + context_note)
         paused = parent in _PAUSED
         held = paused or (not pending_before and _FUSE.get(parent, 0) >= FUSE_LIMIT)
         first_hold = held and not paused and parent not in _FUSE_NOTED
@@ -2430,6 +2468,8 @@ def _deliver(row: dict, body: str, note: str = "", *, first: bool = False) -> bo
         if held:
             mid = _DB.add_message(parent, "system", text)
             _DB.add_held_result(parent, mid)
+            if warn:
+                _CONTEXT_ALERTS[child] = True
             if excerpts:
                 _DB.mark_helper_user_messages_reported(child, excerpts[0][0])
             if row["status"] != RUNNING:
@@ -2449,6 +2489,10 @@ def _deliver(row: dict, body: str, note: str = "", *, first: bool = False) -> bo
     except Exception:
         logger.exception("[subagents] result of #%s not accepted by chat %s", row["id"], parent)
         return False
+    if warn and status in ("started", "queued"):
+        with _LOCK:
+            if child in _CONTEXT_ALERTS:
+                _CONTEXT_ALERTS[child] = True
     if excerpts:
         _DB.mark_helper_user_messages_reported(child, excerpts[0][0])
     # A result that rides inputs already pending joins their turn; any other
@@ -2585,8 +2629,8 @@ def claude_server_entry(conversation_id: Any) -> Optional[Dict[str, Any]]:
 
 def reset() -> None:
     """Tests: forget the bound database and the fuse."""
-    global _DB, _STOP_CHILD, _RESUME_CHILD, _RELEASE_CHILD
-    _DB, _STOP_CHILD, _RESUME_CHILD, _RELEASE_CHILD = None, None, None, None
+    global _DB, _STOP_CHILD, _RESUME_CHILD, _RELEASE_CHILD, _READ_CONTEXT
+    _DB, _STOP_CHILD, _RESUME_CHILD, _RELEASE_CHILD, _READ_CONTEXT = None, None, None, None, None
     scene_ownership.reset()
     with _LOCK:
         _clear_state_locked()

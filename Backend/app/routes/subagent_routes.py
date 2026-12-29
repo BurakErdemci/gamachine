@@ -203,6 +203,7 @@ def create_subagent_router(db: Any,
             raise HTTPException(status_code=403, detail=_DEPTH)
         for row in rows:
             row["progress"] = subagents.row_progress(row)
+            row["context"] = subagents.row_context(row)
             row["pictures"] = [] if row["older"] or row["dismissed"] else subagents.row_pictures(row)
             row.pop("queued_input", None)
         return {"agents": rows, "fuse": subagents.fuse_state(conversation_id, held=state[3]),
@@ -229,6 +230,7 @@ def create_subagent_router(db: Any,
             conversation_id if older else None, page)
         for row in rows:
             full = subagents.row_progress(row)
+            row["context"] = subagents.row_context(row)
             row["progress"] = full and {k: full.get(k) for k in _ROW_PROGRESS}
             if full and "wait" in full:
                 row["progress"]["wait"] = full["wait"]

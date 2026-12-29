@@ -16,7 +16,17 @@ export type HelperPhase = 'thinking' | 'writing' | 'running_tool' | 'waiting_app
 export interface HelperStep { tool: string; target?: string | null; seconds?: number | null }
 export interface HelperLastStep { tool: string; target?: string | null; ok?: boolean; seconds?: number | null }
 
+export interface HelperContext { percent: number; used: number; window: number }
+export interface HelperWait {
+  for: 'play' | 'scene_visit' | 'memory';
+  holder?: string | null;
+  position?: number | null;
+  held_s?: number | null;
+  remaining_s?: number | null;
+}
+
 export interface HelperProgress {
+  wait?: HelperWait | null;
   phase?: HelperPhase | null;
   step?: HelperStep | null;
   steps_done?: number;
@@ -45,6 +55,7 @@ export interface Helper {
   stale?: boolean;
   last_result?: string | null;
   progress?: HelperProgress | null;
+  context?: HelperContext | null;
   dismissed?: boolean;
   older?: boolean;
   updated_at?: number;

@@ -1,13 +1,14 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import axios from 'axios';
-import { useLang } from '../../lib/i18n';
+import { useLang, type TKey } from '../../lib/i18n';
 import { stripBidi } from '../../lib/modelText';
 import { calm } from '../../lib/motion';
 import { followCrew } from '../../lib/crewLog';
 import { useHelperDraft } from '../../lib/helperDrafts';
 import { HelperWrite } from '../home/HelperRoom';
-import { castOf, helperDoing, numbersOf, type Cast, type Doing, type RobotPhase } from '../../lib/robotPhase';
+import { HelperContextGauge } from '../home/HelperStrip';
+import { castOf, helperDoing, helperWaitText, numbersOf, type Cast, type Doing, type RobotPhase } from '../../lib/robotPhase';
 import { runningIds, type Helper, type SayHelper } from '../../hooks/home/useHelpers';
 import type { ToolCallEntry } from '../home/types';
 import { CLI_GROUPS } from '../home/providerGroups';
@@ -99,8 +100,8 @@ const Body: React.FC<{ id: string; cast: Cast; phase: RobotPhase; no?: number }>
 
 const Place: React.FC<{
   id: string; name: string; who: string; cast: Cast; no?: number; doing: Doing | { phase: RobotPhase; text: string }; words: string;
-  chosen: boolean; done?: boolean; onPick: (id: string) => void;
-}> = ({ id, name, who, cast, no, doing, words, chosen, done, onPick }) => {
+  chosen: boolean; done?: boolean; context?: Helper['context']; wait?: string | null; onPick: (id: string) => void;
+}> = ({ id, name, who, cast, no, doing, words, chosen, done, context, wait, onPick }) => {
   const { t } = useLang();
   const asks = doing.phase === 'ask';
   return (
@@ -110,18 +111,24 @@ const Place: React.FC<{
           {asks && !chosen && <span className="cs-flag" aria-hidden="true">{t('crewView.needsYou')}</span>}
           {!chosen && <Body id={id} cast={cast} phase={doing.phase} no={no} />}
         </span>
-        <span className="cs-label"><b>{name}</b><span className="sr-only"> · {who}: </span><small><StepText text={words} /></small></span>
+        <span className="cs-label"><b>{name}</b><span className="sr-only"> · {who}: </span><small data-wait={!!wait || undefined} title={wait || undefined}><StepText text={words} /></small></span>
+        <HelperContextGauge context={context} />
       </button>
     </li>
   );
 };
 
+function helperWords(h: Helper, doing: Doing, t: (key: TKey, values?: Doing['values']) => string): string {
+  return (doing.phase === 'wait' && helperWaitText(h.progress?.wait, t)) || t(doing.key, doing.values);
+}
+
 const HelperPlace: React.FC<{ helper: Helper; who: string; no?: number; asking?: ReadonlySet<number>; chosen: boolean; onPick: (id: string) => void; onDoing: (id: string, doing: Doing) => void }> = ({ helper, who, no, asking, chosen, onPick, onDoing }) => {
   const { t } = useLang();
   const paced = useDoing(helper, asking);
-  const doing = helper.stale ? helperDoing(helper, asking) : paced;
+  const doing = helper.stale || helper.progress?.wait ? helperDoing(helper, asking) : paced;
   useLayoutEffect(() => { onDoing(helper.agent_id, paced); }, [paced]); // eslint-disable-line react-hooks/exhaustive-deps
-  return <Place id={helper.agent_id} name={stripBidi(helper.name)} who={who} cast={castOf(helper.provider_type, helper.model_name)} no={no} doing={doing} words={t(doing.key, doing.values)} chosen={chosen} done={over(helper)} onPick={onPick} />;
+  const wait = doing.phase === 'wait' ? helperWaitText(helper.progress?.wait, t) : null;
+  return <Place id={helper.agent_id} name={stripBidi(helper.name)} who={who} cast={castOf(helper.provider_type, helper.model_name)} no={no} doing={doing} words={t(doing.key, doing.values)} wait={wait} context={helper.context} chosen={chosen} done={over(helper)} onPick={onPick} />;
 };
 
 const StopIc = () => <svg className="ic ic-sm" viewBox="0 0 20 20" aria-hidden="true"><rect className="fill" x="5" y="5" width="10" height="10" rx="1" /></svg>;
@@ -197,7 +204,7 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
   const leadNow = usePaced({ phase: lead.phase, text: lead.text }, `${lead.phase}\n${lead.text}`);
   const onDoing = useCallback((id: string, doing: Doing) => setDoings(was => (was.get(id) === doing ? was : new Map(was).set(id, doing))), []);
   const doing: Doing | undefined = helper
-    ? (helper.stale ? undefined : doings.get(helper.agent_id)) ?? helperDoing(helper, asking)
+    ? (helper.stale || helper.progress?.wait ? undefined : doings.get(helper.agent_id)) ?? helperDoing(helper, asking)
     : undefined;
   const phase = helper ? doing?.phase ?? 'idle' : leadNow.phase;
   const cast = helper ? castOf(helper.provider_type, helper.model_name) : lead.cast;
@@ -504,10 +511,11 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
         <button type="button" className="cs-back" onClick={() => leave()}><span>{t('crewView.back')}</span><kbd aria-hidden="true">Esc</kbd></button>
       </header>
 
-      <section className="cs-sheet" aria-label={name} data-card={cardHere || undefined}>
+      <section className="cs-sheet" aria-label={name} data-card={cardHere || undefined}
+        data-resource-wait={phase === 'wait' && !!helper?.progress?.wait || undefined}>
         <div className="cs-in" key={front} data-fresh={moved || undefined}>
             <Job from={waiting ? jobFrom + ' · ' + t('helper.messageWaiting') : jobFrom} text={helper ? brief : lead.asked} />
-            <Now text={helper ? doing ? t(doing.key, doing.values) : '' : leadNow.text} asks={asks}>
+            <Now text={helper ? doing ? helperWords(helper, doing, t) : '' : leadNow.text} asks={asks}>
               {helper ? !!seconds && <Clock seconds={seconds} since={!helper.stale && helper.status === 'running' && helper.progress ? fetchedAt ?? null : null} />
                 : busyLead && <Clock seconds={0} since={lead.since} />}
             </Now>
@@ -520,11 +528,12 @@ export const CrewScreen: React.FC<CrewScreenProps> = props => {
                 {crew.length > 0 ? (
                   <ul className="cs-crew">
                     {crew.map(h => {
-                      const d = h.stale ? helperDoing(h) : doings.get(h.agent_id);
+                      const d = h.stale || h.progress?.wait ? helperDoing(h, asking) : doings.get(h.agent_id);
                       return (
                         <li key={h.agent_id} data-asks={d?.phase === 'ask' || undefined}>
                           <button type="button" onClick={() => pick(h.agent_id)} style={{ '--c': COLOURS[castOf(h.provider_type, h.model_name)][0] } as React.CSSProperties}>
-                            <b>{stripBidi(h.name)}</b><span>{d && t(d.key, d.values)}</span>
+                            <b>{stripBidi(h.name)}</b>
+                            <span data-wait={d?.phase === 'wait' && !!h.progress?.wait || undefined}>{d && helperWords(h, d, t)}</span>
                             {!!logs.get(h.chat_id)?.seconds && <Clock seconds={logs.get(h.chat_id)!.seconds} since={!h.stale && h.status === 'running' && h.progress ? fetchedAt ?? null : null} />}
                           </button>
                         </li>

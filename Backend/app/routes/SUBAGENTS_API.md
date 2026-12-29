@@ -20,6 +20,7 @@ ownership checks. It cannot change retention.
       "id": 3, "parent_conv": 12, "child_conv": 40, "name": "tests", "provider_type": "subscription",
       "model_name": "gpt-6-luna", "effort": "high", "status": "running",
       "created_at": 1764090000.0, "updated_at": 1764090000.0, "last_result": null,
+      "context": {"percent": 62, "used": 62000, "window": 100000},
       "progress": {
         "phase": "running_tool",
         "step": {"tool": "commandExecution", "target": "npm test", "seconds": 12},
@@ -44,6 +45,10 @@ for its room or result card.
 `pictures` holds at most the 6 newest pictures the helper captured in the game (`game`) or opened to look at
 (`look`) in its current or last turn, oldest first; empty after a backend restart. A path is the tool's own
 text, not checked: open it only through the guarded image channel (`read-image-file`).
+
+`context` gives measured context occupancy as `{percent, used, window}` (tokens for
+`used` and `window`), or `null` if the provider has no reading. Both list and
+overview rows include it.
 
 `progress` is `null` unless `status` is `running`. Otherwise:
 
