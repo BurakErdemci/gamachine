@@ -590,7 +590,7 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
                                         status = "error",
                                         error = $"Command processing timed out after {FrameIOTimeoutMs} ms",
                                     };
-                                    response = JsonConvert.SerializeObject(timeoutResponse);
+                                    response = BridgeResponse.Serialize(timeoutResponse);
                                 }
                             }
                             catch (Exception ex)
@@ -600,7 +600,7 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
                                     status = "error",
                                     error = ex.Message,
                                 };
-                                response = JsonConvert.SerializeObject(errorResponse);
+                                response = BridgeResponse.Serialize(errorResponse);
                             }
 
                             if (IsDebugEnabled())
@@ -819,7 +819,7 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
                             var staleCmd = commandQueue[sid];
                             commandQueue.Remove(sid);
                             var err = new { status = "error", error = "Command evicted: stuck too long in queue" };
-                            try { staleCmd.Tcs.TrySetResult(JsonConvert.SerializeObject(err)); } catch { }
+                            try { staleCmd.Tcs.TrySetResult(BridgeResponse.Serialize(err)); } catch { }
                         }
                         McpLog.Info($"Evicted {staleIds.Count} stale command(s) from queue");
                     }
@@ -848,7 +848,7 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
                             status = "error",
                             error = "Empty command received",
                         };
-                        tcs.SetResult(JsonConvert.SerializeObject(emptyResponse));
+                        tcs.SetResult(BridgeResponse.Serialize(emptyResponse));
                         lock (lockObj) { commandQueue.Remove(id); }
                         continue;
                     }
@@ -876,7 +876,7 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
                                 ? commandText[..50] + "..."
                                 : commandText,
                         };
-                        tcs.SetResult(JsonConvert.SerializeObject(invalidJsonResponse));
+                        tcs.SetResult(BridgeResponse.Serialize(invalidJsonResponse));
                         lock (lockObj) { commandQueue.Remove(id); }
                         continue;
                     }
@@ -907,7 +907,7 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
                         status = "error",
                         error = $"Command processing timed out after {FrameIOTimeoutMs} ms",
                     };
-                    completionSource.TrySetResult(JsonConvert.SerializeObject(timeoutResponse));
+                    completionSource.TrySetResult(BridgeResponse.Serialize(timeoutResponse));
                 }
                 catch (Exception ex)
                 {
@@ -920,7 +920,7 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
                             ? payload[..50] + "..."
                             : payload,
                     };
-                    completionSource.TrySetResult(JsonConvert.SerializeObject(response));
+                    completionSource.TrySetResult(BridgeResponse.Serialize(response));
                 }
                 finally
                 {

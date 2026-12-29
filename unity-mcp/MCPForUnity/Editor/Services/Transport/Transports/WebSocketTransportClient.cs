@@ -666,19 +666,19 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
                     var titlePart = dialogTitle.Length > 0 ? $" \"{dialogTitle}\"" : "";
                     message += $" Unity is showing a dialog{titlePart} that may be blocking the editor; ask the user to close it.";
                 }
-                responseJson = JsonConvert.SerializeObject(new
+                responseJson = BridgeResponse.Serialize(new
                 {
                     status = "error",
                     error = message
-                });
+                }, commandName);
             }
             catch (Exception ex)
             {
-                responseJson = JsonConvert.SerializeObject(new
+                responseJson = BridgeResponse.Serialize(new
                 {
                     status = "error",
                     error = ex.Message
-                });
+                }, commandName);
             }
 
             JToken resultToken;
@@ -688,11 +688,11 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
             }
             catch
             {
-                resultToken = new JObject
+                resultToken = JObject.Parse(BridgeResponse.Serialize(new
                 {
-                    ["status"] = "error",
-                    ["error"] = "Invalid response payload"
-                };
+                    status = "error",
+                    error = "Invalid response payload"
+                }, commandName));
             }
 
             var responsePayload = new JObject

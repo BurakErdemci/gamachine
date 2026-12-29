@@ -19,7 +19,7 @@ from services.tools._playtest_common import (
 )
 from services.tools.utils import parse_json_payload
 
-MIN_FRAMES = 1
+MIN_FRAMES = 0
 MAX_FRAMES = 3600
 INPUT_DO = ("press", "release", "tap")
 INPUT_CONTROLS = ("key", "button", "axis")
@@ -97,16 +97,17 @@ def _validate_capture(capture: Any, frames: int) -> tuple[Any, str | None]:
         "control (buttonSouth), axis = leftStick/x. autopilot: call hook 'autopilot' each frame, its "
         "return is that frame's input. watch: hooks to return in state. until {hook: state hook name, op: == != < > <= >=, value}: "
         "stop early. capture: none|end|[frames]; 'end' returns the last frame as an image. "
-        "-> data {frame, frames_stepped, time, stopped_by: frames|until|error, stop_reason?, "
+        "Zero frames reads the paused state without advancing. "
+        "-> data {frame_before, frame, frames_stepped, time_before, time, stopped_by: frames|until|error, stop_reason?, "
         "autopilot_error?, autopilot_missing?, state, errors, warnings, first_errors, "
         "captures: [{frame, path}], image?: {frame, path, width, height, full_width, full_height, "
-        "mime}}. Failures: {success: false, error}."
+        "mime}}. A stalled or errored step returns success=false with a reason and any captures."
     ),
     annotations=ToolAnnotations(title="Play Step", destructiveHint=True),
 )
 async def play_step(
     ctx: Context,
-    frames: Annotated[int, "1..3600"],
+    frames: Annotated[int, "0..3600"],
     input: Annotated[list[dict[str, Any]] | None, "per-frame input events"] = None,
     autopilot: bool = False,
     watch: Annotated[list[str] | None, "hook names"] = None,

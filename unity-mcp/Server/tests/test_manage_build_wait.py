@@ -54,12 +54,12 @@ def test_status_forwards_without_file(project, send):
     assert send.await_args.args[1] == {"action": "status"}
 
 
-@pytest.mark.parametrize("state", ["succeeded", "failed"])
-def test_status_forwards_terminal_file(project, send, state):
-    write_status(project, state, "build-one")
+@pytest.mark.parametrize("state", ["succeeded", "failed", "cancelled", "skipped"])
+def test_status_serves_terminal_file(project, send, state):
+    record = write_status(project, state, "build-one")
     result = asyncio.run(mb.manage_build(SimpleNamespace(), action="status", job_id="build-one"))
-    assert result["message"] == "unity"
-    assert send.await_args.args[1] == {"action": "status", "job_id": "build-one"}
+    assert result == {"success": state == "succeeded", "message": f"Build {state}.", "data": record}
+    send.assert_not_awaited()
 
 
 def test_interrupted_file(project, send, monkeypatch):
@@ -79,7 +79,7 @@ def test_literal_interrupted_file(project, send):
     result = asyncio.run(mb.manage_build(SimpleNamespace(), action="status"))
     assert result == {"success": False, "message": record["error_message"], "data": record}
     result = asyncio.run(mb.manage_build(SimpleNamespace(), action="wait"))
-    assert result == {"success": False, "message": "Build interrupted.", "data": record}
+    assert result == {"success": False, "message": record["error_message"], "data": record}
     send.assert_not_awaited()
 
 
@@ -153,15 +153,35 @@ def test_wait_terminal_failure(project, send, state):
     send.assert_not_awaited()
 
 
-@pytest.mark.parametrize("timeout, bounded", [(None, 600), (0, 1), (1900, 1800), (2, 2)])
-def test_wait_timeout(project, send, monkeypatch, timeout, bounded):
-    write_status(project, "building")
-    times = iter([10, 10, 10 + bounded])
-    monkeypatch.setattr(mb, "monotonic", lambda: next(times))
-    result = asyncio.run(mb.manage_build(SimpleNamespace(), action="wait", timeout_seconds=timeout))
-    assert result["success"] is False
-    assert result["message"] == f"Build still building after {bounded} s; call wait again."
+@pytest.mark.parametrize("timeout, bounded", [(None, 45), (0, 1), (1900, 45), (2, 2)])
+def test_wait_slice_then_status(project, send, monkeypatch, timeout, bounded):
+    write_status(project, "pending")
+    write_status(project, "pending", "build-one")
+    clock = 10.0
+
+    async def sleep(seconds):
+        nonlocal clock
+        clock += seconds
+        assert clock <= 10 + bounded
+
+    monkeypatch.setattr(mb, "monotonic", lambda: clock)
+    monkeypatch.setattr(mb, "POLL_INTERVAL_SECONDS", 2)
+    monkeypatch.setattr(mb.asyncio, "sleep", sleep)
+    ctx = SimpleNamespace()
+    result = asyncio.run(mb.manage_build(ctx, action="wait", timeout_seconds=timeout))
+    assert result["success"] is True
     assert result["data"]["state"] == "building"
+    assert result["data"]["elapsed_seconds"] == bounded
+    assert result["data"]["job_id"] == "build-one"
+    next_call = result["data"]["next_call"]
+    assert next_call == {"tool": "manage_build", "params": {"action": "wait", "job_id": "build-one"}}
+    assert json.dumps(next_call["params"]) in result["message"]
+    assert ("capped at 45 s" in result["message"]) is (timeout == 1900)
+
+    final = write_status(project, "succeeded", next_call["params"]["job_id"])
+    status = asyncio.run(mb.manage_build(ctx, action="status", job_id=result["data"]["job_id"]))
+    assert status["data"] == final
+    assert status["success"] is True
     send.assert_not_awaited()
 
 
@@ -265,3 +285,17 @@ def test_target_path_missing_context(monkeypatch):
 
 def test_current_process_alive():
     assert mb._is_process_alive(os.getpid()) is True
+
+
+def test_remote_hosted_wait_never_resolves_a_local_project(project, send, monkeypatch):
+    monkeypatch.setattr(mb.config, "http_remote_hosted", True)
+    write_status(project, "succeeded", "build-one")
+
+    result = asyncio.run(mb.manage_build(SimpleNamespace(), action="wait", job_id="build-one"))
+
+    assert result == {
+        "success": False,
+        "message": "manage_build wait is unavailable when the server is remote-hosted; poll action=status instead.",
+    }
+    mb._target_project_path.assert_not_awaited()
+    send.assert_not_awaited()

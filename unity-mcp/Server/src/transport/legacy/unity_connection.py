@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 from models.models import MCPResponse, UnityInstanceInfo
+from models.unity_response import add_unity_failure_messages
 from transport.legacy.stdio_port_registry import stdio_port_registry
 
 
@@ -400,15 +401,22 @@ class UnityConnection:
 
                 resp = json.loads(response_data.decode('utf-8'))
                 if resp.get('status') == 'error':
-                    err = resp.get('error') or resp.get(
-                        'message', 'Unknown Unity error')
+                    failure = add_unity_failure_messages(resp, command_type)
+                    err = failure["message"]
                     if runs_code:
                         # The legacy Unity bridge may time out while the editor is still executing.
-                        if snippet_timed_out(command_type, err):
+                        original_error = resp.get("error")
+                        if snippet_timed_out(command_type, err) or (
+                            isinstance(original_error, str) and snippet_timed_out(command_type, original_error)
+                        ):
                             return snippet_reply_unknown(err)
-                        return {"success": False, "error": err, "data": {"reason": "execute_code_error"}}
+                        result = {"success": False, "error": original_error or err,
+                                  "data": {"reason": "execute_code_error"}}
+                        if result["error"] != err:
+                            result["message"] = err
+                        return result
                     raise Exception(err)
-                return resp.get('result', {})
+                return add_unity_failure_messages(resp.get("result", {}), command_type)
             except Exception as e:
                 logger.warning(
                     f"Unity communication attempt {attempt+1} failed: {e}")
@@ -995,7 +1003,9 @@ async def async_send_command_with_retry(
 
         return result
     except Exception as e:
-        return MCPResponse(success=False, error=str(e))
+        return MCPResponse.model_validate(MCPResponse.with_failure_message(
+            {"success": False, "error": str(e)}, command_type,
+        ))
 
 
 async def _resync_tools_after_reconnect(instance_id: str | None) -> None:

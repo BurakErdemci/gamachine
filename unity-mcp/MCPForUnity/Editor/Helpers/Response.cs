@@ -1,7 +1,46 @@
+using System.Linq;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 namespace MCPForUnity.Editor.Helpers
 {
+    internal static class BridgeResponse
+    {
+        internal static string Serialize(object response, string command = null)
+        {
+            // A handler may return a shared JObject, such as a retained job snapshot.
+            var token = response is JToken existing ? existing.DeepClone() : JToken.FromObject(response);
+            if (token is JObject body) Normalize(body, command);
+            return token.ToString(Formatting.None);
+        }
+
+        private static string Text(JToken value) =>
+            value?.Type == JTokenType.String && !string.IsNullOrWhiteSpace(value.Value<string>())
+                ? value.Value<string>() : null;
+
+        private static void Normalize(JObject body, string command)
+        {
+            command = Text(body["tool"]) ?? Text(body["command"]) ?? command;
+            var result = body["result"] as JObject;
+            if (result != null) Normalize(result, command);
+
+            if (command == "batch_execute" && body["data"] is JObject data && data["results"] is JArray rows)
+            {
+                foreach (var row in rows.OfType<JObject>()) Normalize(row, command);
+            }
+
+            string status = Text(body["status"]);
+            bool failed = body["success"]?.Type == JTokenType.Boolean && !body.Value<bool>("success");
+            bool failedRow = body["callSucceeded"]?.Type == JTokenType.Boolean && !body.Value<bool>("callSucceeded");
+            if (!failed && !failedRow && status != "error" && Text(body["_mcp_status"]) != "error") return;
+
+            string detail = Text(body["code"]) ?? Text(body["state"]) ?? Text((body["data"] as JObject)?["state"]) ?? status;
+            string suffix = detail == null ? "" : $" ({detail})";
+            body["message"] = Text(body["message"]) ?? Text(body["error"]) ?? Text(result?["message"])
+                ?? $"{command ?? "Unity command"} failed without a reason{suffix}.";
+        }
+    }
+
     public interface IMcpResponse
     {
         [JsonProperty("success")]

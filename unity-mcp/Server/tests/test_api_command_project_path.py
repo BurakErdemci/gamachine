@@ -122,3 +122,69 @@ def test_instances_report_registered_paths_and_allow_an_older_bridge(route):
     }
     assert by_id["sA"]["project"] == "GameA"
     assert by_id["sA"]["hash"] == "hashGameA"
+
+
+def test_empty_failure_in_rest_result_keeps_the_envelope(route, monkeypatch):
+    client, registry, _ = route
+    _register(registry, ("sA", "GameA", "/projects/GameA"))
+    result = {"success": False, "message": " ", "error": "", "code": "stalled", "data": {"frame": 3}}
+
+    async def failure(*args):
+        return {"status": "success", "result": result}
+
+    monkeypatch.setattr(PluginHub, "send_command", failure)
+    response = client.post("/api/command", headers=HEADERS, json={**BODY, "project_path": "/projects/GameA"})
+    assert response.status_code == 200
+    assert response.json() == {"status": "success", "result": {
+        **result, "message": "gm_editor_rename failed without a reason (stalled).",
+    }}
+
+
+def test_rest_build_status_reads_the_selected_projects_terminal_record(route, tmp_path):
+    import json
+
+    client, registry, sent = route
+    game_a = tmp_path / "GameA"
+    game_b = tmp_path / "GameB"
+    _register(registry, ("sB", "GameB", str(game_b)), ("sA", "GameA", str(game_a)))
+    folder = game_a / "Library" / "GamachineBuilds"
+    folder.mkdir(parents=True)
+    record = {"job_id": "job-a", "state": "failed", "error_message": "The player build failed to compile."}
+    (folder / "job-a.json").write_text(json.dumps(record), encoding="utf-8")
+    response = client.post("/api/command", headers=HEADERS, json={
+        "type": "manage_build", "params": {"action": "status", "job_id": "job-a"},
+        "project_path": str(game_a),
+    })
+    assert response.status_code == 200
+    assert response.json() == {"status": "success", "result": {
+        "success": False, "message": record["error_message"], "data": record,
+    }}
+    assert sent == []
+
+
+def test_rest_build_status_does_not_read_disk_in_remote_hosted_mode(route, tmp_path, monkeypatch):
+    import json
+
+    client, registry, sent = route
+    _register(registry, ("sA", "GameA", str(tmp_path)))
+    folder = tmp_path / "Library" / "GamachineBuilds"
+    folder.mkdir(parents=True)
+    record = {"job_id": "job-a", "state": "succeeded"}
+    (folder / "job-a.json").write_text(json.dumps(record), encoding="utf-8")
+    # Isolate the disk guard from route registration and the registry's
+    # separate remote-hosted access checks.
+    sessions = asyncio.run(registry.list_sessions())
+
+    async def list_sessions(user_id=None):
+        return sessions
+
+    monkeypatch.setattr(registry, "list_sessions", list_sessions)
+    monkeypatch.setattr(config_module.config, "http_remote_hosted", True)
+
+    response = client.post("/api/command", headers=HEADERS, json={
+        "type": "manage_build", "params": {"action": "status", "job_id": "job-a"},
+    })
+
+    assert response.status_code == 200
+    assert response.json() == {"success": True}
+    assert sent == ["sA"]

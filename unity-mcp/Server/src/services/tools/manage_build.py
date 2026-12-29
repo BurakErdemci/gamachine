@@ -23,6 +23,8 @@ from transport.plugin_hub import PluginHub
 from transport.unity_dialog_probe import dialogs_for_project, find_unity_dialogs
 
 POLL_INTERVAL_SECONDS = 2
+WAIT_SLICE_SECONDS = 45
+TERMINAL_STATES = ("succeeded", "failed", "interrupted", "cancelled", "skipped")
 
 ALL_ACTIONS = [
     "build",
@@ -100,8 +102,16 @@ def _is_process_alive(pid: int) -> bool:
         return False
 
 
+def _valid_job_id(job_id: Any) -> bool:
+    return (
+        isinstance(job_id, str) and bool(job_id.strip())
+        and not any(part in job_id for part in ("/", "\\", "..", ":"))
+        and not any(ord(c) < 32 for c in job_id)
+    )
+
+
 def _read_status_file(project_path: str, job_id: str | None) -> dict | None:
-    if job_id is not None and any(part in job_id for part in ("/", "\\", "..", ":")):
+    if job_id is not None and not _valid_job_id(job_id):
         return None
     try:
         path = Path(project_path) / "Library" / "GamachineBuilds" / (
@@ -119,41 +129,84 @@ def _read_status_file(project_path: str, job_id: str | None) -> dict | None:
         return None
 
 
-async def _wait_for_build(ctx: Context, project_path: str, job_id: str | None, timeout_seconds: int | None) -> dict[str, Any]:
+def _status_reply(status: dict) -> dict[str, Any] | None:
+    state = status.get("state")
+    if state in TERMINAL_STATES:
+        detail = status.get("error_message")
+        message = detail if state != "succeeded" and isinstance(detail, str) and detail.strip() else f"Build {state}."
+        return {"success": state == "succeeded", "message": message, "data": status}
+    if state in ("pending", "building"):
+        return {
+            "success": True,
+            "message": f"Build {state} (answered from the build status file). Use action=wait for up to 45 seconds.",
+            "data": status,
+        }
+    return None
+
+
+def build_status_from_disk(project_path: str, job_id: str | None) -> dict[str, Any] | None:
+    status = _read_status_file(project_path, job_id)
+    return _status_reply(status) if status is not None else None
+
+
+async def _wait_for_build(ctx: Context, project_path: str, job_id: str | None, requested: int, started: float) -> dict[str, Any]:
+    timeout = min(WAIT_SLICE_SECONDS, requested)
+    deadline = started + timeout
+    capped = f" Requested {requested} s; each wait is capped at {WAIT_SLICE_SECONDS} s." if requested > timeout else ""
     status = _read_status_file(project_path, job_id)
     if status is None:
-        return {"success": False, "message": "No build status file found. Start the build with manage_build action=build first."}
-    if job_id is None:
-        initial_job_id = status.get("job_id")
-        if isinstance(initial_job_id, str) and initial_job_id and not any(
-            part in initial_job_id for part in ("/", "\\", "..", ":")
-        ):
-            job_id = initial_job_id
-    timeout = 600 if timeout_seconds is None else max(1, min(1800, timeout_seconds))
-    deadline = monotonic() + timeout
-    project_name = await _target_project_name(ctx)
-    while True:
-        state = status.get("state")
-        if state in ("succeeded", "failed", "interrupted"):
-            return {"success": state == "succeeded", "message": f"Build {state}.", "data": status}
-        if project_name:
-            dialogs = dialogs_for_project(await asyncio.to_thread(find_unity_dialogs), project_name)
-            if dialogs:
-                dialog = dialogs[0]
-                buttons = ", ".join(dialog["buttons"]) or "none"
-                return {
-                    "success": False,
-                    "message": f"Unity is showing a dialog '{dialog['title']}' (buttons: {buttons}) and the build cannot continue until it is answered. Answer it with unity_dialog.",
-                    "hint": "user_action",
-                    "data": {"dialogs": dialogs, "build": status},
-                }
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            return {"success": False, "message": f"Build still {state} after {timeout} s; call wait again.", "data": status}
-        await asyncio.sleep(min(POLL_INTERVAL_SECONDS, remaining))
-        current = _read_status_file(project_path, job_id)
-        if current is not None:
-            status = current
+        return {"success": False, "message": "No build status file found. Start the build with manage_build action=build first." + capped}
+    if job_id is None and _valid_job_id(status.get("job_id")):
+        job_id = status["job_id"]
+
+    async def poll() -> dict[str, Any] | None:
+        nonlocal status
+        project_name = await _target_project_name(ctx) if status.get("state") not in TERMINAL_STATES else None
+        while True:
+            if status.get("state") in TERMINAL_STATES:
+                return _status_reply(status)
+            if project_name:
+                dialogs = dialogs_for_project(await asyncio.to_thread(find_unity_dialogs), project_name)
+                if dialogs:
+                    dialog = dialogs[0]
+                    buttons = ", ".join(dialog["buttons"]) or "none"
+                    return {
+                        "success": False,
+                        "message": f"Unity is showing a dialog '{dialog['title']}' (buttons: {buttons}) and the build cannot continue until it is answered. Answer it with unity_dialog.",
+                        "hint": "user_action",
+                        "data": {"dialogs": dialogs, "build": status},
+                    }
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return None
+            await asyncio.sleep(min(POLL_INTERVAL_SECONDS, remaining))
+            current = _read_status_file(project_path, job_id)
+            if current is not None:
+                status = current
+
+    result = _status_reply(status) if status.get("state") in TERMINAL_STATES else None
+    remaining = deadline - monotonic()
+    if result is None and remaining > 0:
+        try:
+            result = await asyncio.wait_for(poll(), timeout=remaining)
+        except asyncio.TimeoutError:
+            pass
+    if result is None:
+        current = _read_status_file(project_path, job_id) or status
+        if current.get("state") in TERMINAL_STATES:
+            result = _status_reply(current)
+        else:
+            elapsed = round(monotonic() - started, 3)
+            next_params = {"action": "wait", "job_id": job_id}
+            next_call = {"tool": "manage_build", "params": next_params}
+            result = {
+                "success": True,
+                "message": f"Build still building after {elapsed:g} s. Call manage_build with {json.dumps(next_params)}.",
+                "data": {**current, "state": "building", "job_id": job_id,
+                         "elapsed_seconds": elapsed, "next_call": next_call},
+            }
+    result["message"] += capped
+    return result
 
 
 async def _send_build_command(
@@ -172,7 +225,8 @@ async def _send_build_command(
     description=(
         "Manage Unity player builds — trigger builds, switch platforms, configure settings, "
         "manage build scenes and profiles, run batch builds across platforms. "
-        "Actions: build, status, wait, platform, settings, scenes, profiles, batch, cancel."
+        "Actions: build, status, wait, platform, settings, scenes, profiles, batch, cancel. "
+        "Wait returns after at most 45 seconds. If still building, repeat the next call in the response."
     ),
     annotations=ToolAnnotations(
         title="Manage Build",
@@ -197,8 +251,8 @@ async def manage_build(
     targets: Annotated[Optional[str], "JSON array of targets for batch build"] = None,
     profiles: Annotated[Optional[str], "JSON array of profile paths for batch build (Unity 6+)"] = None,
     output_dir: Annotated[Optional[str], "Base output directory for batch builds"] = None,
-    job_id: Annotated[Optional[str], "Job ID for status/cancel"] = None,
-    timeout_seconds: Annotated[Optional[int], "wait: seconds to wait, default 600, max 1800"] = None,
+    job_id: Annotated[Optional[str], "Job ID for status/wait/cancel"] = None,
+    timeout_seconds: Annotated[Optional[int], "wait: seconds to wait, capped at 45; repeat wait with the same job ID"] = None,
 ) -> dict[str, Any]:
     action_lower = action.lower()
     if action_lower not in ALL_ACTIONS:
@@ -209,35 +263,29 @@ async def manage_build(
 
     if isinstance(job_id, str) and not job_id.strip():
         job_id = None
-    if (
-        action_lower in ("status", "wait", "cancel")
-        and isinstance(job_id, str)
-        and (any(part in job_id for part in ("/", "\\", "..", ":")) or any(ord(c) < 32 for c in job_id))
-    ):
+    if action_lower in ("status", "wait", "cancel") and job_id is not None and not _valid_job_id(job_id):
         return {"success": False, "message": "Invalid job_id."}
 
     # In remote-hosted mode, the server machine is not the caller's machine.
     if action_lower == "wait" and config.http_remote_hosted:
         return {"success": False, "message": "manage_build wait is unavailable when the server is remote-hosted; poll action=status instead."}
 
-    # In remote-hosted mode, the server machine is not the caller's machine.
-    if action_lower in ("status", "wait") and not config.http_remote_hosted:
+    if action_lower == "wait":
+        requested = WAIT_SLICE_SECONDS if timeout_seconds is None else max(1, timeout_seconds)
+        started = monotonic()
+        try:
+            project_path = await asyncio.wait_for(_target_project_path(ctx), timeout=min(WAIT_SLICE_SECONDS, requested))
+        except asyncio.TimeoutError:
+            project_path = None
+        if not project_path:
+            return {"success": False, "message": "Cannot locate the Unity project to watch its build status."}
+        return await _wait_for_build(ctx, project_path, job_id, requested, started)
+
+    if action_lower == "status" and not config.http_remote_hosted:
         project_path = await _target_project_path(ctx)
-        if action_lower == "wait":
-            if not project_path:
-                return {"success": False, "message": "Cannot locate the Unity project to watch its build status."}
-            return await _wait_for_build(ctx, project_path, job_id, timeout_seconds)
-        status = _read_status_file(project_path, job_id) if project_path else None
-        if status is not None:
-            state = status.get("state")
-            if state in ("pending", "building"):
-                return {
-                    "success": True,
-                    "message": f"Build {state} (answered from the build status file; Unity is busy until the build ends). Use action=wait to block until it finishes.",
-                    "data": status,
-                }
-            if state == "interrupted":
-                return {"success": False, "message": status["error_message"], "data": status}
+        result = build_status_from_disk(project_path, job_id) if project_path else None
+        if result is not None:
+            return result
 
     params_dict: dict[str, Any] = {"action": action_lower}
 

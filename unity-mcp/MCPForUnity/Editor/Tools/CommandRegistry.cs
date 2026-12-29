@@ -6,7 +6,6 @@ using System.Threading.Tasks;
 using MCPForUnity.Editor.Helpers;
 using MCPForUnity.Editor.Resources;
 using MCPForUnity.Runtime.Helpers;
-using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
 namespace MCPForUnity.Editor.Tools
@@ -404,7 +403,7 @@ namespace MCPForUnity.Editor.Tools
             try
             {
                 var response = new { status = "success", result };
-                string json = JsonConvert.SerializeObject(response);
+                string json = BridgeResponse.Serialize(response, commandName);
 
                 if (!tcs.TrySetResult(json))
                 {
@@ -440,7 +439,7 @@ namespace MCPForUnity.Editor.Tools
             string json;
             try
             {
-                json = JsonConvert.SerializeObject(errorResponse);
+                json = BridgeResponse.Serialize(errorResponse, commandName);
             }
             catch (Exception serializationEx)
             {

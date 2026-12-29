@@ -78,7 +78,7 @@ class TestMCPResponseModel:
 
         assert response.success is False
         assert response.error == "Failed to execute command"
-        assert response.message is None
+        assert response.message == response.error
 
     def test_mcp_response_serialization_to_json(self):
         """Test MCPResponse can be serialized to JSON."""
@@ -155,7 +155,7 @@ class TestMCPResponseModel:
         response = MCPResponse(success=success, message=message, error=error)
 
         assert response.success == success
-        assert response.message == message
+        assert response.message == (message if success else message or error)
         assert response.error == error
 
         # Round-trip through JSON
@@ -931,3 +931,38 @@ class TestSchemaConsistency:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("message,error,expected", [
+    (" \t", "Actual error", "Actual error"),
+    (" ", "", "play_step failed without a reason (stalled)."),
+])
+def test_failure_model_selects_first_nonblank_text(message, error, expected):
+    data = {"state": "stalled", "captures": [{"path": "frame.png"}]}
+    response = MCPResponse(success=False, message=message, error=error, data=data, command="play_step")
+    assert response.message == expected
+    assert response.error == error
+    assert response.data == data
+
+
+def test_legacy_empty_exception_has_command_reason(monkeypatch):
+    import asyncio
+    from transport.legacy import unity_connection
+
+    def fail(*args, **kwargs):
+        raise RuntimeError()
+
+    monkeypatch.setattr(unity_connection, "send_command_with_retry", fail)
+    result = asyncio.run(unity_connection.async_send_command_with_retry("play_step", {"frames": 1}))
+    assert result.success is False
+    assert result.error == ""
+    assert result.message == "play_step failed without a reason."
+
+
+def test_raw_failure_keeps_its_code_and_data():
+    response = {"status": "error", "error": " ", "code": "blocked", "data": {"frame": 3}}
+    from models.unity_response import add_unity_failure_messages
+
+    normalized = add_unity_failure_messages(response, "play_step")
+    assert normalized == {**response, "message": "play_step failed without a reason (blocked)."}
+    assert "message" not in response

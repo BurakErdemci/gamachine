@@ -16,7 +16,7 @@ from core.config import config
 from core.constants import API_KEY_HEADER
 from services.api_key_service import ApiKeyService
 from models.models import MCPResponse
-from models.unity_response import ACTION_META_KEYS, normalize_unity_response
+from models.unity_response import ACTION_META_KEYS, add_unity_failure_messages, normalize_unity_response
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -157,21 +157,19 @@ async def send_with_unity_instance(
                 user_id=user_id,
                 retry_on_reload=retry_on_reload,
             )
-            normalized = normalize_unity_response(raw)
+            normalized = normalize_unity_response(raw, command_type)
             _record_action_meta(normalized)
             return normalized
         except Exception as exc:
-            # NOTE: asyncio.TimeoutError has an empty str() by default, which is confusing for clients.
-            err = str(exc) or f"{type(exc).__name__}"
-            # Fail fast with a retry hint instead of hanging for COMMAND_TIMEOUT.
-            # The client can decide whether retrying is appropriate for the command.
-            return normalize_unity_response(
-                MCPResponse(success=False, error=err,
-                            hint="retry").model_dump()
+            # The caller decides whether retrying is appropriate for this command.
+            failure = MCPResponse.with_failure_message(
+                {"success": False, "error": str(exc), "hint": "retry"}, command_type,
             )
+            return MCPResponse.model_validate(failure).model_dump()
 
     if unity_instance:
         kwargs.setdefault("instance_id", unity_instance)
     response = await send_fn(*args, **kwargs)
+    response = add_unity_failure_messages(response, args[0] if args else None)
     _record_action_meta(response)
     return response

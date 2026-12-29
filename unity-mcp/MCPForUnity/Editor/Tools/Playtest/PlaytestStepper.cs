@@ -47,6 +47,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
             public TaskCompletionSource<JObject> Tcs;
             public string Phase = "pausing";
             public int F0;
+            public float TimeBefore;
+            public string EditorState;
             public int Target;
             public int SegmentStart;
             public double SegmentStartedAtS;
@@ -71,9 +73,9 @@ namespace MCPForUnity.Editor.Tools.Playtest
         {
             spec = new StepSpec();
             var framesTok = p["frames"];
-            if (framesTok == null) return "'frames' is required (1..3600).";
-            if (!int.TryParse(framesTok.ToString(), out spec.Frames) || spec.Frames < 1 || spec.Frames > 3600)
-                return $"'frames' must be an integer in 1..3600 (got {framesTok}).";
+            if (framesTok == null) return "'frames' is required (0..3600).";
+            if (!int.TryParse(framesTok.ToString(), out spec.Frames) || spec.Frames < 0 || spec.Frames > 3600)
+                return $"'frames' must be an integer in 0..3600 (got {framesTok}).";
 
             if (p["input"] != null && p["input"].Type != JTokenType.Null)
             {
@@ -143,7 +145,16 @@ namespace MCPForUnity.Editor.Tools.Playtest
         {
             var tcs = new TaskCompletionSource<JObject>();
             if (s_Run != null) { tcs.SetResult(Error("a play_step is already running")); return tcs.Task; }
-            if (!PlaytestSession.Active) { tcs.SetResult(Error("no active play session; call play_session start first")); return tcs.Task; }
+            if (!PlaytestSession.Active || !EditorApplication.isPlaying)
+            {
+                tcs.SetResult(Error("No active play session in play mode; call play_session start first"));
+                return tcs.Task;
+            }
+            if (EditorApplication.isCompiling)
+            {
+                tcs.SetResult(Error("Unity is compiling; wait for compilation to finish and retry play_step"));
+                return tcs.Task;
+            }
 
             PlaytestHookDiscovery.Ensure();
             var readErr = ReadableError(spec.UntilHook);
@@ -153,8 +164,12 @@ namespace MCPForUnity.Editor.Tools.Playtest
             var dialogTitle = UnityModalDialogProbe.FindOpenDialogTitle();
             if (dialogTitle != null) { tcs.SetResult(Error(DialogBlockedError(dialogTitle))); return tcs.Task; }
 
-            s_Run = new Run { Spec = spec, Tcs = tcs, Clock = Stopwatch.StartNew(), LastObservedFrame = Time.frameCount,
-                MainThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId };
+            s_Run = new Run
+            {
+                Spec = spec, Tcs = tcs, Clock = Stopwatch.StartNew(),
+                F0 = Time.frameCount, TimeBefore = Time.time, LastObservedFrame = Time.frameCount,
+                MainThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId
+            };
             if (!EditorApplication.isPaused) EditorApplication.isPaused = true;
             EditorApplication.update += Tick;
             return tcs.Task;
@@ -173,7 +188,31 @@ namespace MCPForUnity.Editor.Tools.Playtest
             if (s_Run != null) Complete("error", reason);
         }
 
-        private static JObject Error(string message) => new JObject { ["error"] = message };
+        private static JObject Error(string message)
+        {
+            var data = new JObject { ["error"] = message };
+            RecordProgress(data, Time.frameCount, Time.time);
+            return data;
+        }
+
+        private static void RecordProgress(JObject data, int frameBefore, float timeBefore)
+        {
+            data["frame_before"] = frameBefore;
+            data["frame"] = Time.frameCount;
+            data["frames_stepped"] = Time.frameCount - frameBefore;
+            data["time_before"] = PlaytestJson.ToJson(timeBefore);
+            data["time"] = PlaytestJson.ToJson(Time.time);
+        }
+
+        private static string ObserveEditorState(Run r)
+        {
+            if (!EditorApplication.isPlaying) return "Unity is outside play mode. Start a play session before retrying.";
+            if (EditorApplication.isCompiling) return "Unity is compiling. Wait for compilation to finish before retrying.";
+            if (EditorApplication.isPaused && r.Phase == "running" && PlaytestDriver.Armed)
+                return "The editor paused while the step was armed. Check the Pause button and debugger before retrying.";
+            if (Time.timeScale == 0f) return "Time scale is 0. Check whether the game is paused in a menu.";
+            return null;
+        }
 
         private static string DialogBlockedError(string title)
         {
@@ -184,7 +223,13 @@ namespace MCPForUnity.Editor.Tools.Playtest
         private static void Begin(Run r)
         {
             r.F0 = Time.frameCount;
+            r.TimeBefore = Time.time;
             r.LastObservedFrame = r.F0;
+            if (r.Spec.Frames == 0)
+            {
+                Complete("frames", null);
+                return;
+            }
             r.Target = r.F0 + r.Spec.Frames;
             if (r.Spec.Input != null)
             {
@@ -229,11 +274,19 @@ namespace MCPForUnity.Editor.Tools.Playtest
             try
             {
                 lock (r.Lock) r.LastObservedFrame = Time.frameCount;
-                if (!EditorApplication.isPlaying || !PlaytestDriver.Installed) { Complete("error", "play mode ended while stepping"); return; }
+                if (!EditorApplication.isPlaying || !PlaytestDriver.Installed || EditorApplication.isCompiling)
+                {
+                    r.EditorState = ObserveEditorState(r);
+                    Complete("error", "The playtest driver cannot advance; resume or restart the play session");
+                    return;
+                }
                 if (r.Clock.Elapsed.TotalSeconds > r.Spec.TimeoutS)
                 {
+                    r.EditorState = ObserveEditorState(r) ?? (EditorApplication.isPaused
+                        ? "The editor was paused when the step hit its time limit."
+                        : "The editor was unpaused when the step hit its time limit.");
                     EditorApplication.isPaused = true;
-                    var message = $"timed out after {r.Spec.TimeoutS:0.#}s at frame {Time.frameCount - r.F0}/{r.Spec.Frames} (the step budget grows with frames; split very long runs into several play_step calls)";
+                    var message = $"The step timed out after {r.Spec.TimeoutS:0.#}s at frame {Time.frameCount - r.F0}/{r.Spec.Frames}. Check the editor before retrying, or split very long runs into several play_step calls.";
                     var dialogTitle = UnityModalDialogProbe.FindOpenDialogTitle();
                     if (dialogTitle != null)
                     {
@@ -261,7 +314,8 @@ namespace MCPForUnity.Editor.Tools.Playtest
                         return;
                     }
                 }
-                if (!EditorApplication.isPaused || PlaytestDriver.Armed || Time.frameCount <= r.SegmentStart) return;
+                if (!EditorApplication.isPaused || PlaytestDriver.Armed) return;
+                if (Time.frameCount <= r.SegmentStart && !PlaytestDriver.UntilHit && !PlaytestDriver.ErrorBreak) return;
 
                 int f = Time.frameCount;
                 // Resume the same step target after diagnostic captures. The input queue and held
@@ -332,23 +386,26 @@ namespace MCPForUnity.Editor.Tools.Playtest
             s_Run = null;
             EditorApplication.update -= Tick;
             Application.logMessageReceivedThreaded -= OnLog;
+            if (r != null && (stoppedBy == "error" || (r.Spec.Frames > 0 && stoppedBy != "until"
+                && Time.frameCount <= r.F0 && Time.time <= r.TimeBefore)))
+                r.EditorState ??= ObserveEditorState(r);
             PlaytestDriver.Disarm();
             PlaytestDriver.Autopilot = false;
             if (r == null) return;
 
             if (stoppedBy == null)
             {
-                r.Tcs.TrySetResult(Error(error));
+                var failure = new JObject { ["error"] = error };
+                RecordProgress(failure, r.F0, r.TimeBefore);
+                r.Tcs.TrySetResult(failure);
                 return;
             }
 
-            var data = new JObject();
+            var data = new JObject { ["stopped_by"] = stoppedBy, ["captures"] = r.Captures };
             try
             {
-                data["frame"] = Time.frameCount;
-                data["frames_stepped"] = Time.frameCount - r.F0;
-                data["time"] = PlaytestJson.ToJson(Time.time);
-                data["stopped_by"] = stoppedBy;
+                RecordProgress(data, r.F0, r.TimeBefore);
+                if (r.EditorState != null) data["editor_state"] = r.EditorState;
                 if (error != null) data["stop_reason"] = error;
                 if (PlaytestDriver.AutopilotError != null) data["autopilot_error"] = PlaytestDriver.AutopilotError;
                 if (r.Spec.Autopilot && !GameHooks.Exists("autopilot")) data["autopilot_missing"] = true;
@@ -364,7 +421,6 @@ namespace MCPForUnity.Editor.Tools.Playtest
                     r.Captures.Add(CaptureEntry(r, r.Spec.InlineImage ? r.Spec.ImageMaxSize : 0, out var inlineImage));
                     if (inlineImage != null) data["image"] = inlineImage;
                 }
-                data["captures"] = r.Captures;
             }
             catch (Exception e)
             {

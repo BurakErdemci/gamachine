@@ -305,14 +305,16 @@ namespace MCPForUnity.Editor.Services.Transport
                     error = "Invalid JSON format",
                     receivedText = commandText.Length > 50 ? commandText[..50] + "..." : commandText
                 };
-                pending.TrySetResult(JsonConvert.SerializeObject(invalidJsonResponse));
+                pending.TrySetResult(BridgeResponse.Serialize(invalidJsonResponse));
                 RemovePending(id, pending);
                 return;
             }
 
+            string commandName = null;
             try
             {
                 var command = JsonConvert.DeserializeObject<Command>(commandText);
+                commandName = command?.type;
                 if (command == null)
                 {
                     pending.TrySetResult(SerializeError("Command deserialized to null", "Unknown", commandText));
@@ -426,13 +428,13 @@ namespace MCPForUnity.Editor.Services.Transport
                 }
 
                 var response = new { status = "success", result };
-                pending.TrySetResult(JsonConvert.SerializeObject(response));
+                pending.TrySetResult(BridgeResponse.Serialize(response, command.type));
                 RemovePending(id, pending);
             }
             catch (Exception ex)
             {
                 McpLog.Error($"Error processing command: {ex.Message}\n{ex.StackTrace}");
-                pending.TrySetResult(SerializeError(ex.Message, "Unknown (error during processing)", ex.StackTrace));
+                pending.TrySetResult(SerializeError(ex.Message, commandName ?? "Unknown (error during processing)", ex.StackTrace));
                 RemovePending(id, pending);
             }
         }
@@ -472,7 +474,7 @@ namespace MCPForUnity.Editor.Services.Transport
                 command = commandType ?? "Unknown",
                 stackTrace
             };
-            return JsonConvert.SerializeObject(errorResponse);
+            return BridgeResponse.Serialize(errorResponse, commandType);
         }
 
         private static bool IsValidJson(string text)

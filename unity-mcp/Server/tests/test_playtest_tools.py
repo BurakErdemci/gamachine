@@ -311,6 +311,16 @@ def test_play_step_minimal_call(unity):
     assert unity.calls == [("play_step", {"frames": 60, "timeout_seconds": step_timeout_s(60)})]
 
 
+def test_play_step_accepts_an_explicit_zero_frame_step(unity):
+    unity.responses = [{"success": True, "data": {
+        "frame_before": 12, "frame": 12, "frames_stepped": 0, "time_before": 2, "time": 2,
+    }}]
+    result = run(play_step(CTX, frames=0))
+    assert result["success"] is True
+    assert result["data"]["frames_stepped"] == 0
+    assert unity.calls == [("play_step", {"frames": 0, "timeout_seconds": step_timeout_s(0)})]
+
+
 def test_play_step_full_call_passes_contract_keys(unity):
     inp = [
         {"frame": 0, "key": "space", "do": "tap"},
@@ -334,7 +344,7 @@ def test_play_step_timeout_stays_under_backend_call_budget():
 @pytest.mark.parametrize(
     "kwargs, fragment",
     [
-        ({"frames": 0}, "frames must be"),
+        ({"frames": -1}, "frames must be"),
         ({"frames": 3601}, "frames must be"),
         ({"frames": 10, "input": [{"frame": 10, "key": "a", "do": "tap"}]}, "frame must be an integer in 0..9"),
         ({"frames": 10, "input": [{"frame": -1, "key": "a", "do": "tap"}]}, "frame must be"),

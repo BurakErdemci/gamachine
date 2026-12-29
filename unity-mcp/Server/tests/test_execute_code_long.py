@@ -546,7 +546,7 @@ async def test_stdio_retries_reload_detected_before_writing(hub, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error, expected", [("Unable to compile.", "Unable to compile."), (None, "Unity command failed.")])
+@pytest.mark.parametrize("error, expected", [("Unable to compile.", "Unable to compile."), (None, "Unity command failed without a reason.")])
 async def test_execute_code_failure_with_empty_message_has_reason(monkeypatch, error, expected):
     from models.models import MCPResponse
 

@@ -501,9 +501,12 @@ def create_mcp_server(project_scoped_tools: bool) -> FastMCP:
         @mcp.custom_route("/api/command", methods=["POST"])
         async def cli_command_route(request: Request) -> JSONResponse:
             """REST endpoint for CLI commands to Unity."""
+            from models.unity_response import add_unity_failure_messages
+
             auth_error = _require_local_token(request)
             if auth_error is not None:
                 return auth_error
+            command_type = None
             try:
                 body = await request.json()
 
@@ -696,13 +699,28 @@ def create_mcp_server(project_scoped_tools: bool) -> FastMCP:
                     )
                     return JSONResponse(result.model_dump())
 
-                # Send command to Unity
+                if (
+                    command_type == "manage_build" and isinstance(params, dict)
+                    and str(params.get("action", "")).lower() == "status"
+                    and not config.http_remote_hosted
+                ):
+                    from services.tools.manage_build import build_status_from_disk
+
+                    root = (await PluginHub.session_project_paths()).get(session_id)
+                    job_id = params.get("job_id")
+                    if isinstance(job_id, str) and not job_id.strip():
+                        job_id = None
+                    disk_reply = build_status_from_disk(root, job_id) if root else None
+                    if disk_reply is not None:
+                        return JSONResponse({"status": "success", "result": disk_reply})
+
                 result = await PluginHub.send_command(session_id, command_type, params)
-                return JSONResponse(result)
+                return JSONResponse(add_unity_failure_messages(result, command_type))
 
             except Exception as e:
                 logger.exception("CLI command error: %s", e)
-                return JSONResponse({"success": False, "error": str(e)}, status_code=500)
+                failure = add_unity_failure_messages({"success": False, "error": str(e)}, command_type)
+                return JSONResponse(failure, status_code=500)
 
         @mcp.custom_route("/api/instances", methods=["GET"])
         async def cli_instances_route(request: Request) -> JSONResponse:

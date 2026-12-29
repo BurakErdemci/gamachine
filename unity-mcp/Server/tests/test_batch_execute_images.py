@@ -79,3 +79,31 @@ def test_batch_without_images_returns_the_original_response(monkeypatch):
     result = _send(monkeypatch, reply, [{"tool": "execute_code", "params": {}}])
 
     assert result is reply
+
+
+def test_batch_failure_rows_keep_counts_and_receive_messages(monkeypatch):
+    from transport import unity_transport
+
+    captured = {"path": "retained.png"}
+    reply = {"success": False, "error": "Batch failed.", "data": {
+        "callSuccessCount": 0, "callFailureCount": 2,
+        "results": [
+            {"tool": "play_step", "callSucceeded": False, "error": " "},
+            {"tool": "play_step", "callSucceeded": False, "result": {
+                "success": False, "code": "stalled", "data": {"captures": [captured]},
+            }},
+        ],
+    }}
+    monkeypatch.setattr(unity_transport, "_is_http_transport", lambda: False)
+    monkeypatch.setattr(tool, "async_send_command_with_retry", AsyncMock(return_value=reply))
+    monkeypatch.setattr(tool, "get_unity_instance_from_context", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool, "_get_max_commands_from_editor_state", AsyncMock(return_value=25))
+    commands = [{"tool": "play_step", "params": {"frames": 1}}] * 2
+    result = asyncio.run(tool.batch_execute(CONTEXT, commands=commands))
+
+    assert result["success"] is False
+    assert result["data"]["callFailureCount"] == 2
+    rows = result["data"]["results"]
+    assert rows[0]["message"] == "play_step failed without a reason."
+    assert rows[1]["result"]["message"] == "play_step failed without a reason (stalled)."
+    assert rows[1]["result"]["data"]["captures"] == [captured]
