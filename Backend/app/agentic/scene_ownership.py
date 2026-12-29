@@ -9,6 +9,7 @@ from time import monotonic
 import unity_lanes
 import unity_tool_policy
 from action_risk import _fold
+from agentic import approval_policy
 
 EDITORLESS_TOOLS = frozenset({
     "scene_visit", "play_session", "play_step", "play_run", "play_capture", "game_hooks", "read_console",
@@ -219,7 +220,8 @@ def _apply_receipts(project: str, receipts: dict, playing: bool | None, now: flo
         return
     for ticket, op in list(lease.pending.items()):
         receipt = receipts.get(ticket)
-        if not isinstance(receipt, dict):
+        missing = not isinstance(receipt, dict)
+        if missing:
             if now - op.started < CALL_TTL_S:
                 continue
             receipt = {}
@@ -227,7 +229,7 @@ def _apply_receipts(project: str, receipts: dict, playing: bool | None, now: flo
         success = receipt.get("success") is True
         if (op.scene is not None and _SCENES.get(scene_key) == op.owner
                 and (not op.owner.helper or op.release_scene and success
-                     or op.new_scene and receipt.get("unsent") is True)):
+                     or op.new_scene and (missing or receipt.get("unsent") is True))):
             _SCENES.pop(scene_key, None)
         del lease.pending[ticket]
         if not lease.pending and (
@@ -263,6 +265,15 @@ def admit(db, project: str, chat: int, tool: str, params: dict, *,
         except policy.SceneVisitBadStep as exc:
             return str(exc), False
     project = _project_key(project)
+    # Gate release takes the gate lock before the scene lock. Check a stale
+    # owner's gate outside the scene lock, then match the lease again below.
+    with _LOCK:
+        prior = _PLAYS.get(project)
+    idle_lease = None
+    if prior and prior.owner.chat != chat and monotonic() - prior.touched >= CALL_TTL_S:
+        from agentic import turn_runner
+        if not turn_runner.busy(prior.owner.chat):
+            idle_lease = prior
     with _LOCK:
         now = monotonic()
         _apply_receipts(project, receipts or {}, playing, now)
@@ -316,8 +327,14 @@ def admit(db, project: str, chat: int, tool: str, params: dict, *,
         # blocked on that scene until it is released, retaining their order.
         first = next((cid for cid, w in queue.items()
                       if cid == chat or not _scene_blocker(project, cid, w)), chat) == chat
-        if lease and (now - lease.touched >= CALL_TTL_S or db.get_conversation_owner(lease.owner.chat) is None):
-            lease.ended = True
+        if lease:
+            owner_chat = lease.owner.chat
+            if (db.get_conversation_owner(owner_chat) is None
+                    or (lease is idle_lease and now - lease.touched >= CALL_TTL_S
+                        and not approval_policy.conversation_turn_in_flight(owner_chat))):
+                lease.ended = True
+            elif owner_chat == chat and first and not conflict:
+                lease.ended = False
         # A stopped/crashed owner's game still has to exit. Only a standalone
         # stop through normal approval can recover it, never a batch of writes.
         recoverable = lease and lease.ended and not lease.pending and not lease.visiting

@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
-from agentic import scene_ownership, subagents, turn_runner
+from agentic import approval_policy, scene_ownership, subagents, turn_runner
 from database import DatabaseManager
 from routes.conversation_routes import create_conversation_router
 
@@ -94,6 +94,55 @@ def test_play_lease_blocks_play_and_visits_until_stopped_after_turn(workspace):
     assert not check(workspace, a["child_conv"], playing=True)["ok"]
     assert not check(workspace, a["child_conv"])["ok"]
     assert check(workspace, a["child_conv"], playing=False)["ok"]
+
+
+def test_owner_resumes_play_unless_another_chat_is_first(workspace):
+    _, _, _, parent, a, _ = workspace
+    assert check(workspace, parent, "play_session", "start")["ok"]
+    scene_ownership.release_play(parent)
+    assert check(workspace, parent, "play_step", playing=True)["ok"]
+    child = a["child_conv"]
+    assert not check(workspace, child, "play_session", "stop", playing=True)["ok"]
+    assert check(workspace, parent, "play_step", playing=True)["ok"]
+    scene_ownership.release_play(parent)
+    assert not check(workspace, parent, "play_step", playing=True)["ok"]
+    assert check(workspace, child, "play_session", "stop", playing=True)["ok"]
+
+
+def test_idle_timeout_cannot_displace_a_working_owner(workspace, monkeypatch):
+    _, _, game, parent, a, _ = workspace
+    now = 0
+    monkeypatch.setattr(scene_ownership, "monotonic", lambda: now)
+    with approval_policy.ambient_turn(game, "agent", parent):
+        assert check(workspace, parent, "play_session", "start")["ok"]
+        now += scene_ownership.CALL_TTL_S + 1
+        assert not check(workspace, a["child_conv"], "play_session", "stop", playing=True)["ok"]
+        assert check(workspace, parent, "play_step", playing=True)["ok"]
+    now += scene_ownership.CALL_TTL_S + 1
+    assert check(workspace, a["child_conv"], "play_session", "stop", playing=True)["ok"]
+
+
+def test_play_timeout_respects_the_gate_before_the_runner_starts(workspace, monkeypatch):
+    _, _, _, parent, a, _ = workspace
+    now = 0
+    monkeypatch.setattr(scene_ownership, "monotonic", lambda: now)
+    assert check(workspace, parent, "play_session", "start")["ok"]
+    now += scene_ownership.CALL_TTL_S + 1
+    monkeypatch.setattr(turn_runner, "busy", lambda cid: cid == parent)
+    assert not check(workspace, a["child_conv"], "play_session", "stop", playing=True)["ok"]
+    assert check(workspace, parent, "play_step", playing=True)["ok"]
+
+
+@pytest.mark.parametrize("already_owned", [False, True])
+def test_lost_visit_expires_only_its_own_reservation(workspace, monkeypatch, already_owned):
+    _, _, _, _, a, b = workspace
+    now = 0
+    monkeypatch.setattr(scene_ownership, "monotonic", lambda: now)
+    if already_owned:
+        assert check(workspace, a["child_conv"])["ok"]
+    assert check(workspace, a["child_conv"], action="copy", operation_id="lost")["receipt_expected"]
+    now += scene_ownership.CALL_TTL_S + 1
+    assert check(workspace, b["child_conv"], playing=False)["ok"] is not already_owned
 
 
 def test_play_and_copy_receipts_only_release_on_observed_outcome(workspace):
