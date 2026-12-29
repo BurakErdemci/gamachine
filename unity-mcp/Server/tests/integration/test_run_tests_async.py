@@ -208,6 +208,30 @@ async def test_get_test_job_forwards_job_id(monkeypatch):
     assert resp.data.job_id == "job-1"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait_timeout", [None, 5])
+@pytest.mark.parametrize("mode", ["PlayMode", "EditMode"])
+async def test_get_test_job_passes_mode_to_nudge(monkeypatch, wait_timeout, mode):
+    from unittest.mock import AsyncMock, Mock
+    import services.tools.run_tests as mod
+
+    running = {"job_id": "job-1", "status": "running", "mode": mode,
+               "progress": {"editor_is_focused": False}}
+    poll = AsyncMock(side_effect=[
+        {"success": True, "data": running},
+        {"success": True, "data": {**running, "status": "cancelled"}},
+    ])
+    decision = Mock(return_value=False)
+    monkeypatch.setattr(mod.unity_transport, "send_with_unity_instance", poll)
+    monkeypatch.setattr(mod, "_get_unity_project_path", AsyncMock(return_value=None))
+    monkeypatch.setattr(mod, "should_nudge", decision)
+    monkeypatch.setattr(mod.asyncio, "sleep", AsyncMock())
+
+    await mod.get_test_job(DummyContext(), job_id="job-1", wait_timeout=wait_timeout)
+    decision.assert_called_once()
+    assert decision.call_args.kwargs["mode"] == mode
+
+
 def _compile_status(*, failed=False, changed=0, compiling=False):
     return {
         "is_compiling": compiling, "is_updating": False,

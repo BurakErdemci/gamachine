@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import ntpath
 import os
 import platform
+import re
 import shutil
 import subprocess
 import time
@@ -393,28 +395,55 @@ def _windows_user_active() -> bool:
         return True
 
 
+def _find_unity_window_windows(project_path: str | None) -> int | None:
+    """Resolve the HWND without interpolating user-supplied paths into PowerShell."""
+    if project_path is None:
+        query = (
+            'Get-Process Unity | Where-Object {$_.MainWindowHandle -ne 0} | '
+            'Select-Object -First 1 -ExpandProperty MainWindowHandle'
+        )
+    else:
+        query = (
+            '[Console]::OutputEncoding = [Text.Encoding]::UTF8; '
+            'Get-CimInstance Win32_Process -Filter "Name=\'Unity.exe\'" | ForEach-Object { '
+            '$h = (Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue).MainWindowHandle; '
+            'if ($h -and $h -ne [IntPtr]::Zero -and $_.CommandLine) { "{0}`t{1}" -f $h, $_.CommandLine } }'
+        )
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", query],
+            capture_output=True, encoding="utf-8", timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if result.returncode:
+            return None
+        if project_path is None:
+            return int(result.stdout.strip() or 0) or None
+
+        target = ntpath.normcase(ntpath.normpath(project_path))
+        for line in result.stdout.splitlines():
+            handle, _, command = line.partition("\t")
+            if not handle.isdecimal() or int(handle) == 0:
+                continue
+            args = re.findall(r'"[^"]*"|\S+', command)
+            for flag, value in zip(args, args[1:]):
+                if flag.strip('"').lower() == "-projectpath":
+                    if ntpath.normcase(ntpath.normpath(value.strip('"'))) == target:
+                        return int(handle)
+                    break
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        logger.debug("Cannot resolve Unity window: %s", e)
+    return None
+
+
 def _focus_app_windows(app: _FrontmostAppInfo) -> bool:
-    """Check for new input after looking up Unity, never when returning focus."""
+    """Activate only the window selected for this nudge or its original owner."""
     import ctypes
     from ctypes import wintypes
 
+    if not app.hwnd:
+        return False
     try:
-        if app.hwnd:
-            hwnd = wintypes.HWND(app.hwnd)
-        elif app.name == "Unity":
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command",
-                 'Get-Process Unity | Where-Object {$_.MainWindowHandle -ne 0} | '
-                 'Select-Object -First 1 -ExpandProperty MainWindowHandle'],
-                capture_output=True, text=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            if result.returncode or not result.stdout.strip():
-                return False
-            hwnd = wintypes.HWND(int(result.stdout.strip()))
-            if not hwnd.value or _windows_user_active():
-                return False
-        else:
-            return False
+        hwnd = wintypes.HWND(app.hwnd)
         user32 = ctypes.windll.user32
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
@@ -565,8 +594,14 @@ async def nudge_unity_focus(
     project_info = f" for {unity_project_path}" if unity_project_path else ""
     logger.info(f"Nudging Unity focus{project_info} (interval: {current_interval:.1f}s, consecutive: {_consecutive_nudges}, duration: {focus_duration_s:.1f}s, will return to {original_app})")
 
-    # Focus Unity (with optional project path for multi-instance support)
-    if not _focus_app("Unity", unity_project_path):
+    unity = _FrontmostAppInfo(name="Unity")
+    if platform.system() == "Windows":
+        unity.hwnd = _find_unity_window_windows(unity_project_path)
+        # Input can arrive during lookup. Only raising Unity requires an idle user.
+        if not unity.hwnd or unity.hwnd == original_app.hwnd or _windows_user_active():
+            return False
+
+    if not _focus_app(unity, unity_project_path):
         logger.warning(f"Failed to focus Unity{project_info}")
         return False
 
@@ -580,7 +615,9 @@ async def nudge_unity_focus(
                 await asyncio.sleep(interval)
                 remaining -= interval
         finally:
-            if not _focus_app(original_app):
+            # A switch to any other window, even another Unity editor, wins.
+            current = _get_frontmost_app()
+            if current and current.hwnd == unity.hwnd and not _focus_app(original_app):
                 logger.warning(f"Failed to return focus to {original_app}")
         return True
 

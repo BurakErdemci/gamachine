@@ -1,5 +1,6 @@
 """Tests for focus_nudge utility — should_nudge() logic and nudge_unity_focus() gating."""
 
+import asyncio
 import time
 from unittest.mock import patch, AsyncMock
 
@@ -61,7 +62,7 @@ class TestWindowsInput:
     @pytest.mark.parametrize(
         ("success", "last", "now", "active"),
         [(True, 123, 200, True), (True, 0xFFFFFFF0, 100, True),
-         (True, 500, 60500, False), (False, 0, 100000, True)],
+         (True, 500, 60499, True), (True, 500, 60500, False), (False, 0, 100000, True)],
     )
     def test_input_age_including_tick_rollover_and_api_failure(self, success, last, now, active):
         def read_input(pointer):
@@ -102,6 +103,7 @@ class TestWindowsInput:
             run.return_value.stdout = "101"
 
             def start_typing(_duration):
+                api.user32.GetForegroundWindow.return_value = 101
                 active.return_value = True
 
             sleep.side_effect = start_typing
@@ -123,6 +125,71 @@ class TestWindowsInput:
             run.assert_called_once()
             api.user32.ShowWindow.assert_not_called()
             api.user32.SetForegroundWindow.assert_not_called()
+
+    @pytest.fixture
+    def windows(self):
+        with patch("utils.focus_nudge.platform.system", return_value="Windows"), \
+             patch("utils.focus_nudge._is_available", return_value=True), \
+             patch("utils.focus_nudge._windows_user_active", return_value=False), \
+             patch("subprocess.CREATE_NO_WINDOW", 0, create=True), \
+             patch("subprocess.run") as run, patch("ctypes.windll", create=True) as api:
+            user = api.user32
+            user.GetForegroundWindow.return_value = 202
+            user.IsIconic.return_value = False
+            run.return_value.returncode = 0
+            run.return_value.stdout = "101"
+
+            def activate(handle):
+                user.GetForegroundWindow.return_value = handle.value
+                return True
+
+            user.SetForegroundWindow.side_effect = activate
+            yield user, run
+
+    @pytest.mark.asyncio
+    async def test_third_window_keeps_focus(self, windows):
+        user, _ = windows
+
+        async def switch_to_third(_duration):
+            user.GetForegroundWindow.return_value = 303
+
+        with patch("utils.focus_nudge.asyncio.sleep", side_effect=switch_to_third):
+            assert await nudge_unity_focus(focus_duration_s=0.1, force=True)
+        assert [c.args[0].value for c in user.SetForegroundWindow.call_args_list] == [101]
+        assert user.GetForegroundWindow() == 303
+
+    @pytest.mark.asyncio
+    async def test_cancellation_returns_focus(self, windows):
+        user, _ = windows
+        task = asyncio.create_task(nudge_unity_focus(focus_duration_s=10, force=True))
+        await asyncio.sleep(0)
+        assert user.GetForegroundWindow() == 101
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert [c.args[0].value for c in user.SetForegroundWindow.call_args_list] == [101, 202]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("project", "expected"), [
+        ("c:/work/game one/", 102),
+        ("D:\\Work\\OTHER\\", 103),
+        ("C:/work/game", None),
+        ("C:/work/absent", None),
+    ])
+    async def test_only_matching_project_can_be_raised(self, windows, project, expected):
+        user, run = windows
+        run.return_value.stdout = (
+            '101\tUnity.exe -projectPath "C:\\Work\\Game One Copy" -logFile "C:/work/absent"\n'
+            '0\tUnity.exe -projectPath "C:/Work/Game One" -batchmode\n'
+            '102\t"C:\\Editor\\Unity.exe" -PROJECTPATH "C:\\Work\\Game One" -debug\n'
+            '103\tUnity.exe -projectPath d:/work/Other/ -debug\n'
+        )
+        result = await nudge_unity_focus(focus_duration_s=0.01, force=True, unity_project_path=project)
+        assert result is (expected is not None)
+        calls = [c.args[0].value for c in user.SetForegroundWindow.call_args_list]
+        assert calls == ([] if expected is None else [expected, 202])
+        if expected is None:
+            user.ShowWindow.assert_not_called()
 
     @pytest.mark.parametrize("system", ["Windows", "Darwin", "Linux"])
     def test_only_windows_playmode_uses_background_frames_when_idle(self, system):
@@ -150,6 +217,11 @@ class TestResetNudgeBackoff:
 
 class TestNudgeUnityFocus:
     """Tests for nudge_unity_focus() gating logic."""
+
+    @pytest.fixture(autouse=True)
+    def idle_user(self):
+        with patch("utils.focus_nudge._windows_user_active", return_value=False):
+            yield
 
     @pytest.mark.asyncio
     async def test_skips_when_not_available(self):
