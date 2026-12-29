@@ -403,15 +403,20 @@ namespace MCPForUnity.Editor.Tools.Playtest
         private static string RestoreSetup()
         {
             if (string.IsNullOrEmpty(s.restoreSetup)) return null;
+            // Consume this session's setup even if validation or restoration fails.
+            // A later play session must never retry it against different scenes.
+            string setup = s.restoreSetup;
+            s.restoreSetup = "";
+            Save();
+            var journal = JsonConvert.DeserializeObject<SceneVisitJournal>(setup);
             if (SceneVisitJournal.UnsavedScenes().Length != 0)
-                throw new InvalidOperationException("Save or discard unsaved changes before restoring the pre-play scenes.");
-            var journal = JsonConvert.DeserializeObject<SceneVisitJournal>(s.restoreSetup);
+                throw new InvalidOperationException("The pre-play scenes were not reopened because of unsaved changes. "
+                    + "Save or discard them, then open: "
+                    + string.Join(", ", journal.Setup.Select(x => string.IsNullOrEmpty(x.path) ? "(unsaved scene)" : x.path)) + ".");
             foreach (var scene in journal.Setup)
                 if (!string.IsNullOrEmpty(scene.path) && AssetDatabase.LoadAssetAtPath<SceneAsset>(scene.path) == null)
                     throw new InvalidOperationException($"Cannot restore missing scene '{scene.path}'.");
             journal.Restore();
-            s.restoreSetup = "";
-            Save();
             return SceneManager.GetActiveScene().path;
         }
 

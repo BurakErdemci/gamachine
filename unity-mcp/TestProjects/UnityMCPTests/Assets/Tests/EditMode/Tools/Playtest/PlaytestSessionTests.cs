@@ -105,6 +105,61 @@ namespace MCPForUnityTests.Editor.Tools.Playtest
         }
 
         [Test]
+        public void FailedStop_ReportsOnceAndNextSessionRestoresItsOwnScene()
+        {
+            var previous = EditorSceneManager.GetSceneManagerSetup();
+            string folder = "PlayRestore-" + Guid.NewGuid().ToString("N");
+            AssetDatabase.CreateFolder("Assets", folder);
+            string target = $"Assets/{folder}/Target.unity";
+            string next = $"Assets/{folder}/Next.unity";
+
+            void StopInEditMode()
+            {
+                var state = _stateField.GetValue(null);
+                state.GetType().GetField("op").SetValue(state, "");
+                Assert.IsNull(PlaytestSession.BeginStop());
+                state.GetType().GetField("phase").SetValue(state, "exit_requested");
+                typeof(PlaytestSession).GetMethod("Tick", Private).Invoke(null, null);
+            }
+
+            try
+            {
+                NewState();
+                var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+                Assert.IsTrue(EditorSceneManager.SaveScene(scene, target));
+                scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+                Assert.IsTrue(EditorSceneManager.SaveScene(scene, $"Assets/{folder}/First.unity"));
+                Assert.IsNull(PlaytestSession.BeginStart(target, 1, 0.02f, true, 60, true));
+                Assert.IsTrue(EditorSceneManager.MarkSceneDirty(SceneManager.GetActiveScene()));
+                StopInEditMode();
+                Assert.IsTrue(PlaytestSession.TakeOutcome(out _, out var failed, out var message));
+                Assert.IsTrue(failed);
+                StringAssert.Contains("unsaved changes", message);
+                Assert.IsFalse(PlaytestSession.TakeOutcome(out _, out _, out _));
+                Assert.AreEqual(target, SceneManager.GetActiveScene().path);
+
+                Assert.IsTrue(EditorSceneManager.SaveScene(SceneManager.GetActiveScene(), next));
+                EditorSceneManager.OpenScene(next, OpenSceneMode.Single);
+                var saved = JsonUtility.FromJson(SessionState.GetString(SessionKey, ""), _savedState.GetType());
+                _stateField.SetValue(null, saved);
+                Assert.AreEqual("", saved.GetType().GetField("restoreSetup").GetValue(saved));
+                Assert.IsNull(PlaytestSession.BeginStart(target, 1, 0.02f, true, 60, true));
+                Assert.AreEqual(target, SceneManager.GetActiveScene().path);
+                StopInEditMode();
+                Assert.IsTrue(PlaytestSession.TakeOutcome(out _, out failed, out message));
+                Assert.IsFalse(failed, message);
+                Assert.AreEqual(next, SceneManager.GetActiveScene().path);
+            }
+            finally
+            {
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+                if (Array.Exists(previous, item => item.isLoaded && !string.IsNullOrEmpty(item.path)))
+                    EditorSceneManager.RestoreSceneManagerSetup(previous);
+                AssetDatabase.DeleteAsset("Assets/" + folder);
+            }
+        }
+
+        [Test]
         public void FailedStart_RestoresRuntimeSettings()
         {
             var state = NewState(
