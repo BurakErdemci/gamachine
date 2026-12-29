@@ -51,7 +51,7 @@ def _wire(row):
     return True
 
 
-def _attachments(cid, row, *, codex=False):
+def _attachments(cid, row, *, codex=False, inline=None):
     body = row["request"] or {}
     images, files = body.get("images"), body.get("files")
     if not images and not files:
@@ -65,7 +65,7 @@ def _attachments(cid, row, *, codex=False):
                                                    language=body.get("language", "tr"))
         if len(paths) != len(images or []) or errors:
             return False
-        suffix = prepare_cli_attachments(folder, paths, entries, codex=codex)
+        suffix = prepare_cli_attachments(folder, paths, entries, codex=codex, inline=inline)
         row["wire"] = "\n".join([row["wire"], *paths]) + suffix
         return True
     finally:
@@ -103,7 +103,8 @@ async def hand_over(cid, send, *, batch=False, codex=False):
             while rows:
                 group = rows[:] if batch else rows[:1]
                 for row in group:
-                    if not _attachments(cid, row, codex=codex):
+                    # `batch` goes inside the keyed user frame: file text must not.
+                    if not _attachments(cid, row, codex=codex, inline=False if batch else None):
                         return False
                 event = frame(group)
                 if not await send([r["wire"] for r in group], event):
