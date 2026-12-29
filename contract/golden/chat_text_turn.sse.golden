@@ -1,4 +1,4 @@
-{"conversation_id": "<conversation_id>", "model": "contract-text", "provider": "api-openai", "type": "turn_meta"}
+{"conversation_id": "<conversation_id>", "model": "contract-text", "provider": "api-openai", "turn_id": "<turn_id>", "type": "turn_meta"}
 {"content": "Hello from the contract fake.", "conversation_id": "<conversation_id>", "type": "text"}
 {"cache_creation_input_tokens": "<cache_creation_input_tokens>", "cache_read_input_tokens": "<cache_read_input_tokens>", "conversation_id": "<conversation_id>", "cost_usd": null, "duration_ms": "<duration_ms>", "input_tokens": "<input_tokens>", "output_tokens": "<output_tokens>", "type": "turn_usage"}
 {"content": "Hello from the contract fake.", "conversation_id": "<conversation_id>", "type": "response"}

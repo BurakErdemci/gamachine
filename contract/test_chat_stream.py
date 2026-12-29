@@ -1,7 +1,6 @@
 """Promises about a chat turn, with the model provider faked at its HTTP boundary."""
 import time
 
-import pytest
 
 import sse
 
@@ -78,10 +77,6 @@ def test_stopping_a_running_turn_ends_it_once_as_stopped(api, fake_openai):
     assert turn[-1]["kind"] == "turn_end", "events after the end of the turn"
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Known product gap (8 Nov 2026): stop_chat cancels CLI sessions only; for an API-provider turn "
-    "/chat-stop answers no_session and the turn runs on until the streaming client hangs up, so a "
-    "Stop from another client (phone, a followed turn) does not stop it. Remove this mark with the fix."))
 def test_stop_ends_an_api_turn_while_the_client_keeps_listening(api, fake_openai):
     """POST /chat-stop alone ends a running turn: the open stream gets one terminal event and the model request is cancelled."""
     conv_id = api.new_conversation(model="contract-stall")
