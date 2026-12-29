@@ -164,7 +164,9 @@ def _file(name, content):
 
 
 def _assert_worker_rights(paths):
-    if os.name != "nt":
+    # The group exists only where Codex set up its Windows sandbox.
+    if os.name != "nt" or subprocess.run(["net", "localgroup", "CodexSandboxUsers"],
+                                         capture_output=True, timeout=10).returncode:
         return
     for path in paths:
         acl = subprocess.check_output(["icacls", str(path)], timeout=10).decode(errors="replace")
