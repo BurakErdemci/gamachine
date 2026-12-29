@@ -3552,7 +3552,7 @@ Max 300 kelime. Türkçe yaz.
         """End the chat's running provider turn, nothing else."""
         from providers.claude_sdk_session import _SESSIONS as _CLAUDE_SESSIONS
         from providers.codex_session import _SESSIONS as _CODEX_SESSIONS
-        from providers.oneshot_cli import close_conversation_sessions
+        from providers.oneshot_cli import _SESSIONS as _ONESHOT_SESSIONS, close_conversation_sessions
         from providers.agy_session import (
             _SESSIONS as _AGY_SESSIONS,
             close_session as close_agy_session,
@@ -3573,8 +3573,11 @@ Max 300 kelime. Türkçe yaz.
                 turn_events.note_stop(conversation_id)
             await sess.cancel_turn()
             stopped = True
-        if await close_conversation_sessions(conversation_id):
+        if any(cid == conversation_id for _, cid in _ONESHOT_SESSIONS):
+            # Before the await: closing ends the turn, and the next one may
+            # start before it returns and would inherit a later mark.
             turn_events.note_stop(conversation_id)
+            await close_conversation_sessions(conversation_id)
             stopped = True
         if conversation_id in _AGY_SESSIONS:
             turn_events.note_stop(conversation_id)

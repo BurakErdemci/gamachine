@@ -21,7 +21,7 @@ from tests.test_claude_midturn_inject import _session, _assistant, _result
 from tests.test_codex_session_caps import live_session, running_turn, drain
 from tests.test_queue_consumed_event import hold, post, release
 from tests.test_side_turn_order import _claude_messages, _codex_messages, _oneshot_prompts
-from tests.test_subagents import _main, _idle, _Runner, env, network_guard  # noqa: F401
+from tests.test_subagents import DONE, _main, _idle, _Runner, env, network_guard  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -310,6 +310,30 @@ async def test_stop_beats_native_complete_on_stream_and_ring(env, monkeypatch, n
     end = next(e for e in turn_events.since(cid)["events"] if e["kind"] == "turn_end")
     assert (end["status"], end["stop_reason"]) == ("stopped", "cancelled")
     assert [f["stop_reason"] for f in frames if f["type"] == "done"] == ["cancelled"]
+
+
+async def test_a_slow_one_shot_close_does_not_mark_the_next_turn_stopped(env, monkeypatch):
+    cid = _main(env)
+    task = await hold(env, cid)
+
+    async def close(conversation_id):
+        # The killed CLI ends its turn at once; the close returns after the next turn began.
+        _Runner.scripts[cid] = ["hold", ("response", {"content": "after"}), DONE]
+        _Runner.holds.pop(cid).set()
+        for _ in range(500):
+            if cid in _Runner.holds:
+                return True
+            await asyncio.sleep(0.01)
+        raise AssertionError("the next turn did not start")
+
+    monkeypatch.setitem(oneshot_cli._SESSIONS, ("opencode", cid), SimpleNamespace())
+    monkeypatch.setattr(oneshot_cli, "close_conversation_sessions", close)
+    await post(env, cid, "cut", "next", when="now")
+    _Runner.holds[cid].set()
+    await task
+    await _idle(cid)
+    ends = [e["status"] for e in turn_events.since(cid)["events"] if e["kind"] == "turn_end"]
+    assert ends == ["stopped", "done"]
 
 
 async def test_codex_native_completion_during_interrupt():
