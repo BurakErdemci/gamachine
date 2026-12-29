@@ -520,11 +520,13 @@ export const useChat = (
   // One controller per conversation: Stop in one chat must abort that chat's
   // stream only.
   const controllersRef = useRef<Map<number, AbortController>>(new Map());
-  // The turn currently owning each conversation (a per-turn token from
-  // `eventSeqRef`). A stopped or superseded stream loop checks it and stops
-  // writing, so a late chunk of an old turn cannot touch the next turn's cards
-  // or loading flag.
-  const turnRef = useRef<Map<number, number>>(new Map());
+  // An open POST can be waiting behind another turn. Keep its client row
+  // identities until its own reader finishes, including across history reads.
+  type LocalTurn = {
+    id: string; userId: number; answerId: number; afterId: number;
+    storedUser?: Message; finalId?: number; start?: number | 'stream';
+  };
+  const turnRef = useRef(new Map<number, LocalTurn>());
   // The wake stream can beat even the first byte of the POST response.
   const eventSeqRef = useRef(0);
   const ownTurnIds = useRef(new Map<number, string>());
@@ -962,9 +964,11 @@ export const useChat = (
       thinking: null, tool_calls: [], provider: answer.provider, model: answer.model,
     };
     patchConv(id, r => {
-      if (!empty) return { messages: [...r.messages, ...users, next] };
       const messages = [...r.messages];
-      messages.splice(messages.findIndex(m => m.id === answer.id), 0, ...users);
+      const at = messages.findIndex(m => m.id === answer.id);
+      if (at < 0) return {};
+      if (empty) messages.splice(at, 0, ...users);
+      else messages.splice(at + 1, 0, ...users, next);
       return { messages };
     });
     return next;
@@ -1222,12 +1226,12 @@ export const useChat = (
     let currentAiMsg: Message = { id: aiMsgId, role: 'assistant', content: '', smells: [], timestamp: new Date().toISOString(), thinking: null, tool_calls: [], slashCommand: slashCard };
     updateMessages(prev => [...prev, currentAiMsg]);
     if (slashCard) lossy = true;
-    // Not `aiMsgId`: two turns started in one millisecond share it, and the
-    // stopped turn's cleanup then cleared the replacement's controller and
-    // loading flag (Codex queueaudit, 28 Sep 2026).
-    const turnToken = ++eventSeqRef.current;
-    turnRef.current.set(targetConvId, turnToken);
-    const ownsTurn = () => turnRef.current.get(targetConvId) === turnToken;
+    const local: LocalTurn = {
+      id: turnId, userId: userMsg.id, answerId: aiMsgId,
+      afterId: slot.messages.findLast(m => m.id < LIVE_ID_MIN)?.id ?? 0,
+    };
+    turnRef.current.set(targetConvId, local);
+    const ownsTurn = () => turnRef.current.get(targetConvId) === local;
     const controller = new AbortController();
     controllersRef.current.set(targetConvId, controller);
 
@@ -1289,9 +1293,10 @@ export const useChat = (
               }
               if (data.type === 'user_injected') {
                 currentAiMsg = splitAnswer(targetConvId, currentAiMsg, data);
-                aiMsgId = currentAiMsg.id;
+                local.answerId = aiMsgId = currentAiMsg.id;
                 continue;
               }
+              if (data.type === 'turn_meta' && data.turn_id === local.id) local.start ??= 'stream';
               const isPiece = data.type === 'text' || data.type === 'thinking';
               updateMessages(prev => prev.map(msg => {
                 if (msg.id === aiMsgId) {
@@ -1557,8 +1562,20 @@ export const useChat = (
       if (ownsTurn()) {
         turnRef.current.delete(targetConvId);
         controllersRef.current.delete(targetConvId);
-        // The next autonomous start may already have replaced this bubble.
-        const following = followsRef.current.get(targetConvId)?.start != null;
+        const f = followsRef.current.get(targetConvId);
+        const following = runningFollow(f, local);
+        if (f?.before === local && !following) f.start = null;
+        // A request can also finish without a turn_start (an early response).
+        // Its empty placeholder must not trail the autonomous turn that took over.
+        if (following && f.before === local && !currentAiMsg.content && !currentAiMsg.tool_calls?.length) {
+          patchConv(targetConvId, r => {
+            const messages = r.messages.filter(m => m.id !== local.userId && m.id !== local.answerId);
+            const at = messages.findIndex(m => m.id === f.aiId);
+            messages.splice(at < 0 ? messages.length : at, 0, local.storedUser ?? userMsg);
+            return { messages };
+          });
+          f.before = undefined;
+        }
         const visible = onScreen();
         const failed = errored || !finishedCleanly;
         if (!following) patchConv(targetConvId, r => ({
@@ -1609,9 +1626,14 @@ export const useChat = (
   type Follow = {
     seq: number; epoch: string | null; busy: boolean; again: boolean; resync: boolean;
     start: number | null; turnId?: string; aiId: number;
+    before?: LocalTurn;
     fails: number; retry: ReturnType<typeof setTimeout> | null;
     helpers: Map<string, { after: number | undefined; row: Message }>;
   };
+  // A matching own start takes over from an earlier follow even if its
+  // terminal history read is still out. A later follow owns the gate instead.
+  const runningFollow = (f: Follow | undefined, local?: LocalTurn) =>
+    f?.start != null && (!local || f.before !== local || local.start == null);
   const followsRef = useRef<Map<number, Follow>>(new Map());
   const followOf = (convId: number) => {
     let f = followsRef.current.get(convId);
@@ -1638,6 +1660,39 @@ export const useChat = (
     }
     return rows;
   };
+  // History has no turn id on the accepted question. Bind just one new
+  // matching row, then use its database id on every subsequent refresh.
+  // Keep the POST's own client ids: the reader still writes to those ids.
+  const mergeFollowed = (convId: number, before: Message[], list: Message[], live?: Message) => {
+    const f = followOf(convId);
+    const local = turnRef.current.get(convId) ?? f.before;
+    const first = local ? before.findIndex(m => m.id === local.userId) : -1;
+    const last = local ? before.findIndex(m => m.id === local.answerId) : -1;
+    if (!local || first < 0 || last < first) {
+      const rows = followedRows(f, before, list);
+      if (live) rows.push(live);
+      return rows;
+    }
+    const own = before.slice(first, last + 1);
+    const question = own[0];
+    local.storedUser ??= list.find(m => m.id > local.afterId && m.role === question.role && m.content === question.content);
+    const prior = f.before === local;
+    // A gap can lose the POST's final_message_id. Only on a successor's
+    // start, look for the saved copy following our accepted question.
+    if (!prior && live && local.finalId == null && local.storedUser && before[last].content) {
+      const userId = local.storedUser.id;
+      local.finalId = list.find(m => m.id > userId && m.role === 'assistant' && m.content === before[last].content)?.id;
+    }
+    const history = list.filter(m => m.id !== local.storedUser?.id && m.id !== local.finalId);
+    const rows = followedRows(f, [...before.slice(0, first), ...before.slice(last + 1)], history);
+    if (live) rows.push(live);
+    if (prior) return [...rows, ...own];
+    // A later turn may have started before the POST reader saw its EOF.
+    const anchor = local.finalId ?? local.storedUser?.id ?? local.afterId;
+    const next = rows.findIndex(m => m === live || (m.id < LIVE_ID_MIN && m.id > anchor));
+    rows.splice(next < 0 ? rows.length : next, 0, ...own);
+    return rows;
+  };
   const beginFollow = (convId: number, start: any, text: string, list: Message[]) => {
     const f = followOf(convId);
     f.aiId = nextClientMsgId();
@@ -1654,7 +1709,7 @@ export const useChat = (
       model: typeof start.model === 'string' ? start.model : null,
     };
     patchConv(convId, r => ({
-      messages: [...followedRows(f, r.messages, list), placeholder],
+      messages: mergeFollowed(convId, r.messages, list, placeholder),
       loading: true, startedAt, loaded: true, unsynced: false, clientOnly: false,
     }));
   };
@@ -1711,6 +1766,7 @@ export const useChat = (
     const f = followOf(convId);
     f.start = null;
     f.turnId = undefined;
+    if (turnRef.current.has(convId)) return;
     const visible = activeConvIdRef.current === convId;
     const failed = status === 'error';
     patchConv(convId, () => ({
@@ -1720,6 +1776,14 @@ export const useChat = (
     void refreshContextUsage(convId);
   };
 
+  // An own wake can beat turn_meta. Record ordering without replaying the
+  // POST's deltas or making a ring request for its notifications.
+  const noteOwn = (local: LocalTurn, event: any) => {
+    if (event.turn_id !== local.id) return;
+    if (event.kind === 'turn_start') local.start = event.seq;
+    if (event.kind === 'turn_end' && event.final_message_id != null) local.finalId = event.final_message_id;
+  };
+
   // Older complete turns in a batch are already stored. Rebuild only the
   // running turn, keeping the newest terminal pending until its row is read.
   const applyFollowed = async (convId: number, data: any, resync: boolean) => {
@@ -1727,7 +1791,16 @@ export const useChat = (
     const own = ownTurnIds.current.get(convId);
     const events: any[] = data.events.filter((e: any) => e.seq > f.seq);
     const foreign = events.filter(e => !e.standalone && (!own || e.turn_id !== own));
-    const active = data.active;
+    const local = turnRef.current.get(convId);
+    // The reader may have reached EOF while the preceding ring read was out.
+    const observed = local ?? f.before;
+    if (observed) {
+      for (const event of events) noteOwn(observed, event);
+      if (data.active?.turn_id === observed.id) observed.start = data.active.seq;
+    }
+    // The ring may already be on our turn while delivering its predecessor's end.
+    const activeOwn = !!own && data.active?.turn_id === own;
+    const active = activeOwn ? null : data.active;
     const wasFollowing = f.start !== null && rt(convId).messages.some(m => m.id === f.aiId);
     const sameTurn = wasFollowing && active && active.turn_id === f.turnId;
     const start = foreign.findLast(e => e.kind === 'turn_start');
@@ -1742,10 +1815,16 @@ export const useChat = (
     const resume = active && active.turn_id !== own && !sameTurn ? active : undefined;
     const opening = !end && (start || resume || (missing && live));
     const helpers = events.filter(e => e.standalone && e.kind === 'tool_result');
-    const lostEnd = resync && f.start !== null && !opening && !end && active === null;
+    const lostEnd = (resync || activeOwn)
+      && f.start !== null && !opening && !end && active === null;
     const refresh = opening || end || lostEnd || (resync && !turnRef.current.has(convId));
     // Reserve the chat while history is in flight, so a send during the
     // read queues behind this turn and the old stream cannot clear loading.
+    if (opening || (end && end.turn_id !== f.turnId)) {
+      const seq = (opening || end).seq;
+      f.before = local && (local.start == null || (typeof local.start === 'number' && seq < local.start))
+        ? local : undefined;
+    }
     if (opening) {
       f.start = opening.seq;
       f.turnId = opening.turn_id;
@@ -1821,13 +1900,15 @@ export const useChat = (
           moveDecisions(liveRow.id, end.final_message_id);
           before = before.map(m => m === liveRow ? { ...m, id: end.final_message_id } : m);
         }
-        const messages = followedRows(f, before, list ?? r.messages);
-        if (list && liveRow && wasFollowing && !end && !lostEnd) messages.push(liveRow);
+        const messages = list
+          ? mergeFollowed(convId, before, list, wasFollowing && !end && !lostEnd ? liveRow : undefined)
+          : followedRows(f, before, r.messages);
         return { messages, ...(list ? { loaded: true, unsynced: false, clientOnly: false } : {}),
           ...(helpers.length ? { unread: activeConvIdRef.current !== convId } : {}) };
       });
     }
     if (f.start !== null && (end || lostEnd)) endFollow(convId, end?.status ?? 'stopped');
+    if (end || lostEnd) f.before = undefined;
     return true;
   };
 
@@ -1877,8 +1958,12 @@ export const useChat = (
       f.busy = false;
     }
   };
-  const onTurnLive = (convId: number, turnId?: string) => {
-    if (turnId && turnId === ownTurnIds.current.get(convId)) return;
+  const onTurnLive = (convId: number, frame: any) => {
+    if (frame.turn_id && frame.turn_id === ownTurnIds.current.get(convId)) {
+      const local = turnRef.current.get(convId) ?? followsRef.current.get(convId)?.before;
+      if (local) noteOwn(local, frame);
+      return;
+    }
     void pullFollowed(convId);
   };
   const turnLiveRef = useRef({ frame: onTurnLive, pull: pullFollowed });
@@ -2051,7 +2136,7 @@ export const useChat = (
                 }
                 if (data?.type === 'turn_live') {
                   const liveId = Number(data.conversation_id);
-                  if (Number.isSafeInteger(liveId) && liveId > 0 && !iptal) turnLiveRef.current.frame(liveId, data.turn_id);
+                  if (Number.isSafeInteger(liveId) && liveId > 0 && !iptal) turnLiveRef.current.frame(liveId, data);
                   continue;
                 }
                 if (data?.type === 'chat_file') {
@@ -2072,8 +2157,11 @@ export const useChat = (
                       // A delayed picture still precedes a newer stored answer.
                       const last = r.messages.at(-1);
                       const newer = r.messages.findIndex(m => m.id < LIVE_ID_MIN && m.id > row.id);
-                      const at = newer >= 0 ? newer : r.loading && last && last.id >= LIVE_ID_MIN
-                        ? r.messages.length - 1 : r.messages.length;
+                      const follow = followsRef.current.get(fileConv);
+                      const owner = runningFollow(follow, turnRef.current.get(fileConv))
+                        ? r.messages.findIndex(m => m.id === follow.aiId) : -1;
+                      const at = newer >= 0 ? newer : owner >= 0 ? owner
+                        : r.loading && last && last.id >= LIVE_ID_MIN ? r.messages.length - 1 : r.messages.length;
                       return { messages: [...r.messages.slice(0, at), row, ...r.messages.slice(at)] };
                     });
                   }
@@ -2174,11 +2262,17 @@ export const useChat = (
   const stopMessage = useCallback((): Promise<void> => {
     const convId = activeConvIdRef.current;
     const key = keyOf(convId);
-    turnRef.current.delete(key);
-    controllersRef.current.get(key)?.abort();
-    controllersRef.current.delete(key);
-    // A followed turn (another client's) stops through the same /chat-stop.
+    const local = turnRef.current.get(key);
     const followed = followsRef.current.get(key);
+    // /chat-stop cuts the gate holder. Aborting a waiting POST as well
+    // would discard the user's next answer.
+    const stopFollow = runningFollow(followed, local);
+    const answerId = stopFollow ? followed.aiId : local?.answerId;
+    if (!stopFollow) {
+      turnRef.current.delete(key);
+      controllersRef.current.get(key)?.abort();
+      controllersRef.current.delete(key);
+    }
     if (followed) followed.start = null;
     // Claude SDK turunu gerçekten iptal et (bekleyen onay/soru gate'lerini çöz + interrupt)
     let stopped: Promise<void> = Promise.resolve();
@@ -2191,9 +2285,9 @@ export const useChat = (
     // Bekleyen onay/soru kartlarını ve kuyrukları temizle (backend gate'leri reddetti)
     patchConv(key, r => ({
       pendingCommand: null, commandQueue: [], pendingQuestion: null, questionQueue: [],
-      activity: null, loading: false,
-      ...(r.loading && r.messages[r.messages.length - 1]?.role === 'assistant'
-        ? { messages: r.messages.map((m, i) => (i === r.messages.length - 1 ? { ...m, stopped: true } : m)) } : {}),
+      activity: null, loading: stopFollow && !!local,
+      ...(r.loading ? { messages: r.messages.map(m =>
+        m.role === 'assistant' && m.id === (answerId ?? r.messages.at(-1)?.id) ? { ...m, stopped: true } : m) } : {}),
     }), false, 'stop');
     return stopped;
   }, [API, patchConv, user]);

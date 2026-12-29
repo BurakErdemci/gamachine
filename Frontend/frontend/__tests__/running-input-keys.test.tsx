@@ -108,6 +108,21 @@ it('posts Enter once with the complete request without stopping our stream', asy
   expect(screen.getByTestId('queued-message').classList.contains('is-queued')).toBe(true)
 })
 
+it('keeps Stop available for the open request after the followed turn finishes', async () => {
+  await send('mine')
+  events = [{ seq: 1, kind: 'turn_start', turn_id: 'external' }]
+  await live()
+  history = [{ id: 45, role: 'assistant', content: 'external reply', timestamp: 'now', smells: [] }]
+  events.push({ seq: 2, kind: 'turn_end', turn_id: 'external', status: 'done', final_message_id: 45 })
+  await live()
+  const stop = document.querySelector<HTMLButtonElement>('[data-stop-button]')
+  expect(stop).toBeTruthy()
+  await act(async () => { fireEvent.click(stop!) })
+  expect(requests.filter(r => r.includes('chat-stop'))).toEqual(['POST /api/chat-stop/1'])
+  expect(chat.messages.at(-1)).toMatchObject({ role: 'assistant', stopped: true })
+  expect(document.querySelector('[data-stop-button]')).toBeNull()
+})
+
 it('follows an autonomous turn and splits its live answer in event order', async () => {
   events = [{ seq: 1, kind: 'turn_start', turn_id: 'external' }, { seq: 2, kind: 'text', content: 'before' }]
   await live()

@@ -340,6 +340,268 @@ describe('turn_live · the renderer running the turn itself', () => {
   })
 })
 
+describe('a window request overlapping a followed turn', () => {
+  const question = { ...USER_ROW, id: 19, content: 'mine' }
+  const answer = { ...REPLY_ROW, id: 20, content: 'helper result answer' }
+  const begin = async (accepted = true) => {
+    const { result } = hook()
+    stored[5] = [REPLY_ROW]
+    await open(result, 5)
+    send(result, question.content)
+    await flush()
+    expect(turns).toHaveLength(1)
+    if (accepted) stored[5] = [REPLY_ROW, question]
+    await emit(5, 'turn_start', { turn_id: 'other', origin: 'background' })
+    await emit(5, 'text', { turn_id: 'other', content: answer.content })
+    return result
+  }
+  const finishOther = async () => {
+    stored[5] = [...stored[5], answer]
+    await emit(5, 'turn_end', { turn_id: 'other', status: 'done', final_message_id: answer.id })
+  }
+  const writeOwn = async () => {
+    turns[0].stream.push({ type: 'turn_meta', turn_id: turns[0].turnId, provider: 'claude', model: 'm' })
+    turns[0].stream.push({ type: 'text', content: 'MY REPLY' })
+    // A non-piece frame draws the accumulated stream without waiting for a timer.
+    turns[0].stream.push({ type: 'status', detail: 'writing' })
+    await flush()
+  }
+  const closeOwn = async () => {
+    turns[0].stream.push({ type: 'done', stop_reason: 'complete' })
+    turns[0].stream.close()
+    await flush()
+  }
+
+  it.each([['W1', false], ['W2', true]] as const)('%s keeps the local request across the foreign end', async (_, accepted) => {
+    const result = await begin(accepted)
+    await finishOther()
+    const afterEnd = result.current
+    await writeOwn()
+    expect.soft([afterEnd.loading, afterEnd.messages.map(m => m.content)]).toEqual([
+      true, [REPLY_ROW.content, answer.content, question.content, ''],
+    ])
+    expect.soft([result.current.loading, result.current.messages.map(m => m.content)]).toEqual([
+      true, [REPLY_ROW.content, answer.content, question.content, 'MY REPLY'],
+    ])
+    await closeOwn()
+    expect(result.current.loading).toBe(false)
+    expect(result.current.messages.at(-1)?.content).toBe('MY REPLY')
+  })
+
+  it('handles an entire foreign turn and our start in a single ring read', async () => {
+    const { result } = hook()
+    await open(result, 5)
+    send(result, 'mine')
+    await flush()
+    stored[5] = [question, answer]
+    ring[5] = [
+      { seq: 1, kind: 'turn_start', turn_id: 'other' },
+      { seq: 2, kind: 'turn_end', turn_id: 'other', status: 'done', final_message_id: answer.id },
+      { seq: 3, kind: 'turn_start', turn_id: turns[0].turnId },
+    ]
+    wakeStreams[0]({ type: 'turn_live', conversation_id: 5, turn_id: 'other', kind: 'turn_end', seq: 2 })
+    await flush()
+    await writeOwn()
+    expect(result.current.messages.map(m => m.content)).toEqual([answer.content, 'mine', 'MY REPLY'])
+    await closeOwn()
+    expect(result.current.loading).toBe(false)
+  })
+
+  it('retains our terminal answer when the previous end history read returns after EOF', async () => {
+    const result = await begin()
+    const base = mockedAxios.get.getMockImplementation() as any
+    let release!: () => void
+    mockedAxios.get.mockImplementation((url: string) => url.endsWith('/messages')
+      ? new Promise(resolve => { release = () => resolve({ data: stored[5] }) })
+      : base(url))
+    await finishOther()
+    await writeOwn()
+    await closeOwn()
+    expect(result.current.loading).toBe(false)
+    release()
+    await flush()
+    expect(result.current.messages.map(m => m.content)).toEqual([REPLY_ROW.content, answer.content, 'mine', 'MY REPLY'])
+    expect(result.current.loading).toBe(false)
+  })
+
+  it('keeps the foreign picture outside our live rows across the final read', async () => {
+    const result = await begin()
+    const picture = { ...answer, id: 20, content: 'image' }
+    wakeStreams[0]({ type: 'chat_file', conversation_id: 5, message: picture })
+    await flush()
+    expect(result.current.messages.map(m => m.content)).toEqual([REPLY_ROW.content, 'image', answer.content, 'mine', ''])
+    stored[5] = [...stored[5], picture, { ...answer, id: 21 }]
+    await emit(5, 'turn_end', { turn_id: 'other', status: 'done', final_message_id: 21 })
+    await writeOwn()
+    expect(result.current.messages.map(m => m.content)).toEqual([REPLY_ROW.content, 'image', answer.content, 'mine', 'MY REPLY'])
+    await closeOwn()
+  })
+
+  it('adopts the foreign final row even when the ring already names our active turn', async () => {
+    const result = await begin()
+    await writeOwn()
+    const turn_id = turns[0].turnId
+    const base = mockedAxios.get.getMockImplementation() as any
+    mockedAxios.get.mockImplementation(async (url: string) => {
+      const res = await base(url)
+      if (url.includes('?since=')) res.data.active = { seq: 4, turn_id, text: 'MY REPLY' }
+      return res
+    })
+    await finishOther()
+    expect(result.current.messages.map(m => m.content)).toEqual([
+      REPLY_ROW.content, answer.content, question.content, 'MY REPLY',
+    ])
+    expect(result.current.messages[1].id).toBe(answer.id)
+    expect(result.current.loading).toBe(true)
+    await closeOwn()
+    expect(result.current.loading).toBe(false)
+  })
+
+  it('keeps our streamed answer ahead of the next autonomous turn while our reader closes', async () => {
+    const { result } = hook()
+    await open(result, 5)
+    send(result, question.content)
+    await flush()
+    const turn_id = turns[0].turnId
+    await emit(5, 'turn_start', { turn_id })
+    await writeOwn()
+    stored[5] = [question, { ...answer, content: 'MY REPLY' }]
+    await emit(5, 'turn_end', { turn_id, status: 'done', final_message_id: answer.id })
+    await emit(5, 'turn_start', { turn_id: 'next', origin: 'agent' })
+    turns[0].stream.push({ type: 'response', content: 'MY REPLY!' })
+    await flush()
+    await closeOwn()
+    await emit(5, 'text', { turn_id: 'next', content: 'next answer' })
+    await emit(5, 'tool_call', { turn_id: 'next', name: 'Read' })
+    expect(result.current.loading).toBe(true)
+    expect(result.current.messages.map(m => m.content)).toEqual(['mine', 'MY REPLY!', 'next answer'])
+    stored[5] = [question, { ...answer, content: 'MY REPLY!' }, { ...answer, id: 21, content: 'next answer' }]
+    await emit(5, 'turn_end', { turn_id: 'next', status: 'done', final_message_id: 21 })
+    expect(result.current.messages.map(m => m.content)).toEqual(['mine', 'MY REPLY!', 'next answer'])
+    expect(result.current.loading).toBe(false)
+  })
+
+  it('adopts our stored answer once if our wake frames are missing before the next start', async () => {
+    const { result } = hook()
+    await open(result, 5)
+    send(result, question.content)
+    await flush()
+    await writeOwn()
+    stored[5] = [question, { ...answer, content: 'MY REPLY' }]
+    await emit(5, 'turn_start', { turn_id: 'next', origin: 'agent' })
+    turns[0].stream.push({ type: 'response', content: 'MY REPLY!' })
+    await flush()
+    expect(result.current.messages.map(m => m.content)).toEqual(['mine', 'MY REPLY!', ''])
+    await closeOwn()
+    expect(result.current.loading).toBe(true)
+    await emit(5, 'turn_end', { turn_id: 'next', status: 'stopped', final_message_id: null })
+    expect(result.current.loading).toBe(false)
+  })
+
+  it('pairs the named answer when the delayed ring read includes both terminals after EOF', async () => {
+    const result = await begin()
+    await writeOwn()
+    await closeOwn()
+    stored[5] = [...stored[5], answer, { ...answer, id: 21, content: 'MY REPLY' }]
+    ring[5].push(
+      { seq: 3, kind: 'turn_end', turn_id: 'other', status: 'done', final_message_id: 20 },
+      { seq: 4, kind: 'turn_start', turn_id: turns[0].turnId },
+      { seq: 5, kind: 'turn_end', turn_id: turns[0].turnId, status: 'done', final_message_id: 21 },
+    )
+    wakeStreams[0]({ type: 'turn_live', conversation_id: 5, turn_id: 'other', kind: 'turn_end', seq: 3 })
+    await flush()
+    expect(result.current.messages.map(m => m.content)).toEqual([REPLY_ROW.content, answer.content, 'mine', 'MY REPLY'])
+    expect(result.current.loading).toBe(false)
+  })
+
+  it('stops the running foreign turn without aborting the waiting request', async () => {
+    const result = await begin()
+    await act(async () => { await result.current.stopMessage() })
+    expect(stops).toEqual([5])
+    expect(result.current.loading).toBe(true)
+    expect(result.current.messages.find(m => m.content === answer.content)?.stopped).toBe(true)
+    expect(result.current.messages.at(-1)?.stopped).toBeFalsy()
+    stored[5] = [...stored[5], answer]
+    await emit(5, 'turn_end', { turn_id: 'other', status: 'stopped', final_message_id: answer.id })
+    await writeOwn()
+    expect(result.current.messages.at(-1)?.content).toBe('MY REPLY')
+    await closeOwn()
+    expect(result.current.loading).toBe(false)
+  })
+
+  it('stops our turn when its start overtakes the preceding end notification', async () => {
+    const result = await begin()
+    await emit(5, 'turn_start', { turn_id: turns[0].turnId })
+    await writeOwn()
+    await act(async () => { await result.current.stopMessage() })
+    expect(stops).toEqual([5])
+    expect(result.current.messages.at(-1)).toMatchObject({ content: 'MY REPLY', stopped: true })
+    await finishOther()
+    expect(result.current.messages.at(-1)).toMatchObject({ content: 'MY REPLY', stopped: true })
+    expect(result.current.loading).toBe(false)
+  })
+
+  it('preserves both live bubbles across a switch and a background end', async () => {
+    const result = await begin()
+    await open(result, 6)
+    expect(result.current.messages).toEqual([])
+    await open(result, 5)
+    expect(result.current.messages.map(m => m.content)).toEqual([REPLY_ROW.content, answer.content, 'mine', ''])
+    await open(result, 6)
+    await finishOther()
+    await writeOwn()
+    expect(result.current.convStatus[5]).toBe('running')
+    expect(result.current.loading).toBe(false)
+    await open(result, 5)
+    expect(result.current.messages.map(m => m.content)).toEqual([REPLY_ROW.content, answer.content, 'mine', 'MY REPLY'])
+    await closeOwn()
+  })
+
+  it('follows a server queue turn ahead of the waiting request, even for repeated questions', async () => {
+    const result = await begin()
+    send(result, 'mine')
+    await flush()
+    expect(result.current.queue).toHaveLength(1)
+    const post = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith('/queue'))!
+    const { turn_id } = JSON.parse(String(post[1]?.body))
+    await finishOther()
+    stored[5] = [...stored[5], { ...question, id: 21 }]
+    wakeStreams[0]({ type: 'queue_changed', conversation_id: 5 })
+    await emit(5, 'turn_start', { turn_id, origin: 'user' })
+    await emit(5, 'text', { turn_id, content: 'queued reply' })
+    stored[5] = [...stored[5], { ...answer, id: 22, content: 'queued reply' }]
+    await emit(5, 'turn_end', { turn_id, status: 'done', final_message_id: 22 })
+    await writeOwn()
+    expect(result.current.queue).toEqual([])
+    expect(turns).toHaveLength(1)
+    expect(result.current.messages.map(m => m.content)).toEqual([
+      REPLY_ROW.content, answer.content, 'mine', 'queued reply', 'mine', 'MY REPLY',
+    ])
+    expect(result.current.loading).toBe(true)
+    await closeOwn()
+  })
+
+  it('splits a foreign injection in place before our pending question', async () => {
+    const result = await begin()
+    send(result, 'note')
+    await flush()
+    await emit(5, 'user_injected', { turn_id: 'other', row_ids: [12], text: 'note' })
+    await emit(5, 'text', { turn_id: 'other', content: 'continued' })
+    await emit(5, 'tool_call', { turn_id: 'other', name: 'Read' })
+    expect(result.current.queue).toEqual([])
+    expect(result.current.messages.map(m => m.content)).toEqual([
+      REPLY_ROW.content, answer.content, 'note', 'continued', 'mine', '',
+    ])
+    stored[5] = [...stored[5], answer, { ...question, id: 21, content: 'note' }, { ...answer, id: 22, content: 'continued' }]
+    await emit(5, 'turn_end', { turn_id: 'other', status: 'done', final_message_id: 22 })
+    await writeOwn()
+    expect(result.current.messages.map(m => m.content)).toEqual([
+      REPLY_ROW.content, answer.content, 'note', 'continued', 'mine', 'MY REPLY',
+    ])
+    await closeOwn()
+  })
+})
+
 describe('autonomous turns across stream boundaries', () => {
   const picture = { ...REPLY_ROW, content: 'image' }
   const final = { ...REPLY_ROW, id: 13, content: 'x'.repeat(2776) }
