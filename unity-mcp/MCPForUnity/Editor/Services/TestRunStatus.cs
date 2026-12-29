@@ -1,4 +1,5 @@
 using System;
+using MCPForUnity.Editor.Helpers;
 using UnityEditor.TestTools.TestRunner.Api;
 
 namespace MCPForUnity.Editor.Services
@@ -49,6 +50,7 @@ namespace MCPForUnity.Editor.Services
 
         public static void MarkFinished()
         {
+            PlayModeFocusGuard.SetTestRun(false);
             lock (LockObj)
             {
                 _isRunning = false;

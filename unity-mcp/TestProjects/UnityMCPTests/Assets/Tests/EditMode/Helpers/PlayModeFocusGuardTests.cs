@@ -1,5 +1,6 @@
 using MCPForUnity.Editor.Helpers;
 using NUnit.Framework;
+using UnityEditor;
 using UnityEngine;
 
 namespace MCPForUnityTests.EditMode.Helpers
@@ -8,6 +9,60 @@ namespace MCPForUnityTests.EditMode.Helpers
     {
         private const string Game = "UnityEditor.GameView/0";
         private const string Other = "UnityEditor.DeviceSimulation.SimulatorWindow/0";
+
+        [Test]
+        public void InactivePlayProtectsGameViewUntilEditMode()
+        {
+            var type = typeof(EditorWindow).Assembly.GetType("UnityEditor.GameView", true);
+            var mode = type.GetProperty("enterPlayModeBehavior",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public |
+                System.Reflection.BindingFlags.NonPublic);
+            var view = ScriptableObject.CreateInstance(type);
+            try
+            {
+                mode.SetValue(view, System.Enum.Parse(mode.PropertyType, "PlayFocused"));
+                PlayModeFocusGuard.OnStateChanged(PlayModeStateChange.ExitingEditMode, active: false);
+                Assert.AreEqual("PlayUnfocused", mode.GetValue(view).ToString());
+                PlayModeFocusGuard.OnStateChanged(PlayModeStateChange.EnteredPlayMode, active: false);
+                PlayModeFocusGuard.OnStateChanged(PlayModeStateChange.ExitingPlayMode, active: false);
+                Assert.AreEqual("PlayUnfocused", mode.GetValue(view).ToString());
+                PlayModeFocusGuard.OnStateChanged(PlayModeStateChange.EnteredEditMode, active: false);
+                Assert.AreEqual("PlayFocused", mode.GetValue(view).ToString());
+            }
+            finally
+            {
+                PlayModeFocusGuard.OnStateChanged(PlayModeStateChange.EnteredEditMode, active: false);
+                Object.DestroyImmediate(view);
+            }
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void MissingRunFinishedRestoresBackgroundAndLeavesNextManualPlayAlone(bool original)
+        {
+            bool previous = Application.runInBackground;
+            try
+            {
+                Application.runInBackground = original;
+                PlayModeFocusGuard.SetTestRun(true);
+                PlayModeFocusGuard.OnStateChanged(PlayModeStateChange.EnteredPlayMode, active: false);
+                Assert.IsTrue(Application.runInBackground);
+                Application.runInBackground = !original;
+                PlayModeFocusGuard.OnStateChanged(PlayModeStateChange.ExitingPlayMode, active: false);
+                PlayModeFocusGuard.OnStateChanged(PlayModeStateChange.EnteredEditMode, active: false);
+                Assert.AreEqual(original, Application.runInBackground);
+
+                Application.runInBackground = false;
+                PlayModeFocusGuard.OnStateChanged(PlayModeStateChange.ExitingEditMode, active: true);
+                PlayModeFocusGuard.OnStateChanged(PlayModeStateChange.EnteredPlayMode, active: true);
+                Assert.IsFalse(Application.runInBackground);
+            }
+            finally
+            {
+                PlayModeFocusGuard.OnStateChanged(PlayModeStateChange.EnteredEditMode, active: true);
+                Application.runInBackground = previous;
+            }
+        }
 
         [Test]
         public void ReloadPreservesEachViewsFirstSettingAcrossSteps()

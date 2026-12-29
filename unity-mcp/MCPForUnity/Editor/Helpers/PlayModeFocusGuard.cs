@@ -19,6 +19,7 @@ namespace MCPForUnity.Editor.Helpers
         private static readonly Type GameView = typeof(EditorWindow).Assembly.GetType("UnityEditor.GameView");
         private static readonly Type PlayView = typeof(EditorWindow).Assembly.GetType("UnityEditor.PlayModeView") ?? GameView;
         private static Backup backup;
+        internal static bool Enabled => Application.platform == RuntimePlatform.WindowsEditor && !Application.isBatchMode;
 
         [Serializable]
         internal sealed class Backup
@@ -52,8 +53,9 @@ namespace MCPForUnity.Editor.Helpers
 
         static PlayModeFocusGuard()
         {
-            if (Application.platform != RuntimePlatform.WindowsEditor || Application.isBatchMode) return;
-            EditorApplication.playModeStateChanged += OnStateChanged;
+            if (!Enabled) return;
+            EditorApplication.playModeStateChanged += state =>
+                OnStateChanged(state, UnityEditorInternal.InternalEditorUtility.isApplicationActive);
             // Unity can save the guarded layout before quitting. Leave the marker
             // intact until edit mode or the first update of the next editor.
             EditorApplication.update += Recover;
@@ -74,13 +76,15 @@ namespace MCPForUnity.Editor.Helpers
             catch (Exception ex) { Report(ex); }
         }
 
-        private static void OnStateChanged(PlayModeStateChange state)
+        internal static void OnStateChanged(PlayModeStateChange state, bool active)
         {
-            if (state == PlayModeStateChange.EnteredEditMode) Restore();
+            // RunFinished can be lost across a reload. A test owns only this play session.
+            if (state == PlayModeStateChange.ExitingPlayMode) SetTestRun(false);
+            if (state == PlayModeStateChange.EnteredEditMode) EndPlay();
             if (state == PlayModeStateChange.ExitingEditMode)
             {
                 bool test = SessionState.GetBool(Tests, false);
-                if (test || !UnityEditorInternal.InternalEditorUtility.isApplicationActive)
+                if (test || !active)
                     Protect(test);
             }
             if (state == PlayModeStateChange.EnteredPlayMode && SessionState.GetBool(Tests, false))
@@ -88,43 +92,68 @@ namespace MCPForUnity.Editor.Helpers
                 SessionState.SetBool(Background, Application.runInBackground);
                 Application.runInBackground = true;
             }
-            if (state == PlayModeStateChange.ExitingPlayMode) RestoreBackground();
+        }
+
+        private static void EndPlay()
+        {
+            EditorApplication.update -= CheckForFailedStart;
+            SetTestRun(false);
+            Restore();
         }
 
         // TestRunnerApi can wait several editor updates before requesting Play.
         internal static void SetTestRun(bool running)
         {
-            if (Application.platform != RuntimePlatform.WindowsEditor || Application.isBatchMode) return;
-            SessionState.SetBool(Tests, running);
-            if (!running) RestoreBackground();
+            if (running) SessionState.SetBool(Tests, true);
+            else if (SessionState.GetBool(Tests, false))
+            {
+                SessionState.EraseBool(Tests);
+                RestoreBackground();
+            }
         }
 
         private static void RestoreBackground()
         {
-            if (!SessionState.GetBool(Background, true)) Application.runInBackground = false;
+            bool current = Application.runInBackground;
+            bool original = SessionState.GetBool(Background, current);
+            if (original != current) Application.runInBackground = original;
             SessionState.EraseBool(Background);
+        }
+
+        private static EditorWindow GetPlayView()
+        {
+            if (PlayView == null) throw new TypeLoadException("UnityEditor.PlayModeView");
+            var views = UnityEngine.Resources.FindObjectsOfTypeAll(PlayView).OfType<EditorWindow>().ToArray();
+            // Prefer Game, but a simulator-only layout already has a play surface.
+            if (views.Length > 0) return views.FirstOrDefault(v => v.GetType() == GameView) ?? views[0];
+            if (GameView == null) throw new TypeLoadException("UnityEditor.GameView");
+            return EditorWindow.GetWindow(GameView, false, null, false);
         }
 
         internal static void ShowGameView()
         {
-            if (GameView == null) throw new TypeLoadException("UnityEditor.GameView");
-            var window = EditorWindow.GetWindow(GameView, false, null, false);
+            var window = GetPlayView();
             window.ShowTab();
             window.Repaint();
         }
 
-        internal static void BeforePlay() => Protect(true);
-        internal static void BeforeResume() => Protect(false);
+        internal static void BeforePlay()
+        {
+            if (Enabled) Protect(true);
+        }
+
+        internal static void BeforeResume()
+        {
+            if (Enabled) Protect(false);
+        }
 
         private static void Protect(bool showTab)
         {
-            if (Application.platform != RuntimePlatform.WindowsEditor || Application.isBatchMode) return;
             try
             {
                 if (backup == null) Recover();
                 if (showTab) ShowGameView();
-                else if (GameView != null && UnityEngine.Resources.FindObjectsOfTypeAll(GameView).Length == 0)
-                    EditorWindow.GetWindow(GameView, false, null, false);
+                else GetPlayView();
 
                 VisitViews((view, slot, property, current) =>
                 {
@@ -155,7 +184,7 @@ namespace MCPForUnity.Editor.Helpers
         {
             if (!EditorApplication.isPlaying && EditorApplication.isPlayingOrWillChangePlaymode) return;
             EditorApplication.update -= CheckForFailedStart;
-            if (!EditorApplication.isPlaying) Restore();
+            if (!EditorApplication.isPlaying) EndPlay();
         }
 
         private static void Restore()

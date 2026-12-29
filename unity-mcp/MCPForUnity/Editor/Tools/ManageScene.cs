@@ -617,6 +617,8 @@ namespace MCPForUnity.Editor.Tools
                     if (!Application.isBatchMode) EnsureGameView();
 
                     string folderOverride = ScreenshotPreferences.Resolve(cmd.outputFolder);
+                    // The compositor steps the player and resumes it if it was running.
+                    PlayModeFocusGuard.BeforeResume();
                     ScreenshotCaptureResult result = ScreenshotUtility.CaptureComposited(
                         fileName, resolvedSuperSize, ensureUniqueFileName: true,
                         includeImage: true, maxResolution: maxResolution,

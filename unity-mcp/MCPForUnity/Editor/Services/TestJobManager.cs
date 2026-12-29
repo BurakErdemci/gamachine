@@ -135,7 +135,7 @@ namespace MCPForUnity.Editor.Services
                     cleared = true;
                 }
 
-                _currentJobId = null;
+                ReleaseCurrentJob();
             }
             PersistToSessionState(force: true);
             return cleared ? ClearStuckOutcome.Cleared : ClearStuckOutcome.NoJob;
@@ -250,7 +250,7 @@ namespace MCPForUnity.Editor.Services
                     _currentJobId = string.IsNullOrWhiteSpace(state.current_job_id) ? null : state.current_job_id;
                     if (!string.IsNullOrEmpty(_currentJobId) && !Jobs.ContainsKey(_currentJobId))
                     {
-                        _currentJobId = null;
+                        ReleaseCurrentJob();
                     }
 
                     // Detect and clean up stale "running" jobs that were orphaned by domain reload.
@@ -268,7 +268,7 @@ namespace MCPForUnity.Editor.Services
                                 currentJob.Status = TestJobStatus.Failed;
                                 currentJob.Error = "Job orphaned after domain reload";
                                 currentJob.FinishedUnixMs = now;
-                                _currentJobId = null;
+                                ReleaseCurrentJob();
                             }
                         }
                     }
@@ -419,7 +419,7 @@ namespace MCPForUnity.Editor.Services
                 job.Error = null;
                 job.Result = resultPayload;
                 job.CurrentTestFullName = null;
-                _currentJobId = null;
+                ReleaseCurrentJob();
             }
             PersistToSessionState(force: true);
         }
@@ -548,11 +548,7 @@ namespace MCPForUnity.Editor.Services
                         job.LastUpdateUnixMs = now;
                         if (_currentJobId == jobId)
                         {
-                            _currentJobId = null;
-                            // Keep TestRunStatus in sync: when initialization times out, neither
-                            // RunStarted nor RunFinished fires, so the running flag would otherwise leak.
-                            // Only clear it if this job is still the active one — a newer job may have taken over.
-                            TestRunStatus.MarkFinished();
+                            ReleaseCurrentJob();
                         }
                         shouldPersist = true;
                     }
@@ -693,20 +689,28 @@ namespace MCPForUnity.Editor.Services
             return list;
         }
 
+        // Call under LockObj only for the job that still owns the slot. A delayed
+        // continuation from an older run must not disarm a newer PlayMode run.
+        private static void ReleaseCurrentJob()
+        {
+            _currentJobId = null;
+            TestRunStatus.MarkFinished();
+        }
+
         private static void FinalizeFromTask(string jobId, Task<TestRunResult> task)
         {
             lock (LockObj)
             {
                 if (!Jobs.TryGetValue(jobId, out var existing))
                 {
-                    if (_currentJobId == jobId) _currentJobId = null;
+                    if (_currentJobId == jobId) ReleaseCurrentJob();
                     return;
                 }
 
                 // If RunFinished already finalized the job, do nothing.
                 if (existing.Status != TestJobStatus.Running)
                 {
-                    if (_currentJobId == jobId) _currentJobId = null;
+                    if (_currentJobId == jobId) ReleaseCurrentJob();
                     return;
                 }
 
@@ -737,7 +741,7 @@ namespace MCPForUnity.Editor.Services
 
                 if (_currentJobId == jobId)
                 {
-                    _currentJobId = null;
+                    ReleaseCurrentJob();
                 }
             }
             PersistToSessionState(force: true);
