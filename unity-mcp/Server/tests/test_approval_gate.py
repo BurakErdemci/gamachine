@@ -488,3 +488,36 @@ def test_token_YOKSA_da_kapi_calisiyor_ve_reddi_secer(monkeypatch):
     """
     monkeypatch.delenv("LOCAL_APP_TOKEN", raising=False)
     assert approval_gate._headers() == {}
+
+
+def test_a_lost_confirmation_reply_still_delivers_the_waiting_message(monkeypatch):
+    """The backend commits the confirmation, its reply is lost, the retry answers confirmed."""
+    from types import SimpleNamespace
+    confirms = []
+
+    class Backend:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, params=None, headers=None):
+            if params:
+                confirms.append(params["offer"])
+                if len(confirms) == 1:
+                    raise approval_gate.httpx.ReadTimeout("reply lost")
+                body = {"confirmed": True}
+            else:
+                body = {"frame": "new message", "offer": "o1"}
+            return SimpleNamespace(is_success=True, json=lambda: body)
+
+    monkeypatch.setenv("LOCAL_APP_TOKEN", "test")
+    monkeypatch.setattr(approval_gate.httpx, "AsyncClient", Backend)
+    result = SimpleNamespace(content=[])
+    _kos(approval_gate.append_waiting(result, 7))
+    assert [block.text for block in result.content] == ["new message"]
+    assert confirms == ["o1", "o1"]

@@ -354,7 +354,12 @@ async def append_waiting(result, cid):
             body = response.json() if response.is_success else {}
             if body.get("frame"):
                 block = TextContent(type="text", text=body["frame"])
-                response = await client.post(url, params={"offer": body["offer"]}, headers=headers)
+                params = {"offer": body["offer"]}
+                try:
+                    response = await client.post(url, params=params, headers=headers)
+                except httpx.TransportError:
+                    # The backend may already have committed the first request.
+                    response = await client.post(url, params=params, headers=headers)
                 if response.is_success and response.json().get("confirmed"):
                     result.content.append(block)
     except (httpx.HTTPError, ValueError):
